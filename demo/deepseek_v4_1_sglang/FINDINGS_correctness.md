@@ -14290,3 +14290,46 @@ The remaining unexplained quantity is the work segment itself: 28.39 us in situ 
 code, i.e. the fill/select/compact loops run 25 pct slower when the other 39 layers are live. That is a contention
 question about the node's own SM and its two neighbours, not about the protocol, and it is the same shape as
 13.ar.114's answer (the wait ends when the producer's work ends).
+
+### 13.ar.119 Correction to 13.ar.118: the control was idle and both arms shared the box with a co-tenant vLLM, which is +44.7 us on its own
+
+13.ar.118 reported the two release reorderings at +97.0 and +63.8 us against a 574.6 us control. Those differences mix
+the code change with a change in the machine, and the entry is corrected here.
+
+**The timeline.** `nvidia-smi --query-compute-apps` shows a vLLM job owned by another user (`junming`), 82 GB on each of
+GPU 0 and 1, started 16:26:36 server time. Against the three runs' log times:
+
+| run | log time | co-tenant | mean step |
+| --- | --- | --- | --- |
+| control (shipped) | 15:59:31 | no | 574.6 |
+| release moved after CSRC | 16:31:31 | **yes** | 671.6 |
+| two counters | 16:34:48 | **yes** | 638.4 |
+| control again | 16:37 (this check) | **yes** | **619.3** |
+
+The control was measured 27 minutes before the co-tenant appeared; both arms were measured inside its window.
+
+**Re-based on a control taken under the same co-tenant:**
+
+| arm | against idle control (wrong) | against co-tenant control |
+| --- | --- | --- |
+| release moved after CSRC | +97.0 | **+52.3** |
+| two counters | +63.8 | **+19.1** |
+
+So 44.7 us of what 13.ar.118 attributed to the code is the neighbour, and the genuine costs are +52.3 and +19.1. The
+direction does not change -- both reorderings still lose, so the shipped code still stands and nothing is re-applied --
+but 13.ar.118's magnitudes are wrong and its "+63.8 says the tail was never on the critical path" argument is now
+weaker than written: +19.1 is inside what a single co-tenanted pair can move.
+
+**What is NOT affected.** The finding that motivates the entry came from the 40-layer `--task-times` dump taken at
+16:19, before the co-tenant started: the 13.82 us tail after `stage1` on L20 against 0.71 on L2, and the `buf_slots`
+evidence that `sparse_attn` reads `candidates_out`. Those stand. So does 13.ar.115's 96.6 pct / 1.41 us boundary
+measurement and 13.ar.116's per-class spans, from the same clean dump.
+
+**The lesson, applied.** A control and its arms have to be inside the same machine state, and on this box that state is
+not the owner's to assume: `nvidia-smi --query-compute-apps` is the check, and it costs one command. Every paired
+measurement in this session before this entry assumed an idle machine. The ones taken while the co-tenant was live are
+now suspect by that assumption alone, including any comparison whose two sides straddle 16:26.
+
+13.ar.118's open item -- the ~25 pct in-situ inflation of `indexer_topk`'s work segment -- is now more relevant, not
+less: a co-tenant sharing the memory system is exactly the shape of contention that would produce it, so the 28.39
+against 22.7 comparison should be re-taken on an idle box before anything is built on it.
