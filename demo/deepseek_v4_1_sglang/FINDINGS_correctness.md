@@ -14990,3 +14990,56 @@ So of the fast branch's 2070.3 us of launch spans, 2043.9 us is accounted for by
 **What this leaves for the 2 ms goal.** Fast branch 2209 us; 13.ar.127's kernel change is 92 us by its own measurement (2209 -> 2117). Nothing else of that size is open: sparse_attn's window cannot be split (13.ar.113/122), indexer_topk is closed (13.ar.96/100), the plan is not env-reachable (section 3), and the MoE's 382 us above its SM-seconds floor is the stage DAG that the solver could not improve. The 209 us still needed is unaccounted for by the identified list; the alternation (549 us between the branches' means) is the largest single item and it is a machine-state/DVFS question, not a scheduling one.
 
 **Validity.** Files re-read 2026-12-05 19:30-19:40 UTC in `/opt/dlami/nvme/saboxu/mirage_old`; `git status` shows only `include/mirage/static_megakernel/tasks/sparse_attn.cuh` modified (the other session's edit; not touched). No e2e process was running (`pgrep -f 'bin/python -u e2e_decode[.]py'` empty); co-tenants present in both snapshots: skyhappy 797205 (1002 MiB), junming's vLLM 745747/745748 (2 x 82604 MiB). No GPU work was launched. The fast dump is `tt_fast2.json`; the slow dump `tt_m56.json` is the void run of 13.ar.131 section 3 and is not used for any conclusion here. `stage0`/`stage1` were considered and dropped: in the fast dump `start - stage0` is negative for most tasks, the ordering caveat of 13.ar.129.
+
+### 13.ar.135 Shortening `sparse_attn`'s dequant does not shorten the step -- third confirmation, by a different mechanism, and with a real regression
+
+13.ar.90 batched the compressed pair's 16 dependent row loads four at a time, moved the node 10.35 -> 7.31 us, and the
+step did not improve. 13.ar.122 then showed the node's own levers are all zero. This entry repeats the exercise on the
+part 13.ar.90 did not batch -- the **id** loads, whose addresses are known up front -- and gets the same answer from a
+different direction, which is what makes it worth recording twice.
+
+**The ids can be hoisted, and the node improves.** With `COMPRESSED64` each warp owns `KEYS / 8 = 8` rows. The
+original loop reads `ids[pair * KEYS + r]` and immediately consumes it, so with four rows a group there are still two
+dependent starts. Reading all eight ids first makes them one round trip. `SA_V4_PIPE=2` does exactly that; measured
+with `-DSA_STAMP0=47 -DSA_STAMP1=0`, 40 layers, 304 window tasks a row:
+
+| `SA_V4_PIPE` | 47 -> 0 (dequant) p50 | start -> mark 0 | task span |
+| --- | --- | --- | --- |
+| 0 | 10.59 | 10.77 | 31.26 |
+| **2** (ids hoisted) | **7.65** | 8.44 | 31.28 |
+| 3 (ids hoisted, all 8 rows in flight) | 14.94 | 14.15 | 38.55 |
+
+Mode 2 takes 2.94 us off the dequant, and every split moves with it (z = 0..4 all 22.6 -> 22.05). Mode 3 is worse than
+the control: eight rows' `a`/`b`/`sf` in registers spills.
+
+**The step does not improve, it regresses.** Paired, 40 layers, `REPS=10`, alternating:
+
+| arm | fast-branch min (us) | mean (us) |
+| --- | --- | --- |
+| `SA_V4_PIPE=0` | 2168.4 / 2170.8 / 2170.3 / 2174.9 | 2738.9 / 2744.5 |
+| `SA_V4_PIPE=2` | 2207.9 / 2263.1 / 2267.1 | 2760.8 / (one run discarded: min 4933.5, the whole run co-tenant-slowed) |
+
+Every PIPE=2 run is 40-95 us slower on the fast branch. The first cut of mode 2 was worse still (2207.9) because
+`idall[base + g]` had a runtime index under `#pragma unroll 1` and spilled; fully unrolling the outer loop so every
+index is a constant did not recover it (2263-2267), so register pressure, not the spill alone, is the cost. Reverted;
+the tree is clean.
+
+**Why, and what it rules out.** This is the same shape as 13.ar.90's result and it is not about the dequant's length.
+`sparse_attn` is not the last node: `wo_a` (23.0 -> 26.6), `wo_b` (26.6 -> 33.9) and `hc_post_combine` (23.2 -> 35.2)
+run after it, and `hc_post_combine` in particular does not start until attention's output exists. Attention's splits
+are also coupled by the combine barrier, so the five splits' spans are equal to within 0.2 us -- shortening one split
+just makes it wait at the barrier longer (13.ar.118 measured that directly). So a 2.94 us cut inside a split buys
+nothing downstream and costs registers upstream.
+
+**Two things this settles.**
+
+1. There is no dequant-shaped win left in `sparse_attn`. Three independent mechanisms have now been tried on it (four
+   rows batched in 13.ar.90, ids hoisted here, all eight rows in flight here) and the node moves while the step does
+   not or gets worse. The remaining ideas have to change *which stage owns the wall*, not how long a stage takes.
+2. `SA_V4_PIPE` must not be turned on. Its `--task-times` signature looks like a win (dequant -2.94 us) and its step
+   signature is a 40-95 us loss.
+
+**A probe-validity note for the record.** `DSV41_STATIC_FLAGS` is filtered through `_mega_defines`, but the filter
+*keeps* names outside the set and re-adds the ones inside, so a `-D` passed via `EXTRA` does reach the compiler. The
+attempts above all fired; the earlier suspicion that they did not (13.ar.126's neighbourhood) was wrong for this
+mechanism.
