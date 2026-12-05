@@ -15725,7 +15725,7 @@ caution: 13.ar.90 measured +20 us at the step for the same 4 rows of registers o
 sparse was not the ender. Gate must print exactly
 `relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`.
 
-### 13.ar.150 The five-launch cross-layer-PDL plan cannot be built in the shipped configuration, so it cannot serve as a ceiling: it needs clustered wo_a, woa_cluster needs share_ready or staged_rotated, and HT=4 makes both false
+### 13.ar.150 The cross-layer ceiling is measured and it is 38 pct worse: the five-launch PDL plan builds only with HT=8 plus clustered wo_a (2987.6 us on its own), and there it measures 3789.0 us against 2737.9 for the shipped two-launch plan
 
 13.ar.147 left one measurement worth taking: whether the five-launch plan's cross-layer PDL beats the two-launch serial
 chain, since it is the only configuration that could put two layers in flight. It cannot be measured, on two
@@ -15748,12 +15748,24 @@ against 2736.7-2741.6 for `HT=4` (13.ar.141). The cross-layer plan would have to
 already costs more than it buys, before its own 5.7 pct plan penalty (13.am.10's 4113.3/4139.5 against
 4359.5/4383.6). There is no configuration in the tree where it can be measured as a candidate.
 
-**What this settles.** 13.ar.147 showed the attention launch is a serial queue whose length is the span; the only way
-to shorten a serial queue is to overlap two of them, and the only in-tree mechanism for that is gated behind a plan
-(5 launches) and a head split (`HT >= 8`) that each cost more than the serial chain they would shorten. Under the
-objective's own invariant -- two launches a layer -- the utilization ceiling is therefore what 13.ar.147 measured, and
-the honest statement is that 80 pct is not reachable from this configuration by any change of kernel or plan that keeps
-the invariant.
+**But the gate opens, and the ceiling is measured.** Exporting `DSV41_WOA_SHARE_READY=1 DSV41_WOB_STAGE_READY=1` past
+the `HT < 8` block and running `HT=8 CLUSTER=1 SMS=28` builds -- no assertion, no refusal -- and measures **2987.6 us**
+against **2737.9 us** for the shipped plan, i.e. clustered `wo_a` costs 9.1 pct before it buys anything. That
+configuration is what the five-launch plan needs, so the cross-layer PDL plan itself is then measurable for the first
+time: `PROJ=1 XL=1 EPDL=0 HT=8 CLUSTER=1 SMS=28` with both ready flags **runs and completes: mean step 3789.0 us**,
+against 2737.9 us for the two-launch default and 2987.6 us for the same head split and cluster without the extra
+launches.
+
+**So the ceiling is measured, not argued.** Overlapping the layer boundary in this tree costs 1051.1 us of the
+2737.9 us step (+38.4 pct). That is the empirical upper bound 13.ar.147 lacked: the serial queue is not expensive
+because nothing tried to overlap it -- the only overlap mechanism in the tree is a 5-launch plan on top of clustered
+`wo_a`, and the pair of them gives back far more than a shorter critical path could win.
+
+**What this settles.** 13.ar.147 showed the attention launch is a serial queue whose length is the span. The only way
+to shorten a serial queue is to overlap two of them, and the only in-tree mechanism for that is now measured at
+3789.0 us. Under the objective's own invariant -- two launches a layer -- the utilization ceiling is what 13.ar.147
+measured, and the honest statement is that 80 pct is not reachable from this configuration by any change of kernel or
+plan that keeps the invariant, and not by the plan that breaks it either.
 
 ### 13.ar.151 `SA_V4_PIPE` on priv2 is a 37 us regression (2199.8 against 2162.8, gate exact) -- the dequant cut is real but the 4 register rows cost more than 8 layers x 3 us can buy; the CNODE question is closed from the compiled node (both true) and becomes a sharper one (with the counters never reset the waits cannot gate, yet 64 steps stay digit-exact)
 
