@@ -14620,3 +14620,38 @@ not low because SMs are idle -- they are all held -- but because at any instant 
 bytes. Raising the number therefore means either shortening a stage (13.ar.122: closed for attention) or letting two
 stages run at once, and the head/tail split of the attention launch is the only place two stages are adjacent without
 the residual stream in between.
+### 13.ar.126 The alternation is a distributed stall: every launch's consumers lose 7-43 us each, and a GEMM's first ring stage lands 52 us after its TMA was issued at the same time in both branches
+
+13.ar.44 located the alternation's carrier in each launch's CTA retirement spread and 13.ar.124 showed it is not a convoy. This entry takes two frozen dumps of the same 80 launches -- one from each branch -- and asks where the 1.04 ms lives inside the launches. The answer is not one stage: it is a per-launch tail that every launch pays in proportion to its task count, and the stage stamps put its start between a GEMM's TMA issue and that TMA's landing.
+
+**The paired-dump recipe.** The dump selects the replay by parity: `WARMUP=0 REPS=1` dumps replay #2 (slow), `WARMUP=0 REPS=2` dumps replay #3 (fast). Slow: `runs/e2e40_nb.pX3UPs` -> `/tmp/tt_nb.json`. Fast: `runs/e2e40_ttf2.reK45U` -> `/tmp/tt_fast2.json`. Sum of the 80 launches' spans: **2070.3 us fast vs 3107.8 us slow (d 1037.6)**, which matches the measured step branches (2197 vs ~3270) and is therefore the same quantity the step time moves. Sum of per-task durations over the same tasks: 199,747.7 -> 375,371.7 us; sum of `busy`: 177,427.6 -> 356,098.7 us.
+
+**The loss is per launch, not a few bad ones.** Only one of the 80 launches is slower in the fast dump -- `moe38`, +0.512 us. Every other launch is faster, and the deltas group exactly by task count (fast minus slow):
+
+| population | launches | mean d span | subtotal |
+| --- | --- | --- | --- |
+| n=458 (attn20) | 1 | -40.0 us | -40.0 |
+| n=438 | 4 | -43.45 us | -173.8 |
+| n=412 | 3 | -42.89 us | -128.7 |
+| n=275 (window attn) | 29 | -12.44 us | -360.6 |
+| n=317 (MoE) | 37 | -7.45 us | -275.6 |
+
+Those 74 launches carry 978.7 of the 1037.6 us; the remaining 6 are within a few us of zero. So the branch cost is a **per-launch additive term** that scales with the launch's task count -- ~43 us for the 412-458-task index-attention layers, ~12.4 for the 275-task window layers, ~7.5 for the 317-task MoE layers -- and it cannot be attributed to any single node.
+
+**The task-to-SM mapping is identical, so this is execution time only.** `schedule_gpu0.json` for `attn20_t1` and `attn3_t1` are byte-identical between the two runs (md5 `818e7347...`), i.e. the same generated binaries assign the same tasks to the same SMs. The dumps also carry the same task count per row. Nothing about placement differs; only when the tasks retire.
+
+**Where inside a task the time sits, from the stage stamps.** Both dumps contain `stage0`/`stage1` stamps (timing build). Their semantics are fixed by the generated `layer.cu` line 102: for a GEMM task `[0]` = first load issued, `[1]` = first stage landed. In code, `[0]` is the loader thread's stamp just before the first `tma3` (`runtime.cuh:862`, no `empty` wait on a fresh job because `g < SMAX`), and `[1]` is the issuer warp's first `mbar_wait(full, ...)` return (`runtime.cuh:1067`, reached via `gemm_tile.cuh:280` passing `stamp + 1`). Hence `[1] - [0]` is how long the first TMA's data took to arrive after the request was armed. In `attn20` (per-task medians, offsets from the task's start):
+
+| node | n | st0 slow/fast | st1 slow/fast | end - st1 slow/fast |
+| --- | --- | --- | --- | --- |
+| `wo_a` (g59) | 64 | **1.6 / 1.6** | **54.4 / 2.8** | 3.4 / 2.6 |
+| `sparse_attn` (g56) | 10 | -- | 2.2 / 35.6 | 69.5 / 0.7 |
+| gemm_tile endings (all) | 117 | -- | -- | end 75.6-76.9 / median 19.0 |
+
+`wo_a` issues its first TMA at the identical 1.6 us in both branches, but that TMA lands at 2.8 us in the fast branch and at 54.4 us in the slow one -- the same instruction on the same address, 45x apart. Everything after the landing is unchanged (3.4 vs 2.6 us). The same signature appears on `gemm_fp8_tile`: its stamp[1] is 10.5 vs 4.5 in `moe20`. The upstream producers are identical to +-2 us in duration and stamps: `act_quant`, `q_norm`, the `wq`/`wkv` GEMMs, `kv_post`, `compressor`, and the `indexer` chain all match, so the stall does not enter through the head of the layer.
+
+**It is a global release, not a per-CTA wait.** In the slow dump every one of the 117 `gemm_tile` CTAs ends inside a 1.3 us band, 75.6-76.9 us after the task start; in the fast dump the same CTAs end with median 19.0 and max 22.8 us. A per-CTA stall would scatter the endings; a band that tight means the data they are waiting for is released at one moment. `sparse_attn`'s own mark 1 (after its input wait) is at 2.2 us slow and 35.6 us fast, with the compute+store after it taking 69.5 vs 0.7 us: attention is parked on the same wave in the slow branch and runs almost freely in the fast one. This is consistent with 13.ar.44 (the carrier is retirement spread) and with the consumers being released by a memory wave rather than by a producer counter, and it is the same shape 13.ar.46/47 saw from the L2 side: the branch difference is residency of what the consumers load, not the consumers' code.
+
+**What the mechanism must therefore be, stated as narrowly as the data allows.** Between arming the first TMA (1.6 us, identical) and its completion (2.8 vs 54.4 us), nothing in the task executes; the only difference is what the memory system does with the request. The candidates are an L2 miss served from an HBM queue that is saturated by the launch's own t=0 traffic (13.ar.125: all CTAs resident from t=0) or a TMA/queue backpressure in the same window. What is excluded by this dump: any instruction-level or per-task explanation, any change in placement (schedules identical), and any change in the producers (head stamps identical). The lever this points at is the traffic schedule at t=0 -- when and in what order the launch's loads enter the memory system -- not the per-task code, and not the kernel's internal waits.
+
+**Validity.** `e2e40_ttf2.reK45U`'s timed steps (8775.7/10967.3 us) are void: skyhappy's yosys pid 996760 was running from 17:48:13, inside the run. The freeze dump is device-side, taken from the same run, and is bit-exact: `relRMS 0.03816 scale 0.994483 resid 0.03776 argmax 343/343 |l| 2001.14`. Its span sum (2070.3) matches the fast branch's step, so the per-launch table above is valid even though the run's own step time is not quoted. Slow dump `e2e40_nb.pX3UPs` was taken with the box otherwise clear.
