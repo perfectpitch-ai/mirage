@@ -15584,3 +15584,45 @@ current structure: overlap two layers (the residual stream gates it, and `DSV41_
 `DSV41_MEGA_PROJECTION_SLOTS=1`, i.e. the five-launch plan), or remove a stage from the chain. Within two launches a
 layer, the attention span is at its floor for this tiling, which is why five independent shortenings (13.ar.135,
 13.ar.136, 13.ar.141, 13.ar.146) all measured zero.
+
+### 13.ar.147 The attention launch runs 331 GEMM tasks on 148 SMs, so each SM's second task cannot start until its first ends; the span is that serialization plus the four-stage activation chain, and 50.5 MB through it is 1.44 TB/s no matter how the weights are fetched
+
+The quantitative link 13.ar.143 and 13.ar.146 were missing. Two timing builds (`DSV41_STATIC_TIMING=1`,
+`--task-times`, 2 layers, layer 0 = a window layer), one at the shipped 148 SMs and one at `SMS=28` (120):
+
+| | 148 SMs | 120 SMs |
+|---|---|---|
+| span | 21.60 us | 21.31 us |
+| tasks | 368 | 368 |
+| `gemm_fp8_tile` (235) + `gemm_tile` (96) = **331** | 2.24 tasks / SM | 2.76 tasks / SM |
+| per-SM busy p0 / p50 / p90 / max | 3.62 / 14.30 / 17.28 / 21.50 | 3.65 / 15.65 / 18.40 / 21.18 |
+| per-SM end p0 / p50 / p90 / max | 3.62 / 14.53 / 17.54 / **21.60** | 3.65 / 15.97 / 18.62 / **21.31** |
+
+**The launch is over-subscribed, not under-supplied.** 331 weight-fetch tasks on 148 SMs means the average SM's
+second task starts only after its first finishes, and the lists are serial by construction (one list per SM,
+`static_schedule`). The trivially loaded SMs (`p0` busy 3.62 us) are the ones whose second task is a short one; the
+`p90`-`max` SMs run 17.5-21.5 us of back-to-back fetches. The span is the longest SM list, which is why the per-SM
+`max end` equals the span to two decimals in both builds.
+
+**Which is why 28 fewer SMs cost nothing.** At 120 SMs the same 331 tasks land 2.76 per SM, per-SM busy rises
+(p50 14.30 -> 15.65) and **the span does not move** (21.60 -> 21.31). The launch is latency-bound through a serial
+queue, so both "give it fewer SMs" and "make one node's fetch shorter" change the queue's occupancy without changing
+its length. That closes the reading `STATIC_FREE_SMS_ATTN` left open in 13.ar.143: it was not "spare bandwidth", it was
+an over-subscribed serial queue.
+
+**The tail, measured.** The last task to finish in both builds is a `wo_b` task (`gemm_fp8_tile` `pos=[32,0,0]`,
+starting 18.59 and ending 21.60 at 148; the `wo_b` grid is `(40,2,1)`). `wo_a`'s 9 column groups all end 17.25-17.54.
+So layer 0's 21.60 us is: 12.6 us of the front (`wq_a`/`wq_b`/`kv_post`/`q_norm`, the `pos2=(1,0)`/`(2,0)` groups
+ending 12.61/12.64), then `wo_a` 17.25-17.54, then `wo_b` 21.60. The four-stage chain of 13.ar.146 is confirmed on a
+second layer shape.
+
+**The arithmetic the objective is against.** 50.5 MB of attention weights through a 21.6-35.2 us span is 1.44-2.34 TB/s.
+80 pct of 8 TB/s is 7.9 us for the same bytes -- shorter than one stage's weight fetch, and the layers are serial by the
+residual stream. So the utilization number is fixed by the number of serial stages times their latency, not by the
+fetch efficiency: nothing in the 331 tasks is idle, and the SMs that look idle are idle because their producer has not
+finished. This is why nine independent candidates across 13.ar.135/136/141/143/144/146 measured zero.
+
+**What would move it, and what it costs.** Only fewer serial stages or fewer tasks per SM: a narrower task (the 128-row
+block is pinned by the MMA, 13.ar.146), a fused `wq_a`+`wq_b` (blocked by the RMSNorm between them), or two layers
+in flight (blocked by the residual stream, and `DSV41_MEGA_XLAYER_PDL` needs the five-launch plan). Each is a
+restructure, and each breaks either the 128-row MMA shape or the two-launch invariant.
