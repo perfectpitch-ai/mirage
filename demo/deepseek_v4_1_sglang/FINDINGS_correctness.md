@@ -15043,3 +15043,41 @@ nothing downstream and costs registers upstream.
 *keeps* names outside the set and re-adds the ones inside, so a `-D` passed via `EXTRA` does reach the compiler. The
 attempts above all fired; the earlier suspicion that they did not (13.ar.126's neighbourhood) was wrong for this
 mechanism.
+
+### 13.ar.136 The layer's critical path is four nodes deep and every consumer is already resident and polling; the only lever left is which producer a consumer waits for
+
+This entry fixes the exact shape of the wall so the next change has a target. The per-task timeline of `attn3` (a
+window layer), timing build, 40 layers, labelled through the schedule's per-SM queue.
+
+**Every consumer is resident from t=0 and polls.** `wo_a`'s 64 CTAs (grid `(8, 8, 1)`) start at 4.9 us median on
+their own SM and finish at 26.5; `sparse_attn`'s 10 CTAs start at 0.03-0.35 and finish at 22.6-23.0;
+`hc_post_combine`'s 4 start at 23.2 and finish at 35.2. So "start the consumer earlier" is already done -- they are
+allocated and spinning before their inputs exist. What they wait for is the counter.
+
+**`sparse_attn` has no per-split release in the shipped mode.** `STAGE_READY` is `SPLIT_MODE == 5`; the shipped mode is
+not 5, so each split does `cnt_add(done_cnt, 1)` on completion but every consumer waits for the whole `done` count,
+i.e. for **all five splits of both head groups**. The ten splits finish within 0.36 us of each other (22.62 .. 22.98)
+because they are coupled by the combine barrier, so a per-split release would buy little there.
+
+**The head-group correspondence to `wo_a` is real but the wait is already the full tensor.** `wo_a`'s `gy` covers
+`K / share_blocks = 4096 / 8 = 512` columns, exactly one head group of `sparse_attn`'s output (4 heads x 128 = 512), and
+`gy` is `parts = 2` K-halves. So group `gy` of `wo_a` only needs one of `sparse_attn`'s two `y` groups plus the K-half.
+Both currently wait on the same full-tensor counter. Releasing per head group would let 4 of `wo_a`'s 8 column groups
+start as soon as one `y` group is done -- but since the two `y` groups are also within 0.36 us of each other, the gain
+is again bounded by the combine barrier, not by the release.
+
+**What the wall is, measured.** 23.0 (`sparse_attn` ends) -> 26.6 (`wo_a` ends, +3.6) -> 33.9 (`wo_b` ends, +7.3) ->
+35.2 (`hc_post_combine` ends, +1.3). `hc_post_combine`'s 11.9 us runs concurrently with `wo_a`/`wo_b` and only its tail
+is serial. So the layer is: 23.0 us of head chain, then 10.9 us of strictly serial tail.
+
+**Consequence.** Per-split and per-head-group early release are both inside the combine barrier's shadow and are
+therefore not the lever. The tail's 10.9 us is `wo_a` + `wo_b`, strictly one after the other, and `wo_b` cannot start
+before `wo_a`'s K parts exist. Neither node has a second way to be fed. That makes the tail's structure the target, not
+its consumers' release granularity.
+
+**Also closed here.** `13.ar.127`'s "read `wo_a` as fp8 and halve its bytes" is not a contained change: with
+`DSV41_WO_A_BF16=1` hard-dequanted in `e2e_decode.py`, and `G == 1` at TP8, `wo_a` is a `gemm_tile` whose epilogue
+also does `DSV41_WOA_INVERSE_ROPE` and `output_mxfp8` (`demo.py:279-287`), and `sparse_attn`'s output format switches
+between bf16 and e4m3+scales on the same flag. Keeping the fp8 bytes means the inverse-RoPE epilogue would have to run
+on the MMA's fp32 output either way, and `sparse_attn` would have to write e4m3 + scale chunks instead of bf16 -- three
+coupled switches, so it is a restructure rather than a byte-count change, and it moves `wo_a`'s 3.6 us at best.
