@@ -14089,3 +14089,45 @@ indexer_score's span seen from downstream, and the only thing that shortens it i
 counter. The `cnt` item is closed with that answer rather than with a fix.
 
 Default stays `IS_SHARDS=1`; the code is kept as an off-by-default knob with the two rates above as its record.
+
+### 13.ar.115 Cross-layer overlap has a 3.4 pct ceiling: 79 boundaries are 1.41 us of PDL handshake each, and node time is 96.6 pct of the step
+
+Cross-layer overlap was the last structural idea on the list ("cut one of the two stages out of the serial chain rather
+than shortening it"). Measured before designing, and the premise is wrong: there is nothing at the boundary to reclaim.
+
+**The instrument.** `DSV41_STATIC_TIMING=1` plus `--task-times` (the `STATIC_PROFILE` build, every task stamps start and
+end), read by `an_nodes.py`. 40 layers, the dump covers 80 launch entries.
+
+| quantity | value |
+|---|---|
+| span (all 80 nodes) | 3239.4 us |
+| node time, summed | 3127.9 us = **96.6 pct** |
+| gap, summed over 79 boundaries | 111.5 us = **3.4 pct**, mean 1.41 us |
+| gap min / p50 / p90 / max | 1.22 / 1.34 / 1.60 / 2.34 us |
+
+The gap distribution is the decisive part: it is **narrow and has no outliers**. Every boundary costs 1.2-2.3 us, which
+is the PDL handshake, not scheduler slack. There is no fat boundary to attack and no cluster of them.
+
+**Per half, the same dump:**
+
+| | n | total | mean | min | max |
+|---|---|---|---|---|---|
+| attn launch | 40 | 1769.6 us | 44.24 | 30.43 | 86.66 |
+| moe launch | 40 | 1358.3 us | 33.96 | 30.62 | 61.82 |
+
+**Why the ceiling is 3.4 pct and not more.** Overlapping layer N+1 with layer N needs something of N+1 that does not
+depend on N. Every node of `attn(N+1)` does: `act_quant#3` reads `x`, and `x = hc_post_combine(x_N, post(o_N))` is the
+last node of the MoE launch. So during `sparse_attn`'s window -- where 13.ar.106's occupancy work found ~100 SMs idle for
+~12 us inside a 28-44 us attention launch -- there is no layer N+1 work that is legal to start. The idle is real and
+unfillable; that is the same fact as "node time is 96.6 pct", seen from inside a launch rather than between two.
+
+The only thing that is legal to move earlier is the next layer's *weights*, and `DSV41_STATIC_PREFETCH_ALL` already does
+it and is worth 160 us (13.ar.53 / the `pfw` item).
+
+**What the candidate would pay.** Merging the 80 launches into 40 removes 40 boundaries: 40 x 1.41 = 56 us in the timing
+build, ~47 us at the shipped 2735 us rate. Eliminating all 79 is 111.5 us in this build, ~94 us shipped. Both are upper
+bounds that treat the handshake as free, and it is not. So the idea's whole range is 1.7-3.4 pct.
+
+**Closed.** Not because it is hard but because the 96.6 pct / 1.41 us uniform gap says the serialisation is dataflow, and
+no launch-structure change touches dataflow. The two-launch invariant was the visible constraint; the residual stream
+behind it is the actual one.
