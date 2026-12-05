@@ -3366,7 +3366,8 @@ for _ in range(a.reps):
         _sm = _nv.nvmlDeviceGetClockInfo(_h, _nv.NVML_CLOCK_SM)
         _mem = _nv.nvmlDeviceGetClockInfo(_h, _nv.NVML_CLOCK_MEM)
         _pw = _nv.nvmlDeviceGetPowerUsage(_h) / 1000.0
-        log(f"  clk {_ + 1}: sm {_sm} mem {_mem} pwr {_pw:.0f} W  step {evs[-1]:.1f} us")
+        _st = (f"step {evs[-1]:.1f} us" if evs else "step (no-sync: see steps_ordered)")
+        log(f"  clk {_ + 1}: sm {_sm} mem {_mem} pwr {_pw:.0f} W  {_st}")
     if os.environ.get("DSV41_E2E_STEPS", "0") != "0" and RANK == 0 and not _NO_STEP_SYNC:
         log(f"  step {_ + 1}: {evs[-1]:.1f} us")
     if os.environ.get("DSV41_E2E_STEP_SPANS", "0") != "0" and RANK == 0 and not FUSE:
