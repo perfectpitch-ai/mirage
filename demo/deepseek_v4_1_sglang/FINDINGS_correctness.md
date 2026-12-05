@@ -14841,3 +14841,114 @@ Attention launches carry 102.1 ms and MoE launches 97.6 ms -- the split is 51/49
 **Ring depth is re-confirmed closed.** `config.cuh:64-100` makes SMAX compile-time (`STATIC_RING_STAGES_T16`, `SMAX = T<=16 ? that : T==32 ? 4 : 3`), and the sweeps in FINDINGS (:10541 `RING=4` +0.5 pct, :10614 `STATIC_RING_STAGES_T16` 4/6/8 = +0.5/+1.8 pct/no compile, :7366 `SMAX=7` fails `STATIC_SMEM_BYTES <= 227*1024`) put the shipped 6 at the optimum. Depth is not a 2 ms lever.
 
 **Validity.** `runs/e2e40_m56.4uE4yi` -> `/tmp/tt_m56.json` (slow) and `runs/e2e40_ttf2.reK45U` -> `/tmp/tt_fast2.json` (fast) are the dumps of 13.ar.126/129; both are device-side (their step times are void, see 13.ar.129). Only per-task intervals are used; the fast dump's cross-task ordering is broken (13.ar.129) so no cross-node quantity enters. `moe25` in the slow dump is excluded: 100 of its 317 tasks are > 100 us and 40 of them sit at 2745 us = the step end, an end-of-step stamp artifact; the per-key span total is therefore 3111.5 us slow against 2070.3 us fast, not the 5867.9 a raw sum gives. The `stream.cu` run was behind the window/pgrep guard with the co-tenants unchanged before and after (19:08:48-19:08:50).
+
+### 13.ar.131 Per-task medians: the slow branch's 2.3x mean is a tail (medians are 1.1-1.4x), the launch span is the busiest SM's union and the fast branch's median SM is 36-45 pct below it, and the repo's own balancer is an env-only arm (`DSV41_FUSE_BALANCE`)
+
+Three things came out of re-reading the same two dumps with robust statistics; none is a new run.
+
+**1. The mean table of 13.ar.130 is tail-dominated.** Same dumps, same exclusion of the slow dump's `moe25`, but median and p90 per task instead of the mean (us):
+
+| node | n | slow med | fast med | ratio | slow p90 | fast p90 | p90 ratio |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `gemm_fp8_tile` | 9341 | 10.78 | 7.78 | 1.39 | 34.7 | 8.9 | 3.90 |
+| `swiglu_moe_experts` | 5772 | 13.50 | 10.53 | 1.28 | 20.1 | 16.1 | 1.25 |
+| `gemm_tile` | 6299 | 6.11 | 5.66 | 1.08 | 31.3 | 8.5 | 3.68 |
+| `sum_store` | 1560 | 7.65 | 2.02 | 3.79 | 17.2 | 2.5 | 6.88 |
+| `sparse_attn` | 384 | 23.01 | 21.73 | 1.06 | 62.6 | 34.2 | 1.83 |
+| `indexer_score` | 814 | 8.45 | 8.38 | 1.01 | 12.8 | 10.2 | 1.25 |
+| `hc_post_combine` | 316 | 12.54 | 11.10 | 1.13 | 19.9 | 13.0 | 1.53 |
+| `allreduce_send` | 198 | 3.97 | 4.93 | 0.81 | 25.7 | 15.4 | 1.67 |
+| `hc_coef` | 79 | 9.66 | 9.73 | 0.99 | 11.2 | 11.8 | 0.95 |
+| `act_quant` | 160 | 1.92 | 1.82 | 1.05 | 9.0 | 8.9 | 1.01 |
+| `topk_route` | 39 | 5.60 | 5.57 | 1.01 | 6.3 | 6.4 | 0.98 |
+| `q_norm` | 40 | 5.44 | 5.70 | 0.96 | 6.8 | 6.8 | 1.00 |
+| `kv_post` | 40 | 4.26 | 4.64 | 0.92 | 5.8 | 5.9 | 0.98 |
+| `engram_gate` | 8 | 15.04 | 11.17 | 1.35 | 25.1 | 17.0 | 1.48 |
+| `indexer_q` | 8 | 5.86 | 6.21 | 0.94 | 6.8 | 7.2 | 0.94 |
+| `gather_f32` | 16 | 1.86 | 1.86 | 1.00 | 2.1 | 2.1 | 1.00 |
+| `compressor` | 4 | 6.14 | 6.37 | 0.96 | 6.7 | 6.5 | 1.00 |
+
+The two tile nodes were "2.3x" in 13.ar.130's mean table; their **medians are 1.08-1.39x** and the ratio lives in the right tail (p90 3.7-3.9x, and the fast branch's p90 is only 8.5-8.9 us, i.e. the fast branch has almost no tail). `sum_store` is the one node whose typical task is genuinely 3.8x slower. The control nodes (`q_norm`, `kv_post`, `topk_route`, `act_quant`, `indexer_q`, `gather_f32`, `compressor`, `hc_coef`) are 0.92-1.05x in the median too. So the accurate statement is: **the slow branch's heavy GEMM nodes have a typical task 1.1-1.4x slower and a small subset of tasks 3-4x slower; the mean overstates the typical task and the dumps cannot say which tasks are in the tail** (layer? position? split?). The layer split shows the tail is not random: the slow dump's `gemm_tile` medians are ~20 us on the attention layers against ~5.2 on the MoE layers, and `sparse_attn` medians are 61-70 us on attn2/8/14/20/24/28/32/36 against 21-24 us elsewhere (fast: 32-36 against 20-21); the alternating-heavy attention layers are the same ones in both runs.
+
+**2. No node's body is dominated by waiting.** The dump's `busy` field, median per task; `slack = median(dur) - median(busy)`, us:
+
+| node | slow busy | slow slack | fast busy | fast slack |
+| --- | --- | --- | --- | --- |
+| `gemm_fp8_tile` | 9.98 | 0.80 | 5.18 | 2.59 |
+| `gemm_tile` | 4.13 | 1.98 | 4.19 | 1.47 |
+| `swiglu_moe_experts` | 13.50 | 0.00 | 10.53 | 0.00 |
+| `sum_store` | 7.65 | 0.00 | 2.02 | 0.00 |
+| `sparse_attn` | 23.01 | 0.00 | 21.73 | 0.00 |
+| `indexer_score` | 8.61 | -0.16 | 8.58 | -0.19 |
+| all other nodes | | | -0.4 .. 0.0 | -0.4 .. 0.0 |
+
+Only the two tile nodes have any non-busy time inside the task interval, and it is 0.8-2.6 us (the slow branch has *less* of it, not more). Every other node is busy for its whole interval in both runs: there is no wait-dominated node for the slow branch to be losing time in, and the per-task stamps cannot separate compute from memory inside a body. That refines 13.ar.130's §4: the dumps support "the extra time is inside the heavy node bodies and concentrated in a tail", not the stronger "the slow branch is a compute-rate effect"; the run-identity caveat below is the reason the mechanism is still open.
+
+**3. Run identity.** `m56` and `ttf2` are two different runs and `m56`'s step is void (skyhappy's process appeared inside its run, 13.ar.119's machine-state rule). The 1.1-1.4x medians / 3-4x p90 are a between-run difference; whether they are a property of the "slow branch" configuration or a transient of that particular run cannot be decided from these two dumps. What is robust is the layer-and-node structure of the difference, which is the same in both runs' own medians (heavy attention layers heavier in both).
+
+**4. The launch span is the busiest SM's task-union, and in the fast branch the median SM is far below it.** Per launch, in the fast dump (us): span = max(end) - min(start); row-union = the union of one SM's task intervals; median/p90/max over the 148 SMs:
+
+| launch | span | median | p90 | max |
+| --- | --- | --- | --- | --- |
+| attn0 | 28.4 | 17.4 | 21.5 | 27.9 |
+| attn1 | 20.6 | 13.0 | 15.8 | 20.6 |
+| attn2 | 36.1 | 21.3 | 27.3 | 36.0 |
+| attn3 | 23.4 | 13.5 | 19.9 | 23.3 |
+| attn4 | 22.3 | 13.6 | 19.9 | 22.1 |
+| attn20 | 47.0 | 21.8 | 32.9 | 46.8 |
+| attn36 | 30.4 | 19.7 | 27.6 | 30.4 |
+| moe0 | 33.4 | 15.8 | 24.0 | 32.8 |
+| moe1 | 25.0 | 15.3 | 21.9 | 24.5 |
+| moe2 | 25.9 | 15.4 | 21.1 | 25.5 |
+| moe3 | 25.2 | 15.6 | 20.5 | 24.5 |
+| moe4 | 25.3 | 14.8 | 20.4 | 25.2 |
+| moe39 | 45.6 | 39.9 | 42.3 | 44.9 |
+
+The median SM does 36-45 pct less than the busiest in a typical launch; the p90 SM is 78-88 pct of the span. Summing the per-row unions over all 148 SMs gives 1998.5 us for attn3 (13.5 a SM) against a 23.4 span -- the launch's wall time is set by a couple of SMs that carry 2-3 tasks while most carry 1-2. The same statistic in the slow dump is much flatter: attn3 span 36.3 / median 32.6, moe3 32.5/24.8, moe0 43.6/28.0 (attn2 77.3/72.5, attn20 86.8/81.5 -- long tasks, little packing loss). So load imbalance is a **fast-branch** property: shorter tasks expose the count imbalance that long tasks hide.
+
+Distinct from the mean-vs-median issue: the union is computed across tasks within one launch. The fast dump's cross-task ordering is unreliable for the attention stamps (13.ar.129), so I checked coherence the ordering-independent way: for each SM, sum the per-node unions of its tasks and compare with the union over all its tasks. The ratio is 1.06-1.15 in both dumps (per-node unions are nearly disjoint and overlap the combined union by only 6-15 pct, exactly what sequential per-SM execution predicts). The union statistics are therefore self-consistent; a mis-ordered stamp would show up as a row union much larger than the sum of its nodes' unions, and none does.
+
+**5. Size of the recoverable tail.** The fast branch's 2070.3 us of launch spans hold 1349.6 us of per-SM task time (13.ar.130 §5). The remaining 720.7 us is (a) the per-launch imbalance tail and (b) fixed launch entry/exit. The per-launch numbers say (a) is ~36-45 pct of a typical launch span, i.e. roughly 0.6-0.7 ms of the step; recovering half of it is ~0.3 ms, more than 13.ar.121's 209 us. This does not contradict the launch-gap accounting -- the gaps (21.5 us a layer) are measured between launches, the tail is inside one.
+
+**6. The repo already has a balancer, and it is off by default.** `dsv41_static_layer.py:1391` `_balance(per_sm, tasks, nodes, groups, num_sms, layer_key)` moves movable (not `one_task_per_sm` / `wo_a_cluster_requested` / `cluster_rank_axes`) tasks off the heaviest SMs at the earliest insertion index that respects their deps, accepts a move only if it lowers the global max load, checks `compiler.lists_of_gpu` + `static_schedule.check_deadlock_free` on all 8 GPUs, and falls back to the two sublayers' own lists if the compiler refuses the plan. It is called at :1801 under `(BALANCE or HOIST) and not sm.head`, with
+
+- `BALANCE = os.environ.get("DSV41_FUSE_BALANCE", "0") != "0"` (:1261) -- **default off**,
+- `MOVE` from `DSV41_FUSE_MOVE` (a comma-separated node whitelist, `name@g0,g1` pins one grid variant; `"none"` = hoist-only),
+- `SPREAD` (`DSV41_FUSE_SPREAD`, force-move names even when max does not drop), `LEXBAL` (`DSV41_FUSE_LEXBAL`, lexicographic SM ranking for pinned swiglu SMs), `HOIST` (`DSV41_FUSE_HOIST`, earliest legal index within an SM),
+- costs from `_load_costs()` (:1356), which reads `DSV41_FUSE_COSTS` -- a `--task-times` JSON -- else per-node defaults.
+
+The e2e runs' logs carry no `[fuse] ... balance` line, consistent with the defaults. Two warnings are in the code itself: the head layer is skipped because "balance moves hang at runtime (bisect: layers<=20 OK, layers=40 HUNG at fused L39)", and an earlier 20-layer calibration came out "estimated -31us load but +62us wall" -- i.e. max-load balancing alone has cost wall time before, which is why `LEXBAL`/`SPREAD` exist. So the arm is `DSV41_FUSE_BALANCE=1` (+ `DSV41_FUSE_COSTS=<fast tt dump>`, optionally `LEXBAL=1`, `SPREAD=...`) on top of the current best arm, measured at 40 layers under the usual bit-exact gate and a longer timeout for the compile-time balance passes -- not a code edit and not a forbidden file.
+
+**What this changes.** 13.ar.121's 209 us now has a directly measurable candidate: the fast branch wastes 36-45 pct of every launch span on SMs that carry fewer/shorter tasks than the busiest. The balancer that attacks it already exists, is deadlock-checked, and is one env var away. It also re-prices the structural levers: a 1024-thread CTA or two CTAs a SM widen every task's bandwidth but leave the count imbalance intact (and 296 CTAs do not raise the ring ceiling, 13.ar.132), while balancing attacks the span directly.
+
+**Validity.** Same dumps as 13.ar.130 (`/tmp/tt_m56.json`, `/tmp/tt_fast2.json`). `moe25` excluded from the slow dump's medians/p90 (`swiglu` median there is 2729 us, an end-of-step stamp artifact; excluding it is what makes the slow `swiglu` median 13.50). Medians are per task over all 40 layers; the slow `gemm_tile` global median (6.11) mixes the ~20 us attention tasks with the ~5.2 us MoE tasks and is not a per-layer statement. Union statistics use within-launch intervals only and pass the per-node-coherence check above.
+
+### 13.ar.132 A 148-CTA TMA ring saturates at 7.0 TB/s with 2-3 stages of 32 KB a CTA; deeper rings and a second CTA a SM add nothing, so the fast branch's 4.5 TB/s MoE is not limited by in-flight bytes and the byte floor is 0.95 ms
+
+`mbs/stream2.cu` is the megakernel's actual load path in isolation: each CTA reads a private contiguous 2 GB slice with `cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes` through an NSTAGE ring of CHUNK-byte slots, one issuing thread a CTA, 128 threads, mbarrier parity waits, best of 5, `cudaEvent` timing. B300 SXM6 AC, 148 SMs, 228 KB smem a SM:
+
+| CTAs | chunk KB | stages | smem KB | ms | GB/s | GB/s a CTA |
+| --- | --- | --- | --- | --- | --- | --- |
+| 148 | 32 | 1 | 33 | 0.415 | 5180.6 | 35.00 |
+| 148 | 32 | 2 | 65 | 0.318 | **6757.5** | 45.66 |
+| 148 | 32 | 3 | 97 | 0.308 | **6968.0** | 47.08 |
+| 148 | 8 | 2 | 17 | 0.611 | 3513.4 | 23.74 |
+| 148 | 8 | 4 | 33 | 0.382 | 5628.0 | 38.03 |
+| 148 | 8 | 8 | 65 | 0.316 | 6793.1 | 45.90 |
+| 296 | 32 | 1 | 33 | 0.323 | 6653.0 | 22.48 |
+| 296 | 32 | 2 | 65 | 0.316 | 6797.9 | 22.97 |
+| 296 | 32 | 3 | 97 | 0.315 | 6823.5 | 23.05 |
+| 296 | 32 | 4 | 129 | 0.318 | 6752.1 | 22.81 |
+| 296 | 32 | 6 | 193 | 0.312 | 6881.5 | 23.25 |
+| 296 | 8 | 2 | 17 | 0.373 | 5750.1 | 19.43 |
+| 296 | 8 | 4 | 33 | 0.314 | 6836.7 | 23.10 |
+| 296 | 8 | 8 | 65 | 0.312 | 6883.7 | 23.26 |
+| 296 | 8 | 16 | 130 | 0.325 | 6610.4 | 22.33 |
+
+1. **The ceiling is ~7.0 TB/s at 148 CTAs** (87 pct of the 8 TB/s HBM peak), reached with 2 stages of 32 KB (65 KB in flight a CTA) and 3 stages gives the last 3 pct. This is 1.89x the 256-thread LDG ceiling of 3.71 TB/s (13.ar.130) because a bulk copy can hold 32 KB in flight from one thread.
+2. **Depth past 2-3 stages is worthless.** 2 -> 3 stages is +3.1 pct; at 296 CTAs, 2 -> 6 stages is +1.2 pct. The shipped ring is 6 x 32 KB = 192 KB a CTA, already twice the knee (97 KB). That is why the e2e ring sweeps measured +0.5 pct (RING=4), +1.8 pct at best (STATIC_RING_STAGES_T16 4/6/8), and no compile at 8 -- 13.ar.130's "ring depth is closed" is now measured against the load path itself, not inferred from e2e deltas.
+3. **A second CTA a SM buys nothing.** 296 CTAs deliver 6.65-6.88 TB/s, the same as 148, and halve the per-CTA rate (22.5 vs 45.7 GB/s). Load bandwidth is a device-level quantity already saturated at one CTA a SM; a second resident CTA would only help the compute side (and 13.ar.113 measured that as a 41 pct loss for attention).
+4. **The fast branch's MoE is not at the ring's ceiling.** 110.6 MB a GPU a layer in a 24-26 us launch is 4.50 TB/s, 65 pct of the 6.97 TB/s bench. The bench takes 15.9 us for those bytes at 148 CTAs. So the ~9 us a layer between the achieved and the bench rate is what the compute does with the chunks (or the schedule not keeping the ring full), not missing in-flight bytes. That is the same conclusion as 13.ar.131 from a different direction: the MoE launch's remaining headroom is inside the task body/overlap, not in the loader geometry.
+5. **Revised byte floor.** 40 layers x 110.6 MB = 4.42 GB of MoE traffic a step a GPU; at 6.97 TB/s that is 0.635 ms against the current ~1.04 ms of MoE launch spans, and the whole step's 6.67 GB is 0.95 ms at the ceiling (1.48 ms at 4.5 TB/s). The 2 ms target therefore does not need a faster loader; it needs the compute to be overlapped with a loader that is already 1.5x faster than the compute is letting it run.
+
+**Validity.** `stream2` ran 19:18:59-19:19:01 UTC (2 s, best of 5 per arm), after `pgrep -f 'bin/python -u e2e_decode[.]py'` showed no e2e job and with `nvidia-smi --query-compute-apps` identical before and after (skyhappy 797205 1002 MiB; junming's vLLM 745747/745748 82604 MiB); no e2e process appeared in the after snapshot either. One slip: the wrapper's guard passed the pattern unquoted, so `pgrep -f $P` expanded to `pgrep -f bin/python -u e2e_decode[.]py` and pgrep errored with "invalid user name" instead of checking. The window is therefore established by the two nvidia-smi snapshots and the 2 s duration, not by the pgrep guard; the 148-CTA and 296-CTA arms use 33-193 KB smem, so they could not co-reside with an e2e CTA anyway.
