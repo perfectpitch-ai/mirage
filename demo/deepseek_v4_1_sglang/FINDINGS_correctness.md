@@ -13891,3 +13891,38 @@ slot and rebuild every map over it per launch) to chase 1.7 pct.
 
 State: `DSV41_SHARE_MODULES` off by default and should stay off. The slot machinery of 13.ar.108 is in the tree, is
 bit-exact under `ns40`, and is the prerequisite if sharing is ever revisited; it costs nothing when nothing shares.
+### 13.ar.111 The 14 us entry is 163.6 KB of code, and the dequant is only 4.1 KB of it
+
+The lever behind the sparse_attn entry cost is code size (13.ar.68: every layer is its own binary, so each re-fetches
+its code). This measures that size with attribution instead of guessing. `DSV41_STATIC_FLAGS` is overwritten by
+`run_e2e40.sh` (it sets the flag string itself and appends `${EXTRA}`), so a line-info build is `EXTRA="-lineinfo"`;
+then `nvdisasm -g` over the extracted cubin maps every SASS instruction to its source line and `layer_kernel`'s
+`.text` attributes exactly: 167,552 B = 163.6 KB (the section is 0x28e80 = 167,040 B, so the parse is complete).
+
+    runtime.cuh          53.2 KB  32.5 pct   the task dispatch and loop machinery
+    gemm_fp8_tile.cuh    30.6 KB  18.7       line 72 alone is 16.0 KB
+    sparse_attn.cuh      20.1 KB  12.3
+    sm_30_intrinsics     10.7 KB   6.5
+    act_quant.cuh         9.2 KB   5.6
+    hc_post_combine       8.9 KB   5.4
+    cuda_bf16             8.6 KB   5.3
+    core.cuh              4.0 KB   2.4
+
+Inside sparse_attn the 20.1 KB is 103 lines, and the largest are not what the name suggests:
+
+    line 135   2128 B   sa_mma's mma.sync asm, inlined at every call site
+    line 1999  2048 B   the RMSNorm loop, one __fdiv_rn per element
+    line 154   1280 B   sa_dequant16's body (one copy: 8 unrolled steps)
+    line 1748  1184 B   the softmax exp loop
+    line 120   1040 B   sa_ldsm_x4's ldmatrix asm
+    line 1897   864 B   the window/compressed pair loop's guards
+
+**The dequant is 4.1 KB, 2.5 pct of the kernel.** Lines 152/154/639/645/648/649 sum to 4,128 B. At the ~90 ns a
+dependent I-cache miss costs that a 20 KB path implies (160 lines, matching the measured 14 us), cutting the dequant
+even to zero buys about 2-3 us of a 14 us cost, not most of it. The earlier estimate that this lever could reach
+~512 us over 40 layers (13.ar.106's entry item) is therefore not reachable by shrinking the dequant.
+
+What the numbers do say: the cost tracks the whole sparse_attn path, so the moves that can pay are the ones that shrink
+that path -- the mma/ldmatrix asm and the RMSNorm/softmax loops are 7.0 KB of it -- or that stop it being fetched cold
+at all, which the L2 prefetch experiment already measured as a loss (13.ar.pfw). Shrinking the dequant is not worth a
+build.
