@@ -13959,3 +13959,91 @@ loop-back branches a task to save 1.2 pct of a residency effect costs more than 
 
 So the kernel keeps both loops fully unrolled. 13.ar.111's conclusion stands and this closes its follow-up: the byte
 counts said the dequant was too small to cut, and the clock now says cutting the loops it could reach is a loss anyway.
+
+### 13.ar.113 Blackwell features are already in sparse_attn, and more CTAs is a 41 pct loss: the span is per-CTA fixed cost
+
+The question was whether `sparse_attn` leaves Blackwell capability on the table. It does not, and the experiment that
+would have exploited the one thing it does leave -- occupancy -- measures a large regression instead.
+
+**What the built kernel actually uses.** `cuobjdump -sass` on the `attn0` module of `e2e40_A1`:
+
+| instruction | count | what it is |
+|---|---|---|
+| `UTCHMMA` | 72 | `tcgen05.mma` (5th-gen tensor core), the QK and PV tile paths |
+| `TMA` | 104 | `cp.async.bulk` global/shared and the cluster variants |
+| `HMMA.16816.F32.BF16` | 96 | warp-level MMA, the hand path |
+| `LDSM` | 64 | `ldmatrix` |
+| `F2FP.SATFINITE.E4M3.F32` | 97 | fp8 encode/decode |
+
+So `tcgen05`, TMA, `ldmatrix`, cluster/DSMEM (`mapa.shared::cluster`, `barrier.cluster`), the mbarrier pipeline and the
+two-plane V4 KV layout are all present. The one Blackwell feature absent is `tcgen05.mma.cta_group::2` (all three call
+sites are `cta_group::1`), and pairing CTAs cannot pay here: a window layer has 2 CTAs in total, so pairing would spend
+4 SMs to do 2 SMs of work.
+
+**Compute was never the majority anyway.** 13.ar.106 attributes the 22.02 us span as 14.02 cold code fetch, 1.46 q wait,
+6.50 core, 0.61 tail. Making the tensor cores infinitely fast bounds the gain at 6.5 us a layer.
+
+**The occupancy lever, measured.** `sparse_attn` runs 2 CTAs on 148 SMs (grid `[1, 2, 1]`, 1.4 pct). The knob is
+`SA_HEAD_TASK` (`HT`): 16 heads over `HT` heads a task. `HT=4` gives 2 CTAs (4 heads each), which is the default;
+`HT=2` gives 4 CTAs. Paired 40-layer runs, 10 steps, mean:
+
+| arm | CTAs | mean step |
+|---|---|---|
+| A `HT=4` (default) | 2 | 2738.2 us |
+| B `HT=2` | 4 | 3871.1 us |
+
+**+1132.9 us, a 41 pct regression**, against a ~30 us outlier floor. The arm was stopped after the first pair; the sign
+and the size are not in question.
+
+Read together with 13.ar.61 (`HT=4` 3101.5 against `HT=8` 3239.0 on an older baseline), the rate is a U in the CTA
+count with its minimum at 2: one CTA a head lower halves the work a task but doubles the copies of the 163.6 KB path
+that each pay the 14 us cold fetch, and the fixed cost wins. That is the direct confirmation of 13.ar.106s attribution
+
+### 13.ar.113 Blackwell features are already in sparse_attn, and more CTAs is a 41 pct loss: the span is per-CTA fixed cost
+
+The question was whether `sparse_attn` leaves Blackwell capability on the table. It does not, and the experiment that
+would have exploited the one thing it does leave -- occupancy -- measures a large regression instead.
+
+**What the built kernel actually uses.** `cuobjdump -sass` on the `attn0` module of `e2e40_A1`:
+
+| instruction | count | what it is |
+|---|---|---|
+| `UTCHMMA` | 72 | `tcgen05.mma` (5th-gen tensor core), the QK and PV tile paths |
+| `TMA` | 104 | `cp.async.bulk` global/shared and the cluster variants |
+| `HMMA.16816.F32.BF16` | 96 | warp-level MMA, the hand path |
+| `LDSM` | 64 | `ldmatrix` |
+| `F2FP.SATFINITE.E4M3.F32` | 97 | fp8 encode/decode |
+
+So `tcgen05`, TMA, `ldmatrix`, cluster/DSMEM (`mapa.shared::cluster`, `barrier.cluster`), the mbarrier pipeline and the
+two-plane V4 KV layout are all present. The one Blackwell feature absent is `tcgen05.mma.cta_group::2` (all three call
+sites are `cta_group::1`), and pairing CTAs cannot pay here: a window layer has 2 CTAs in total, so pairing would spend
+4 SMs to do 2 SMs of work.
+
+**Compute was never the majority anyway.** 13.ar.106 attributes the 22.02 us span as 14.02 cold code fetch, 1.46 q wait,
+6.50 core, 0.61 tail. Making the tensor cores infinitely fast bounds the gain at 6.5 us a layer.
+
+**The occupancy lever, measured.** `sparse_attn` runs 2 CTAs on 148 SMs (grid `[1, 2, 1]`, 1.4 pct). The knob is
+`SA_HEAD_TASK` (`HT`): 16 heads over `HT` heads a task. `HT=4` gives 2 CTAs (4 heads each), which is the default;
+`HT=2` gives 4 CTAs. Paired 40-layer runs, 10 steps, mean:
+
+| arm | CTAs | mean step |
+|---|---|---|
+| A `HT=4` (default) | 2 | 2738.2 us |
+| B `HT=2` | 4 | 3871.1 us |
+
+**+1132.9 us, a 41 pct regression**, against a ~30 us outlier floor. The arm was stopped after the first pair; the sign
+and the size are not in question.
+
+Read together with 13.ar.61 (`HT=4` 3101.5 against `HT=8` 3239.0 on an older baseline), the rate is a U in the CTA
+count with its minimum at 2: one CTA a head lower halves the work a task but doubles the copies of the 163.6 KB path
+that each pay the 14 us cold fetch, and the fixed cost wins. That is the direct confirmation of 13.ar.106's attribution
+-- the span is per-CTA fixed cost, not per-CTA work, which is exactly why adding CTAs makes it worse.
+
+**Consequences.** The window-split raise is not available as an experiment either: `sa_mega_stage` has
+`constexpr int SPLITS = NC > 0 ? 10 : 2` with `if constexpr (SPLITS == 10)` arms, so a window layer can only be 2, and
+that path is behind `DSV41_SA_MEGA_DSM` (off by default). Raising it is a new code path, not a flag, and the `HT=2`
+result above says it would lose.
+
+`sparse_attn`'s span is now closed from three independent directions: the features are used (this entry), the compute is
+30 pct of it (13.ar.106), and the structure that would spread it over more SMs costs 41 pct (this entry). The 14 us is
+per-task code entry; that is the `entry-cut` item, and its only known lever is code residency.
