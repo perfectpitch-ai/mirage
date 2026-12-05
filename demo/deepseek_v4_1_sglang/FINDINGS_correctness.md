@@ -14237,3 +14237,56 @@ against 22.7 -- a factor of 1.6 in situ that the isolated measurement does not e
 
 That discrepancy is the open question this entry hands on. It is also consistent with 13.ar.114: the wait ends when the
 producer's work ends, and the producer's work is measurably longer in place than on its own.
+
+### 13.ar.118 The indexer_topk tail is real but not recoverable by moving the release: both orderings are slower
+
+13.ar.117 handed this on: `indexer_topk`'s in-situ span (42.72 us on L20) against the 22.7 us of work the int-node
+ledger records. Reading the task's own stage stamps separates the two numbers, and the suspicion it raised --
+`candidates_out` written after the release -- is confirmed but is not where the gain is.
+
+**The decomposition, from `stage0`/`stage1` (IT_STAMP0 = mark 1, IT_STAMP1 = mark 5):**
+
+| layer | span | to `stage0` (waiting for scores) | `stage0` -> `stage1` | after `stage1` |
+| --- | --- | --- | --- | --- |
+| L2 (no CSRC) | 38.18 | 19.01 | 18.46 | **0.71** |
+| L20 (CSRC) | 60.35 | 18.14 | 28.39 | **13.82** |
+
+So the earlier "42.72 vs 22.7 is 1.6x" comparison was mine and was wrong: 42.72 included the wait for the scores. The
+like-for-like numbers are the work segment (28.39 in situ against 22.7 isolated, x1.25, i.e. inside the timing build's
+own 18 pct inflation) and the **13.82 us tail after the list is finished**, which L2 does not have.
+
+**The tail is a real ordering defect.** `indexer_topk_task` released the counter and then ran the CSRC block:
+
+```cpp
+cnt_add(done_cnt + t, 1);   // sparse_attn let go here
+if constexpr (CSRC) {       // ... and 13.82 us of candidates_out written after it
+```
+
+The comment says "after the release: only later launches read them", but `sparse_attn` of the **same** layer reads that
+buffer: slot 26 is in both nodes' `buf_slots` (schedule `attn2_t1`, node 53 `indexer_topk` -> node 57 `sparse_attn`).
+The consumer is released 13.82 us before its input exists.
+
+**Both repairs are losses, measured at 8 layers (control 574.6 us, REPS=2, mean):**
+
+| arm | change | mean step |
+| --- | --- | --- |
+| control | shipped | 574.6 |
+| release moved after CSRC | consumer waits for the whole block | 671.6 (+97.0) |
+| two counters | list releases at word `t`, CSRC at word `T + t`, `sparse_attn` waits on `T + t` | 638.4 (+63.8) |
+
+The first is the obvious fix and it is wrong for the reason the second arm exists: `sparse_attn` needs the list, so
+delaying the release delays it. The second keeps the list's release early -- and still loses 63.8 us, which says the
+13.82 us was never on the consumer's critical path. `sparse_attn`'s compressed splits wait on the closing
+`cnt_wait(done + 1, NS)` across all ten CTAs (13.ar.117's stamps: every CTA ends within 0.03 us of every other), so a
+split that starts 13.8 us earlier just spins 13.8 us longer. The serialisation is in the **combine barrier**, not in the
+release. Adding a second `red.release` per token also costs an atomic on a hot line, which is part of why the second arm
+is worse than the first rather than equal.
+
+**Closed with the answer it earned.** The 13.82 us tail is Q/A-visible in the stamps but is not recoverable by
+reordering the release; the ordering is now documented as intentional-by-measurement rather than by the original
+comment's assumption. Nothing shipped: both arms reverted, tree at d8ac7a8f.
+
+The remaining unexplained quantity is the work segment itself: 28.39 us in situ against 22.7 us isolated for the same
+code, i.e. the fill/select/compact loops run 25 pct slower when the other 39 layers are live. That is a contention
+question about the node's own SM and its two neighbours, not about the protocol, and it is the same shape as
+13.ar.114's answer (the wait ends when the producer's work ends).
