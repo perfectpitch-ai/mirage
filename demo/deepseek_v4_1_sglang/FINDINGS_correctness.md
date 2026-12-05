@@ -14777,3 +14777,67 @@ In the fast branch the two kinds of task enter together (21.0-21.8) and both pai
 
 **Validity.** m56 ran behind `wait_window.sh` and the double `pgrep -f 'bin/python -u e2e_decode[.]py'` guard with the co-tenants unchanged before and after; its gate printed exactly `relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`. Its step time (4950.7 us, REPS=1) and the fast run's timed steps are void; both dumps are device-side. nb and ttf2 are the dumps of 13.ar.126/128 (ttf2's steps void: skyhappy yosys pid 996760 inside the run).
 
+
+### 13.ar.130 The slow branch is a per-task slowdown of exactly the memory-moved nodes; a 256-thread CTA's LDG ceiling is 25 GB/s a CTA and the "3.57 TB/s MoE byte floor" is a slow-branch number (the fast branch does the same bytes at 4.5 TB/s)
+
+Two measurements, one GPU-free (the dump arithmetic) and one a 10 s device benchmark.
+
+**1. Streaming is set by bytes in flight, not by CTA count.** `mbs/stream.cu` gives every CTA a private contiguous 2 GB slice and reads it with `__ldcs`, best of 5, on the B300 SXM6 AC (148 SMs, L2 126 MB):
+
+| CTAs | threads | unroll | bytes in flight a CTA | GB/s | GB/s a CTA |
+| --- | --- | --- | --- | --- | --- |
+| 148 | 256 | 1 | 4 KB | 1162.8 | 7.86 |
+| 148 | 256 | 4 | 16 KB | **3714.0** | **25.09** |
+| 148 | 512 | 4 | 32 KB | 5871.8 | 39.67 |
+| 148 | 1024 | 4 | 64 KB | 5973.7 | 40.36 |
+| 296 | 1024 | 4 | 64 KB | 6532.5 | 22.07 |
+| 592 | 1024 | 4 | 64 KB | 6825.6 | 11.53 |
+| 1184 | 1024 | 4 | 64 KB | **7213.7** | 6.09 |
+
+Little's law the whole way: throughput tracks total outstanding bytes and saturates at ~90 pct of the 8 TB/s HBM peak, while per-CTA throughput falls as 1/CTAs once the device saturates. The shipped geometry is 148 CTAs x 256 threads x 4 (16 KB in flight), so it tops out at **3.71 TB/s**. The MoE's measured 3.57 TB/s (106.17 MB routed + 4.42 MB shared a GPU a layer at 31.0 us) is 96 pct of that, which is what made 3.57 look like a hardware floor: it is the floor of *this* CTA geometry. A 1024-thread CTA at the same SM count reaches 40.36 GB/s a CTA / 5.97 TB/s.
+
+**2. The MoE's fast-branch span already beats that floor.** In the fast dump (`ttf2`) the MoE launch spans 24.0-25.9 us for 36 of the 40 layers (moe0/moe13/moe38 are 33 and moe39 45.6; 13.ar.126's 2070.3 us total reproduces), which for the same 110.6 MB a GPU a layer is **4.50 TB/s** -- above the 256-thread LDG ceiling, because the ring loader uses `tma3` bulk copies (up to SMAX x 32 KB in flight a CTA) and not `__ldcs`. The 3.57 TB/s figure is the *slow* branch's 31.0 us. So (a) the MoE is not at a byte floor, and (b) 6.67 GB a step at 4.5 TB/s is 1.48 ms, not 1.87.
+
+**3. Per-task decomposition of the two dumps.** For every node, the mean task duration (`end - start`, valid in both dumps per 13.ar.129), us:
+
+| node | slow n | slow us | fast n | fast us | ratio |
+| --- | --- | --- | --- | --- | --- |
+| `gemm_fp8_tile` | 9341 | 17.7 | 9406 | 7.61 | 2.32 |
+| `gemm_tile` | 6299 | 14.6 | 6355 | 6.35 | 2.29 |
+| `swiglu_moe_experts` | 5772 | 13.2 | 5920 | 10.28 | 1.28 |
+| `sparse_attn` | 384 | 31.4 | 384 | 24.06 | 1.31 |
+| `sum_store` | 1560 | 9.8 | 1600 | 2.10 | 4.67 |
+| `indexer_score` | 814 | 9.1 | 814 | 8.53 | 1.07 |
+| `hc_post_combine` | 316 | 11.9 | 320 | 11.0 | 1.08 |
+| `allreduce_send` | 198 | 8.0 | 198 | 7.09 | 1.12 |
+| `indexer_topk` | 8 | 42.1 | 8 | 29.5 | 1.43 |
+| `hc_coef` | 79 | 9.6 | 80 | 10.0 | 0.96 |
+| `act_quant` | 160 | 3.5 | 162 | 3.5 | 1.01 |
+| `q_norm` | 40 | 5.6 | 40 | 5.78 | 0.97 |
+| `kv_post` | 40 | 4.4 | 40 | 4.61 | 0.95 |
+| `topk_route` | 39 | 5.7 | 40 | 5.67 | 1.01 |
+| `engram_gate` | 8 | 14.6 | 8 | 11.2 | 1.31 |
+| `indexer_q` | 8 | 5.5 | 8 | 5.74 | 0.95 |
+
+The split is exact and it is not about attention: every node that only *waits* on a counter is unchanged (0.95-1.05: `q_norm`, `kv_post`, `topk_route`, `act_quant`, `hc_coef`, `indexer_q`, `gather_f32`, `compressor`), and every node that moves bytes or runs a GEMM is 1.3-4.7x (the two tile nodes 2.3x, expert MLP 1.28x, attention 1.31x, `sum_store` 4.67x). Per-SM task time is 2537.8 us slow against 1349.6 us fast (1.88x) against the same task population (25,411 in the fast dump; the slow dump has the same 25,411 with moe25's 317 excluded).
+
+**4. It is not co-residency.** In the clean m56 dump, on each of the 148 SMs the union of attention-launch task intervals and the union of MoE-launch intervals intersect in exactly **0.0 us** (slow and fast both). Two launches are never on an SM together, so the slow branch is not two layers sharing one SM's bandwidth; each individual task is simply slower. That closes the "the relay orbit overlaps the layers" explanation and leaves a device-level state difference (clock/DRAM contention outside the kernels, e.g. the co-tenant class of 13.ar.119) as the only candidate for a uniform 2.3x on memory nodes with a flat 1.0x on wait nodes.
+
+**5. The fast branch's budget, per step per GPU.** The 2070.3 us of launch spans hold 199.7 ms of task time = 1349.6 us a SM (65 pct):
+
+| node | ms a step | share |
+| --- | --- | --- |
+| `gemm_fp8_tile` | 71.5 | 36 pct |
+| `swiglu_moe_experts` | 60.9 | 31 pct |
+| `gemm_tile` | 40.4 | 20 pct |
+| `sparse_attn` | 9.2 | 4.6 pct |
+| `indexer_score` | 6.9 | 3.5 pct |
+| `sum_store` | 3.3 | 1.7 pct |
+
+Attention launches carry 102.1 ms and MoE launches 97.6 ms -- the split is 51/49, not attention-dominated. Per layer the fast branch is 55.2 us = 33.7 us of task time + 21.5 us of launch gaps.
+
+**What this changes.** 13.ar.121's 2 ms arithmetic stands (break the alternation to 2209, then find 209 us = 5.2 us a layer), but the target inside it moves: `sparse_attn` is 9.2 ms of the 199.7, while the two GEMM tile nodes are 111.9 ms (56 pct). The 209 us has to come from the 9406 `gemm_fp8_tile` + 6355 `gemm_tile` tasks at ~6-8 us each, not from the attention node 13.ar.122/123 already closed. It also means the two "big" structural levers are worth re-pricing: 1024-thread CTAs (40.4 GB/s a CTA vs 25.1) buys 1.6x on every streaming GEMM task, the same size as the two-CTA/SM lever, and it does not need a second resident CTA.
+
+**Ring depth is re-confirmed closed.** `config.cuh:64-100` makes SMAX compile-time (`STATIC_RING_STAGES_T16`, `SMAX = T<=16 ? that : T==32 ? 4 : 3`), and the sweeps in FINDINGS (:10541 `RING=4` +0.5 pct, :10614 `STATIC_RING_STAGES_T16` 4/6/8 = +0.5/+1.8 pct/no compile, :7366 `SMAX=7` fails `STATIC_SMEM_BYTES <= 227*1024`) put the shipped 6 at the optimum. Depth is not a 2 ms lever.
+
+**Validity.** `runs/e2e40_m56.4uE4yi` -> `/tmp/tt_m56.json` (slow) and `runs/e2e40_ttf2.reK45U` -> `/tmp/tt_fast2.json` (fast) are the dumps of 13.ar.126/129; both are device-side (their step times are void, see 13.ar.129). Only per-task intervals are used; the fast dump's cross-task ordering is broken (13.ar.129) so no cross-node quantity enters. `moe25` in the slow dump is excluded: 100 of its 317 tasks are > 100 us and 40 of them sit at 2745 us = the step end, an end-of-step stamp artifact; the per-key span total is therefore 3111.5 us slow against 2070.3 us fast, not the 5867.9 a raw sum gives. The `stream.cu` run was behind the window/pgrep guard with the co-tenants unchanged before and after (19:08:48-19:08:50).
