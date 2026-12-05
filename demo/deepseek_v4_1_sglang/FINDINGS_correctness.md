@@ -13635,3 +13635,51 @@ Monotone in the wrong direction past 500 ns. The plateau does not move up (which
 the load) and the added poll latency is charged to the chain. **Idle spinning is not what spends the budget**: the
 1100 W goes on the real work -- the ~1394 MB of weight reads and the tensor-core issue -- and 43 pct of SM-time
 having no task does not mean 43 pct of the power is wasted. `poll_ns` stays at its default 0.
+
+
+### 13.ar.104 The utilisation wall is the gate's task count, not its bytes: 46.3 MB wants 5.78 us and the layer takes 22.6
+
+The objective asks for 80 pct of the attention launch's memory bandwidth, and the byte side of the sum has been
+settled since 13.ar.68 (34.86 MB mean, 46.3 on L0/L13). What had not been measured is what the other side of that
+ratio -- the launch's own span -- is made of. Read from the per-layer schedule the build already dumps
+(`rank0/attn<N>_t1/schedules/schedule_gpu0.json`, one entry per node with its grid and tensor parameters), L0 is:
+
+| node | grid | tasks | MB | KB/task |
+| --- | --- | --- | --- | --- |
+| `gemm_fp8_tile` (wo_a) | [25, 3, 1] | 75 | 19.66 | 262 |
+| `gemm_fp8_tile` (wq_a) | [10, 4, 1] | 40 | 6.55 | 164 |
+| `gemm_fp8_tile` | [32, 1, 1] | 32 | 5.24 | 164 |
+| `gemm_fp8_tile` | [40, 2, 1] | 80 | 5.24 | 66 |
+| `gemm_tile` | [8, 8, 1] | 64 | 4.19 | 66 |
+| `gemm_fp8_tile` | [4, 2, 1] | 8 | 2.62 | 328 |
+| `gemm_tile` (lm head tile) | [1, 32, 1] | 32 | 2.62 | 82 |
+| `kv_post` | [1, 1, 1] | 1 | 0.07 | 66 |
+| `sparse_attn` | [1, 2, 1] | 2 | 0.07 | 33 |
+
+46.27 MB of weights in 334 tasks, against 148 SMs. **At the 8 TB/s peak that is 5.78 us**; the launch's span is
+22.6 us, so the gate is at 25.6 pct -- which is the 24.4 pct of 13.ar.99 stated from the node side, arrived at
+independently.
+
+The shape of the gap is the point. These tasks are not bandwidth-limited individually: a 66 KB task takes 8 ns at
+8 TB/s, and it is issued 148-way, so one wave of the whole layer would be ~1.6 us of transfer. **The 22.6 us is
+crossing the layer's dependency structure in 5 waves of at most 148 tasks while each wave runs its tasks'
+serialised waits.** L0's five biggest nodes alone are 75 + 40 + 32 + 80 + 64 = 291 tasks, i.e. **two waves of
+nothing but the launch's own grid size**, before any dependency ordering is considered. The smaller nodes (8, 32,
+2, 1, 1, 1 tasks) then run almost alone.
+
+Two consequences, and they are the reason the byte-reduction strategies on the table do not reach the objective:
+
+1. `sparse_attn` is 0.07 MB and 2 tasks an SM; `kv_post` is 0.07 MB and 1 task. Removing either, or halving
+   what they read, changes the byte total in the fourth decimal place. They set the span by being serial, not by
+   being wide, and 13.ar.99's 14 us entry cost is exactly that serial slot.
+2. Since the tasks are small, **the per-task fixed cost (entry, wait, epilogue -- measured at ~13 us for
+   sparse_attn in 13.ar.99 and ~2 us for a GEMM task) is charged once per task and dominates the 8 ns of
+   transfer inside it.** Cutting bytes would shorten the 5.78 us, not the 22.6. Cutting *tasks* -- or giving each
+   task more of them at once -- is what moves the span.
+
+So the lever for this objective is the gate's task granularity and depth, not its footprint. Concretely: the
+per-card head count is 8 (`num_attention_heads` 64 / TP8), the window is 128 KV positions (`sliding_window`), so
+`sparse_attn` has only 2 tasks an SM with `SA_HPT = 16` heads a task and 8 heads to give them -- it cannot be split
+further, and it is the stage the whole layer waits behind. A configuration that raises the batch or the tokens in
+flight is what would fill those 334 tasks' waves; at B = 1 the schedule is forced to break the layer into more
+tasks than it has SMs per wave, and no amount of byte-trimming touches that.
