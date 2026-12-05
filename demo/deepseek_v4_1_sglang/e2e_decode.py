@@ -254,7 +254,7 @@ if MEGA_PROJECTION_SLOTS and (not MEGA_GRAPH_SLOTS or a.pdl):
     raise SystemExit("Mega projection slots require Mega Graph slots and --pdl 0; use DSV41_GRAPH_PDL for captured edges")
 if MEGA_GRAPH_SLOTS and (FUSE or MEGA_FUSE_CHAIN or SA_MEGA_DSM):
     raise SystemExit("Mega Graph slots require DSV41_E2E_FUSE=0, DSV41_MEGA_FUSE_CHAIN=0 and DSV41_SA_MEGA_DSM=0")
-if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS:
+if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS or FUSE:   # (13.ar.109) the fused launch runs the shipped arithmetic
     if not ((FUSE or MEGA_GRAPH_SLOTS) and GRAPH and MHC and WORLD == 8 and int(os.environ["STATIC_TOKENS"]) == 1
             and SA_MEGA_NATIVE_KV and not HOP_ON and not WO_B_LL
             and not NO_MOE_POST and os.environ.get("DSV41_NO_ATTN_POST", "0") == "0"

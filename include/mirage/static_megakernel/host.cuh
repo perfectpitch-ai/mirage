@@ -24,6 +24,11 @@
 // decide where they fall in L2, and a different order makes the layer slower.
 #pragma once
 #include "core.cuh"
+// (13.ar.108) DSV41_SHARE_MODULES: how many layers may share one module, hence how many copies of the module's launch
+// state it carries. The largest kind in the 40-layer graph is reuse r2 / r1 at 15 layers each.
+#ifndef STATIC_SHARE_SLOTS
+#define STATIC_SHARE_SLOTS 24
+#endif
 #include <algorithm>
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -84,6 +89,13 @@ struct GpuState {
   G g;       // the kernel's parameter g (by value)
 #ifdef STATIC_NO_START_BARRIER
   G g1; // the kernel's second G (g1_of)
+  // (13.ar.108) the launch state above is per layer, not per module: a shared module's g.gen_sm/g.arrive point into
+  // these at the slot of the layer that is launching, so each layer's counter advances once a step as it did when the
+  // layer had a module of its own.
+  unsigned *gen_sm_all = nullptr;
+#ifdef STATIC_RESET_IN_KERNEL
+  unsigned *gen_ptr_all = nullptr, *arrive_all = nullptr;
+#endif
 #endif
   Maps maps; // the kernel's parameter maps (__grid_constant__)
   std::vector<BufReset>
@@ -586,10 +598,12 @@ static void build_serving(GpuState &s) {
     fprintf(stderr, "[rl] rank %d: %zu resets, %d by_reader, %zu for the kernel\n", (int)s.g.rank, s.resets.size(),
             rb, s.resets.size() - rb);
   }
-  g.gen_ptr = dmalloc<unsigned>(s, 4);
-  g.arrive = dmalloc<unsigned>(s, 4);
-  MKS_CK(cudaMemset(g.gen_ptr, 0, 4));
-  MKS_CK(cudaMemset(g.arrive, 0, 4));
+  g.gen_ptr = dmalloc<unsigned>(s, 4 * STATIC_SHARE_SLOTS);
+  g.arrive = dmalloc<unsigned>(s, 4 * STATIC_SHARE_SLOTS);
+  s.gen_ptr_all = g.gen_ptr;
+  s.arrive_all = g.arrive;
+  MKS_CK(cudaMemset(g.gen_ptr, 0, 4 * STATIC_SHARE_SLOTS));
+  MKS_CK(cudaMemset(g.arrive, 0, 4 * STATIC_SHARE_SLOTS));
   ResetList &rl = g.resets;
   rl.cnt = 0;
   for (BufReset const &b : s.resets) {
@@ -665,8 +679,9 @@ static void build_serving(GpuState &s) {
   }
 #endif
 #ifdef STATIC_NO_START_BARRIER
-  g.gen_sm = dmalloc<unsigned>(s, NSM * 4);
-  MKS_CK(cudaMemset(g.gen_sm, 0, NSM * 4));
+  g.gen_sm = dmalloc<unsigned>(s, NSM * 4 * STATIC_SHARE_SLOTS);
+  s.gen_sm_all = g.gen_sm;
+  MKS_CK(cudaMemset(g.gen_sm, 0, NSM * 4 * STATIC_SHARE_SLOTS));
   // a buffer with two sets is read by pointer only (buf_at): a tensor map over
   // it would read set 0 in every launch
   auto const ms = slot_args(s.args, "map.", MAX_MAPS);

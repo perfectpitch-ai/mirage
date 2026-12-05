@@ -1091,13 +1091,36 @@ static const char *static_launch_stream(cudaStream_t stream, bool pdl) {
 // replay's 40 never waits at all -- which is exactly how the multi-replay drift was measured (FINDINGS 12.45.4): the
 // arithmetic was fine, the ORDERING of the ranks was what the host's old inter-launch spacing had been providing.
 // Reset once per replay, on the stream the launches are captured on, and every replay starts where the first one did.
+// (13.ar.108) the launch state a shared module carries is per layer. `gen` is the launch number and `g.arrive` counts
+// the SMs done with their resets over all launches of THIS slot -- core.cuh waits on `arrive - gen * gridDim.x`, so
+// the two must advance together or the wait is skipped. Point both at `slot`'s copy: a layer that builds its module
+// uses slot 0 exactly as before, and a layer sharing it uses its own, so each advances once a step.
+static const char *static_set_slot(int r, unsigned slot) {
+#ifdef STATIC_NO_START_BARRIER
+  if (slot >= STATIC_SHARE_SLOTS) return "set_slot: slot out of range";
+  if (r < 0 || (size_t)r >= static_host::g_gpus.size()) return "set_slot: no such GPU";
+  static_host::GpuState &s = static_host::g_gpus[(size_t)r];
+  s.g.gen_sm = s.gen_sm_all + (size_t)slot * static_mk::NSM;
+#ifdef STATIC_RESET_IN_KERNEL
+  s.g.gen_ptr = s.gen_ptr_all + slot;
+  s.g.arrive = s.arrive_all + slot;
+#endif
+  return nullptr;
+#else
+  (void)r; (void)slot;
+  return "set_slot needs the multi-CTA serving build (-DSTATIC_NO_START_BARRIER)";
+#endif
+}
+
 static const char *static_reset_gen(cudaStream_t stream) {
 #ifdef STATIC_RESET_IN_KERNEL
   if (g_st.size() != 1) return "reset_gen: one GPU in this process (a layer built for one GPU, or init_rank_func)";
   static_host::GpuState &s = static_host::g_gpus[0];
   ST_CK(cudaSetDevice(g_dev0));
-  ST_CK(cudaMemsetAsync(s.g.gen_ptr, 0, sizeof(unsigned), stream));
-  ST_CK(cudaMemsetAsync(s.g.arrive, 0, sizeof(unsigned), stream));
+  // (13.ar.108) every slot: with a shared module one slot belongs to each layer of the kind, and a replay that
+  // reset one of them alone would start the others from the previous replay's count.
+  ST_CK(cudaMemsetAsync(s.g.gen_ptr, 0, sizeof(unsigned) * STATIC_SHARE_SLOTS, stream));
+  ST_CK(cudaMemsetAsync(s.g.arrive, 0, sizeof(unsigned) * STATIC_SHARE_SLOTS, stream));
   ST_CK(cudaMemsetAsync(reinterpret_cast<unsigned char *>(s.g.rv) + static_mk::EXCHANGE_HELLO, 0,
                         (size_t)static_mk::GPUS * 16, stream));
   return nullptr;
@@ -1120,8 +1143,9 @@ static const char *static_zero_gen_sm(cudaStream_t stream, unsigned value) {
   // async H2D on the caller's stream, and a local buffer dies before the copy runs (that mistake made the fill take
   // whatever was on the freed stack, so the pin silently did nothing).
   static std::vector<unsigned> src;
-  if (src.size() != (size_t)static_mk::NSM) src.assign((size_t)static_mk::NSM, 0u);
-  src.assign((size_t)static_mk::NSM, value);
+  size_t const n = (size_t)static_mk::NSM * STATIC_SHARE_SLOTS;
+  if (src.size() != n) src.assign(n, 0u);
+  src.assign(n, value);
   ST_CK(cudaMemcpyAsync(s.g.gen_sm, src.data(), src.size() * sizeof(unsigned), cudaMemcpyHostToDevice, stream));
   return nullptr;
 #else
@@ -1334,6 +1358,15 @@ static PyObject *py_zero_gen_sm(PyObject *self, PyObject *args) {
   if (err) { PyErr_SetString(PyExc_RuntimeError, err); return NULL; }
   Py_RETURN_NONE;
 }
+static PyObject *py_set_slot(PyObject *self, PyObject *args) {
+  (void)self;
+  int r = 0;
+  unsigned slot = 0;
+  if (!PyArg_ParseTuple(args, "iI", &r, &slot)) return NULL;
+  const char *err = static_set_slot(r, slot);
+  if (err) { PyErr_SetString(PyExc_RuntimeError, err); return NULL; }
+  Py_RETURN_NONE;
+}
 static PyObject *py_read_gen(PyObject *self, PyObject *args) {
   (void)self; (void)args;
   unsigned v = 0;
@@ -1395,6 +1428,9 @@ static PyMethodDef StaticMethods[] = {
    "CUDA graph: inside the capture, so every replay starts where the first launch of the first replay did)"},
   {"zero_gen_sm_func", py_zero_gen_sm, METH_VARARGS,
    "(stream): zero the per-SM launch number on the caller's stream, so every replay starts on the same parity"},
+  {"set_slot_func", py_set_slot, METH_VARARGS,
+   "(gpu, slot): point GPU gpu's launch number and arrival count at slot's copy (DSV41_SHARE_MODULES: one slot a layer, "
+   "so a shared module's counters advance once a step per layer as they did when each layer owned a module)"},
   {"read_gen_func", py_read_gen, METH_NOARGS,
    "the launch number GPU 0's layer has reached: after a replay, how many launches that replay advanced it by"},
   {"rebind_func", py_rebind, METH_VARARGS, "(name, pointer): graph tensor name read at that address from the next launch on (one GPU)"},
@@ -1452,6 +1488,11 @@ class StaticKernel:
         """Set the per-SM launch number to `value` on the caller's stream (13.ar.21). The launch after this one reads
         `value + 1`, so value = 1 makes it 2: the even side, measured 760 us faster a replay than the odd side."""
         self.module.zero_gen_sm_func(int(stream), int(value))
+
+    def set_slot(self, slot: int, gpu: int = 0):
+        """(13.ar.108) Point this GPU's launch number and arrival count at `slot`'s copy. One slot a layer of a shared
+        module: each then advances once a step, as it did when the layer had a module of its own."""
+        self.module.set_slot_func(int(gpu), int(slot))
 
     def read_gen(self) -> int:
         """The launch number this GPU's layer has reached (after a replay: how many launches it advanced)."""

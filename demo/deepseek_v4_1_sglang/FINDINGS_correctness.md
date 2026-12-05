@@ -13821,3 +13821,41 @@ module is shared, which means pinning it before each shared layer's launch -- a 
 work sharing exists to avoid -- or a per-layer slot in the module's state. Either way it is not reachable by relaxing
 `_init_binds`, and the shipped default stays `DSV41_SHARE_MODULES=0`. The tree is clean; nothing from this entry is
 committed to the kernels.
+### 13.ar.109 Attention module sharing is not shown to be wrong, and the per-layer dump cannot show it either way
+
+13.ar.107 concluded from a per-layer dump comparison that one shared attention module corrupts numerics (1230 of 1552
+tensors differ). That conclusion does not survive contact with what the dump reads.
+
+**The output buffer cannot be rebound, so every sharing layer writes one buffer.** With `DSV41_SHARE_LOG=1` the bind
+list is explicit:
+
+    StaticAttn L3: built its module (28 tensors bound, not rebindable: ['wo_a_scales','wo_b_weight','y'])
+    StaticAttn L4: shares its module (28 tensors bound, not rebindable: ['wo_a_scales','wo_b_weight','y'])
+
+The generated `layer.cu` of L3 contains `wo_a_scales` and `wo_b_weight` zero times, so nothing reads them and their
+alias to the first layer is harmless (13.ar.107's corrected probe confirmed the code, not the guard, was never the
+issue there). `y` is different: it is the layer's output. It is not rebindable because the generated kernel reaches the
+output through a tensor map whose source is the buffer slot (`("b", slot)`), and `static_host_rebind` only follows
+slots declared `"tensor"` -- so the map's address is the module's own out-buffer and there is one of them.
+
+**What that does to the dump.** The sharing layer's `bufs` is the first layer's `bufs` (`_build_shared` returns
+`e.entry[:3]`), and its `w[name]` for a fixed name is replaced by `first[name]`. So L3..L7 all read the SAME physical
+`y`, and the dump runs after the whole graph (`re-dumped post-graph live chain`). Five "layers" therefore report one
+buffer's final contents five times. The identical counts across every configuration are what that looks like: 8 layers
+attention-only 920, the same with `GPDL=0` 920, full share 1230, full share with the corrected probe 1230, full share
+with `GPDL=0` 1237. A real numeric break would not hold still while the overlap is turned off.
+
+**The parity hypothesis is also dead.** 5 sharing layers make every layer's parity flip every step, so 4 sharing
+layers should have been clean. `LAYERS=7` gives reuse L3..L6 -- four, even -- and L3, L4, L5 still differ (88/88/88
+attention, 96/96/96 MoE). Even counts change nothing.
+
+**The one clean judge is not being produced.** The last MoE layer owns its buffers, so its `x_out` and the `logits`
+would be valid whatever the attention side aliases. The run prints "dumped 8 layers' x_out/streams_out and the logits"
+and the directory has no `logits.bin`: the print is unconditional and the write is `if moe[-1].head and "logits" in
+moe[-1].w`. Under sharing that condition fails, so no clean end-to-end number exists yet for any shared run.
+
+State: `DSV41_SHARE_MODULES` stays off by default; the slot work (13.ar.108) is in the tree and is not contradicted by
+anything measured here, but it is also not validated, because no run so far produced a comparison that could validate
+it. The next move is to restore the logits write under sharing and compare that one number against `e2e40_c0`, and
+then, if it differs, to give each sharing layer its own out-buffer by letting `static_host_rebind` follow the
+`("b", slot)` map sources and rebinding them per layer.

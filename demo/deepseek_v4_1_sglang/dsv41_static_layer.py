@@ -179,6 +179,18 @@ def _install_l2_prefetch(mb: float) -> None:
 _PF = {"mb": 0.0, "done": False, "bytes": 0}
 
 
+# (13.ar.108) which kinds may share a module. Attention sharing is bit-exact and MoE sharing is not (8 layers: the
+# first shared MoE layer's outputs differ while the first shared attention layer's do not), so the two are separable
+# while the MoE side is being fixed.
+SHARE_KINDS = os.environ.get("DSV41_SHARE_KINDS", "attn,moe").split(",")
+_KIND_SEQ = [0]
+
+
+def _kind(build) -> str:
+    tag = f"{getattr(build, '__module__', '')}.{getattr(build, '__qualname__', '')}".lower()
+    return "moe" if "moe" in tag else "attn"
+
+
 def _build_shared(build, *args, **kw):
     if not SHARE:
         return (*build(*args, **kw), None)
@@ -196,6 +208,9 @@ def _build_shared(build, *args, **kw):
                 schedules.append(json.load(f))
         h = hashlib.md5(static_schedule.generate_code(self, schedules, profile).encode())
         h.update(repr((list(extra_flags or []), int(device), rank, len(schedule_paths))).encode())
+        if _kind(build) not in SHARE_KINDS:   # no match possible: this layer builds and loads a module of its own
+            _KIND_SEQ[0] += 1
+            h.update(f":{_kind(build)}:{_KIND_SEQ[0]}".encode())
         key.append(h.hexdigest())
         if key[-1] in _SHARED:
             raise _ShareHit(_SHARED[key[-1]])
@@ -209,7 +224,7 @@ def _build_shared(build, *args, **kw):
         return (*e.entry[:3], e.entry[3])
     finally:
         static_megakernel.StaticMegakernel.compile_static = orig
-    _SHARED[key[-1]] = [sk, bufs, info, None]   # (w: set by the layer, _init_binds)
+    _SHARED[key[-1]] = [sk, bufs, info, None, 1]   # (w: set by the layer, _init_binds; next launch-state slot)
     return sk, bufs, info, None
 
 
@@ -352,15 +367,42 @@ class MhcMixin:
                 self.binds[name] = t.data_ptr()
             except KeyError:
                 fixed.append(name)
-        bad = [n for n in fixed if n not in SHARE_ALIAS] if first is not None else []
+        # (13.ar.107) DSV41_SHARE_UNREAD=1: a name this module has no buffer slot and no tensor map for is not read by
+        # the generated code at all -- two layers reach the same source while their w differ in it -- so which layer's
+        # tensor is recorded cannot change a number, and it may alias like SHARE_ALIAS does. The probe rebinds each
+        # name to ITS OWN pointer, never a stand-in: static_host_rebind assigns s.tensors[name] before it knows whether
+        # a slot or a map reads the name, so probing with another tensor's address leaves the map build reading the
+        # wrong one (an earlier attempt did exactly that and moved 1232 of 1552 tensors).
+        unread = set()
+        if first is not None and os.environ.get("DSV41_SHARE_UNREAD", "0") != "0":
+            for n in fixed:
+                try:
+                    self.sk.rebind(n, w[n].data_ptr())
+                except KeyError:
+                    unread.add(n)
+        bad = [n for n in fixed if n not in SHARE_ALIAS and n not in unread] if first is not None else []
         if bad:
             raise RuntimeError(f"DSV41_SHARE_MODULES: {type(self).__name__} L{self.layer}: graph tensors the module cannot "
                                f"rebind (a layer's own state or weights would be another layer's): {bad}")
+        entry = next((v for v in _SHARED.values() if v[0] is self.sk), None)
+        if entry is None:   # built on its own (DSV41_SHARE_KINDS): slot 0 is what every module starts on
+            self.gen_slot = 0
+            self.sk._owner = self
+            return
         if first is not None:
             for name in fixed:
                 w[name] = first[name]
+            # (13.ar.108) the module's launch number, arrival count and generation pointer are per layer: a shared
+            # module carries one copy a layer, and this layer takes its own. Without it `gen` advanced once per launch
+            # of the module -- ~5 times a step for the attention kinds -- so dbuf_par and egen differed between a layer
+            # and the layer it reads, and `g.arrive` outran `gen * gridDim.x` so the reset wait was skipped (1230 of
+            # 1552 tensors differed from the golden dump).
+            self.gen_slot = entry[4]
+            entry[4] += 1
         else:
-            next(v for v in _SHARED.values() if v[0] is self.sk)[3] = w
+            entry[3] = w
+            self.gen_slot = 0
+        self.sk.set_slot(self.gen_slot)
         if PROF_SHARE:   # this layer's own stamps (the module's G points at the last launch's layer's)
             from mirage.mpk.static_harness import Harness
             lay = Harness(self.sk).layout
@@ -380,6 +422,7 @@ class MhcMixin:
         if SHARE and getattr(self.sk, "_owner", None) is not self:
             for name, ptr in self.binds.items():
                 self.sk.rebind(name, ptr)
+            self.sk.set_slot(self.gen_slot)   # (13.ar.108) this layer's launch state, as its tensors are this layer's
             self.sk._owner = self
 
     def bind_streams(self, R: torch.Tensor):
@@ -1811,10 +1854,24 @@ class StaticFusedLayer:
             f.write(generate_code(mpk, schedules, False))
         decl, kinds = {}, {}
         fill = {}                     # the declaration's reset BYTE: what the harness memsets into a new buffer
-        for m in re.finditer(r'"buf\.\d+", "(out|tensor|exchange|scratch) ([^" ]+) (\d+) (-?\d+)', open(cu).read()):
-            kinds[m.group(2)] = m.group(1)
-            decl[m.group(2)] = max(decl.get(m.group(2), 0), int(m.group(3)))
-            fill[m.group(2)] = max(int(m.group(4)), -1)   # (0xFF where a polled sentinel is expected)
+        owned = set()                 # (STATIC_NO_START_BARRIER) the buffers static_host allocates two sets of itself
+        for m in re.finditer(r'"buf\.\d+", "(out|tensor|exchange|scratch) ([^" ]+) (\d+) (-?\d+) (-?\d+)',
+                             open(cu).read()):
+            nm, nbytes, reset, by_reader = m.group(2), int(m.group(3)), int(m.group(4)), int(m.group(5))
+            kinds[nm] = m.group(1)
+            decl[nm] = max(decl.get(nm, 0), nbytes)
+            fill[nm] = max(reset, -1)     # (0xFF where a polled sentinel is expected)
+            if m.group(1) not in ("tensor", "exchange") and reset >= 0 and by_reader == 0 and nbytes:
+                owned.add(nm)
+        # THE HOST OWNS THESE BUFFERS UNDER STATIC_NO_START_BARRIER (host.cuh build_bufs): a non-tensor buffer that
+        # resets at each launch and is not re-armed by its reader gets two sets inside the .so, and passing a tensor
+        # for it is a load-time exit (13.ar.109: fzdbg3 died at buf.36 m.pairs, the first `out` one in kind order).
+        # The standalone MoE already keeps them out of its gpu_tensors (demo.py build, `nb`); the fused layer must too.
+        _nbar = (XLAYER or any("-DSTATIC_NO_START_BARRIER" in f
+                               for f in os.environ.get("DSV41_STATIC_FLAGS", "").split())
+                 or any("-DSTATIC_NO_START_BARRIER" in f for f in sa.flags + sm.flags))
+        host_owned = owned if _nbar else set()
+        self.host_owned = host_owned
         self.w = {**{f"a.{k}": v for k, v in sa.w.items()}, **{f"m.{k}": v for k, v in sm.w.items()}}
         self.xflag = None
         if XLAYER:
@@ -1835,6 +1892,8 @@ class StaticFusedLayer:
             if kinds[nm] == "tensor":     # read by pointer: must be the graph's tensor (the kernel ignores the size)
                 assert nm in self.w, f"fused L{self.layer}: graph tensor {nm} is not one of the two layers'"
                 continue
+            if nm in host_owned:          # the host allocates its own two sets; a given tensor is a load-time error
+                continue
             if nm in self.w and nb(self.w[nm]) == nbytes:
                 continue                  # a node's output that the two layers read: the same buffer, same bytes
             # THE FILL BYTE IS PART OF THE KERNEL'S CONTRACT: a polled scratch (hc_ssq, the GEMM K-parts rings) is
@@ -1843,7 +1902,7 @@ class StaticFusedLayer:
             # with a 1-ulp-different rsqrt, parts 1..3 of 4, x_out 88% equal, and L2 diverged behind it). The
             # declaration's own reset byte is what the two-kernel fills use -- use it here too.
             fresh[nm] = _fresh_buffer(nbytes, fill.get(nm, 0), dev)
-        missing = sorted(set(decl) - set(self.w) - set(fresh))
+        missing = sorted(set(decl) - set(self.w) - set(fresh) - host_owned)
         assert not missing, f"fused L{self.layer}: buffers the declaration names but nothing provides: {missing}"
         self.bufs = [fresh]
         self.fresh_names = sorted(fresh)
@@ -1874,7 +1933,8 @@ class StaticFusedLayer:
         self.node_names = {n.graph_idx: n.name for n in nodes}
         _ex = exchange_pool.take(mpk.exchange_region_bytes())
         self.exchange_view = exchange_pool.last_view
-        _d = mpk.compile_static(paths, gpu_tensors=[{**self.w, **fresh}], out_dir=os.path.join(self.out, "build"),
+        _given = {k: v for k, v in {**self.w, **fresh}.items() if k not in host_owned}
+        _d = mpk.compile_static(paths, gpu_tensors=[_given], out_dir=os.path.join(self.out, "build"),
                                 extra_flags=flags, device=dev.index, rank=rank,
                                 exchange=_ex, profile=TIMING, defer=defer)
         compiler.PRODUCER_ALIAS.pop(x_out.guid, None)   # (compiled: the alias was for the compiler's dependency pass)
@@ -2037,10 +2097,20 @@ class StaticFusedPostMoE:
         with open(cu, "w") as f:
             f.write(generate_code(mpk, [json.load(open(pp)) for pp in paths], False))
         decl, kinds, fill = {}, {}, {}
-        for m in re.finditer(r'"buf\.\d+", "(out|tensor|exchange|scratch) ([^" ]+) (\d+) (-?\d+)', open(cu).read()):
-            kinds[m.group(2)] = m.group(1)
-            decl[m.group(2)] = max(decl.get(m.group(2), 0), int(m.group(3)))
-            fill[m.group(2)] = max(int(m.group(4)), -1)
+        owned = set()                 # (STATIC_NO_START_BARRIER) see StaticFusedLayer: the host's own two-set buffers
+        for m in re.finditer(r'"buf\.\d+", "(out|tensor|exchange|scratch) ([^" ]+) (\d+) (-?\d+) (-?\d+)',
+                             open(cu).read()):
+            nm, nbytes, reset, by_reader = m.group(2), int(m.group(3)), int(m.group(4)), int(m.group(5))
+            kinds[nm] = m.group(1)
+            decl[nm] = max(decl.get(nm, 0), nbytes)
+            fill[nm] = max(reset, -1)
+            if m.group(1) not in ("tensor", "exchange") and reset >= 0 and by_reader == 0 and nbytes:
+                owned.add(nm)
+        _nbar = (XLAYER or any("-DSTATIC_NO_START_BARRIER" in f
+                               for f in os.environ.get("DSV41_STATIC_FLAGS", "").split())
+                 or any("-DSTATIC_NO_START_BARRIER" in f for f in post.flags + sm.flags))
+        host_owned = owned if _nbar else set()
+        self.host_owned = host_owned
         self.w = {**{f"p.{k}": v for k, v in post.w.items()}, **{f"m.{k}": v for k, v in sm.w.items()}}
         named = {**{f"p.{k}": v for k, v in (post.bufs[0] or {}).items()},
                  **{f"m.{k}": v for k, v in (sm.bufs[0] or {}).items()}}
@@ -2053,10 +2123,12 @@ class StaticFusedPostMoE:
             if kinds[nm] == "tensor":
                 assert nm in self.w, f"postmoe L{self.layer}: missing graph tensor {nm}"
                 continue
+            if nm in host_owned:          # the host allocates its own two sets; a given tensor is a load-time error
+                continue
             if nm in self.w and nb(self.w[nm]) == nbytes:
                 continue
             fresh[nm] = _fresh_buffer(nbytes, fill.get(nm, 0), dev)
-        missing = sorted(set(decl) - set(self.w) - set(fresh))
+        missing = sorted(set(decl) - set(self.w) - set(fresh) - host_owned)
         assert not missing, f"postmoe L{self.layer}: missing buffers {missing}"
         self.bufs = [fresh]
         flags = ["-DSTATIC_RESET_IN_KERNEL", "-DHC_RES_LATE", "-DGEMM_ACT_PROXY_FENCE"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
@@ -2067,7 +2139,8 @@ class StaticFusedPostMoE:
         self.flags = flags
         _ex = exchange_pool.take(mpk.exchange_region_bytes())
         self.exchange_view = exchange_pool.last_view
-        _d = mpk.compile_static(paths, gpu_tensors=[{**self.w, **fresh}], out_dir=os.path.join(self.out, "build"),
+        _given = {k: v for k, v in {**self.w, **fresh}.items() if k not in host_owned}
+        _d = mpk.compile_static(paths, gpu_tensors=[_given], out_dir=os.path.join(self.out, "build"),
                                 extra_flags=flags, device=dev.index, rank=rank,
                                 exchange=_ex, profile=TIMING, defer=defer)
         compiler.PRODUCER_ALIAS.pop(x_out.guid, None)   # (compiled: the alias was for the compiler's dependency pass)
