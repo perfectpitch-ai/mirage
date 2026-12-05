@@ -15224,3 +15224,48 @@ K = 1024 gives only y in {1, 2, 4}, and y=2 is the arm measured flat above.
 **Consequence.** The next lever is MoE-side placement: the expert tasks and the post nodes (`sum_store`,
 `hc_post_combine`) that currently share SMs 38-43 with the 2-3-expert CTAs should sit on the SMs that finish at 9.7 us,
 which is the same class of change as `TOPK_SM_EXCL` and the only class that has moved the step so far.
+
+### 13.ar.142 The step is a cross-launch chain, not a sum of launches: the 80 launches' device spans total 3013.6 us against a 2405.4 us step (608.2 us, 25.3 pct, overlap), and the MoE launch can lose 28 of its 148 SMs for 0.3 us
+
+`--spans` prints the number the whole optimisation question turns on, and it had not been read since the chain settled:
+
+```
+[span] sum 3013.6 us over 80 launches; the timed step was 2405.4 us -> host gaps -608.2 us (-25.3%)
+```
+
+The sign is the message. The launches do not sit end to end -- each starts while its predecessor drains (the PDL edge,
+`DSV41_GRAPH_PDL`), so **25.3 pct of the device work is hidden**. That is why every within-launch span reduction in
+13.ar.135/136/141 vanished: a node finishing 3.5 us earlier only buys a longer overlap, which is worth nothing.
+
+**A direct negative control, on the launch people would reach for next.** `STATIC_FREE_SMS_MOE=28` gives the MoE plan 120
+CTAs instead of 148 -- a large, unambiguous hit to that launch's span and occupancy:
+
+| arm | 40 layers, 10 reps |
+|---|---|
+| `STATIC_FREE_SMS_MOE=0` | mean 2737.1 us |
+| `STATIC_FREE_SMS_MOE=28` | mean 2737.4 us |
+
+0.3 us for 28 SMs. The MoE launch's duration does not set the rate, so 13.ar.141's "the MoE is where the idle SMs are"
+follows the wrong quantity: those SMs are idle because the launch is *not* on the chain, not because of a wiring
+mistake. The `DSV41_MOE_HCP_FIRST` placement was also built and rejected by `check_deadlock_free` ("52 of 321 tasks
+wait for each other in a circle"), which is the compiler telling us the same thing: the MoE's `hc_post_combine` reads
+that launch's own `sum_store` output, so it is genuinely at the tail and cannot be hoisted.
+
+**What the chain actually is, per launch** (`spans.json`, same run): attn mean 42.6 us (min 29.7, max 84.8), moe mean
+32.7 (min 29.3, max 58.2). The eight index layers are the attention outliers -- indices 4, 16, 28, 40, 48, 56, 64, 72,
+i.e. L2/8/14/20/24/28/32/36, at 74.1 .. 84.8 us against 29.7 for a window layer. 8 x 77 = 616 us of the 1704 us of
+attention device time comes from 20 pct of the layers. That also retro-explains `TOPK_SM_EXCL` (13.ar.85): it cut 5 of
+those 8 spans by ~13 us each and the step fell 108 us, the one change that ever moved the rate, because those spans are
+the chain's long pole.
+
+**Where the index layer's time goes** (attn20 of the trace): `indexer_score` 2.78 -> 17.89, `indexer_topk` 0.26 -> 59.74,
+`sparse_attn` 0.03 -> 71.74 with 71.71 of that "busy", `gemm_tile` (wo_a) -> 75.55, `gemm_fp8_tile` (wo_b) -> 85.31,
+`hc_post_combine` 72.03 -> 86.94. `sparse_attn`'s 71.7 is a span, not work: it is resident and polling from 0.03 and
+its 12 us of real work starts when the top-k list lands at ~60 (13.ar.122 measured the same producer wait in the window
+layers, where it is only 22.6 us long because nothing else in that layer is late).
+
+**Consequence for the objective.** Attention's bandwidth utilisation is 17.9 pct because the 8 index layers run their
+attention behind a 60 us producer wait and the other 32 run it behind a GEMM chain that the cross-launch overlap then
+hides. Neither is a bandwidth problem in the sense the objective states. The only measured way to the step is to shorten
+the index layers -- and inside them the lever is `indexer_topk`'s 59.5 us span, of which ~27 is the wait for
+`indexer_score` and the rest is four sequential phases (13.ar.132: fill 4.13, select 9.01, compact 8.94).
