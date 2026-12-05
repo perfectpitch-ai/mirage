@@ -14727,3 +14727,53 @@ was written.
 **What stands from 13.ar.126.** The per-launch span sums (3107.8 us slow / 2070.3 us fast), the population table (deltas grouped by task count, 978.7 of 1037.6 us in 74 launches), the byte-identical schedules, and all per-task spans: a task's start/end are written by that task, and the stamps are offsets from its own start, so those comparisons are unaffected by the polled-path correction.
 
 **Validity.** Same two dumps as 13.ar.126 (`runs/e2e40_nb.pX3UPs` -> `/tmp/tt_nb.json`, `runs/e2e40_ttf2.reK45U` -> `/tmp/tt_fast2.json`), same bit-exact gate (`relRMS 0.03816 scale 0.994483 resid 0.03776 argmax 343/343 |l| 2001.14`), 25,411 task records each, zero recording-order violations. The timed steps of the fast run remain void (skyhappy yosys pid 996760 inside the run); the freeze dump is device-side and unaffected.
+
+### 13.ar.129 `SA_STAMP0=40` is not a mark, so 13.ar.128's slow-freeze stamps are the prologue's mark 0 and a stale slot; with the defaults the producer's epilogue is 0.6 us, and the slow branch's loss sits in two dependent-load waits in front of mark 1
+
+**The slow freeze was not built with the default marks.** All eleven build lines in `runs/e2e40_nb.pX3UPs/run.log` carry `-DSA_STAMP0=40 -DSA_STAMP1=0` (with `-DSTATIC_RESET_IN_KERNEL -DSTATIC_PDL_TRIGGER=1 -DSTATIC_NO_START_BARRIER`), and `sparse_attn.cuh` has no mark 40 at all: its `SA_MARK` calls are 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 47, 48, and a grep of `include/` finds no 40, 41 or 42. `SA_MARK(p)` (`:524-532`) writes `stamp[0]` only when `p == SA_STAMP0` and `stamp[1]` only when `p == SA_STAMP1`, and the generated dispatcher only ever writes slot 0 (`STATIC_TIME(ti)[0] = static_now()`), so in that dump `stage0` (slot 9) is **never written by the node** -- its 0.77 [0.77..0.99] is stale buffer content -- and `stage1` (slot 10) is **mark 0**, which sits at `:1455` after the prologue's window staging, not after the input wait. 13.ar.128's "with the default marks ... mark 1 at 0.8 [0.8..1.0], mark 5 at 2.4 [2.2..18.2]" is withdrawn in full, and with it the sentence built on it ("the producer spends 69.4 us between its tail barrier and its task end") and the reading of 2.4 as the slowest warp's arrival at a tail barrier.
+
+**What each dump's two slots are.** The task `pos` is `[token, head group, split]`, 10 tasks = 2 groups x 5 splits, so the two groups give an independent repeat of every number below.
+
+| dump | branch | stamps | stage0 | stage1 |
+| --- | --- | --- | --- | --- |
+| `runs/e2e40_nb.pX3UPs` -> `/tmp/tt_nb.json` | slow | `-DSA_STAMP0=40 -DSA_STAMP1=0` | never written (0.77..0.99 stale) | mark 0 |
+| `runs/e2e40_m56.4uE4yi` -> `/tmp/tt_m56.json` | slow | defaults 1/5 (see the pitfall below) | mark 1 | mark 5 |
+| `runs/e2e40_ttf2.reK45U` -> `/tmp/tt_fast2.json` | fast | defaults 1/5 | mark 1 | mark 5 |
+
+Per task, us from the launch t0, median of the two head groups (they agree to 0.05):
+
+| `s` | nb mark 0 | m56 mark 1 | m56 mark 5 | m56 end | ttf2 mark 1 | ttf2 mark 5 | ttf2 end |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | 18.2 | 19.6 | 70.18 | 70.85 | 21.0 | 35.78 | 36.45 |
+| 1 | 2.37 | 61.8 | 70.18 | 70.85 | 21.3 | 35.78 | 36.45 |
+| 2 | 2.37 | 62.6 | 70.14 | 70.82 | 21.3 | 35.78 | 36.42 |
+| 3 | 2.27 | 62.9 | 70.14 | 70.82 | 21.8 | 35.78 | 36.45 |
+| 4 | 2.30 | 61.9 | 70.14 | 70.82 | 21.0 | 35.78 | 36.45 |
+
+nb's ends are 71.7-71.8 (two tasks 73.5); m56's mark 5 spans 70.14-70.21 and its ends 70.82-70.88; ttf2's mark 5 is 35.78 for all ten to within 10 ns.
+
+**The mark-0 reading is the prologue's own signature.** s=0 stages the 128-row window in the prologue (`:1247-1350`) and reaches mark 0 at 18.2; s>=1 stage nothing there and reach it at 2.3. That split is exactly what a mark placed after the window staging and before the pass loop should show, and it is the opposite of the pass-loop epilogue reading 13.ar.128 gave it.
+
+**With the defaults the epilogue is 0.64 us.** m56's mark 5 is at 70.14-70.21 and the task ends at 70.82-70.88, so everything after mark 5 -- the scale-chunk stores (`:2417-2427`), the `fence.proxy.async` plus second barrier (`:2441-2443`), mark 6 and the release `cnt_add(done_cnt, 1)` (`:2444-2448`), and the `SPLIT && REARM` path (`:2449-2472`) -- costs 0.6 us. nb's 69.4 us between 2.4 and its task end is the whole pass loop: mark 0 -> mark 5 is the pair's S, softmax, PV and O, and that is 68.4 of the 69.4. The `-DSA_STAMP0=5 -DSA_STAMP1=6` probe 13.ar.128 proposed is moot; it would split a 0.6 us window.
+
+**The pitfall that made the m56 dump usable.** `m56.sh` exported `DSV41_STATIC_FLAGS="-DSA_STAMP0=5 -DSA_STAMP1=6"`, but `run_e2e40_pin.sh:120` rebuilds that variable from `RING`/`HT`/`NBAR`/`XSETS`/`EXTRA`, so the run was built with the defaults (the layer hit the `static_cache_hop_a` cache, so its `run.log` has no build lines; the dump's behaviour is the defaults'). The probe flags belong in `EXTRA`. Accidentally this produced the one clean default-mark dump of the slow branch that the correction needs.
+
+**The branch difference is in front of mark 1, and it is two different waits.** Each figure below is within one task's own record, so the broken cross-node ordering of the fast dump does not enter:
+
+| task | interval | slow (m56) | fast (ttf2) |
+| --- | --- | --- | --- |
+| window (`s=0`) | start -> mark 1 | 19.4 | 20.8 |
+| window | mark 1 -> mark 5 | 50.6 | 14.8 |
+| window | mark 5 -> end | 0.64 | 0.67 |
+| compressed (`s>=1`) | start -> mark 1 | 61.5-62.7 | 21.1 |
+| compressed | mark 1 -> mark 5 | 7.3-8.4 | 14.5 |
+| compressed | mark 5 -> end | 0.64 | 0.67 |
+
+In the fast branch the two kinds of task enter together (21.0-21.8) and both pairs cost the same (14.5-14.8): nothing waits. In the slow branch the compressed task's entry is 40 us late and the window task's pair takes 50.6 us against 7.3-8.4 for a compressed pair of the same size -- and the two chains still reach mark 5 within 70 ns of each other. The code says why the compressed entry is late: `SA_MARK(1)` (`:1515`) is after the SPLIT compressed block at `:1479-1497`, which is `cnt_wait(ci_cnt + t, 1)` (the topk list -- released at 46.5 in m56, `indexer_topk`'s mark 5), then `load_ids`, `sa_stage_k`, `cp.async.wait_all` and `sa_unpack_k`, so 61.8 is 46.5 plus 15.3 us of staging, not an input wait that began at t=0. Window tasks (`win`, s=0) skip that block entirely and wait only `kv_cnt` (`:1506`; `kv_post` ends 6.3). The window task is the only one whose rows are prefetched into L2 in the prologue (`:1258`) and then read by dependent relaxed loads inside the S loop, with no `cp.async.wait_all` before mark 1, so its [mark 1, mark 5] carries that wait. Mark 5 (`:2414`) is after the pair loop, `SA_MARK(9)` (`:2410`) and a CTA barrier (`:2412`), and each SPLIT task runs exactly one pair (`first = SPLIT && !WINDOW64 ? s : 0; npair = SPLIT ? first + 1 : ...`, `:1554-1557`), so the ten equal mark-5 stamps are equal work by construction, not a shared release. In the slow branch, then, sparse_attn is 36-41 us late because two dependent-load chains both drain at ~70 us, and 0.6 us of the consequence is after mark 5.
+
+**The fast dump's records are not one replay's snapshot.** In ttf2, `indexer_topk`'s mark 1 (its wait for `indexer_score`'s shards) is 1.7, before `indexer_score`'s earliest start (2.6) and 14.3 us before its end (16.0); its mark 5 (the list) is 33.1, 11.8 us after `sparse_attn`'s compressed tasks already passed their own wait for that list (21.3); and 13.ar.128's `wo_a` `stamp[1]` (17.9) precedes both. All 25,411 records are individually monotone (`start <= stamp0 <= stamp1 <= end`), so this is not a pairing error -- the rows are not all from one replay. The fast dump is therefore usable only for within-task intervals (as above) and for quantities built from each task's own start/end (13.ar.126's per-launch sums, which reproduce); its `indexer_topk` row should not be used, including for the 28.0 us select-plus-compaction interval. The slow dumps have no such violation: in m56 the chain closes at every edge that matters (topk mark 1 18.5 >= `indexer_score` end 18.0; compressed mark 1 61.8 >= topk mark 5 46.5; `wo_a` `stamp[1]` 71.4 >= `sparse_attn` end 70.8; `wo_b` 82.6 >= `wo_a` 74.9; `hc_post_combine` 86.6 >= `wo_b` 82.6).
+
+**What stands from 13.ar.126 / 128.** The per-launch span sums (3107.8 us slow / 2070.3 fast), the population table (978.7 of 1037.6 us in 74 launches), the byte-identical schedules (md5 818e7347...), the per-launch additive shape and its closure with 13.ar.44; 13.ar.127's six-stage table and the `wo_a` fp8 arm; and 13.ar.128's `wo_a` POLLED reading -- `stamp[1]` is the poll completion plus the first ring wait, not a TMA landing -- together with its release measurement: all 64 `wo_a` CTAs stamp it at 72.3 (nb) / 71.4 (m56), min == max in both, 0.5-0.6 us after the producer's task end, and then take 3.4 us. Also withdrawn by this entry: 13.ar.126's "mark 1 at 2.2 slow / 35.6 fast with 69.5 vs 0.7 us after it" (the slow figure is mark 0 and the fast one is mark 5, so the row compares different marks), and 13.ar.128's cross-node explanation of the fast dump's early `wo_a` stamp -- the record mixing above is a simpler and sufficient cause.
+
+**Validity.** m56 ran behind `wait_window.sh` and the double `pgrep -f 'bin/python -u e2e_decode[.]py'` guard with the co-tenants unchanged before and after; its gate printed exactly `relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`. Its step time (4950.7 us, REPS=1) and the fast run's timed steps are void; both dumps are device-side. nb and ttf2 are the dumps of 13.ar.126/128 (ttf2's steps void: skyhappy yosys pid 996760 inside the run).
+
