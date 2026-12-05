@@ -14185,3 +14185,55 @@ node reads which buffer -- both halves already run inside the same task.
 
 Not measured yet, and the 40.88 us is a timing-build figure: the stamping build reads 3239.4 where the shipped rate is
 2735.5, so the 276 us shipped estimate is a scaling of a measured ratio, not a measurement at the shipped rate.
+
+### 13.ar.117 "Window first" is already the structure: the split is by key range, so the window CTAs have no compressed work and are already the idle ones
+
+13.ar.116 left one structural opening: `sparse_attn`'s compressed rows wait for `indexer_topk`, but its window rows do
+not, so compute the window during the wait. Read against the code and the per-CTA stamps, that is what the kernel
+already does, and it cannot be improved by reordering.
+
+**The split is by key range, not by phase.** The active path for an index layer is `SPLIT_MODE == 7` -> `sa_flashmla_fused`
+(sparse_attn.cuh:2591):
+
+```cpp
+if (split < W / 64) {      // splits 0, 1: the window only, waits on kv_cnt
+  cache_ready = kv_cnt;
+} else {                   // splits 2..4: the compressed rows only, waits on indexer_topk
+  if constexpr (IDX_CNT >= 0) index_ready = counters + IDX_CNT;
+  if constexpr (CACHE_CNT >= 0) cache_ready = counters + CACHE_CNT;
+}
+```
+
+A window CTA never reads the compressed list and a compressed CTA never reads the window, so the two are already
+concurrent by construction. There is no phase to hoist.
+
+**The stamps confirm it.** L20's 10 `sparse_attn` CTAs (grid (1, 2, 5): 2 head groups x 5 splits), all end together:
+
+```
+ [0,0,3]  0.00  70.91  busy 70.91      [0,1,0]  0.03  70.94  busy 70.91
+ [0,0,1]  0.32  70.91  busy 70.59      [0,1,1]  0.03  70.94  busy 70.91
+ [0,0,2]  0.22  70.91  busy 70.69      [0,1,2]  0.22  70.91  busy 70.69
+```
+
+`busy` equals the span for every CTA, i.e. the early finishers are **spinning** on the closing
+`cnt_wait(done + 1, NS)` (NS = 10 = both groups' splits), not doing work that could be moved. The window splits are
+already the ones with nothing to do.
+
+**The serial chain an index layer actually has,** from the same dump, L20 span 86.7 us:
+
+| segment | us |
+| --- | --- |
+| `act_quant` (0 -> 1.63), then a 3.65 us gap to `indexer_q` | 5.28 |
+| `indexer_q` 5.28 -> 11.71 | 6.43 |
+| `indexer_score` 4.80 -> 17.92 (its chunks wait on `indexer_q`) | to 17.92 |
+| **`indexer_topk` 17.92 -> 60.64** | **42.72** |
+| `sparse_attn` compressed splits 60.64 -> 70.97 | 10.33 |
+| `hc_post_combine` 71.07 -> 86.65 | 15.58 |
+
+So the item to attack is not `sparse_attn`'s ordering: it is `indexer_topk`'s 42.72 us, and **that number does not
+match the 22.7 us of work the int-node ledger records for it** (IT_MARK over four builds: fill 4.13, select 9.01,
+compact 8.94, tail 0.67). The timing build inflates by 18 pct (3239.4 against the shipped 2735.5), which leaves ~36 us
+against 22.7 -- a factor of 1.6 in situ that the isolated measurement does not explain.
+
+That discrepancy is the open question this entry hands on. It is also consistent with 13.ar.114: the wait ends when the
+producer's work ends, and the producer's work is measurably longer in place than on its own.
