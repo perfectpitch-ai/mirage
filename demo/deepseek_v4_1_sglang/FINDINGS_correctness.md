@@ -14333,3 +14333,83 @@ now suspect by that assumption alone, including any comparison whose two sides s
 13.ar.118's open item -- the ~25 pct in-situ inflation of `indexer_topk`'s work segment -- is now more relevant, not
 less: a co-tenant sharing the memory system is exactly the shape of contention that would produce it, so the 28.39
 against 22.7 comparison should be re-taken on an idle box before anything is built on it.
+
+### 13.ar.120 The fused two-launch-per-layer path is closed: its whole value is 3.4 pct, NBAR=1 deadlocks at the eager step, and NBAR=0 no longer compiles
+
+13.ar.106's plan -- "halve the number of relays a step contains by fusing the attention and MoE launches into one
+kernel a layer" -- is retired, on value and on reachability. Neither ground is a matter of effort.
+
+**Value.** 13.ar.115 measured the boundary it would remove: 79 boundaries cost 111.5 us of a 3239.4 us span (3.4 pct,
+mean 1.41 us, min 1.22, p90 1.60, max 2.34 -- no outliers to attack), because node time is **96.6 pct** of the step and
+the serialisation is dataflow: `x = hc_post_combine(x_N, post(o_N))` is the MoE launch's last node, so no node of
+layer N+1's attention is legal to start during layer N's window. Fusing halves the launch count, which removes 40
+boundaries: 56 us in the timing build, ~47 us at the shipped rate, and that is an upper bound that treats the
+handshake as free. The measured cost of the fused shape is not close: the recorded 120-CTA fused acceptance was
+4367.0 us (runs/fuse_mega_chain_40l.kRlEQH, 12.62.134 era) and the fused parity arm 4734.4 us, against a shipped
+two-launch chain at 2735-2759 us (13.ar.112). The idea's whole range is 1.7-3.4 pct of the step, which is a third of
+one branch of the alternation.
+
+**Reachability -- NBAR=1.** Three e2e arms built the fused layer at `LAYERS=1` with the shipped flags and NBAR=1:
+fzv9c, fzv10, fzv11 (the last at `PIN_GEN=2` and `-lineinfo`). Every one of them printed the fused build line and then
+hung at the eager step: all eight GPUs at 100 pct utilisation, the host inside `cudaDeviceSynchronize` (py-spy), no
+device backtrace obtainable (cuda-gdb could not attach usefully on this box), killed by the outer timeout (fzv9:
+exit 124, `runs/e2e40_fzv9.rpsf6J`). All 148 CTAs resident and spinning is the shape of a poll that is never satisfied,
+not of a compile or binding error -- and since the same fused layer is bit-exact as the 12.50 standalone, what the
+e2e chain adds is the two-set host contract.
+
+**Reachability -- NBAR=0.** That contract is exactly what NBAR=0 removes, so fzv12 (`FUSE=1 GSLOTS=0 LAYERS=1 NBAR=0
+EPDL=2`) tried the one remaining configuration. It does not build -- and not in the fused layer: the **attention**
+node's own build fails at nvcc (`runs/e2e40_fzv12.i3LXNb`, ranks 1/6/7, exit 2):
+
+```
+host.cuh(603): error: class "static_host::GpuState" has no member "gen_ptr_all"
+host.cuh(604): error: class "static_host::GpuState" has no member "arrive_all"
+layer.cu(417):  error: class "static_mk::G" has no member "gen_sm"
+layer.cu(435):  error: class "static_mk::G" has no member "gen_sm"
+```
+
+The barrier path that NBAR replaced is not compiled by anything in the shipped configuration any more, so turning it
+off is a build repair rather than a flag flip. Both sides of the only choice that exists are unusable: NBAR=1 hangs,
+NBAR=0 does not compile.
+
+**Closed, both grounds.** Not "hard", and not "slower to build": the ceiling is 3.4 pct, the reached configuration
+costs 26-70 pct, and the reachable configurations are a hang or a build error. The next-entry arithmetic (13.ar.121)
+is what the 2 ms target has to be planned against, and the fused path is not in it.
+
+### 13.ar.121 The 2 ms arithmetic: the fast branch is 55.2 us a layer, so breaking the alternation lands at 2209 and the last 209 us must come out of attention's span
+
+Written down because it decides every arm from here: at 40 layers the target is **50.0 us a layer**, and the two
+branches the shipped chain already produces bracket it.
+
+| branch | step (13.ar.112) | us a layer |
+| --- | --- | --- |
+| fast | 2197-2219 (2209) | **55.2** |
+| slow | 3270-3308 (3290) | 82.3 |
+| mean at REPS >= 10 | 2759.4 | 69.0 |
+
+**The mean is the rate; the median is one of two peaks.** The instrument is fixed at this point: >= 10 timed steps,
+read as the mean, with the per-step `steps_ordered` list kept because the pattern is itself a datum. Every arm in this
+session is run at REPS >= 12 for that reason.
+
+**What the numbers leave.** 13.ar.115's per-half node time is attention **44.24 us** and MoE **33.96 us** a layer
+(40 launches each, timing build, node sum 3127.9 us = 96.6 pct of the span). MoE is at its byte floor: 106.17 MB of
+routed experts plus 4.42 MB shared per GPU per layer, 31.0 us at 3.57 TB/s measured, against the 2 ms budget's own
+byte count (13.ao). Attention moves 15.87 MB a layer, which at that same achieved 3.57 TB/s is 4.4 us -- it measures
+44.2, i.e. **about ten times its own byte floor**, 0.98 TB/s or 12.2 pct of the device's read bandwidth, while being
+92 pct of its own achieved span (13.ar.65/66/67, 13.ar.92: shortening a node that is not last moves work rather than
+removing it). The eight index layers cost +42.5 us each (13.aq.116) and they are inside attention's span.
+
+So, holding the 96.6 pct node share:
+
+* break the alternation and every step is 55.2 us a layer -> node budget 53.3 -> attention must be **19.3 us**
+  (from 44.2) with MoE frozen at its floor: a **2.3x** cut;
+* leave the alternation in place and the mean has to fall from 69.0 to 50.0 -> node budget 48.3 -> attention must be
+  **14.3 us**: a **3.1x** cut.
+
+There is no third contributor of the size needed. The 276 us of index layers is inside the span already; the boundary
+is 111.5 us and closed (13.ar.115/120); the MoE has no headroom. **The 2 ms target is a factor 2.3-3.1 on attention's
+span**, and everything else on the board is a few tens of microseconds.
+
+**The machine-state rule, applied to every arm.** 13.ar.119: a co-tenant vLLM is +44.7 us on its own, so a control and
+its arm must be taken in the same machine state, checked with `nvidia-smi --query-compute-apps` immediately before and
+after. The co-tenant (junming, 82 GB on GPU 0 and 1) was still resident at box clock 17:00 on 2026-12-05.
