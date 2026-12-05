@@ -771,8 +771,10 @@ __device__ __forceinline__ int
   if (stamp && (cond))                                                         \
     *stamp = gtime();
 #define STAGE_STAMP_AT(i)                                                      \
-  if (stamp)                                                                   \
-    stamp[i] = gtime();
+  if (stamp) {                                                                 \
+    asm volatile("" ::: "memory"); /* (13.ar.120) keep plain loads on their side */ \
+    stamp[i] = gtime();                                                        \
+  }
 #define STAGE_STAMP_ARG(p) , (p)
 // thread 0 stamps, then its warp re-converges: without the __syncwarp the
 // compiler may branch thread 0 past the next check and leave warp 0 split, and

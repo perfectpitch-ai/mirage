@@ -14413,3 +14413,58 @@ span**, and everything else on the board is a few tens of microseconds.
 **The machine-state rule, applied to every arm.** 13.ar.119: a co-tenant vLLM is +44.7 us on its own, so a control and
 its arm must be taken in the same machine state, checked with `nvidia-smi --query-compute-apps` immediately before and
 after. The co-tenant (junming, 82 GB on GPU 0 and 1) was still resident at box clock 17:00 on 2026-12-05.
+### 13.ar.122 `sparse_attn`'s window span is data-arrival bound: dropping its prologue loads, its barriered region and its compressed-K pre-staging each move the span by less than a noise step, so 22.5 us cannot be cut inside the kernel
+
+`13.ar.70` left "what the fixed per-task entry cost is" open, with instruction fetch as the leading candidate, and
+`13.ar.106` discarded a later bracket as inconsistent. Both rest on the stage stamps, so the stamps were re-read
+first.
+
+**The instrument, re-read.** `SA_MARK(p)` only stamps when `p == SA_STAMP0` or `p == SA_STAMP1`
+(`sparse_attn.cuh:524`), so `13.ar.106`'s `SA_MARK(40)` recorded nothing and its "window 18.29 against Full 2.16"
+numbers are the old marks 0 and 10 read under the wrong names. The bracket has to be built the other way round:
+insert the early mark, then run with `-DSA_STAMP0=<early> -DSA_STAMP1=0`. Done that way the stamps are consistent
+to within a noise step: `40 -> 42` = 0.52, `42 -> 0` = 12.45 in a second build, `40 -> 0` = 12.85 in a third, and
+0.52 + 12.45 = 12.97 against 12.85 measured directly. `STAGE_STAMP_AT` also had no `"memory"` clobber, so plain
+loads could be scheduled across a stamp; that is fixed in `runtime.cuh` and kept.
+
+**Where the 12.5 us is not.** With the bracket finally coherent, the region from the first statement to
+`SA_MARK(0)` splits as dispatch 0.21, the whole prologue's loads and the window prefetch 0.52, the first
+`__syncthreads()` **0.01**, the `fs[tid] = fq` store 0.31. `warm` defaults to true (`SA_DRY=0`, `sparse_attn.cuh:2730`),
+so the `if (!warm)` stand-in block does not execute at all. That leaves everything after the `fs` store, and for these
+layers that region is the compressed-K pre-staging: the layers are `NS = 2`, i.e. `NC = 64`, so
+`sa_bf16k = NC > 0 && !CNODE && !CCNODE && H / HL >= NC / 128` is **true** and `sa_stage_k<128, V4>(ccache, ids, g,
+true, sm)` stages 128 compressed rows (74.8 KB) before the real pass.
+
+**Three probes, each read on the task's own span.** The span is what the runtime records at task start and end, so
+it does not depend on any stamp. Timing build, 40 layers, co-tenant as in 13.ar.119, so only the paired deltas are
+read:
+
+| arm | window span (n=304) | index span (n=80) |
+| --- | --- | --- |
+| control | 22.45 | 63.23 |
+| `SA_PROBE_NOLOAD=1`: both prologue loads replaced by constants | 22.22 | 63.65 |
+| `SA_PROBE_NOSTAGE=1`: the 128-row compressed-K pre-staging dropped | 22.78 | 63.50 |
+| timing-only `__syncthreads()` in front of `SA_MARK(0)` removed | 22.70 | 63.23 |
+
+Nothing moves. Removing the loads, removing 74.8 KB of staging, and removing a barrier are all within the ~0.3 us
+step of this instrument. The pre-staging in particular is a pure reordering: with it gone the real pass fetches the
+same rows itself, which is why the span is flat.
+
+**What that means.** `sparse_attn`'s 22.5 us is not its instructions, not its scheduling, and not its own memory
+reordering; it is the task waiting on data. The default stamps already say the same thing from the other side:
+`SA_STAMP0 = 1` sits after every `cnt_wait` (`sa_q_parts`'s q and the kv/list waits, `sparse_attn.cuh:1472-1516`) and
+measures 13.95 us of the 22.99 us window span on the clean dump, leaving 9.04 for the pass itself. So `13.ar.70`'s
+"12.77-14.02 us fixed entry cost, independent of the rows" is not instruction fetch and not overhead: it is the
+compressed-pair pre-staging sitting on top of a producer wait, which is exactly why doubling the *window* rows
+(NS=1) did not move it -- NS changes the window split, not the compressed pair.
+
+**Consequence for 13.ar.121's plan.** The 2.3-3.1x cut has to come out of the chain that feeds attention, not out of
+`sparse_attn`. A window layer's 44.2 us is ~14 us of provider latency plus ~9 us of attention work plus the
+dependent GEMMs around them, and the kernel-side levers inside `sparse_attn` are now all measured at zero. The
+remaining target is the B=1 GEMM chain's latency: attention moves 15.87 MB and spends 44.2 us on it, and the bytes
+alone are 4.4 us at the MoE's measured 3.57 TB/s.
+
+**A probe shape that does not work, recorded so it is not repeated.** `SA_PROBE_NOBODY` (return from the task just
+before the real pass) deadlocks the whole step: the task never reaches its `done_cnt` release, so every downstream
+`cnt_wait` spins and all eight GPUs sit at 100 pct. Any probe inside a task has to keep every counter it owns.
+

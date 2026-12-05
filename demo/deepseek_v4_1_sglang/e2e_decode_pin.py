@@ -1,0 +1,3919 @@
+# TEST COPY (13.ar.112): generated from e2e_decode.py by mk_pin_copy.py; the only change is that the
+# launch-number pins target the fused modules (see _pin_all). Do not treat as the shipped harness.
+"""One whole-model decode step of DeepSeek-V4.1-Flash, 40 layers, TP=8, measured without SGLang.
+
+This chains the same static layers the serving hook uses (dsv41_static_layer.StaticAttn / StaticMoE), one rank per
+GPU (as the hook runs them), so the all-reduce is in the kernels (sum_store over each rank's exchange region) and
+nothing of SGLang is imported. A step is 40 attention launches + 40 MoE launches, the last MoE also computing the
+LM head: the time between the first launch and the last one is a real end-to-end TPOT (per-launch gaps included),
+not a sum of separately measured layers.
+
+What is real and what is not
+  real      the 40 layer kernels (plans, weights, all-reduce, mHC, the head), the launch sequence, the
+            dependencies between the layers, the KV caches at the prompt's position (~32K rows read)
+  stand-in  x: the prompt's last token through the checkpoint's embedding table (the routers see a real row);
+            the KV caches: filled the way the layer demos fill them (random valid encodings, no NaN), since no
+            prefill runs here; Engram (L1, L14) is off (its kv is written by the attention kernel, its lookup
+            needs SGLang's tables): worth about 2 x 9 us of the step, see _dsv41_bs1_findings.md
+
+The prompts are bench32k's (data/long-code-arena/bench32k/*.jsonl), so the position is a real 32K ISL.
+
+  torchrun --nproc_per_node=8 e2e_decode.py --checkpoint DIR --row 0 --reps 20
+  DSV41_E2E_LAYERS=2 torchrun --nproc_per_node=8 e2e_decode.py --checkpoint DIR   # a 2-layer smoke test
+"""
+import argparse
+import glob
+import json
+import os
+import ctypes
+import sys
+import time
+
+import torch
+import numpy as _np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.environ.get("DSV41_STATIC_ROOT", os.path.abspath(os.path.join(HERE, "..", "..")))
+os.environ.setdefault("DSV41_STATIC_ROOT", ROOT)
+sys.path.insert(0, os.path.join(ROOT, "python"))
+sys.path.append(os.path.join(ROOT, "demo"))
+
+A = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+A.add_argument("--checkpoint", required=True)
+A.add_argument("--inputs-dir", default=None,
+               help="a prefill dump (/tmp/dec_io2): the caches become SGLang's real bytes instead of random fills, and "
+                    "Engram's L1/L14 run on the dump's own n-gram rows. Every rank reads its own meta_rank{R}.json")
+A.add_argument("--golden", default=None, help="the golden jsonl: its ids[0] is the token the prefill sampled")
+A.add_argument("--token", type=int, default=None, help="the decode token to feed (default: golden ids[0], else the prompt's last)")
+A.add_argument("--data", default="/opt/dlami/nvme/saboxu/data/long-code-arena/bench32k/*.jsonl")
+A.add_argument("--row", type=int, default=0, help="which bench32k row")
+A.add_argument("--pos", type=int, default=None, help="the position (default: the row's own prompt_tokens)")
+A.add_argument("--layers", type=int, default=int(os.environ.get("DSV41_E2E_LAYERS", "40")), help="the chain's layers")
+A.add_argument("--reps", type=int, default=20, help="timed steps")
+A.add_argument("--warmup", type=int, default=3)
+A.add_argument("--build-only", action="store_true",
+               help="build and load the FUSE plan on all ranks, then exit before KV fill and decode")
+A.add_argument("--flush-l2-mb", type=int, default=512,
+               help="per timed step, read this many MB to cold L2 (0 disables framework-side L2 flush)")
+A.add_argument("--out", default="/tmp/e2e_decode")
+A.add_argument("--pdl", type=int, default=0)
+A.add_argument("--pool-mb", type=float, default=8.0, help="the exchange pool's region size (the largest layer's)")
+A.add_argument("--fuse-sublayers", action="store_true",
+               help="one kernel a layer instead of two (FINDINGS 12.50): the attention and its MoE in one static "
+                    "megakernel, built from the two layers' own graphs and schedules (bit-identical, 40 launches a step)")
+A.add_argument("--sync-every", type=int, default=0,
+               help="layers between two cross-rank barriers (0: only at the end). Each static layer's sum_store is an "
+                    "all-reduce over the exchange regions, so all ranks must be in the same kernel: without a barrier "
+                    "the ranks drift apart and the polls deadlock")
+A.add_argument("--spans", action="store_true",
+               help="after the timed loop, run one more step and report every launch's own span (the kernel's "
+                    "start-barrier-to-last-SM-end device time, from its stamps): sum(spans) vs the step time separates "
+                    "GPU occupancy from the host's launch gaps")
+A.add_argument("--skew", action="store_true",
+               help="after the timed loop, run one more step and attribute the inter-launch gap per GPU per launch: the "
+                    "kernel's entry stamp (before the TP start barrier) vs g.start_barrier (after it and the resets) vs "
+                    "its last SM end. Separates 'the barrier costs a fixed N us' from 'the ranks finish skewed, so the "
+                    "barrier waits for the laggard' -- different fixes")
+A.add_argument("--task-times", default=None,
+               help="after the timed loop, run one more step and write every fused layer's PER-TASK device times (an SM's "
+                    "list entry: its start and the next entry's start, globaltimer ns) to this JSON file, with the node "
+                    "name of each entry. That is the span's own composition: which SM is the critical path and what the "
+                    "tasks on it are -- the input the list rebalancing needs. Needs DSV41_STATIC_TIMING=1 (a profile build)")
+A.add_argument("--dump", default=None,
+               help="after the first step, write every layer's x_out and streams_out (bf16) and the logits to this "
+                    "directory: two runs' dumps must be bit-identical (sync vs async mode proves the fast path, two "
+                    "async runs prove repeatability)")
+a = A.parse_args()
+os.environ.setdefault("STATIC_TOKENS", "1")     # (before dsv41_static_layer is imported: its T is a module constant)
+assert a.layers <= 40
+
+import torch.distributed as dist                                          # noqa: E402
+
+RANK = int(os.environ.get("RANK", "0"))
+LOCAL = int(os.environ.get("LOCAL_RANK", "0"))
+WORLD = int(os.environ.get("WORLD_SIZE", "1"))
+assert WORLD == 8, f"the merge is TP=8: WORLD_SIZE={WORLD}"
+torch.cuda.set_device(LOCAL)
+dist.init_process_group("nccl", device_id=torch.device("cuda", LOCAL))
+GROUP = dist.group.WORLD
+
+
+def log(*msg):
+    if RANK == 0:
+        print("[e2e] " + " ".join(str(m) for m in msg), flush=True)
+
+
+rows = []
+for pat in a.data.split(","):
+    for f in sorted(glob.glob(pat)):
+        with open(f) as fh:
+            for line in fh:
+                if line.strip():
+                    rows.append(json.loads(line))
+if not rows:
+    sys.exit(f"no rows in {a.data}")
+row = rows[a.row % len(rows)]
+pos = a.pos if a.pos is not None else int(row["prompt_tokens"])
+log(f"row {a.row % len(rows)}: {row['id'][:90]}")
+log(f"prompt_tokens {row['prompt_tokens']} -> decode at position {pos}")
+
+from transformers import AutoTokenizer                                    # noqa: E402
+from safetensors import safe_open                                        # noqa: E402
+from deepseek_v4_1_sglang import dsv41_static_layer as Lm                # noqa: E402
+
+T, HID, HC = Lm.T, Lm.HID, Lm.HC
+MHC = os.environ.get("DSV41_E2E_MHC", "1") != "0"   # 0 is a diagnosis only: the model has hc_mult=4, so no mHC is not the model
+# TP synchronization is mailbox-driven in-kernel; timed runs keep host barriers off.
+NOSYNC = os.environ.get("DSV41_E2E_NOSYNC", "0") != "0"
+# The in-kernel TP barrier is meant to make the host barrier unnecessary. This forces BOTH, on a build that has the
+# in-kernel one: clean -> the exchange protocol and the resets are sound and the in-kernel barrier alone is what fails;
+# still NaN -> the defect is not the barrier's reach (see FINDINGS 12.42.4).
+FORCE_BAR = os.environ.get("DSV41_E2E_FORCE_BARRIER", "0") != "0"
+# FULL_SYNC: cudaSynchronize every sublayer too, not just the host barrier. A reuse layer reads its source layer's
+# compress_idx, which the PREVIOUS launch writes; only the device-side wait proves that write landed before this
+# launch's resets run. Costlier per sublayer (not the timed path), and the correctness check that distinguishes
+# "the reset protocol is wrong" from "the launches were allowed to overlap across a producer/consumer pair".
+FULL_SYNC = os.environ.get("DSV41_E2E_FULL_SYNC", "0") != "0"
+# MASK_FF: diagnosis only -- clear the dump's 0xFF bytes in the e4m3 caches (0xFF is NaN). If the NaN goes away,
+# the chain reads those bytes; if not, the NaN is computed (a tiling/reset defect), not carried in with the KV.
+MASK_FF = os.environ.get("DSV41_E2E_MASK_FF", "0") != "0"
+# CLR_IDX: diagnosis only -- set every layer's compress_idx back to its INITIAL value (-1) before the step, i.e.
+# reproduce "the Reuse layer read the producer's list before the producer published it". sparse_attn skips every
+# block on -1, so m = -1e30 and sum = 0: P / sum is __fdividef(0, 0), which is arithmetic NaN (0x7fff in bf16).
+ZERO_KV = os.environ.get("DSV41_E2E_ZERO_KV", "0") != "0"
+CLR_IDX = os.environ.get("DSV41_E2E_CLR_IDX", "0") != "0"
+# TRACE: comma-separated attention layers whose buffers are censused immediately before and after their launch
+# (GPU idle). A buffer already polluted BEFORE the launch was read wrong; one that becomes polluted after it was
+# written wrong. Diagnosis only (it synchronizes, so it is not the timed path).
+TRACE = {int(v) for v in os.environ.get("DSV41_E2E_TRACE", "").split(",") if v.strip()}
+# PTRS: after building, print every node buffer's device address per layer and flag two names sharing one. A buffer
+# that never has 0xFF written to it (reset -1, by_reader 0: o_q) coming back all 0xFF means another buffer's writes
+# landed on the same bytes -- an allocation alias, not arithmetic.
+PTRS = os.environ.get("DSV41_E2E_PTRS", "0") != "0"
+# DSV41_E2E_HOSTT: time the host side of each launch. The GPU idles between kernels by more than the kernels take
+# (spans 3067 us of a 9187 us step), so the question is whether the host is the bottleneck at issue time: with
+# DSV41_E2E_ASYNC=0 the host also synchronizes after each launch, which alone would make it one.
+HOSTT = os.environ.get("DSV41_E2E_HOSTT", "0") != "0"
+# DSV41_E2E_PROFILE: cProfile over the timed loop, the top 25 by cumulative time. The host side of an attention launch
+# costs 135 us against the MoE's 20 us while its kernel runs 40 us: which callee holds it is a fact to read, not infer.
+PROFILE = os.environ.get("DSV41_E2E_PROFILE", "0") != "0"
+_HW = {}
+# DSV41_E2E_DUMP_LOGITS: write the step's logits next to --out. The serving build (STATIC_RESET_IN_KERNEL) and the
+# host-reset build are two spellings of the same arithmetic, so their logits must agree bit for bit: that is the
+# correctness check a fix to the reset protocol has to pass.
+DUMP_LOGITS = os.environ.get("DSV41_E2E_DUMP_LOGITS", "")
+# DSV41_E2E_CHAINDUMP: write every sublayer's x_out and streams_out in full_decode's chain format (bf16 raw, [T, 5120]
+# and [T, 20480]), so cmp_band.py / cmp_all.py can judge this chain against the same oracles /tmp/chain_ok was judged
+# by. Row 0 is the step's token in both, so a T = 1 chain and a T = 8 one are comparable.
+CHAINDUMP = os.environ.get("DSV41_E2E_CHAINDUMP", "")
+# DSV41_E2E_GRAPH: submit the step as one CUDA graph per launch segment instead of one launch_stream per sublayer.
+# The megakernel build is the one this is meant for (-DSTATIC_RESET_IN_KERNEL: the buffers' resets run inside the
+# kernel off a launch counter, so a replay re-arms itself), and correctness is checked the only way that settles it:
+# the same run with and without the graphs, every x_out / streams_out / logits compared as int bits.
+# DSV41_E2E_GRAPH: submit the step as one CUDA graph per launch segment instead of one launch_stream per sublayer.
+# EXPERIMENTAL, and NOT bit-idempotent -- do not use it for a number anyone will quote. What it does right: a single
+# replay is bit-identical to the launch chain (160 x_out/streams_out + the logits, compared as int bits), and it is
+# 4.5 ms against 5.01 ms. What it does wrong: the SECOND and later replays are not. Measured (11-28, 40 layers,
+# --reps 10 --warmup 3): the logits walk 1.12x -> 2.76x of the reference band while the launch chain is bit-stable
+# over 13 steps, and a per-buffer fingerprint (DSV41_E2E_SIG) puts the first divergence at attn3.x_out with 155/160
+# sublayer outputs then differing. At 4 layers only the LAST sublayer differs, and steps 2..7 are identical to each
+# other, so it is a different fixed point rather than an accumulating error -- and the step it starts on moves with
+# the warm-up count, which makes it a race, not a parity bug. The suspect is the reset protocol's per-launch state
+# (core.cuh kernel_begin: gen at g.gen_ptr, dbuf_par -> rg_set()'s exchange set) reaching a different fixed point
+# once the host stops pacing the ranks between launches. Left in the tree as the harness for that work.
+GRAPH = os.environ.get("DSV41_E2E_GRAPH", "0") != "0"
+# DSV41_E2E_FUSE: one kernel a layer (FINDINGS 12.50) -- the attention and its MoE fused into one static megakernel,
+# 40 launches a step instead of 80. Built from the two layers' own graphs and their own verified schedules, so the
+# arithmetic is bit-identical (160/160 dataflow tensors at 40 layers, FINDINGS 12.52.4) and only the launch count
+# changes. ON by default: it is the faster verified path (4.95 -> 4.23 ms, FINDINGS 12.57); DSV41_E2E_FUSE=0 is the
+# two-kernel chain the correctness oracles were built from.
+FUSE = os.environ.get("DSV41_E2E_FUSE", "1") != "0" or a.fuse_sublayers
+# DSV41_E2E_HOP: replace the two-kernel chain's attention post with sgl-nvidia-mega's AllReduceMHC (3-generation
+# mailbox + PDL). The attention kernel's sum_store writes the local TP-partial into the exchange; the hop reads the
+# current set's local slot, all-reduces it and runs the mHC post + RMSNorm; the MoE kernel reads its x_out/streams_out.
+HOP_ON = os.environ.get("DSV41_E2E_HOP", "0") != "0"
+# DSV41_WO_B_LL: host FlashInfer mxfp8_ll replaces static wo_b (B=1 TP8). Needs FUSE=0 and HOP=1
+# (mxfp8 writes local partial; AllReduceMHC does AR + mHC post).
+WO_B_LL = os.environ.get("DSV41_WO_B_LL", "0") != "0"
+# DSV41_SA_FLASHMLA=1: replace sparse_attn+wo_a with host FlashMLA+fused_rope_wo_a (graph),
+# then mxfp8_ll wo_b. Forces FUSE=0 and WO_B_LL semantics (hc_coef in attn_pre).
+# DSV41_SA_FLASHMLA_OQ=1: FlashMLA writes mirage o_q; StaticAttnTail does wo_a+wo_b+mHC (no WO_B_LL).
+SA_FLASHMLA_OQ = os.environ.get("DSV41_SA_FLASHMLA_OQ", "0") != "0"
+SA_FLASHMLA_EINSUM = os.environ.get("DSV41_SA_FLASHMLA_EINSUM", "0") == "1"
+SA_MEGA_SWAPAB = os.environ.get("DSV41_SA_MEGA_SWAPAB", "0") == "1"
+SA_MEGA_DSM = os.environ.get("DSV41_SA_MEGA_DSM", "0") == "1"
+SA_MEGA_NATIVE_KV = SA_MEGA_DSM or os.environ.get("DSV41_SA_MEGA_NATIVE_KV", "0") == "1"
+if SA_MEGA_NATIVE_KV and (int(os.environ["STATIC_TOKENS"]) != 1 or WORLD != 8):
+    raise SystemExit("Mega native KV requires B=1 and TP8")
+if SA_MEGA_SWAPAB and (SA_FLASHMLA_OQ or SA_FLASHMLA_EINSUM):
+    raise SystemExit("Mega swap-AB requires the fused Mega projection path")
+SA_FLASHMLA = os.environ.get("DSV41_SA_FLASHMLA", "0") != "0" or SA_FLASHMLA_OQ or SA_FLASHMLA_EINSUM or SA_MEGA_SWAPAB
+if SA_MEGA_DSM and SA_FLASHMLA:
+    raise SystemExit("DSV41_SA_MEGA_DSM requires internal attention")
+if SA_MEGA_NATIVE_KV and SA_FLASHMLA and FUSE:
+    raise SystemExit("Mega native KV with FlashMLA requires DSV41_E2E_FUSE=0")
+if SA_FLASHMLA and SA_MEGA_NATIVE_KV and not SA_MEGA_SWAPAB:
+    # bind_compressed's 584-byte page path (the native-KV layout) is only implemented for swap-AB,
+    # so the pair implies swap-AB rather than excluding it.
+    os.environ["DSV41_SA_MEGA_SWAPAB"] = "1"
+    SA_MEGA_SWAPAB = True
+if SA_FLASHMLA_EINSUM and SA_FLASHMLA_OQ:
+    raise SystemExit("FlashMLA+einsum and FlashMLA OQ are mutually exclusive")
+if SA_FLASHMLA_OQ:
+    os.environ["DSV41_SA_FLASHMLA_OQ"] = "1"
+    os.environ["DSV41_SA_FLASHMLA"] = "1"
+    if FUSE:
+        raise SystemExit("DSV41_SA_FLASHMLA_OQ needs DSV41_E2E_FUSE=0 (pre|FlashMLA|tail|moe)")  # FUSE=0 for OQ
+elif SA_FLASHMLA:
+    WO_B_LL = True
+    os.environ["DSV41_SA_FLASHMLA"] = "1"
+    os.environ.setdefault("DSV41_WO_B_LL", "1")
+# DSV41_WO_B_POST: after mxfp8, run StaticAttnPost (in-kernel AR+mHC) instead of HOP/NCCL.
+WO_B_POST = os.environ.get("DSV41_WO_B_POST", "0") != "0"
+# B25: fuse StaticAttnPost + MoE into one megakernel (still FUSE=0 for attn|mxfp8|postmoe split).
+WO_B_FUSE_POST = os.environ.get("DSV41_WO_B_FUSE_POST", "0") != "0"
+if WO_B_LL:
+    if FUSE:
+        raise SystemExit("DSV41_WO_B_LL needs DSV41_E2E_FUSE=0 (inject mxfp8 between attn pre and post)")
+    if WO_B_FUSE_POST and not WO_B_POST:
+        raise SystemExit("DSV41_WO_B_FUSE_POST needs DSV41_WO_B_POST=1")
+    if WO_B_POST and HOP_ON:
+        raise SystemExit("DSV41_WO_B_POST conflicts with DSV41_E2E_HOP (post megakernel does AR)")
+    # HOP=1 B22; HOP=0+POST=0 B23 NCCL; POST=1 B24 in-kernel AR.
+    os.environ["DSV41_NO_ATTN_POST"] = "1"  # defensive if someone builds without WO_B_LL graph branch
+
+NO_MOE_POST = os.environ.get("DSV41_NO_MOE_POST", "0") != "0"
+# Both launch modes use the same ported arithmetic and mailbox protocol.
+MEGA_FUSE_CHAIN = os.environ.get("DSV41_MEGA_FUSE_CHAIN", "0") == "1"
+MEGA_GRAPH_SLOTS = os.environ.get("DSV41_MEGA_GRAPH_SLOTS", "0") == "1"
+MEGA_PROJECTION_SLOTS = os.environ.get("DSV41_MEGA_PROJECTION_SLOTS", "0") == "1"
+MEGA_HOP_B_SPLIT = os.environ.get("DSV41_MEGA_HOP_B_SPLIT", "0") == "1"
+if MEGA_HOP_B_SPLIT and not (MEGA_PROJECTION_SLOTS
+                              and os.environ.get("DSV41_MEGA_PARITY_WIP", "0") == "1"
+                              and int(os.environ.get("DSV41_GRAPH_PDL", "0") or 0) > 0):
+    raise SystemExit("Hop B slots require Mega projection slots, DSV41_MEGA_PARITY_WIP=1 and DSV41_GRAPH_PDL=1")
+if MEGA_PROJECTION_SLOTS and (not MEGA_GRAPH_SLOTS or a.pdl):
+    raise SystemExit("Mega projection slots require Mega Graph slots and --pdl 0; use DSV41_GRAPH_PDL for captured edges")
+if MEGA_GRAPH_SLOTS and (FUSE or MEGA_FUSE_CHAIN or SA_MEGA_DSM):
+    raise SystemExit("Mega Graph slots require DSV41_E2E_FUSE=0, DSV41_MEGA_FUSE_CHAIN=0 and DSV41_SA_MEGA_DSM=0")
+if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS or FUSE:   # (13.ar.109) the fused launch runs the shipped arithmetic
+    if not ((FUSE or MEGA_GRAPH_SLOTS) and GRAPH and MHC and WORLD == 8 and int(os.environ["STATIC_TOKENS"]) == 1
+            and SA_MEGA_NATIVE_KV and not HOP_ON and not WO_B_LL
+            and not NO_MOE_POST and os.environ.get("DSV41_NO_ATTN_POST", "0") == "0"
+            and os.environ.get("DSV41_WO_B_NOP", "0") == "0"):
+        raise SystemExit("Mega decode chain requires native KV, B=1 TP8, CUDA Graph and in-kernel mHC")
+    sm_count = torch.cuda.get_device_properties(LOCAL).multi_processor_count
+    parity = os.environ.get("DSV41_MEGA_PARITY_WIP", "0") == "1"
+    wob_cluster = os.environ.get("DSV41_WOB_CLUSTER", "2" if parity or MEGA_PROJECTION_SLOTS else "1")
+    hcp_cluster = os.environ.get("DSV41_ATTN_HCP_CLUSTER", "1")
+    # The attention slot reserves room for the measured 120-CTA resident grid on B300.
+    # Only the fused launch shares this reservation with MoE.
+    attn_default = 28 if MEGA_GRAPH_SLOTS and sm_count == 148 else 0
+    free_sms = int(os.environ.get("STATIC_FREE_SMS_ATTN", attn_default))
+    if FUSE:
+        free_sms = max(free_sms, int(os.environ.get("STATIC_FREE_SMS_MOE", 0)))
+    woa_cluster = os.environ.get("DSV41_WOA_CLUSTER", "1")
+    cluster_w = 8 if (SA_MEGA_DSM or woa_cluster == "1" or wob_cluster in ("1", "2") or hcp_cluster == "1") else 1
+    sms = (sm_count - free_sms) // cluster_w * cluster_w
+    min_sms = 80 if SA_MEGA_DSM else 72
+    if not min_sms <= sms <= sm_count:
+        raise SystemExit(f"Mega decode chain requires {min_sms} to {sm_count} CTA lists for projection and attention")
+    if FUSE:
+        os.environ["STATIC_FREE_SMS_MOE"] = str(sm_count - sms)
+    if MEGA_GRAPH_SLOTS:
+        moe_sms = sm_count - int(os.environ.get("STATIC_FREE_SMS_MOE", "0"))
+        if not 0 < sms <= sm_count or not 0 < moe_sms <= sm_count:
+            raise SystemExit("Mega Graph slots require valid attention and MoE CTA budgets")
+        log(f"Mega Graph slot budgets: attention={sms} CTA lists, MoE={moe_sms} CTA lists")
+    # (13.ar.61) heads per sparse_attn task, and the switches that follow from it. Four measured 3101.5 us mean step
+    # against 3239.0 for eight, and 0.03816 relative RMS against golden against 0.04075, on 40 layers. Below eight heads
+    # the window's 2-way split is unreachable, and the three options that need it are off (gemm_tile.cuh asserts
+    # SHARE_READY needs its producer to have more than one task). run_e2e40.sh sets the same values; this makes a direct
+    # e2e_decode.py invocation match it instead of silently reverting to the slower defaults.
+    _ht = 4
+    for _tok in os.environ.get("DSV41_STATIC_FLAGS", "").split():
+        if _tok.startswith("-DSA_HEAD_TASK="):
+            _ht = int(_tok.split("=", 1)[1])
+    if not any(_t.startswith("-DSA_HEAD_TASK=") for _t in os.environ.get("DSV41_STATIC_FLAGS", "").split()):
+        os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + f" -DSA_HEAD_TASK={_ht}").strip()
+    _ht_small = str(int(_ht < 8))
+    os.environ.update({
+        "STATIC_FREE_SMS_ATTN": str(sm_count - sms),
+        "DSV41_SA_LOCAL_SOFTMAX": "1",
+        "DSV41_SA_WINDOW64": "1",
+        # A 2-CTA barrier cannot share the 8-CTA wo_a launch contract, so the cluster merge is off unless it is asked
+        # for. (13.ar.86) this used to be the literal "0", which made every DSV41_SA_WINDOW64_CLUSTER=1 arm the same
+        # build as its control -- the same failure mode as 13.ar.73. (13.ar.88) even wired, the flag is inert at this
+        # HT: the builder's two-CTA window split needs H == HL == 8, i.e. SA_HEAD_TASK >= 8, and HT=4 gives HL=4.
+        "DSV41_SA_WINDOW64_CLUSTER": os.environ.get("DSV41_SA_WINDOW64_CLUSTER", "0"),
+        # (13.ar.85) indexer_topk holds its own SM for a whole layer; the nodes after sparse_attn used to
+        # round-robin onto that SM, so 5 of the 8 index layers had their last gemm_tile queued behind it.
+        "TOPK_SM_EXCL": os.environ.get("TOPK_SM_EXCL", "1"),
+        # Fused FlashMLA measured 4070.9 us against the 4085.4 us baseline; 0 selects the previous attention.
+        "DSV41_SA_FLASHMLA_FUSED": os.environ.get("DSV41_SA_FLASHMLA_FUSED", _ht_small),
+        "DSV41_WO_A_BF16": "1",
+        "DSV41_WO_A_MX_EPILOGUE": "1",
+        # (13.ar.64) the dry pass is a whole extra pass over the task, bought to fetch instructions; at four heads it
+        # costs more than it saves (3100.4 -> 2897.8 us mean) and the logits are bit-identical either way.
+        "SA_DRY": os.environ.get("SA_DRY", "0"),
+        "DSV41_WOA_INVERSE_ROPE": "1",
+        "DSV41_WOA_CLUSTER": woa_cluster,
+        # (13.ar.59) one task per head (SA_HEAD_TASK below 8) leaves no split share to publish, so the handoff is the
+        # whole tensor: the knobs have to be settable, not forced on (gemm_tile.cuh asserts SHARE_READY needs ACT::z > 1).
+        "DSV41_WOA_SHARE_READY": os.environ.get("DSV41_WOA_SHARE_READY", _ht_small),
+        "DSV41_WOB_STAGE_READY": os.environ.get("DSV41_WOB_STAGE_READY", _ht_small),
+        "DSV41_WO_B_WARP_MXFP8": os.environ.get("DSV41_WO_B_WARP_MXFP8", "1"),
+        "DSV41_WOB_CLUSTER": wob_cluster,
+        "DSV41_ATTN_HCP_CLUSTER": hcp_cluster,
+        "WO_B_PARTS": os.environ.get("WO_B_PARTS", "4" if wob_cluster == "2" else "2"),
+        "DSV41_ATTN_HOP_EPILOGUE": "1",
+        "DSV41_MOE_FP32_MAILBOX": "1",
+    })
+    _mega_defines = {
+        "DSV41_SA_V4_SWAPAB_TILE", "DSV41_SA_V4_SWAPAB_PV", "DSV41_SA_V4_TILE_SOFTMAX",
+        "DSV41_WOA_INVERSE_ROPE", "DSV41_MOE_BALANCED_EP",
+    }
+    # The warp PV path has validated accuracy with native KV and tiled QK.
+    # Preserve opt-in access to the TC PV implementation for numerical diagnosis.
+    pv_mode = os.environ.get("DSV41_MEGA_PV_MODE", "warp" if MEGA_PROJECTION_SLOTS else "tile")
+    if pv_mode not in ("warp", "split", "tile"):
+        raise ValueError("DSV41_MEGA_PV_MODE must be warp, split, or tile")
+    if pv_mode != "tile":
+        _mega_defines.discard("DSV41_SA_V4_TILE_SOFTMAX")
+        _flags_to_remove = {"DSV41_SA_V4_TILE_SOFTMAX"}
+        if pv_mode == "warp":
+            _mega_defines.discard("DSV41_SA_V4_SWAPAB_PV")
+            _flags_to_remove.add("DSV41_SA_V4_SWAPAB_PV")
+    else:
+        _flags_to_remove = set()
+    # P's bf16 hi/lo pair through the PV product, as the reference's COMPENSATE pass carries it. Opt-in, and the
+    # record says why (FINDINGS 13.ab): measured over 40 layers against three reference launches, it does not move
+    # anything that can be resolved. The step goes 9.94 ms (e2e40_b) -> 10.10 ms (e2e40_rep), about 1.7%, while the
+    # logits it produces are 0.04444 from the reference's cloud against the base run's 0.04396 -- a difference smaller
+    # than the spread among the reference's own launches, with the same argmax. At L0 and L1, the two layers where the
+    # reference reproduces itself bit for bit and a gap is therefore real error, it makes no difference either
+    # (7.438e-3 / 1.304e-2 against the base run's 7.390e-3 / 1.337e-2). The arithmetic is the reference's; the
+    # measurement does not justify the 1.7%. (A pure window layer with one pair shows no cost at all: 136 us -> 137 us.)
+    if os.environ.get("DSV41_SA_PV_COMPENSATE", "0") == "1":
+        _mega_defines.add("DSV41_SA_PV_COMPENSATE")
+    else:
+        _flags_to_remove.add("DSV41_SA_PV_COMPENSATE")
+    # The current token's K row, encoded the way the reference's cache encodes it. The reference's rows are 528
+    # bytes: 512 e4m3 codes and 16 e8m0 scales (one per 32 columns), so its RoPE columns are e4m3 too. The native
+    # layout carries those 64 columns as bf16, and the 127 historical rows of every layer reach it by widening the
+    # reference's e4m3 -- so without this the one row this step writes is the only one of the 128 keys that was
+    # never e4m3. Costs a shuffle and two cvt in 8 of kv_post's 64 threads. Default on: it is a fidelity fix, not a
+    # speed/accuracy trade.
+    if os.environ.get("DSV41_SA_KNEW_LEGACY", "1") == "1":
+        _mega_defines.add("DSV41_SA_KNEW_LEGACY")
+    else:
+        _flags_to_remove.add("DSV41_SA_KNEW_LEGACY")
+    if parity:
+        os.environ.setdefault("DSV41_HCP_DATA_RANKS", "5")
+        os.environ["DSV41_MOE_FP32_MAILBOX"] = os.environ.get("DSV41_MEGA_MOE_FP32_MAILBOX", "0")
+        os.environ["DSV41_MOE_LAMPORT"] = "1"
+        _mega_defines.update({"DSV41_MEGA_PARITY_WIP", "DSV41_MOE_LAMPORT",
+                              "DSV41_MOE_MEGA_W13_PACK"})
+        if os.environ.get("DSV41_MOE_MEGA_FINALIZE", "1") == "1":
+            _mega_defines.add("DSV41_MOE_MEGA_FINALIZE")
+        else:
+            _flags_to_remove.add("DSV41_MOE_MEGA_FINALIZE")
+        if os.environ.get("DSV41_MOE_MEGA_SWIGLU", "1") == "1":
+            _mega_defines.add("DSV41_MOE_MEGA_SWIGLU")
+        else:
+            _flags_to_remove.add("DSV41_MOE_MEGA_SWIGLU")
+    _flags = os.environ.get("DSV41_STATIC_FLAGS", "").split()
+    # Pair the W2 weight loader with the matching kernel for the validated
+    # B=1 graph-slot parity path. Preserve explicit W2 overrides for diagnosis.
+    if parity and MEGA_PROJECTION_SLOTS and not any(
+        flag.split("=", 1)[0] in ("-DDSV41_MOE_MEGA_W2_PACK", "-UDSV41_MOE_MEGA_W2_PACK") for flag in _flags
+    ):
+        _flags.append("-DDSV41_MOE_MEGA_W2_PACK=1")
+    # gemm2_pipe is Mega's W2 consumer (sm103/moe/src/gemm2_pipe.cu): the reference pipeline plus
+    # the prelude build, W2 carried as a TMA tensor map with the two operand loaders split. It is a
+    # layout and a protocol, not an arithmetic change, so it belongs to the Mega configuration and
+    # is on by default under parity. It needs the packed W2 layout (the static_assert in
+    # swiglu_moe_experts.cuh), so it is only added when that layout is present.
+    _w2_packed = any(flag.split("=", 1)[0] == "-DDSV41_MOE_MEGA_W2_PACK" and
+                     flag.split("=", 1)[1:] in ([], ["1"]) for flag in _flags)
+    if parity and _w2_packed and os.environ.get("DSV41_MOE_MEGA_GEMM2_PIPE", "1") == "1":
+        _mega_defines.add("DSV41_MOE_MEGA_GEMM2_PIPE")
+    else:
+        _flags_to_remove.add("DSV41_MOE_MEGA_GEMM2_PIPE")
+    os.environ["DSV41_STATIC_FLAGS"] = " ".join(
+        [flag for flag in _flags if not (flag.startswith("-D") and
+                                         flag[2:].split("=", 1)[0] in (_mega_defines | _flags_to_remove))]
+        + [f"-D{name}=1" for name in sorted(_mega_defines)]
+    )
+
+if SA_MEGA_DSM:
+    if not MHC or HOP_ON or WO_B_LL or os.environ.get("DSV41_NO_ATTN_POST", "0") != "0" or os.environ.get("DSV41_WO_B_NOP", "0") != "0":
+        raise SystemExit("DSV41_SA_MEGA_DSM requires the native wo_b and in-kernel mHC path")
+    if not MEGA_FUSE_CHAIN:
+        sm_count = torch.cuda.get_device_properties(LOCAL).multi_processor_count
+        free_sms = max(int(os.environ.get("STATIC_FREE_SMS_ATTN", 0)),
+                       int(os.environ.get("STATIC_FREE_SMS_MOE", 0)) if FUSE else 0)
+        sms = (sm_count - free_sms) // 8 * 8
+        if sms < 80:
+            raise SystemExit("DSV41_SA_MEGA_DSM needs at least 80 CTA lists for sparse attention and wo_a")
+        os.environ["STATIC_FREE_SMS_ATTN"] = str(sm_count - sms)
+        if FUSE:
+            os.environ["STATIC_FREE_SMS_MOE"] = str(sm_count - sms)
+    os.environ.update({"DSV41_WO_B_WARP_MXFP8": "1", "DSV41_WOB_CLUSTER": "2", "WO_B_PARTS": "4",
+                       "DSV41_ATTN_HOP_EPILOGUE": "1", "DSV41_ATTN_HCP_CLUSTER": "1", "DSV41_HCP_DATA_RANKS": "5"})
+
+# Default to balanced TP4 x EP2 with an FP32 MoE mailbox on the measured path.
+# Keep explicit compiler overrides and the standalone/SGLang defaults intact.
+_moe_ep_define = "-DDSV41_MOE_BALANCED_EP"
+_static_flags = os.environ.get("DSV41_STATIC_FLAGS", "").split()
+_ep_flags = [f for f in _static_flags if f == _moe_ep_define or f.startswith(_moe_ep_define + "=")]
+_balanced_default = (FUSE and GRAPH and WORLD == 8 and int(os.environ["STATIC_TOKENS"]) == 1
+                     and not HOP_ON and not NO_MOE_POST)
+if _ep_flags or _balanced_default:
+    _ep_flag = _ep_flags[-1] if _ep_flags else _moe_ep_define + "=1"
+    if _ep_flag == _moe_ep_define:
+        _ep_flag += "=1"
+    os.environ["DSV41_STATIC_FLAGS"] = " ".join([f for f in _static_flags if f not in _ep_flags] + [_ep_flag])
+    if _ep_flag == _moe_ep_define + "=1":
+        os.environ.setdefault("DSV41_MOE_FP32_MAILBOX", "1")
+    log(f"MoE balanced EP: {_ep_flag}; FP32 mailbox: {os.environ.get('DSV41_MOE_FP32_MAILBOX', '0')}")
+HOP = None
+HOP_EPS = 0.0
+_GAMMA_ONES = None   # (12.59.5) a ones norm weight for the hop on an Engram host (its x_out is not used)
+HOP_SYNC = os.environ.get("DSV41_E2E_HOP_SYNC", "0") != "0"   # diagnosis: synchronize after the ring re-arm
+# DSV41_E2E_HOP_RESET: the OLD per-step protocol reset (see step()). Off by default: it deadlocks, 12.59.7.
+HOP_RESET = os.environ.get("DSV41_E2E_HOP_RESET", "0") != "0"
+HOP_ATTN = os.environ.get("DSV41_E2E_HOP_ATTN", "1") != "0"   # 0: keep the attention's static post (only the MoE hops)
+HOP_PTR = os.environ.get("DSV41_E2E_HOP_PTR", "0") != "0"     # diagnosis: print hop input/output pointers + ring state
+_NVB = None   # (13.ar.22) the NVML handle for DSV41_E2E_CLOCKS
+STEP_BAR = os.environ.get("DSV41_E2E_STEP_BAR", "0") != "0"   # diagnosis: a cross-rank barrier at the step boundary
+CUTS = [int(v) for v in os.environ.get("DSV41_E2E_CUTS", "").split(",") if v.strip()]   # diagnosis: explicit segment cuts
+DERIVE_MODE = os.environ.get("DSV41_E2E_DERIVE", "full")   # diagnosis: "full" (capture the chain) or "copy" (12.59.21)
+X_EG_STAGE = {}                                            # the frozen derivation value DERIVE_MODE="copy" replays
+# (FINDINGS 12.59.11) DSV41_E2E_HOP_PROF=1: per-kernel time of AllReduceMHC's two launches, by CUDA event pairs around
+# the instance's own _publish/_collect (so the ring advances exactly as in a real hop). The go/no-go for merging the
+# publish into the static kernel: it can only be worth the PDL risk if the publish is a real share of the hop.
+HOP_PROF = os.environ.get("DSV41_E2E_HOP_PROF", "0") != "0"
+_HOP_SPANS = []
+
+
+def _hop_prof(h) -> None:
+    """Wrap the instance's two kernels with event pairs, recorded into _HOP_SPANS."""
+    def timed(name, fn):          # (a compiled function has no __name__: pass it in)
+        def inner(*args, **kwargs):
+            s, e = torch.cuda.Event(True), torch.cuda.Event(True)
+            s.record()
+            r = fn(*args, **kwargs)
+            e.record()
+            _HOP_SPANS.append((name, s, e))
+            return r
+        return inner
+    h._publish = timed("_publish", h._publish)
+    h._collect = timed("_collect", h._collect)
+# DSV41_E2E_GATE (FINDINGS 12.59.5): the Engram host's gate leaves the MoE kernel. The attention of the host layer
+# gathers kv into a symmetric buffer (DSV41_ENGRAM=2's engram_kv_buffer), the hop produces R', and a standalone
+# gate kernel runs between them: R'' = gate(R', kv) -> streams_eg. No static post, no barrier on those layers.
+GATE_ON = os.environ.get("DSV41_E2E_GATE", "0") != "0"
+# DSV41_EG_X=1: standalone gate also writes next attn x (NX), so oneseg needs no in-graph eg_next_x.
+EG_X_ON = os.environ.get("DSV41_EG_X", "0") != "0"
+# (13.ar.33) DSV41_EG_PN: the Engram pre-combine + RMSNorm as ONE launch (engram_pre_norm.py) instead of the 14-17
+# launch torch chain `_apply_pre_into` builds. The chain costs ~52 us at each Engram boundary, twice a step (13.ar.30),
+# and its edges can never be programmatic because a torch kernel emits no launch_dependents. The fused kernel is
+# bit-identical to the chain (5120 of 5120 bits) and does both halves of the handshake, so its edges can convert.
+EG_PN = os.environ.get("DSV41_EG_PN", "0") != "0"
+RBIND = os.environ.get("DSV41_EG_RBIND", "0") != "0"
+# (13.ar.35) DSV41_EG_NX_INK: the Engram derivation as a task INSIDE the MoE kernel. The host MoE's mHC post already
+# publishes `h_pre` (the next sublayer's coefficients -- bit-identical to the hc_coef[:HC] the torch chain reads, checked
+# at max|d| 0), and tasks/engram_gate.cuh's NX block turns R'' into the next attention's x with the same arithmetic the
+# one-kernel launch does. So the derivation needs no launch of its own: the MoE writes x_out and the next attention reads
+# it as an ordinary graph input, which is the two-launch invariant held exactly (13.ar.32 kept it at three, at ~29 us a
+# boundary for the launch and its dependency). Requires the Engram kv from the attention (GATE_ON, 12.59.5).
+EG_NX_INK = os.environ.get("DSV41_EG_NX_INK", "0") != "0"
+EG_KV = {}       # per Engram host layer: (kv view, keep-alive, multicast address)
+GATE_K = {}      # per Engram host layer: (the standalone gate kernel, its tensors)
+# DSV41_E2E_SIG: print a bitwise fingerprint of the logits after every step (rank 0). Every step repeats the same
+# token at the same position, so any change between steps is a replay that is not idempotent -- the reset protocol
+# question (core.cuh kernel_begin). Diagnosis only.
+SIG = os.environ.get("DSV41_E2E_SIG", "0") != "0"
+# TAG: comma-separated layers whose o_q is filled with 0xAB just before the launch. After it, 0xAB everywhere means
+# nothing wrote the tensor (the node did not run); 0xFF everywhere means the kernel's reset filled it (the node ran
+# but produced NaN through the sentinel); anything else means the node wrote real values. Distinguishes "not run"
+# from "ran and produced NaN" -- the two readings of a 0xFFFF bf16 census.
+TAG = set()
+for _v in os.environ.get("DSV41_E2E_TAG", "").split(","):
+    if _v.strip():
+        _l, _, _n = _v.partition(":")
+        TAG.add((int(_l), _n or "o_q"))
+assert T == int(os.environ["STATIC_TOKENS"])
+cfg = Lm.attn_weights.model_config(a.checkpoint)
+variants = [Lm.attn_weights.variant_of(cfg, L) for L in range(40)]
+log(f"{a.layers} layers: " + " ".join(f"{L}:{variants[L]}" for L in range(a.layers)))
+
+# ---- the step's input (the token itself is decided below: with a prefill dump it is the token the PREFILL
+# sampled, which is not the prompt's last one -- see full_decode.decode_token) ---------------------------------
+tok = AutoTokenizer.from_pretrained(a.checkpoint, trust_remote_code=True)
+ids = tok.encode(row["prompt"], add_special_tokens=False)
+idx = json.load(open(os.path.join(a.checkpoint, "model.safetensors.index.json")))["weight_map"]
+log(f"tokenized {len(ids)} ids (the row's own count {row['prompt_tokens']})")
+
+dev = torch.device("cuda", LOCAL)
+_GAMMA_ONES = torch.ones(HID, dtype=torch.bfloat16, device=dev)   # (12.59.5) see _hop_moe
+STEP_GEN = torch.zeros(1, dtype=torch.int32, device=dev)   # (12.59.6) the kv generations' step id
+_STEP_NO = [0]   # (12.59.10) the step's number, for the drift injection below
+STEP_GEN_OFF = None   # (12.59.10) the gate's own counter when DSV41_E2E_GATE_GEN_OFF != 0
+
+
+def _drift_pair(var: str):
+    v = os.environ.get(var, "")
+    if not v:
+        return None
+    r, x = v.split(":")
+    return int(r), float(x)
+
+
+# (FINDINGS 12.59.10) drift injection, DIAGNOSIS ONLY, both default off.
+#  DSV41_E2E_DRIFT_US=<rank>:<us>   that one rank's step stream starts ~us later every step, so the other seven run
+#                                   ahead of it. The ring must absorb that: they block on its contribution instead.
+#  DSV41_E2E_GATE_GEN_OFF=<k>       the standalone gate READS generation (step_gen + k) % 3 while everything else still
+#                                   writes step_gen % 3, so it polls a generation nobody wrote this step. Only the read
+#                                   side moves: the clean negative control for "the sentinel catches a wrong index".
+# (An earlier version skipped the writer's advance on one rank instead. It hung, but the stuck kernel could not be
+#  attributed -- the gate and the hop launches are not wrapped in _wait -- so it was replaced by the read-side offset.)
+# Only the kv is affected (the mailbox advances itself); it is the 3-generation kv index under test.
+DRIFT_US = _drift_pair("DSV41_E2E_DRIFT_US")
+GATE_GEN_OFF = int(os.environ.get("DSV41_E2E_GATE_GEN_OFF", "0"))   # 0: off (the gate reads step_gen itself)
+_DRIFT_CLK = 1.98e9   # SM clock, cycles for torch.cuda._sleep: the microsecond figure is approximate, the drift is not
+sources = Lm.Sources(cfg)
+positions = torch.full((T,), pos, dtype=torch.int32, device=dev)
+
+# ---- the prefill's real state (--inputs-dir) ----------------------------------------------------------------
+# full_decode's PRE loader, one rank per process: this rank's pools are read from the dump and copied into the
+# kernel's own tensors. The row layouts are already the kernel's (528-byte window rows, 288-byte compressed rows,
+# 68-byte index rows), so a row is a row and the tables only say which one.
+#
+# This is also what fixes the chain's NaN: random fills put 0x7F / 0xFF (NaN in e4m3) into the compressed KV, and
+# the chain pushes them through every mHC residual until x is all NaN by L3. SGLang's bytes cannot contain them.
+PRE = a.inputs_dir
+META = ADDR = None
+if PRE:
+    import numpy as np
+
+    def _lst(v):
+        """A dumped metadata field as a list (one-element tensors came out as plain ints; newer dumps nest per
+        request, and the row being replayed is request 0)."""
+        if not isinstance(v, list):
+            return [v]
+        if v and isinstance(v[0], list):
+            return v[0]
+        return v
+
+    META = json.load(open(os.path.join(PRE, f"meta_rank{RANK:02d}.json")))
+    ADDR = json.load(open(os.path.join(PRE, f"meta_addr_rank{RANK:02d}.json")))
+    lay = ADDR["pool"].get("kv_layout")
+    assert lay == "v41_new", f"the dump's kv_layout is {lay!r}: the kernel reads v41_new's rows"
+    # THE POSITION MUST BE THE DUMP'S. The caches hold [0, seq_lens-1]; the row's own prompt_tokens can be a
+    # different request (bench32k row 0 is 32344, this dump is 31906), and then the window's row for position p is
+    # a row the prefill never wrote -- 0xFF, which is NaN in e4m3. That is exactly the attn-L3 NaN: not the reset
+    # protocol, not the barrier, a position off by a different request's token count.
+    dump_pos = int(_lst(ADDR["seq_lens"])[0])
+    if a.pos is not None and a.pos != dump_pos:
+        raise SystemExit(f"--pos {a.pos} is not the dump's position {dump_pos}: the caches hold [0, {dump_pos - 1}], "
+                         f"so every window row past it was never written (0xFF in e4m3 is NaN)")
+    if pos != dump_pos:
+        log(f"position {pos} (row prompt_tokens) -> {dump_pos} (the dump's seq_lens: the only position these "
+            f"caches describe)")
+    pos = dump_pos
+    positions = torch.full((T,), pos, dtype=torch.int32, device=dev)   # (rebuild: pos moved)
+    log(f"inputs {PRE}: rank {RANK}'s pools, layout {lay}, "
+        f"{len(META['buffers'])} buffers")
+
+    def _pool_rows(L, name, row_bytes):
+        """This rank's dumped pool buffer as [rows, row_bytes] on the GPU (None: this layer has no such buffer)."""
+        e = META["buffers"].get(f"L{L}.{name}")
+        if e is None:
+            return None
+        b = torch.from_numpy(np.fromfile(os.path.join(PRE, e["file"]), dtype=np.uint8)).to(dev)
+        if b.numel() % row_bytes:
+            raise SystemExit(f"L{L}.{name}: the dump is {b.numel()} bytes, not a multiple of this kernel's "
+                             f"{row_bytes}-byte row")
+        return b.view(-1, row_bytes)
+
+    def _pool_paged(L, name, row_bytes, skip, cap):
+        """The pool from row `skip` on as token 0's slice of [T, cap, row_bytes] (the request's first page is not
+        pool page 0: the pools reserve it)."""
+        src = _pool_rows(L, name, row_bytes)
+        if src is None:
+            return None
+        m = src.shape[0] - skip
+        assert m >= cap, f"L{L}.{name}: {m} rows past row {skip}, the history needs {cap}"
+        out = torch.zeros(T * cap, row_bytes, dtype=torch.uint8, device=dev)
+        out[:cap].copy_(src[skip:skip + cap])
+        return out.view(T, cap, row_bytes)
+
+    def _first_page():
+        return int(_lst(ADDR["page_table"])[0]) if ADDR.get("page_table") else 1
+
+    def _fill_real_kv(sa, L):
+        """Layer L's caches become the prefill's (full_decode's bind_pool_state, for this rank).
+
+        The window is not a range copy: sparse_attn reads [T, W, ROW] at row t*W + (p - W..p) % W, so position p's
+        row has to sit at flat row p % W of token 0's slice."""
+        w, variant = sa.w, sa.variant
+        src = _pool_rows(L, "window_cache", Lm.attn_demo.ROW)
+        if src is not None:
+            W = Lm.attn_demo.W
+            p0, r0 = int(_lst(ADDR["positions"])[0]), int(_lst(ADDR["swa_out_cache_loc"])[0])
+            ps = torch.arange(pos, pos - W, -1, dtype=torch.long, device=dev)   # positions pos .. pos - W + 1
+            win = w["window_cache"]
+            rows = win.new_empty((T, W, Lm.attn_demo.ROW)) if SA_MEGA_NATIVE_KV else win
+            rows.zero_()
+            rows[0].index_copy_(0, ps % W, src[ps - p0 + r0])                    # (row(p) = r0 + p - p0)
+            if SA_MEGA_NATIVE_KV:
+                win.copy_(Lm.attn_demo.mega_kv_from_legacy(rows))
+        if variant.startswith("full"):      # a Reuse / Reindex layer shares its source's tensors (Sources)
+            skip = _first_page() * (256 // sa.ratio)
+            cap = w["compress_cache"].shape[1]
+            cc = _pool_paged(L, "compress_cache", Lm.attn_demo.CROW, skip, cap)
+            if cc is not None:
+                w.get("compress_cache_data", w["compress_cache"]).copy_(
+                    Lm.attn_demo.mega_kv_from_legacy(cc) if SA_MEGA_NATIVE_KV else cc)
+            ik = _pool_paged(L, "index_k", Lm.attn_demo.IROW, skip, cap)
+            if ik is not None and "index_k" in w:
+                w["index_k"].copy_(ik)
+        e = META["buffers"].get(f"L{L}.cmp_state")
+        if e is not None and "cmp_state" in w:
+            # The pool's slots are the REQUEST slots; the kernel's are its T rows, read at index req_slots[t]
+            # (state_tensors' arange, full_decode's StepTables: row 0 the live one, the padding rows pointing at
+            # slot 0). Put the request's slot where the kernel will look for it: its own row when the build has
+            # room (T = 8, the pool's own layout), else row 0 (T = 1) with req_slots[0] moved with it.
+            st = torch.from_numpy(np.fromfile(os.path.join(PRE, e["file"]), dtype=np.float32)).to(dev)
+            slots = st.view(-1, sa.ratio, 2, Lm.attn_demo.D)
+            first_slot = int(_lst(ADDR["req_pool_indices"])[0])
+            row = first_slot if first_slot < w["cmp_state"].shape[0] else 0
+            w["cmp_state"][row].copy_(slots[first_slot])
+            if "req_slots" in w:
+                w["req_slots"].zero_()
+                w["req_slots"][0] = row
+
+# ---- Engram (layers 1 and 14) ---------------------------------------------------------------------------------
+# deepseek_v4.py:4360: the Engram REPLACES layer L's residual before its attention -- R'' = engram_gate(R'), with
+# R'' mixing the n-gram embedding rows into the token's hc streams. The gate runs in the MoE kernel of L-1 (after
+# its post), so that kernel cannot write the next attention's x: its post computed x from R', one step stale. The
+# host re-derives it from R'' -- full_decode's eg_next_x, the same three reads (hc_coef, ffn_norm, streams_eg).
+EG_LAYERS = sorted(int(v) for v in cfg.get("engram_layer_ids", []))        # [1, 14]
+EG_HOST = {g - 1: g for g in EG_LAYERS}                                    # {0: 1, 13: 14}: which MoE hosts it
+EG_ON = bool(PRE) and bool(EG_HOST)
+_read = Lm.reader(a.checkpoint)
+
+
+# DSV41_EG_ASYNC=1: the Engram re-derivation stays on the DEVICE and is not synchronized. Its only host read is
+# hc_coef's first HC floats (_hc_pre: .cpu()), and that read is what makes the two Engram layers the step's only
+# cuda.synchronize's -- measured (FINDINGS 12.53.3): the inter-launch gap is p50 12.0 us but mean 30.9 with a 374 us
+# max, ~690 us a step in the tail, and those two syncs are the only candidates. Every read below is a device op on
+# this step's launch stream, so dropping the .cpu() only moves the read into the stream: the launches that follow are
+# ordered after it, and the arithmetic (same ops, same dtype) is unchanged. The weight normalization's gamma is read
+# once (-1: not a per-step checkpoint read) -- same float32 bytes, so the products are the same.
+EG_ASYNC = os.environ.get("DSV41_EG_ASYNC", "1") != "0"
+_EG_GAMMA = {}
+
+
+def _hc_pre(sm, dev_only=None):
+    """The MoE's ffn_pre mix (hc_coef's first HC floats, fp32): model.py carries ONE mix across sublayers, so the
+    attention of L reads the pre of MoE L-1, not its own triplet (using L's own was 13.6% off)."""
+    t = sm.bufs[0].get("hc_coef")
+    if t is None:
+        raise RuntimeError(f"MoE L{sm.layer}: no hc_coef buffer (a build without the mHC nodes?)")
+    cf = t.contiguous().view(torch.float32).reshape(-1) if t.dtype != torch.float32 else t.reshape(-1)
+    if dev_only if dev_only is not None else EG_ASYNC:
+        return cf[:HC].detach().float()          # device: no .cpu(), no implicit sync (EG_ASYNC)
+    return cf[:HC].detach().float().cpu()
+
+
+def _apply_pre(R, pre, L, kind, d):
+    """norm(pre . R) with layers.L.{kind}_norm.weight: hc_pre then attn_norm/ffn_norm. bf16, as hc_post_combine's
+    own write is."""
+    v = R.float().view(HC, HID)
+    y = (pre.to(d)[:, None] * v.to(d)).sum(0)
+    if (L, kind) in _EG_GAMMA:
+        g = _EG_GAMMA[(L, kind)]
+    else:
+        g = _read(f"layers.{L}.{kind}_norm.weight").float().to(d)
+        if EG_ASYNC:
+            _EG_GAMMA[(L, kind)] = g
+    # Match engram_gate NX / _apply_pre_into: RMS on bf16-rounded y, not raw fp32 y.
+    y = y.bfloat16().float()
+    return (y * torch.rsqrt(y.square().mean() + cfg["norm_eps"]) * g).bfloat16()
+
+
+# Fixed scratch for in-graph Engram derive (FINDINGS 12.59.20): torch ops inside a CUDA graph allocate from the
+# graph pool; those addresses can collide with hop/_obuf live paths. Everything below is written into persistent
+# buffers allocated once before capture.
+_EG_SCRATCH = {}
+
+
+def _eg_scratch(d):
+    sk = _EG_SCRATCH
+    if "R_f" not in sk:
+        sk["R_f"] = torch.empty(HC, HID, dtype=torch.float32, device=d)
+        sk["pre"] = torch.empty(HC, dtype=torch.float32, device=d)
+        sk["y"] = torch.empty(HID, dtype=torch.float32, device=d)
+        sk["y_bf"] = torch.empty(HID, dtype=torch.bfloat16, device=d)
+        sk["out"] = torch.empty(HID, dtype=torch.bfloat16, device=d)
+    # Always ensure graph-pool-free scalars exist (code may reload mid-session).
+    if "var" not in sk:
+        sk["var"] = torch.empty((), dtype=torch.float32, device=d)
+        sk["rsqrt"] = torch.empty((), dtype=torch.float32, device=d)
+        sk["y2"] = torch.empty(HID, dtype=torch.float32, device=d)
+        sk["R_flat"] = torch.empty(HC * HID, dtype=torch.bfloat16, device=d)
+    return sk
+
+
+def _apply_pre_into(out, R, pre, L, kind, d):
+    """Same arithmetic as _apply_pre, writing into a fixed `out` [HID] bf16 (and fixed scratch)."""
+    sk = _eg_scratch(d)
+    # R is [HC*HID] bf16 (streams_eg row); pre is [HC] fp32
+    # copy_/mul_/sum_ into fixed scratch — no graph-pool torch.empty from .float() temps
+    sk["R_f"].copy_(R.reshape(HC, HID))
+    sk["pre"].copy_(pre.reshape(HC))
+    sk["R_f"].mul_(sk["pre"][:, None])
+    torch.sum(sk["R_f"], dim=0, out=sk["y"])
+    if (L, kind) in _EG_GAMMA:
+        g = _EG_GAMMA[(L, kind)]
+    else:
+        g = _read(f"layers.{L}.{kind}_norm.weight").float().to(d)
+        if EG_ASYNC:
+            _EG_GAMMA[(L, kind)] = g
+    # bf16 round-trip matches hc_post_combine / _apply_pre
+    sk["y_bf"].copy_(sk["y"])
+    sk["y"].copy_(sk["y_bf"])
+    # y = y * rsqrt(mean(y^2)+eps) * g — all into fixed 0-dim scratch (no graph-pool temps)
+    sk["y2"].copy_(sk["y"])
+    sk["y2"].mul_(sk["y"])  # y^2 without allocating
+    torch.mean(sk["y2"], dim=0, out=sk["var"])
+    sk["var"].add_(float(cfg["norm_eps"]))
+    torch.rsqrt(sk["var"], out=sk["rsqrt"])
+    sk["y"].mul_(sk["rsqrt"])
+    sk["y"].mul_(g)
+    out.copy_(sk["y"])
+    return out
+
+
+def _streams_eg_row(sm):
+    """R'' row as a flat [HC*HID] bf16 view (T=1: first/only row). Avoids streams_eg[0] on a 1-D buffer."""
+    eg = sm.w["streams_eg"]
+    if eg.dim() == 1:
+        return eg.reshape(-1)
+    return eg.reshape(-1)[: HC * HID]
+
+
+def eg_next_x(sm, L, d):
+    """Layer L's attention input, from the R'' the MoE L-1 just produced. The buffer is read on the DEVICE now
+    (EG_ASYNC), so the launch does not have to have finished on the host: the torch ops are enqueued on the stream
+    the launches are on, ordered after MoE L-1 and before L's attention (with EG_ASYNC=0 it is the old host read --
+    the price of the re-derivation, paid twice a step)."""
+    return _apply_pre(_streams_eg_row(sm), _hc_pre(sm), L, "attn", d)
+
+
+def eg_next_x_into(out, sm, L, d):
+    """In-graph Engram derive into a fixed buffer (X_EG[0])."""
+    if os.environ.get("DSV41_E2E_EG_INTO", "1") == "0":
+        out.copy_(eg_next_x(sm, L, d)); return out
+    sk = _eg_scratch(d)
+    t = sm.bufs[0].get("hc_coef")
+    if t is None:
+        raise RuntimeError(f"MoE L{sm.layer}: no hc_coef buffer (a build without the mHC nodes?)")
+    cf = t.view(torch.float32).reshape(-1) if t.dtype != torch.float32 else t.reshape(-1)
+    sk["pre"].copy_(cf[:HC])
+    # Copy R'' into fixed bf16 scratch first so capture never records a view into a
+    # hop/_obuf alias that might be rebound across layers (AllReduceMHC._obuf note).
+    if EG_PN:
+        g = _EG_GAMMA.get((L, "attn"))
+        if g is None:
+            g = _read(f"layers.{L}.attn_norm.weight").float().to(d).contiguous()
+            _EG_GAMMA[(L, "attn")] = g
+        import engram_pre_norm as _pn
+        return _pn.engram_pre_norm(_streams_eg_row(sm), cf[:HC], g, out, float(cfg["norm_eps"]))
+    sk["R_flat"].copy_(_streams_eg_row(sm))
+    return _apply_pre_into(out, sk["R_flat"], sk["pre"], L, "attn", d)
+
+
+EG_EMB = {}
+if EG_ON:
+    def _eg_rows(src):
+        """The n-gram rows the prefill gathered for the Engram hosted by MoE `src`: [T, 6144] bf16.
+
+        A dump without the probe is a hard error, not zeros: a zero emb makes the gate add gate(0)*value to every
+        stream, which reads as a small modelling error instead of a missing input."""
+        f = os.path.join(PRE, "layers", "step1", f"L{src:02d}_eg_emb.f32")
+        if not os.path.exists(f):
+            raise SystemExit(f"{f}: the dump has no Engram rows (re-dump with dump_hook.py's engram probe): "
+                             f"layer {src}'s residual is REPLACED by engram(R, hash_ids), so a chain that skips it "
+                             f"is not the model from layer {src + 1} on")
+        v = np.fromfile(f, dtype=np.float32)
+        t = torch.zeros(T, v.size, dtype=torch.bfloat16, device=dev)
+        t[0].copy_(torch.from_numpy(v).to(dev).bfloat16())
+        return t
+    EG_EMB = {L: _eg_rows(EG_HOST[L]) for L in EG_HOST}
+    log(f"Engram: layer(s) {EG_LAYERS} hosted in MoE {sorted(EG_HOST)}, rows {tuple(next(iter(EG_EMB.values())).shape)}")
+
+# ---- the step's input: the decode token's embedding, normalized as the chain's first sublayer reads it ----------
+# full_decode's PRE start, and the two things e2e_decode used to get wrong: (a) the token is the one the PREFILL
+# sampled (golden ids[0]), not the prompt's last -- the prefill already consumed that one, so the first decode step
+# sits at position len(prompt) feeding the prefill's sample; (b) x is normed_row(e, 0) = bf16(bf16(e) *
+# rsqrt(mean(e^2) + eps) * attn_norm.weight[0]), NOT the raw embedding (the gamma's 12% spread is exactly the
+# layer-0 attention error). S0 is the embedding in EVERY hc_mult stream (hc_broadcast): zeros make the first
+# layer's post mix 4 empty streams and the whole chain starts wrong.
+if a.token is not None:
+    dec_tok = a.token
+elif PRE:
+    gp = a.golden or os.path.join(os.path.dirname(os.path.abspath(__file__)), "golden_bench32k.jsonl")
+    if os.path.exists(gp):
+        grows = [json.loads(l) for l in open(gp)]
+        dec_tok = int(grows[a.row % len(grows)]["ids"][0])
+    else:
+        dec_tok = ids[-1]
+else:
+    dec_tok = ids[-1]
+with safe_open(os.path.join(a.checkpoint, idx["embed.weight"]), "pt") as h:
+    emb = h.get_tensor("embed.weight")[dec_tok].to(torch.bfloat16)
+nm0 = "layers.0.attn_norm.weight"
+with safe_open(os.path.join(a.checkpoint, idx[nm0]), "pt") as h:
+    g0 = h.get_tensor(nm0)
+v = emb.float()
+X0 = (v * torch.rsqrt(v.square().mean() + cfg["norm_eps"]) * g0.float()).bfloat16()   # [HID], the first x
+S0 = emb.repeat(HC)                                                                     # [HC*HID]
+log(f"decode token {dec_tok}{' (golden ids[0])' if dec_tok != ids[-1] else ''}; "
+    f"x0 norm {X0.float().norm():.3f} (normed), stream0 norm {emb.float().norm():.3f}")
+
+# one region per layer kernel (attention, MoE) that has an exchange; the first take sets the slot size
+pool = Lm.ExchangePool(GROUP, dev, 2 * a.layers + 4 + (a.layers + 2 if FUSE else 0) + (a.layers if (WO_B_LL and WO_B_POST) else 0) + (a.layers if (WO_B_LL and WO_B_FUSE_POST) else 0) + (a.layers if SA_FLASHMLA_OQ else 0))
+pool.take(int(a.pool_mb * 2**20))
+
+attn, moe = [], []
+# One window table for every attention layer. window_tables is a pure function of this step's positions, and all
+# layers read the same positions, so a per-layer call recomputes the same [T] and [T, W] tables 40 times: measured
+# 105 us of host time each (attn's host side is 135 us a launch against the MoE's 20). They are one set of buffers
+# here, rebound into each layer (StaticAttn._rb: the mechanism bind_pools uses) and filled once in step(). Values
+# are identical, so the numbers cannot move.
+SHARE_TABLES = os.environ.get("DSV41_E2E_SHARE_TABLES", "1") != "0"
+# SA_FLASHMLA / timing: one host sync for the step position (not per layer).
+STEP_POS = int(positions[0].item())
+TABLES = None
+if SHARE_TABLES:
+    TABLES = {"positions": positions, "window_loc": torch.zeros(T, dtype=torch.int32, device=dev),
+              "window_rows": torch.zeros(T, Lm.attn_demo.W, dtype=torch.int32, device=dev)}
+    if SA_MEGA_DSM:
+        TABLES["window_lengths"] = torch.zeros_like(positions, dtype=torch.int32)
+t0 = time.perf_counter()
+_phase_t = {}
+def _ph(k, t):
+    _phase_t[k] = _phase_t.get(k, 0.0) + (time.perf_counter() - t)
+# -- MoE weight prefetch: 1.8 s of the 2.0 s a StaticMoE takes is reading its weights (measured, [moe-ph]). The
+# reads are independent per layer, so run them ahead on a small pool and hand each layer its tensors through
+# weights_from=. DSV41_E2E_PREFETCH=0 turns it off; DSV41_E2E_PREFETCH_W is the pool size (default 4).
+_PF_W = int(os.environ.get("DSV41_E2E_PREFETCH_W", "4"))
+_PF_ON = os.environ.get("DSV41_E2E_PREFETCH", "1") != "0" and _PF_W > 0
+_pf_pool, _pf_fut = None, {}
+if _PF_ON:
+    import concurrent.futures as _cf
+    _pf_pool = _cf.ThreadPoolExecutor(max_workers=_PF_W, thread_name_prefix="moe-prefetch")
+    _pf_fut = {L: _pf_pool.submit(Lm.PrefetchedWeights, L, a.checkpoint, WORLD, RANK, dev) for L in range(a.layers)}
+for L in range(a.layers):
+    _t_ph = time.perf_counter()
+    _head = L == a.layers - 1 and a.layers == 40
+    _pdl_l = bool(a.pdl)
+    _egattn = None
+    if (GATE_ON or EG_NX_INK) and EG_ON and L in EG_HOST:   # (12.59.5) this host attention gathers the next Engram layer's kv
+        _kvv, _kvkeep, _kvmc = Lm.engram_kv_buffer(WORLD, dev, GROUP)
+        EG_KV[L] = (_kvv, _kvkeep, _kvmc)
+        _egattn = (_kvv, _kvmc, L + 1)
+    # (FINDINGS 12.59.6) the Engram kv's generation: the attention kernel writes it, the gate reads it, both on the
+    # device (% 3). Only the Engram layers: a layer with no kv has nothing to index.
+    sa = Lm.StaticAttn(L, a.checkpoint, RANK, WORLD, dev, a.out, pos + 8, sources, _pdl_l, pool, None,
+                       mhc=MHC, stats=False, engram_kv=_egattn, weights_from=None,
+                       step_gen=(STEP_GEN if (_egattn is not None or L in EG_HOST) else None))
+    _ph("StaticAttn", _t_ph)
+    _t_ph = time.perf_counter()
+    if TABLES is not None:
+        shared = {k: v for k, v in TABLES.items() if k in sa.w}
+        if len(shared) == len(TABLES):
+            sa.w.update(shared)
+            for k, v in shared.items():
+                # SA_FLASHMLA drops sparse_attn, so window_rows is host-only (not in the kernel).
+                if SA_FLASHMLA and k == "window_rows":
+                    continue
+                sa._rb(k, v.data_ptr())
+            sa.tables_shared = True
+        elif RANK == 0:
+            log(f"  L{L}: window tables not shared (missing {sorted(set(TABLES) - set(shared))})")
+    attn.append(sa)
+    # the last layer's MoE also computes the head (norm.weight): its post makes the head's input
+    head = _head
+    # An Engram host computes the gate AFTER its post, so its own x_out is stale: norm_next is off and the next
+    # attention's x is re-derived on the host from streams_eg (eg_next_x). StaticMoE asserts exactly that pair.
+    _noeng = os.environ.get("DSV41_E2E_EG_HOST_NOENGRAM", "0") != "0"   # isolation: the host MoE as a plain hop layer
+    en = bool(EG_ON and L in EG_HOST) and not _noeng
+    # (12.59.6, fixed) the kv's generation index: only the TENSOR kv has one. With DSV41_ENGRAM=1 the MoE gathers the kv
+    # itself and the buffer is that launch's own output -- there is nothing to index, and engram_gate_layer asserts
+    # exactly that (gen needs kv a graph tensor). Passing it anyway broke every Engram host on the default path
+    # ("engram_gate_layer: gen is the tensor-kv path without NX"), measured on L0 of a 2-layer run.
+    _kv = EG_KV[L][0] if (_egattn is not None and not _noeng) else None
+    sm = Lm.StaticMoE(L, a.checkpoint, RANK, WORLD, dev, a.out, _pdl_l, pool, norm_next=not en,
+                      mhc=MHC, stats=False, engram=en, gamma_name="norm.weight" if head else None,
+                      engram_kv=_kv, head=head,
+                      step_gen=(STEP_GEN if _kv is not None else None),
+                      prefetched=(_pf_fut.get(L).result() if _pf_fut else None))
+    if MEGA_GRAPH_SLOTS:
+        ac, mc = sa.info["cluster_size"], sm.info["cluster_size"]
+        attn_lists = {len(lists) for lists in sa.info["plan"]["lists"]}
+        moe_lists = {len(lists) for lists in sm.info["plan"]["lists"]}
+        # Under FlashMLA the attention launch carries no wo_a (FlashMLA writes o_q and attn_tail does
+        # wo_a+wo_b+mHC), so it is a cluster-1 launch by construction and cluster_w does not apply.
+        _want_ac = 1 if SA_FLASHMLA else cluster_w
+        if ac != _want_ac or mc == 8 or attn_lists != {sms} or moe_lists != {moe_sms}:
+            raise RuntimeError(f"Mega Graph slots L{L}: attention {attn_lists}/cluster {ac}, "
+                               f"MoE {moe_lists}/cluster {mc}; expected CTA budgets {sms}/{moe_sms} "
+                               f"and cluster widths {_want_ac}/non-8")
+        log(f"L{L} Mega Graph slots: attention={sms}/cluster {ac}, MoE={moe_sms}/cluster {mc}")
+    moe.append(sm)
+    _ph("StaticMoE", _t_ph)
+    log(f"L{L} {variants[L]}: attn+MoE built, {(time.perf_counter() - t0) / 60:.1f} min, "
+        f"{torch.cuda.mem_get_info()[0] / 2**30:.1f} GB free")
+log(f"built {a.layers} layers in {(time.perf_counter() - t0) / 60:.1f} min on rank {RANK}")
+if _pf_pool is not None:
+    _pf_pool.shutdown()
+if os.environ.get("MIRAGE_BUILD_TIMING") == "1":
+    tot = sum(_phase_t.values()) or 1.0
+    for k, v in sorted(_phase_t.items(), key=lambda kv: -kv[1]):
+        log(f"[build-timing] {k:14s} {v:8.1f} s  {100.0 * v / tot:5.1f}%")
+    log(f"[build-timing] {'TOTAL':14s} {tot:8.1f} s")
+if GATE_GEN_OFF:
+    STEP_GEN_OFF = torch.zeros(1, dtype=torch.int32, device=dev) + GATE_GEN_OFF
+X_EG = torch.zeros(T, HID, dtype=torch.bfloat16, device=dev)   # Engram next-x (host derive or gate NX)
+R_EG = torch.zeros(T, HC, HID, dtype=torch.bfloat16, device=dev)  # Engram residual R'' (streams_eg), fixed for graph bind
+if GATE_ON and EG_ON and NO_MOE_POST and os.environ.get("DSV41_E2E_EG_HOST_NOENGRAM", "0") == "0":
+    os.environ.setdefault("STATIC_TOKENS", str(T))
+    import gate_demo as _gd
+    for _L in sorted(EG_HOST):
+        if _L >= a.layers:   # a partial-layer run builds only the Engram hosts inside it
+            continue
+        _gw = {"streams": torch.zeros(T, HC * HID, dtype=torch.bfloat16, device=dev),
+               "eg_kv": EG_KV[_L][0], "eg_qk": moe[_L].w["eg_qk"], "streams_eg": moe[_L].w["streams_eg"],
+               "step_gen": STEP_GEN}
+        _nx = EG_X_ON
+        if _nx:
+            # Gate NX writes next Engram attn input into X_EG (same arithmetic as eg_next_x / _apply_pre).
+            # h_pre: MoE hc_coef_layer output (ffn_pre); eg_gamma: layers.{host+1}.attn_norm.weight.
+            # NX requires TEN (eg_kv tensor) + REARM (serving build) — see engram_gate.cuh static_assert.
+            if "h_pre" not in moe[_L].w:
+                raise SystemExit(f"gate L{_L} EG_X: MoE missing h_pre")
+            _gw["h_pre"] = moe[_L].w["h_pre"]
+            _gw["eg_gamma"] = _read(f"layers.{_L + 1}.attn_norm.weight").bfloat16().to(dev).contiguous()
+            _gw["x_next"] = X_EG
+            _gw["norm_eps"] = float(cfg["norm_eps"])
+            os.environ["DSV41_GATE_REARM"] = "1"
+        if GATE_GEN_OFF:   # (12.59.10) the gate reads its own counter, offset by GATE_GEN_OFF: a read-side-only drift
+            _gw["step_gen"] = STEP_GEN_OFF if STEP_GEN_OFF is not None else torch.zeros(1, dtype=torch.int32, device=dev)
+        # (13.ar.49) PDL_TRIGGER: 0 lets the next kernel launch at this one's end, 1 at its start (every CTA the
+        # moment it enters), 2 when a CTA starts a residual_add task (CTAs without one, at their end -- core.cuh's
+        # documented default). `bool(a.pdl)` made this 1 for every --pdl 1 run, which releases all CTAs at once: the
+        # next kernel's CTAs then land together and retire together, and the boundary has no spread to overlap with.
+        # DSV41_PDL_TRIGGER selects it explicitly; unset keeps the old value.
+        _ptrg = os.environ.get("DSV41_PDL_TRIGGER")
+        _flags = ["-DSTATIC_RESET_IN_KERNEL",
+                  "-DSTATIC_PDL_TRIGGER=%d" % (int(_ptrg) if _ptrg is not None else int(bool(a.pdl)))]
+        if os.environ.get("DSV41_GATE_REARM", "0") != "0":
+            _flags.append("-DSTATIC_REARM")
+        # (13.ar.36) _nx no longer forces -DSTATIC_REARM: the NX block carries its own token-wide counter now.
+        _gsk, _gbufs, _ginfo = _gd.build([_gw], os.path.join(a.out, f"gate{_L}_rank{RANK}"), extra_flags=_flags,
+                                         device=dev.index, num_gpus=WORLD, rank=RANK, exchange_pool=pool, nx=_nx)
+        GATE_K[_L] = (_gsk, _gw)
+        log(f"[gate] L{_L}: standalone gate built (kv {tuple(_gw['eg_kv'].shape)}, pdl {int(bool(a.pdl))}, nx={int(_nx)})")
+if os.environ.get("DSV41_E2E_KEYS", "0") != "0" and RANK == 0:
+    for _i in range(min(2, a.layers)):
+        log(f"  keys attn{_i}: " + " ".join(sorted(k for k in attn[_i].w if any(t in k for t in ("eg_", "h_pre", "streams", "x")))))
+        log(f"  keys moe{_i}: " + " ".join(sorted(k for k in moe[_i].w if any(t in k for t in ("eg_", "h_pre", "streams", "x")))))
+        if attn[_i].bufs:
+            log(f"  bufs attn{_i}: " + " ".join(sorted(attn[_i].bufs[0])))
+        if moe[_i].bufs:
+            log(f"  bufs moe{_i}: " + " ".join(sorted(moe[_i].bufs[0])))
+
+# 12.59.2: with the hop's post the head layer's head_nodes leave the MoE kernel. This run's T is 1, and the static
+# head kernel is built for T=8 only, so the head is computed here: this rank's vocab rows of head_w (the static head's
+# own shard), fp32, gathered in rank order and trimmed to the vocab -- the same three steps head_nodes does.
+HEAD_K = True
+
+
+def _head_logits(i, x):
+    hw = moe[i].w["head_w"]
+    part = torch.matmul(x.float(), hw.float().t()).contiguous()
+    if WORLD > 1:
+        buf = torch.empty(WORLD * part.shape[0], part.shape[1], dtype=part.dtype, device=part.device)
+        dist.all_gather_into_tensor(buf, part)
+        full = buf.view(WORLD, part.shape[0], part.shape[1]).reshape(-1)
+    else:
+        full = part.reshape(-1)
+    V = moe[i].w["logits"].shape[1]
+    return full[:V].view(1, V)
+
+# ---- one kernel a layer (--fuse-sublayers) -------------------------------------------------------------------
+# Built AFTER the two-kernel layers: each fused kernel is the two layers' own graphs on one mpk, planned by their own
+# verified schedules. It reads and writes their tensors, so the fill below (and the caches it fills) is what it reads.
+fused = []
+if FUSE:
+    t0 = time.perf_counter()
+    # DSV41_DEFER_BUILD: queue every layer's nvcc on a pool and load them afterwards (static_schedule.DeferredStatic).
+    # The 40 layer.cu files differ only in the plan tables, so 40 serial 9.7 s nvcc passes used to be 6.5 min of
+    # idle host; queued they overlap. The load stays here (it touches CUDA and the layer's exchange slot).
+    defer = os.environ.get("DSV41_DEFER_BUILD", "1") != "0"
+    for L in range(a.layers):
+        fl = Lm.StaticFusedLayer(attn[L], moe[L], pool, WORLD, RANK, dev, out_root=a.out, defer=defer)
+        fused.append(fl)
+        log(f"L{L} {variants[L]}: fused attn+MoE {'queued' if defer else 'built'}, "
+            f"{len(fl.info['grids'])} nodes, {(time.perf_counter() - t0) / 60:.1f} min")
+    if defer:
+        _tq = time.perf_counter() - t0
+        log(f"queued {len(fused)} fused layers in {_tq:.1f} s on rank {RANK}; waiting for nvcc")
+        for fl in fused:
+            fl._finalize()
+        log(f"loaded {len(fused)} fused layers (queued {_tq:.1f} s, total {(time.perf_counter() - t0) / 60:.1f} min)")
+    log(f"built {len(fused)} fused layers in {(time.perf_counter() - t0) / 60:.1f} min on rank {RANK}")
+
+if a.build_only:
+    torch.cuda.synchronize()
+    dist.barrier()
+    log(f"build-only: loaded {a.layers} layers on all {WORLD} ranks; no decode launched")
+    for layer in fused + attn + moe:
+        layer.sk.finalize()
+    dist.barrier()
+    dist.destroy_process_group()
+    os._exit(0)
+
+# The caches are either the prefill's real bytes (--inputs-dir) or, with no prefill, the layer demos' random fill.
+#
+# ORDER MATTERS, and it was the whole of attn L3's 0x7fff. The serving build (STATIC_RESET_IN_KERNEL) memsets every
+# buffer whose reader re-arms it (by_reader) to its sentinel, 0xFF -- which is NaN in e4m3 -- and "@prime" replays
+# that once. Done AFTER a fill, it wipes the bytes just loaded and the first launch reads a NaN window; L3 is the
+# first Reuse layer, its caches are the ones re-armed by its own reader, and it was the first layer to show it.
+# So: prime EVERY layer first (the post-build sentinel state, as the host reset path leaves it), then fill.
+for sa in attn + fused:
+    try:
+        sa.sk.rebind("@prime", 0)
+    except Exception as e:
+        log(f"  @prime not available: {type(e).__name__}")
+torch.cuda.synchronize()
+
+for L, sa in enumerate(attn):
+    if PRE:
+        _fill_real_kv(sa, L)
+    else:
+        Lm.attn_demo.random_inputs(sa.w, sa.variant, sa.ratio, pos)
+        # random_inputs masks window_cache's e4m3 bytes with 0xFE but NOT compress_cache's, so ~2/256 of the
+        # compressed KV bytes are 0x7F / 0xFF -- NaN in e4m3. One layer never notices (its y is discarded); a
+        # 40-layer chain pushes them through every mHC residual until x is all NaN by L3 (ratio 2's first layer).
+        # Mask them here: the same random bytes, only the NaN encodings removed.
+        cc = sa.w.get("compress_cache")
+        if cc is not None and not SA_MEGA_NATIVE_KV:  # legacy rows only
+            cc[..., :Lm.attn_demo.D // 2].bitwise_and_(0xFE)
+        ik = sa.w.get("index_k")              # rows are 64 value bytes then 4 scale bytes
+        if ik is not None:
+            ik[..., :64].bitwise_and_(0xFE)
+    Lm.attn_demo.window_tables(sa.w)          # (the real dump's rows too: the table is a function of positions)
+    Lm.attn_demo.compress_lengths(sa.w, sa.ratio)
+if ZERO_KV:                                   # diagnosis only: K = 0 everywhere (value AND scale bytes), so
+    for sa in attn:                           # S = q . 0 = 0 and no KV byte can produce a NaN; any NaN left is
+        for nm in ("compress_cache", "index_k", "window_cache"):   # the q side or the kernel's own arithmetic
+            t = sa.w.get("compress_cache_data", sa.w.get(nm)) if nm == "compress_cache" else sa.w.get(nm)
+            if t is not None:
+                t.zero_()
+if MASK_FF:                                   # legacy import diagnostic
+    for sa in attn:
+        fields = (("index_k", 64),) if SA_MEGA_NATIVE_KV else (("compress_cache", Lm.attn_demo.D // 2), ("index_k", 64))
+        for nm, nv in fields:   # value bytes. Masking says
+            t = sa.w.get(nm)                  # whether the chain reads them at all
+            if t is not None:
+                t.view(torch.uint8)[..., :nv].bitwise_and_(0xFE)
+torch.cuda.synchronize()
+# Every rank builds its own copy, and the build times differ (nvcc per rank). A static layer's sum_store collects
+# all ranks' parts, so a rank that launches first spins inside the kernel until the last rank launches: barrier here.
+dist.barrier()
+zeros_R = torch.zeros(T, HC, HID, dtype=torch.bfloat16, device=dev)
+zeros_R[0].copy_(S0.view(HC, HID).to(dev))   # hc_broadcast: the prefill's embedding in every stream at row 0
+# T = 1: one row. T = 8 (the design size): row 0 is the step's real input and the padding rows stay zero (SGLang's
+# padding rows are zeros too; duplicating the token into them made the chain's stats differ from the reference).
+x = torch.zeros(T, HID, dtype=torch.bfloat16, device=dev)
+x[0].copy_(X0.to(dev))
+p = positions
+# Correctness probe: feed a layer the exact recorded previous MoE output.
+# The two tensors remain live at fixed addresses for CUDA graph replay.
+PIN_LAYER = int(os.environ.get("DSV41_E2E_PIN_LAYER", "0"))
+PIN_INPUT = None
+PIN_MOE0 = None
+if (pin_moe0_dir := os.environ.get("DSV41_E2E_PIN_MOE0")):
+    if T != 1 or not (MEGA_PROJECTION_SLOTS and GRAPH) or EG_ON:
+        raise ValueError("pinned MoE input requires a B=1 Mega projection graph without Engram")
+    def _load_moe0_input(name, shape):
+        with open(os.path.join(pin_moe0_dir, f"attn00_{name}.bin"), "rb") as f:
+            return torch.frombuffer(bytearray(f.read()), dtype=torch.bfloat16).reshape(shape).to(dev)
+    PIN_MOE0 = (_load_moe0_input("x_out", (T, HID)),
+                _load_moe0_input("streams_out", (T, HC, HID)))
+if PIN_LAYER:
+    if T != 1 or not (FUSE or MEGA_PROJECTION_SLOTS) or not GRAPH or not 0 < PIN_LAYER < a.layers or EG_ON:
+        raise ValueError("pinned layer input requires a B=1 fused or Mega projection graph without Engram")
+    source = os.environ["DSV41_E2E_PIN_CHAIN"]
+    def _load_pinned_output(name, shape):
+        file = os.path.join(source, f"moe{PIN_LAYER - 1}_{name}.bin")
+        if not os.path.exists(file):
+            file = os.path.join(source, f"moe{PIN_LAYER - 1:02d}_{name}.bin")
+        with open(file, "rb") as f:
+            return torch.frombuffer(bytearray(f.read()), dtype=torch.bfloat16).reshape(shape).to(dev)
+    PIN_INPUT = (_load_pinned_output("x_out", (T, HID)),
+                 _load_pinned_output("streams_out", (T, HC, HID)))
+DEBUG = os.environ.get("DSV41_E2E_DEBUG", "0") != "0"
+
+
+def _trace(layer, tag):
+    """TRACE: every float/uint buffer this layer holds that is polluted (any 0xFF byte, any non-finite value).
+
+    Called before and after a launch with the GPU idle (the caller synchronizes): the difference says whether the
+    layer WROTE the pollution or READ it. A buffer that is already polluted BEFORE its first launch is the one the
+    reset protocol failed to prepare -- window_cache is not in any layer's reset list, but the polled ones are."""
+    rows = []
+    for nm, t in (layer.w or {}).items():
+        if not torch.is_tensor(t) or t.numel() == 0:
+            continue
+        if t.dtype in (torch.float32, torch.bfloat16, torch.float16):
+            nf = int((~torch.isfinite(t.detach().flatten())).sum())
+            if nf:
+                # The payload says which: 0xFF.. is this codebase's not-written sentinel (REARM), anything else
+                # arithmetic (0x7FFF in bf16 is the fp32 0x7fffffff __fdividef produces).
+                pat = torch.unique(t.detach().view(torch.int16).flatten()[~torch.isfinite(t.detach().flatten())]
+                                   ) if t.dtype == torch.bfloat16 else None
+                ps = "" if pat is None else f" bits {[hex(v & 0xFFFF) for v in pat.tolist()[:4]]}"
+                rows.append(f"{nm} {tuple(t.shape)} {t.dtype}: {nf}/{t.numel()} NOT FINITE{ps}")
+        b = t.detach().view(torch.uint8) if t.dtype == torch.uint8 else None
+        if b is not None:
+            n = int((b == 0xFF).sum())
+            if n:
+                rows.append(f"{nm} {tuple(t.shape)} uint8: {n}/{b.numel()} bytes 0xFF")
+        elif t.is_floating_point() is False:   # int32/int64: the step's tables. -1 is this build's 0xFF sentinel here
+            f = t.detach().flatten()
+            if t.numel() <= 16:                # positions, window_loc: always show
+                rows.append(f"{nm} {tuple(t.shape)} {t.dtype}: {f.tolist()}")
+            elif t.numel() <= 4096:
+                n = int((f < 0).sum())
+                if n:
+                    rows.append(f"{nm} {tuple(t.shape)} {t.dtype}: {n}/{f.numel()} negative (first {f[:6].tolist()})")
+            else:
+                n = int((f < 0).sum())
+                if n:
+                    rows.append(f"{nm} {tuple(t.shape)} {t.dtype}: {n}/{f.numel()} negative (first {f[:6].tolist()})")
+        elif t.numel() <= 16:                  # attn_sink (8 fp32): a NaN sink makes every exp() NaN
+            rows.append(f"{nm} {tuple(t.shape)} {t.dtype}: {[round(v, 5) for v in t.detach().flatten().float().tolist()]}")
+    # the node buffers: the kernel's own intermediate results, and where the by_reader resets live (host.cuh's
+    # s.resets is built from these, not from w). All uint8; a build-time memset leaves the by_reader ones 0xFF.
+    nb = getattr(layer, "bufs", None)
+    if isinstance(nb, list) and nb:
+        for si, sd in enumerate(nb):           # one dict per slot: the kernel writes slot si, not just bufs[0]
+            for nm, t in (sd or {}).items():
+                if not torch.is_tensor(t) or t.numel() == 0:
+                    continue
+                n = int((t.detach().view(torch.uint8) == 0xFF).sum())
+                if n:
+                    head = t.detach().view(torch.uint8).flatten()[:8].tolist()
+                    # which QUARTER is polluted: a combine="slots" layout is [K parts][...], so a whole untouched part
+                    # is one contiguous 0xFF run (which part of the K loop never ran or never landed)
+                    u = t.detach().view(torch.uint8).flatten()
+                    q4 = [int((u[i * u.numel() // 4:(i + 1) * u.numel() // 4] == 0xFF).sum()) for i in range(4)]
+                    rows.append(f"[{si}]node:{nm} {tuple(t.shape)}: {n}/{t.numel()} bytes 0xFF"
+                                f"{'  head ' + ''.join(f'{v:02x}' for v in head) if n == t.numel() * t.element_size() else ''}"
+                                f"  quarters {q4}")
+    return f"  [{tag}] " + ("; ".join(rows[:22]) if rows else "all clean")
+
+
+def _progress(layer, tag=""):
+    """DEBUG: dump this kernel's task counters and start barrier, so a spinning node is visible while it never returns."""
+    sk = layer.sk
+    try:
+        import numpy as np
+        lay = sk.layout()
+        # the layer's module wraps only this process's GPU: its index is 0, not RANK
+        cnt = np.frombuffer(sk.read(0, "counters"), dtype=np.uint32)
+        bar = np.frombuffer(sk.read(0, "start_barrier"), dtype=np.int64)
+        per = lay["counters_per_line"]
+        hot = [(i * per + j, int(v)) for i in range(lay["counter_lines"])
+               for j, v in enumerate(cnt[i * per:(i + 1) * per]) if v]
+        st = np.frombuffer(sk.read(0, "stamps"), dtype=np.int64).reshape(lay["num_sms"], lay["num_stamps"])
+        entered = int((st[:, lay["stamp_start"]] > 0).sum())
+        t0 = int((st[:, lay["stamp_task0"]] > 0).sum())
+        t1 = int((st[:, lay["stamp_task1"]] > 0).sum())
+        # Every rank, to a file: the point is whether the other seven are even in the kernel.
+        with open(f"{a.out}/hang_rank{RANK}_{tag.replace(' ', '_')}.txt", "w") as fh:
+            fh.write(f"{tag} rank {RANK}: {len(hot)}/{cnt.size} nonzero\n")
+            fh.write(f"  (line*{per}+slot -> value): {hot[:60]}\n")
+            fh.write(f"  SMs entered {entered}/{lay['num_sms']}, task0 started {t0}, task1 started {t1}, "
+                     f"ended {int((st[:, lay['stamp_end']] > 0).sum())}\n")
+            try:                                  # the timing build: every task stamps its start and end
+                fh.write("  per SM stamps (start, task0, task1, end):\n")
+                for smx in range(st.shape[0]):
+                    row = [int(v) for v in st[smx]]
+                    if any(row):
+                        fh.write(f"    SM{smx}: {row}\n")
+            except Exception:
+                pass
+            # What the spinning nodes poll are tensors, not counters: list them (metadata only -- any CUDA op
+            # here would queue behind the kernel that never returns, and the dump would never be written).
+            fh.write("  buffers (name, shape, dtype, device ptr):\n")
+            for nm, t in list(layer.w.items())[:40]:
+                try:
+                    if not torch.is_tensor(t) or t.numel() == 0:
+                        continue
+                    fh.write(f"    {nm} {tuple(t.shape)} {t.dtype} @0x{t.data_ptr():x}\n")
+                except Exception as e:
+                    fh.write(f"    {nm}: unreadable {type(e).__name__}\n")
+        log(f"    {tag} rank {RANK}: {len(hot)}/{cnt.size} counters nonzero, start_barrier {int(bar[0])}")
+        log(f"    (line*{per}+slot -> value): {hot[:40]}")
+        log(f"    SMs entered: {entered}/{lay['num_sms']}, ended: "
+            f"{int((st[:, lay['stamp_end']] > 0).sum())}")
+    except Exception as e:
+        print(f"[e2e] {tag} rank {RANK} counters unreadable: {type(e).__name__}: {e}", flush=True)
+
+
+_CAP = False        # True while a CUDA graph is being captured: nothing inside may touch the host
+_G = []             # one graph per segment (see _segments)
+_SEGS = []
+_SX = _SR = None    # the [T, HID] x and the [T, HC, HID] residual the next sublayer reads
+SUB = []            # per layer: (attn, R view, x_out, moe, R'' view or None, x_out or None)
+FSUB = []           # (--fuse-sublayers) per layer: (fused, R'' view, x_out or None)
+XIN = []            # (--dump + DSV41_E2E_DUMPX) per layer: the (x, R) it was launched with, for the divergence hunt
+
+
+def _prepare_sublayers() -> None:
+    """The per-layer tensors _sublayer binds, resolved once.
+
+    Every one of them is an address that does not change from step to step (a node's own output buffer, rebound once by
+    the first step), so re-doing the dict lookups and the .view() in the hot loop was 160 dict hits and 160 view objects
+    a step for values that are constant after the first step. BIT-NEUTRAL BY CONSTRUCTION: nothing here computes, it
+    only remembers the same tensors _sublayer would have looked up."""
+    SUB.clear()
+    for i in range(a.layers):
+        aR = attn[i].w["streams_out"].view(T, HC, HID)
+        aX = attn[i].w["x_out"]
+        # R'' when this MoE hosts an Engram (its residual REPLACES R', so the next attention's post reads R''), R'
+        # otherwise -- full_decode.py:498 takes the same branch. Using streams_out here was the harness's one real
+        # divergence from the reference chain: bit-exact at L0, 56% off at L1, and 1.35x of the logits band instead
+        # of 0.87x (FINDINGS 12.45.1).
+        mR = (moe[i].w["streams_eg"] if "streams_eg" in moe[i].w else moe[i].w["streams_out"]).view(T, HC, HID)
+        mX = moe[i].w.get("x_out")
+        SUB.append((attn[i], aR, aX, moe[i], mR, mX))
+    FSUB.clear()
+    for i in range(len(fused)):
+        # the same two addresses the two-kernel path reads, from the fused kernel's MoE (which is the same w dict): R''
+        # when this layer hosts the Engram, x_out when its post made the next attention's input (None on an Engram host)
+        FSUB.append((fused[i], fused[i].out_streams().view(T, HC, HID), moe[i].w.get("x_out")))
+
+
+
+def _attn_post_ll(i: int, y: torch.Tensor, R: torch.Tensor):
+    """After NCCL-summed attn output y [T,HID] bf16: mHC post + RMSNorm into streams_out/x_out.
+    Matches hc_post_combine: R'_j = bf16(post_j*y + sum_i comb[i][j]*R_i); x = rmsnorm(pre·R')."""
+    lay = attn[i]
+    coef = lay.bufs[0]["hc_coef"].view(torch.float32)
+    pre = coef[0:HC].view(T, HC)
+    post = coef[HC:2 * HC].view(T, HC)
+    comb = coef[2 * HC:2 * HC + HC * HC].view(T, HC, HC)  # [src, tgt]
+    gam = lay.w.get("gamma_next", _GAMMA_ONES)
+    # R: [T,HC,HID] bf16; y: [T,HID] bf16 (already allreduced)
+    Rf = R.float().view(T, HC, HID)
+    yf = y.float().view(T, HID)
+    # Rp[t,j,:] = post[t,j]*y + sum_i comb[t,i,j]*R[t,i,:]
+    Rp = post.unsqueeze(-1) * yf.unsqueeze(1)
+    Rp = Rp + torch.einsum("tij,tik->tjk", comb, Rf)
+    Rp = Rp.bfloat16()
+    lay.w["streams_out"].view(T, HC, HID).copy_(Rp)
+    # x = rmsnorm(sum_j pre_j * Rp_j) * gamma
+    xf = (pre.unsqueeze(-1) * Rp.float()).sum(1)  # [T,HID]
+    xf = xf.bfloat16().float()
+    xf = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + float(cfg["norm_eps"])) * gam.float().view(1, -1)
+    xo = xf.bfloat16()
+    lay.w["x_out"].view(T, HID).copy_(xo)
+    return Rp, xo
+
+def _hop_attn(i: int, R: torch.Tensor):
+    """sgl-nvidia-mega's hop A for the attention post (DSV41_E2E_HOP): the sum_store's local TP-partial from the
+    exchange's current launch set, then AllReduceMHC (3-generation mailbox + PDL) does the all-reduce, the mHC post
+    and the RMSNorm. Returns (streams_out [T, HC*HID], x_out [T, HID])."""
+    lay = attn[i]
+    # DSV41_NO_ATTN_POST: sum_store wrote the LOCAL K-sum to the fixed `partial` buffer (no exchange, no set parity),
+    # so the graph replays read the same address.
+    x = lay.w["partial"].view(T, HID).contiguous()
+    if os.environ.get("DSV41_E2E_SNAP_HOP", "1") != "0":
+        ik = f"snap.a.in{i}"
+        if ik not in _HOP_SNAP:
+            _HOP_SNAP[ik] = torch.empty_like(x)
+        _HOP_SNAP[ik].copy_(x)
+        x = _HOP_SNAP[ik]
+    coef = lay.bufs[0]["hc_coef"].view(torch.float32)
+    pre = coef[0:HC].view(T, HC).contiguous()
+    post = coef[HC:2 * HC].view(T, HC).contiguous()
+    comb = coef[2 * HC:2 * HC + HC * HC].view(T, HC, HC).contiguous()
+    # (12.59.5) an Engram host has no next input (its Engram layer derives x from R on the host), so it has no
+    # gamma_next: the hop still runs the post and writes R; the norm it computes with a ones weight is discarded.
+    _gam = lay.w.get("gamma_next")
+    if _gam is None:
+        _gam = _GAMMA_ONES
+    Rv = R.view(T, HC, HID)
+    if os.environ.get("DSV41_E2E_SNAP_HOP", "1") != "0":
+        rk = f"snap.a.R{i}"
+        if rk not in _HOP_SNAP:
+            _HOP_SNAP[rk] = torch.empty(T, HC, HID, dtype=Rv.dtype, device=Rv.device)
+        _HOP_SNAP[rk].copy_(Rv)
+        Rv = _HOP_SNAP[rk]
+    elif not Rv.is_contiguous():
+        Rv = Rv.contiguous()
+    so, xo = HOP(x, Rv, post, comb, pre, _gam, HOP_EPS)
+    HOPIN[i] = x
+    HOPOUT[i] = (so, xo)
+    HOPOUT_A[i] = (so, xo)  # attn hop must not be overwritten by the MoE hop at the same layer index
+    # Stable snapshots: _obuf slots can be reused across hops under some layouts; SIG must hash these.
+    if os.environ.get("DSV41_E2E_SNAP_HOP", "1") != "0":
+        sk, xk = f"snap.a.so{i}", f"snap.a.xo{i}"
+        if sk not in _HOP_SNAP:
+            _HOP_SNAP[sk] = torch.empty_like(so)
+            _HOP_SNAP[xk] = torch.empty_like(xo)
+        _HOP_SNAP[sk].copy_(so); _HOP_SNAP[xk].copy_(xo)
+        HOPOUT[i] = HOPOUT_A[i] = (_HOP_SNAP[sk], _HOP_SNAP[xk])
+        return _HOP_SNAP[sk].view(T, HC, HID), _HOP_SNAP[xk].view(T, HID)
+    return so.view(T, HC, HID), xo.view(T, HID)
+
+
+def _hop_moe(i: int, R: torch.Tensor):
+    """hop B: the MoE's local partial (sum_store LOCAL_ONLY) + AllReduceMHC for the TP all-reduce, the mHC post and
+    the next norm. Returns (streams_out [T, HC, HID], x_out [T, HID])."""
+    lay = moe[i]
+    x = lay.w["partial"].view(T, HID).contiguous()
+    if os.environ.get("DSV41_E2E_SNAP_HOP", "1") != "0":
+        ik = f"snap.m.in{i}"
+        if ik not in _HOP_SNAP:
+            _HOP_SNAP[ik] = torch.empty_like(x)
+        _HOP_SNAP[ik].copy_(x)
+        x = _HOP_SNAP[ik]
+    coef = lay.bufs[0]["hc_coef"].view(torch.float32)
+    pre = coef[0:HC].view(T, HC).contiguous()
+    post = coef[HC:2 * HC].view(T, HC).contiguous()
+    comb = coef[2 * HC:2 * HC + HC * HC].view(T, HC, HC).contiguous()
+    _gam = (lay.w["gamma_next"] if "gamma_next" in lay.w else _GAMMA_ONES)
+    Rv = R.view(T, HC, HID)
+    if os.environ.get("DSV41_E2E_SNAP_HOP", "1") != "0":
+        rk = f"snap.m.R{i}"
+        if rk not in _HOP_SNAP:
+            _HOP_SNAP[rk] = torch.empty(T, HC, HID, dtype=Rv.dtype, device=Rv.device)
+        _HOP_SNAP[rk].copy_(Rv)
+        Rv = _HOP_SNAP[rk]
+    elif not Rv.is_contiguous():
+        Rv = Rv.contiguous()
+    so, xo = HOP(x, Rv, post, comb, pre, _gam, HOP_EPS)
+    HOPIN[i] = x
+    HOPOUT[i] = (so, xo)      # the SIG hashes these tensors: the hop's outputs are not in the static w anymore
+    if os.environ.get("DSV41_E2E_SNAP_HOP", "1") != "0":
+        sk, xk = f"snap.m.so{i}", f"snap.m.xo{i}"
+        if sk not in _HOP_SNAP:
+            _HOP_SNAP[sk] = torch.empty_like(so)
+            _HOP_SNAP[xk] = torch.empty_like(xo)
+        _HOP_SNAP[sk].copy_(so); _HOP_SNAP[xk].copy_(xo)
+        HOPOUT[i] = (_HOP_SNAP[sk], _HOP_SNAP[xk])
+        return _HOP_SNAP[sk].view(T, HC, HID), _HOP_SNAP[xk].view(T, HID)
+    return so.view(T, HC, HID), xo.view(T, HID)
+
+
+def _sublayer(i: int) -> None:
+    """Layer i's two launches (attention, then MoE) and the state the next sublayer reads.
+
+    With mHC in the kernels a sublayer does not write y: the attention's sum_store only sends its part (output=None)
+    and the kernel's post writes x_out, the normed input of the next sublayer (gamma = the next norm's weight). So
+    the chain is x_out -> the next kernel's x, and streams_out -> the next kernel's R.
+
+    Everything here is device work on the current stream plus dict lookups, so the same function is what a captured
+    graph replays (DSV41_E2E_GRAPH). _SX / _SR only decide which ADDRESSES the launches bind, and every one of them
+    is a layer buffer, so a replay reads whatever the previous segment's kernels wrote -- no host value is involved.
+    Host-only instrumentation is therefore gated on _CAP rather than left in: a torch.cuda.synchronize() inside a
+    capture is an error, and a dist.barrier() is worse."""
+    global _SX, _SR
+    xx, R = PIN_INPUT if i == PIN_LAYER and PIN_INPUT is not None else (_SX, _SR)
+    if os.environ.get("DSV41_E2E_EG_RCHECK", "0") != "0" and RANK == 0 and i in EG_LAYERS:
+        # Print every time (incl. capture): which R address attn actually binds
+        log(f"[eg-rbind] L{i} cap={int(_CAP)} R_ptr={R.data_ptr()} R_EG_ptr={R_EG.data_ptr()} "
+            f"hop_so_ptr={None if (i-1) not in HOPOUT else HOPOUT[i-1][0].data_ptr()} "
+            f"seg_ptr={moe[i-1].w['streams_eg'].data_ptr()} "
+            f"R_is_REG={R.data_ptr()==R_EG.data_ptr()}")
+    if a.dump and os.environ.get("DSV41_E2E_DUMPX") and not _CAP and len(XIN) <= i:
+        # (the divergence hunt, --dump + DSV41_E2E_DUMPX: the x and R each layer is LAUNCHED with, so the first
+        #  layer whose input differs from the other chain's is named instead of inferred. First step only.)
+        XIN.append((xx.detach().clone(), None if R is None else R.detach().clone()))
+    if FUSE:
+        # --fuse-sublayers: the same layer in ONE launch. Positions go through the shared table set the same way (my
+        # run() reads sa.w["positions"], the tensor every attention layer was rebound to), and the MoE's x is the
+        # attention's x_out by a real graph edge, so nothing is rebound between the two halves.
+        fl, mR, mX = FSUB[i]
+        if not _CAP and DEBUG:
+            print(f"[e2e] rank {RANK} launch fused L{i} ({variants[i]})", flush=True)
+        _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
+        fl.run(xx, p, R, emb=EG_EMB.get(i))
+        if not _CAP:
+            _wait(fl, f"fused L{i}")
+            _sync()
+            if HOSTT:
+                _HW["fused"] = _HW.get("fused", 0.0) + time.perf_counter() - _t0
+        R = mR
+        # (norm_next) the next attention's x; an Engram host writes no x_out (EG_LAYERS follows every host with its
+        # own layer, which overwrites xx from R'' first) -- the same two lines as the two-kernel path below, except
+        # with EG_NX_INK, where the kernel's own gate writes x_out (13.ar.35).
+        xx = mX if (EG_NX_INK or not (EG_ON and i in EG_HOST)) else xx
+        if not _CAP and a.sync_every and (i + 1) % a.sync_every == 0 and i + 1 < a.layers:
+            _sync()
+        _SX, _SR = xx, R
+        return
+    ai, aR, aX, mi, mR, mX = SUB[i]
+    if not _CAP:
+        if DEBUG:                            # every rank, so a rank that never reaches the launch is visible
+            print(f"[e2e] rank {RANK} launch attn L{i} ({variants[i]})", flush=True)
+        if TRACE and i in TRACE:
+            torch.cuda.synchronize(dev)
+            log(f"attn L{i} BEFORE" + "\n" + _trace(attn[i], f"L{i} before"))
+        if TAG:
+            for (tl, tn) in TAG:
+                if tl != i:
+                    continue
+                if tn in (attn[i].w or {}):
+                    t = attn[i].w[tn]
+                else:
+                    t = (attn[i].bufs[0] or {}).get(tn) if attn[i].bufs else None
+                if t is not None:
+                    t.view(torch.uint8).fill_(0xAB)
+                    log(f"attn L{i}: {tn} tagged 0xAB")
+    _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
+    # (13.ar.35, fixed) the ATTENTION is the one that gathers the kv when the gate path is on (12.59.5), so it is the
+    # one that needs the gathered rows: the condition is the gate's, not its negation. Passing None here left the
+    # attention's gather reading a buffer nothing had written, which is what made R'' differ by 0.0069 -- the
+    # in-kernel NX block was never the problem.
+    ai.run(xx, p, R, emb=(EG_EMB.get(i) if ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else None))
+    if not _CAP:
+        _wait(ai, f"attn L{i}")
+        _sync()                              # the ranks in lockstep before the next kernel (see _sync)
+        if HOSTT:
+            _HW["attn"] = _HW.get("attn", 0.0) + time.perf_counter() - _t0
+        if TRACE and i in TRACE:
+            torch.cuda.synchronize(dev)
+            log(f"attn L{i} AFTER" + "\n" + _trace(attn[i], f"L{i} after"))
+    if WO_B_LL or SA_FLASHMLA_OQ:
+        # Sum wo_a K-parts -> mxfp8_ll local partial; then AR+post via attn_post / HOP / NCCL.
+        # SA_FLASHMLA: FlashMLA+fused_rope_wo_a MXFP8 -> mxfp8_ll (no wo_a_part).
+        # SA_FLASHMLA_OQ: FlashMLA -> o_q -> attn_tail (wo_a+wo_b+mHC); returns before moe below.
+        _ab = (ai.bufs[0] if ai.bufs else {}) or {}
+        if SA_FLASHMLA:
+            _core = SA_CORES[i]
+            _wqb = _ab.get("wq_b_part")
+            if _wqb is None:
+                _wqb = ai.w.get("wq_b_part")
+            assert _wqb is not None, f"L{i}: wq_b_part missing for SA_FLASHMLA"
+            _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
+            # indices: small H2D once; q-prep + FlashMLA + fused + mxfp8 live inside the CUDA graph
+            _core.set_indices(ai.w["window_rows"], None)
+            if HOSTT and not _CAP:
+                _HW["sa_flash_prep"] = _HW.get("sa_flash_prep", 0.0) + time.perf_counter() - _t0
+            if _core._kc is None:
+                _kc = ai.w["window_cache"]
+                if _kc.dim() == 3 and _kc.shape[-1] == 528:
+                    _kc = _kc.reshape(-1, 1, 1, 528)
+                elif _kc.dim() == 2 and _kc.shape[-1] % 528 == 0:
+                    _kc = _kc.view(_kc.shape[0], _kc.shape[1] // 528, 1, 528)
+                _core.bind_prep(_wqb, ai.w["attn_sink"])
+                if SA_FLASHMLA_OQ:
+                    _core.bind_oq(ai.w["o_q"])
+                else:
+                    _core.bind_wob(WO_B_WQ[i], WO_B_WS[i], ai.w["partial"].view(T, HID), in_graph=True)
+                # Under parent-graph capture: bake freqs/pos and warm without a child CUDAGraph
+                # (nested cuGraphLaunch is unsupported). Otherwise capture a child graph for GRAPH=0.
+                if torch.cuda.is_current_stream_capturing():
+                    _core._kc, _core._ek = _kc, None
+                    _core.positions.fill_(int(STEP_POS))
+                    _core._fr.copy_(_core.freqs[int(STEP_POS)])
+                else:
+                    globals()["SA_FLASHMLA_CAPTURES"] = globals().get("SA_FLASHMLA_CAPTURES", 0) + 1
+                    if RANK == 0:
+                        log(f"[sa_flashmla] capture L{i} total={globals().get('SA_FLASHMLA_CAPTURES')}")
+                    _core.capture(_kc, position=STEP_POS, extra_k_cache=None)
+            _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
+            _core.run()  # child replay, or inline into parent graph when capturing
+            if HOSTT and not _CAP:
+                _HW["sa_flash_replay"] = _HW.get("sa_flash_replay", 0.0) + time.perf_counter() - _t0
+            if SA_FLASHMLA_OQ:
+                _tail = ATTN_TAIL[i]
+                _tail.run(R)
+                R = _tail.w["streams_out"].view(T, HC, HID)
+                xx = _tail.w["x_out"].view(T, HID) if "x_out" in _tail.w else aX
+                if not _CAP:
+                    _wait(_tail, f"attn_tail L{i}")
+                    _sync()
+                _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
+                mi.run(xx, R, emb=(None if ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else EG_EMB.get(i)))
+                if not _CAP:
+                    _wait(mi, f"moe L{i}")
+                    _sync()
+                    if HOSTT:
+                        _HW["moe"] = _HW.get("moe", 0.0) + time.perf_counter() - _t0
+                _SX, _SR = xx, R
+                return
+            _bf = ai.w["partial"].view(T, HID)
+            if HOSTT and not _CAP:
+                _HW["sa_flash_wob"] = _HW.get("sa_flash_wob", 0.0)  # in-graph; keep key for log
+        else:
+            _wap = _ab.get("wo_a_part")
+            if _wap is None:
+                _wap = ai.w.get("wo_a_part")
+            assert _wap is not None, f"L{i}: wo_a_part missing for WO_B_LL"
+            _parts = _wap.view(torch.float32).view(-1, T, OL_LOCAL)
+            _act = _parts[0].clone()
+            for _p in range(1, _parts.shape[0]):
+                _act.add_(_parts[_p])
+            _bf = _wo_b_ll.wo_b_ll(_act.bfloat16(), WO_B_WQ[i], WO_B_WS[i], out=ai.w["partial"].view(T, HID))
+        if WO_B_POST and fused_pm:
+            _fm = fused_pm[i]
+            _dst = _fm.w.get("p.wo_b_part")
+            assert _dst is not None, f"L{i}: postmoe missing p.wo_b_part"
+            _dst.copy_(_bf.float().view_as(_dst))
+            _emb = None if ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else EG_EMB.get(i)
+            xx = _fm.run(R, emb=_emb)
+            R = _fm.out_streams().view(T, HC, HID)
+            if not _CAP:
+                _wait(_fm, f"postmoe L{i}")
+                _sync()
+            if HOP_ON and NO_MOE_POST and (GATE_ON or not (EG_ON and i in EG_HOST)):
+                R, xx = _hop_moe(i, R)
+            _SX, _SR = xx, R
+            return
+        if WO_B_POST:
+            _ap = attn_post[i]
+            _dst = _ap.w.get("wo_b_part")
+            assert _dst is not None, f"L{i}: attn_post missing wo_b_part"
+            _dst.copy_(_bf.float().view_as(_dst))
+            _ap.run(R)
+            R = _ap.w["streams_out"].view(T, HC, HID)
+            xx = _ap.w["x_out"].view(T, HID) if "x_out" in _ap.w else aX
+            ai.w["streams_out"].view(T, HC, HID).copy_(R)
+            if "x_out" in ai.w and "x_out" in _ap.w:
+                ai.w["x_out"].view(T, HID).copy_(xx)
+        elif HOP_ON and HOP_ATTN:
+            R, xx = _hop_attn(i, R)
+            ai.w["streams_out"].view(T, HC, HID).copy_(R)
+            ai.w["x_out"].view(T, HID).copy_(xx)
+        else:
+            dist.all_reduce(_bf, group=GROUP)
+            R, xx = _attn_post_ll(i, _bf, R.view(T, HC, HID))
+    elif HOP_ON and HOP_ATTN:
+        R, xx = _hop_attn(i, R)
+    else:
+        R = aR
+        xx = aX                           # the post's next input = this MoE's x
+    if i == 0 and PIN_MOE0 is not None:
+        xx, R = PIN_MOE0
+    _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
+    mi.run(xx, R, emb=(None if ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else EG_EMB.get(i)))
+    if not _CAP:
+        _wait(mi, f"moe L{i}")
+        _sync()
+        if HOSTT:
+            _HW["moe"] = _HW.get("moe", 0.0) + time.perf_counter() - _t0
+    if HOP_ON and NO_MOE_POST and (GATE_ON or not (EG_ON and i in EG_HOST)):
+        R, xx = _hop_moe(i, R)
+        if HEAD_K and "head_w" in moe[i].w:   # 12.59.2: the head runs here, after the hop, not in the MoE
+            moe[i].w["logits"].copy_(_head_logits(i, xx.view(T, HID)))
+        if i in GATE_K and os.environ.get("DSV41_E2E_GATE_LAUNCH", "1") != "0":   # 12.59.5 (the flag: isolation runs)
+            _gsk, _gw = GATE_K[i]
+            if _gw["streams"].data_ptr() != R.data_ptr():
+                _gsk.rebind("streams", R.data_ptr())
+            _gsk.launch_stream(torch.cuda.current_stream().cuda_stream, False)
+    else:
+        R = mR
+        # (norm_next) the next attention's x; the last layer's: the head's input. An Engram host writes no x_out --
+        # EG_LAYERS follows every host with its own layer, which overwrites xx from R'' first. With EG_NX_INK the
+        # kernel's gate does write it (13.ar.35), so the host derives nothing there.
+        xx = mX if (EG_NX_INK or not (EG_ON and i in EG_HOST)) else xx
+    if not _CAP and a.sync_every and (i + 1) % a.sync_every == 0 and i + 1 < a.layers:
+        _sync()
+    _SX, _SR = xx, R
+
+
+def _segment(lo: int, hi: int) -> None:
+    global _SX, _SR
+    for i in range(lo, hi + 1):
+        if EG_ON and EG_ASYNC and i in EG_LAYERS:
+            # (FINDINGS 12.59.18) the derivation is device-side, so it belongs inside the graph wherever the layer is
+            # -- including at a segment's FIRST layer. Excluding that case (i > lo) is what made "a break just before
+            # an Engram layer, derivation still captured" unbuildable, i.e. it left seg3 and seg1 differing by two
+            # things at once instead of one.
+            # (FINDINGS 12.62.37) EG_X: standalone gate NX already wrote X_EG; skip torch derive (oneseg root cause).
+            if EG_X_ON or EG_NX_INK:
+                pass          # (13.ar.35) the in-kernel gate wrote x_out
+            elif DERIVE_MODE == "copy":
+                # (FINDINGS 12.59.21) bisect: compute the derivation ONCE at capture time into a staging buffer and
+                # capture only the copy. Every step of this harness feeds the same row/position, so a staging value
+                # frozen at capture is the value the host path would write -- which makes this a valid run whose only
+                # difference from the host path is "a captured copy instead of a captured chain".
+                X_EG[0].copy_(X_EG_STAGE[i])
+            else:
+                eg_next_x_into(X_EG[0], moe[i - 1], i, dev)
+            # (13.ar.35) with EG_NX_INK the kernel's own gate wrote x_out for this attention: read it where the MoE
+            # left it, and this segment derives nothing at all.
+            _SX = moe[i - 1].w["x_out"] if EG_NX_INK else X_EG
+            # EG_X: bind R'' at streams_eg (gate output, fixed address) — no torch copy inside the graph.
+            # Without EG_X, keep R_EG.copy_ (12.59.20: bare view alone did not fix hopin1 while derive was captured).
+            if EG_X_ON:
+                _SR = moe[i - 1].w["streams_eg"].view(T, HC, HID)
+            elif RBIND:
+                # (13.ar.34) DSV41_EG_RBIND: bind R' where the MoE already wrote it instead of copying it into
+                # R_EG. streams_eg is a static buffer of the producing layer, so its address is fixed for the
+                # graph -- the copy exists only because 12.59.20 could not bind the view while the derive chain
+                # was captured. With the derive now one kernel (13.ar.32) there is nothing left to alias, and
+                # this removes one memcpy node and its two synchronous edges from every Engram boundary.
+                _SR = moe[i - 1].w["streams_eg"].view(T, HC, HID)
+            else:
+                R_EG.copy_(moe[i - 1].w["streams_eg"].view(T, HC, HID))
+                _SR = R_EG
+            if os.environ.get("DSV41_E2E_EG_RCHECK", "0") != "0" and RANK == 0 and not _CAP:
+                _so = HOPOUT.get(i - 1, (None, None))[0]
+                _eg = moe[i - 1].w["streams_eg"]
+                def _fp(t):
+                    return int(t.view(torch.int32).to(torch.int64).sum()) if t is not None else None
+                log(f"[eg-rcheck] L{i} hop.so ptr={None if _so is None else _so.data_ptr()} fp={_fp(_so)} "
+                    f"streams_eg ptr={_eg.data_ptr()} fp={_fp(_eg)} "
+                    f"same_ptr={(_so is not None and _so.data_ptr()==_eg.data_ptr())} "
+                    f"same_fp={_fp(_so)==_fp(_eg)}")
+        _sublayer(i)
+
+
+def _segments():
+    """The step's launch ranges, split at every layer whose x the HOST has to derive.
+
+    An Engram layer's attention reads norm(pre . R''), and R'' is a device value the previous kernels just wrote, so
+    that read needs a real synchronize -- which a CUDA graph cannot contain. Everything between two such layers is a
+    pure launch stream and becomes one graph: without this, the harness pays 80 host round trips (1.79 ms of the
+    5.04 ms step) to submit work the GPU could have started itself. EG_ASYNC removes the need for those cuts (the
+    re-derivation is a few device ops on the launch stream): the whole step is one segment, and its graph carries a
+    reset_gen first so that every replay starts from the same launch number (which is what made the multi-replay
+    graphs non-idempotent, FINDINGS 12.45.4)."""
+    # (FINDINGS 12.59.18) CUTS places the segment boundaries explicitly, which is the only way to ask "is it the
+    # derivation being inside the graph, or is it that nothing breaks the step right after it?" -- an EG-only cut
+    # always puts the boundary exactly at the Engram layer, so the two questions cannot be separated.
+    if EG_ASYNC and not CUTS:
+        return [(0, a.layers - 1)]
+    cuts = CUTS if CUTS else [c for c in (sorted(EG_LAYERS) if EG_ON else []) if 0 < c < a.layers]
+    segs, lo = [], 0
+    for c in cuts:
+        if c > lo:
+            segs.append((lo, c - 1))
+        lo = c
+    segs.append((lo, a.layers - 1))
+    return segs
+
+
+def _seg_entry(lo: int):
+    """The (x, R) a segment's first sublayer binds: the embedding or the Engram layer's re-derived x, and zeros or the
+    Engram host's R''. Only used at capture time -- a replay reads the buffers."""
+    if lo == 0:
+        return x, zeros_R
+    if EG_ON and lo in EG_LAYERS:
+        R_EG.copy_(moe[lo - 1].w["streams_eg"].view(T, HC, HID))
+        return X_EG, R_EG
+    # (FINDINGS 12.59.18) a cut that is NOT at an Engram layer: layer lo-1's hop already published its (streams, x)
+    # into fixed per-task buffers (AllReduceMHC._obuf), so they can serve as the next segment's entry addresses. A
+    # value that is already in a static buffer is all a captured graph can bind -- the host tensors the launch chain
+    # passes around are the same addresses, they are just not reachable by name from here.
+    if HOP_ON and (lo - 1) in HOPOUT:
+        so, xo = HOPOUT[lo - 1]
+        e = _SEG_ENTRY.get(lo)
+        if e is None:                   # (12.62.68) the stable pair; _refresh_entry fills it, never the graph
+            e = (torch.empty(T, HID, dtype=xo.dtype, device=xo.device),
+                 torch.empty(T, HC, HID, dtype=so.dtype, device=so.device))
+            _SEG_ENTRY[lo] = e
+            _refresh_entry(lo)
+        return e[0], e[1]
+    raise RuntimeError(f"segment entry for layer {lo}: not an Engram layer and no hop output for {lo - 1}")
+
+
+def _refresh_entry(lo: int) -> None:
+    """(12.62.68) Copy the hop output a cut enters from into its stable _SEG_ENTRY pair.
+
+    Host-side and outside every graph: called once after a capture, and once per replay at the boundary (where
+    the segment's own torch.cuda.synchronize has already drained the previous graph, so the hop's slots hold
+    that segment's result). A captured copy would re-read the rotated slot on every replay, which is the bug."""
+    if not (HOP_ON and (lo - 1) in HOPOUT):
+        return
+    so, xo = HOPOUT[lo - 1]
+    e = _SEG_ENTRY.get(lo)
+    if e is None:
+        e = (torch.empty(T, HID, dtype=xo.dtype, device=xo.device),
+             torch.empty(T, HC, HID, dtype=so.dtype, device=so.device))
+        _SEG_ENTRY[lo] = e
+    e[0].copy_(xo.view(T, HID))
+    e[1].copy_(so.view(T, HC, HID))
+
+
+GRAPH_RESET = os.environ.get("DSV41_E2E_GRAPH_RESET", "0") != "0"   # DEPRECATED (FINDINGS 12.59): barrier bookkeeping
+
+
+def _reset_gen(stream=None) -> None:
+    """Zero this GPU's launch number, arrival count and hello slot on the capture stream (one call per rank: every
+    rank owns its own three words). Inside a whole-step graph this would make replay k start where replay 1 did.
+
+    DEPRECATED (FINDINGS_correctness.md 12.59, 2026-11-29): this resets a barrier's bookkeeping, and the barrier is
+    abolished on the hop chain -- the 3-generation mailbox is data-driven, so there is nothing per-replay to reset.
+    Do not reach for GRAPH_RESET to explain a hop drift.
+
+    MEASURED, and why it is OFF by default: it deadlocks. Zeroing this rank's copy of the EXCHANGE_HELLO slots also
+    wipes what a peer may already have written for the step it is still in (the ranks are not host-synchronized per
+    step -- that is the point of the kernel's start barrier), and a peer that has finished its last launch never
+    writes that number again, so the wait for it cannot be satisfied. Measured: 8 ranks, all SMs at 100%, the step
+    never returning. A per-replay reset needs a rendezvous that is atomic with it (a device-side "all ranks are done
+    with the previous step, now zero" kernel), not a stream op in front of the first launch."""
+    lay = (FSUB[0][0] if FUSE else attn[0])
+    lay.sk.reset_gen(int(stream if stream is not None else torch.cuda.current_stream().cuda_stream))
+
+
+# ---- DSV41_GRAPH_PDL: make the captured graph's kernel-to-kernel edges programmatic --------------------
+# The static megakernels already carry the PDL instructions (STATIC_PDL_TRIGGER emits
+# `griddepcontrol.launch_dependents`, and every kernel's front does `griddepcontrol.wait` before it reads the
+# previous launch's output). In a *captured* graph those are inert: a graph edge is "the upstream node
+# completed", so the next kernel's CTAs cannot even launch until the previous one has fully drained. That is the
+# 5.1 us per-layer gap measured between launches (FINDINGS 12.62.73: sum 0.254 ms over the 39 gaps of a step).
+# CUDA 12.3+ can express the PDL edge in a graph: an edge from the upstream kernel's PROGRAMMATIC port (which
+# fires on `griddepcontrol.launch_dependents`) of type cudaGraphDependencyTypeProgrammatic. Measured on this
+# driver (torch 2.14/cu13.0): from_port=1, to_port=0, type=1 is the only combination cuGraphAddDependencies_v2
+# accepts, and a graph built that way replays correctly.
+#
+# Only edges between two of OUR megakernels are converted: a torch kernel does not `griddepcontrol.wait`, so
+# letting one start early would have it read the previous node's output while it is still being written. The
+# filter is the node's kernel symbol name.
+GRAPH_PDL = int(os.environ.get("DSV41_GRAPH_PDL", "0") or 0)   # 0 off, 1 convert, 2 convert + print the nodes
+MOE_SLOT = os.environ.get("DSV41_MOE_SLOT", "0") == "1"
+MEGA_XLAYER_PDL = os.environ.get("DSV41_MEGA_XLAYER_PDL", "0") == "1"
+if MEGA_XLAYER_PDL and not (MEGA_PROJECTION_SLOTS and GRAPH_PDL):
+    raise SystemExit("Mega cross-layer PDL requires projection slots and DSV41_GRAPH_PDL=1")
+_EDGE_T_PROG, _PORT_PROG, _PORT_DEF = 1, 1, 0
+
+
+class _GraphEdgeData(ctypes.Structure):
+    _fields_ = [("from_port", ctypes.c_ubyte), ("to_port", ctypes.c_ubyte),
+                ("type", ctypes.c_ubyte), ("reserved", ctypes.c_ubyte * 5)]
+
+
+def _graph_kernel_name(lib, node) -> str:
+    """The symbol CUfunction. cuGraphKernelNodeGetParams' first field is the func pointer; cuFuncGetName names it."""
+    buf = (ctypes.c_ubyte * 64)()
+    if lib.cuGraphKernelNodeGetParams(ctypes.c_void_p(node), ctypes.byref(buf)) != 0:
+        return ""
+    func = ctypes.c_void_p.from_buffer(buf).value
+    if not func:
+        return ""
+    name = ctypes.c_char_p()
+    if lib.cuFuncGetName(ctypes.byref(name), ctypes.c_void_p(func)) != 0 or not name.value:
+        return ""
+    return name.value.decode("utf-8", "replace")
+
+
+def _pdl_edges(g, *, cross_layer_edges=0) -> None:
+    """Convert eligible edges after capture and before graph instantiation."""
+    try:
+        lib = ctypes.CDLL("libcuda.so.1")
+        if not hasattr(lib, "cuGraphAddDependencies_v2"):
+            raise RuntimeError("driver has no cuGraphAddDependencies_v2")
+        h = ctypes.c_void_p(g.raw_cuda_graph())
+        n = ctypes.c_size_t(0)
+        if lib.cuGraphGetNodes(h, None, ctypes.byref(n)) != 0:
+            raise RuntimeError("cuGraphGetNodes count failed")
+        nodes = (ctypes.c_void_p * n.value)()
+        if lib.cuGraphGetNodes(h, nodes, ctypes.byref(n)) != 0:
+            raise RuntimeError("cuGraphGetNodes failed")
+        t = ctypes.c_int(0)
+        kind, name = {}, {}
+        for i in range(n.value):
+            lib.cuGraphNodeGetType(ctypes.c_void_p(nodes[i]), ctypes.byref(t))
+            kind[i] = t.value
+            name[i] = _graph_kernel_name(lib, nodes[i]) if t.value == 0 else ""
+        if GRAPH_PDL >= 2 and RANK == 0:
+            log("[pdl] graph nodes: " + " | ".join(
+                "%d:%s%s" % (i, "kernel" if kind[i] == 0 else "type%d" % kind[i],
+                             (":" + name[i]) if name[i] else "") for i in range(n.value)))
+        projection_pairs = set(zip(
+            ("mega_slot_attn", "mega_slot_wo_a", "mega_slot_wo_b", "mega_slot_mhc"),
+            ("mega_slot_wo_a", "mega_slot_wo_b", "mega_slot_mhc", "mega_slot_moe"),
+        ))
+        moe_tail = "mega_slot_moe"
+        if MEGA_HOP_B_SPLIT:
+            moe_tail = "mega_slot_moe_collect"
+            # (DSV41_MOE_SLOT) the producer is cut again at the experts, so the collector's upstream is the producer's tail
+            projection_pairs.add(("mega_slot_moe_mid" if MOE_SLOT else "mega_slot_moe", moe_tail))
+        cross_pair = (moe_tail, "mega_slot_attn")
+        slot_symbols = {symbol for pair in projection_pairs for symbol in pair}
+        def _slot_symbol(symbol):
+            # NVCC reports Itanium-mangled names for these global functions.
+            return next((s for s in slot_symbols if symbol == s or symbol.startswith(f"_Z{len(s)}{s}")), "")
+
+        # The legacy fused path uses a single repeated kernel symbol.
+        tally = {}
+        for i in range(n.value):
+            if name[i]:
+                tally[name[i]] = tally.get(name[i], 0) + 1
+        if not tally:
+            raise RuntimeError("PDL capture has no named kernels")
+        mega = max(tally, key=lambda k: tally[k])
+        # (13.ar.33) the fused Engram kernel is ours too: it waits with cudaGridDependencySynchronize and releases with
+        # cudaTriggerProgrammaticLaunchCompletion, so the edges in and out of it are as safe to convert as a
+        # megakernel's (a torch kernel, which cannot do either, is what kept those 34 edges synchronous).
+        mine = {i for i in range(n.value) if name[i] == mega or "engram_pre_norm_kernel" in name[i]}
+        slots = {i: _slot_symbol(symbol) for i, symbol in name.items()} if MEGA_PROJECTION_SLOTS else {}
+        expected = {i for i, symbol in slots.items() if symbol in {dst for _, dst in projection_pairs}}
+        if MEGA_HOP_B_SPLIT:
+            counts = [sum(symbol == s for symbol in slots.values()) for s in ("mega_slot_moe", moe_tail)]
+            if counts != [cross_layer_edges + 1] * 2:
+                raise RuntimeError(f"Hop B capture expected {cross_layer_edges + 1} producer/collector pairs; got {counts}")
+        if MEGA_PROJECTION_SLOTS and not expected:
+            raise RuntimeError("PDL capture has no projection slots")
+        covered, cross_covered = set(), set()
+        ne = ctypes.c_size_t(0)
+        if lib.cuGraphGetEdges_v2(h, None, None, None, ctypes.byref(ne)) != 0 or not ne.value:
+            raise RuntimeError("PDL capture has no readable graph edges")
+        fr = (ctypes.c_void_p * ne.value)()
+        to = (ctypes.c_void_p * ne.value)()
+        ed = (_GraphEdgeData * ne.value)()
+        if lib.cuGraphGetEdges_v2(h, fr, to, ed, ctypes.byref(ne)) != 0:
+            raise RuntimeError("cuGraphGetEdges_v2 failed")
+        def _ptr(x):
+            if x is None:
+                return 0
+            if isinstance(x, int):
+                return x
+            v = getattr(x, "value", x)
+            return int(v or 0)
+        idx = {_ptr(nodes[i]): i for i in range(n.value)}
+        conv, seen, verbose = 0, 0, (GRAPH_PDL >= 3 and RANK == 0)
+        oq_pdl = SA_FLASHMLA_OQ and os.environ.get("DSV41_SA_FLASHMLA_PDL", "0") == "1"
+        oq_edges = {"partial->combine": 0, "partial->tail": 0, "combine->tail": 0}
+
+        def oq_kind(symbol):
+            if symbol.startswith(("partial_gluon", "_Z13partial_gluon")):
+                return "partial"
+            if symbol.startswith(("_combine", "_Z8_combine")):
+                return "combine"
+            if symbol.startswith(("layer_kernel", "_Z12layer_kernel")):
+                return "tail"
+            return ""
+
+        cross_cand = 0
+        skip_none = skip_mine = skip_prog = fail_rm = fail_add = 0
+        if verbose:
+            log("[pdl] mine = %s" % sorted(mine))
+        for e in range(ne.value):
+            a, b = idx.get(_ptr(fr[e])), idx.get(_ptr(to[e]))
+            if verbose and seen < 9999:
+                log("[pdl] edge %d: %s -> %s  idx %s..%s  ports %d->%d type %d  mine %s/%s"
+                    % (e, hex(_ptr(fr[e])), hex(_ptr(to[e])), a, b, ed[e].from_port, ed[e].to_port,
+                       ed[e].type, (a in mine) if a is not None else "?",
+                       (b in mine) if b is not None else "?"))
+                seen += 1
+            if a is None or b is None:
+                skip_none += 1
+                continue
+            pair = (slots.get(a), slots.get(b))
+            cross_cand += bool(MEGA_XLAYER_PDL and slots.get(b) == "mega_slot_attn" and slots.get(a) in slot_symbols)
+            # the cross-layer edge is the one INTO a layer's attention: whatever the previous layer's tail kernel is (the
+            # collector, or the producer when the collector is elsewhere), starting the attention early is safe -- it
+            # waits inside for the flag/counter it needs, exactly as it does when the edge is a projection edge.
+            is_cross = MEGA_XLAYER_PDL and slots.get(b) == "mega_slot_attn" and slots.get(a) in slot_symbols
+            eligible = (pair in projection_pairs or is_cross) if MEGA_PROJECTION_SLOTS else a in mine and b in mine
+            oq_edge = f"{oq_kind(name[a])}->{oq_kind(name[b])}" if oq_pdl else ""
+            eligible = eligible or oq_edge in oq_edges
+            covered_kind = cross_covered if is_cross else covered
+            if not eligible:
+                skip_mine += 1
+                continue
+            if ed[e].type == _EDGE_T_PROG:
+                covered_kind.add(b)
+                skip_prog += 1
+                if oq_edge in oq_edges:
+                    oq_edges[oq_edge] += 1
+                continue
+            f1 = (ctypes.c_void_p * 1)(_ptr(fr[e]))
+            t1 = (ctypes.c_void_p * 1)(_ptr(to[e]))
+            d1 = (_GraphEdgeData * 1)(_GraphEdgeData(ed[e].from_port, ed[e].to_port, ed[e].type,
+                                                    (ctypes.c_ubyte * 5)(0, 0, 0, 0, 0)))
+            one = ctypes.c_size_t(1)
+            r1 = lib.cuGraphRemoveDependencies_v2(h, f1, t1, d1, one)
+            if r1 != 0:
+                fail_rm += 1
+                continue
+            prog = (_GraphEdgeData * 1)(_GraphEdgeData(_PORT_PROG, _PORT_DEF, _EDGE_T_PROG,
+                                                       (ctypes.c_ubyte * 5)(0, 0, 0, 0, 0)))
+            r2 = lib.cuGraphAddDependencies_v2(h, f1, t1, prog, one)
+            if verbose and seen < 9999:
+                log("[pdl] edge %d rc: remove=%d add=%d" % (e, r1, r2))
+                seen += 1
+            if r2 == 0:
+                covered_kind.add(b)
+                conv += 1
+                if oq_edge in oq_edges:
+                    oq_edges[oq_edge] += 1
+            else:
+                fail_add += 1
+                restore = lib.cuGraphAddDependencies_v2(h, f1, t1, d1, one)
+                if restore:
+                    raise RuntimeError(f"could not restore graph edge {a}->{b}: CUDA {restore}")
+        if oq_pdl:
+            tails = oq_edges["partial->tail"] + oq_edges["combine->tail"]
+            if tails != cross_layer_edges + 1:
+                raise RuntimeError(f"FlashMLA OQ PDL covered {tails}/{cross_layer_edges + 1} tail edges: {oq_edges}")
+            log(f"[pdl] FlashMLA OQ edges: {oq_edges}")
+        if MEGA_PROJECTION_SLOTS and (covered != expected or fail_rm or fail_add):
+            raise RuntimeError(f"projection PDL covered {len(covered)}/{len(expected)} slots; "
+                               f"remove failures={fail_rm}, add failures={fail_add}")
+        if MEGA_XLAYER_PDL:
+            if len(cross_covered) != cross_cand or fail_rm or fail_add:
+                raise RuntimeError(f"cross-layer PDL covered {len(cross_covered)}/{cross_cand} candidate edges "
+                                   f"(predicted {cross_layer_edges}); remove failures={fail_rm}, add={fail_add}")
+            log(f"[pdl] cross-layer MoE -> Attention: {len(cross_covered)}/{cross_cand} edges programmatic; "
+                f"{cross_layer_edges} layer boundaries predicted (one has a host kernel between tail and attention)")
+        log("[pdl] %d of %d edges converted to programmatic (symbol %s, %d nodes); "
+            "skip_none=%d skip_mine=%d skip_prog=%d fail_rm=%d fail_add=%d"
+            % (conv, ne.value, mega, len(mine), skip_none, skip_mine, skip_prog, fail_rm, fail_add))
+    except Exception as e:
+        if MEGA_PROJECTION_SLOTS or (SA_FLASHMLA_OQ and os.environ.get("DSV41_SA_FLASHMLA_PDL", "0") == "1"):
+            raise
+        log("[pdl] failed (%r)" % (e,))
+
+
+def capture_graph() -> None:
+    """One uncaptured pass over every segment (the warm-up a capture needs), then one graph per segment. The first
+    segment's graph opens with a reset_gen: every replay then starts at launch number 1, which is what the kernel's
+    start barrier (`hello >= gen`) and its exchange-set parity are relative to."""
+    global _CAP, _G, _SEGS, _SX, _SR
+    assert not _CAP and not _G
+    _SEGS = _segments()
+    # Allocate Engram fixed scratch BEFORE cuda graph capture (never inside the graph).
+    _eg_scratch(dev)
+    if DERIVE_MODE == "copy":
+        # the frozen values this mode replays: exactly what the host path would write for the same inputs
+        torch.cuda.synchronize(dev)
+        for _L in EG_LAYERS:
+            if 0 < _L < a.layers:
+                X_EG_STAGE[_L] = eg_next_x(moe[_L - 1], _L, dev).clone()
+        torch.cuda.synchronize(dev)
+    _CAP = True
+    try:
+        _SX, _SR = _seg_entry(0)
+        for k, (lo, hi) in enumerate(_SEGS):
+            if k:
+                _SX, _SR = _seg_entry(lo)
+            _segment(lo, hi)
+        torch.cuda.synchronize(dev)
+        _G = []
+        for k, (lo, hi) in enumerate(_SEGS):
+            g = torch.cuda.CUDAGraph()
+            if GRAPH_PDL:
+                g.register_capture_end_hook(
+                    lambda graph, count=hi - lo: _pdl_edges(graph, cross_layer_edges=count))
+            if lo:
+                _refresh_entry(lo)   # (12.62.68) outside the graph: the entry's contents, not a copy op
+            with torch.cuda.graph(g):
+                _SX, _SR = _seg_entry(lo)
+                if k == 0 and GRAPH_RESET:
+                    _reset_gen()
+                _segment(lo, hi)
+            _G.append(g)
+    finally:
+        _CAP = False
+    if RANK == 0:
+        log(f"captured {len(_G)} graphs over segments {_SEGS} ({a.layers} layers, "
+            f"{sum(h - l + 1 for l, h in _SEGS)} sublayer pairs)")
+
+
+def _sig():
+    """Diagnosis (rank 0): a bitwise fingerprint of the chain's answer after every step.
+
+    A replay of a captured graph must produce the same bits as the launch it replaced, and every step of this harness
+    re-runs the SAME token at the SAME position, so all steps must agree with each other. Printing the first step a
+    fingerprint changes names the replay count at which a captured graph stops being idempotent -- a question about
+    the reset protocol (core.cuh kernel_begin's double-buffered parity), not about the arithmetic."""
+    if not SIG or RANK != 0:
+        return
+    _SIG_IDX[0] += 1
+    # every sublayer's two outputs: the first layer that changes between two steps is where the drift starts, and
+    # which one of the 80 launches it is decides between "a set was not reset" and "a set was read one launch early"
+    cur = {}
+    for i in range(a.layers):
+        for nm, lay in (("attn", attn[i]), ("moe", moe[i])):
+            for t in ("x_out", "streams_out"):
+                v = lay.w.get(t)
+                if v is not None:
+                    cur[f"{nm}{i}.{t}"] = int(v.view(torch.int32).to(torch.int64).sum())
+    lay = moe[-1].w.get("logits")
+    if lay is not None:
+        fp = lay.detach().view(torch.int32).reshape(-1).cpu()
+        _SIG_LOG.append((_SIG_IDX[0], int(fp[0]), int(fp.argmax())))
+    tb = {}
+    for i, (so, xo) in HOPOUT.items():      # the hop's real outputs (the static w holds placeholders on those layers)
+        cur[f"hop{i}.so"] = int(so.view(torch.int32).to(torch.int64).sum())
+        cur[f"hop{i}.xo"] = int(xo.view(torch.int32).to(torch.int64).sum())
+        tb[f"hop{i}.so"] = so.detach()
+        tb[f"hop{i}.xo"] = xo.detach()
+    for _nm, _t in (("x_in", x), ("zeros_R", zeros_R)):
+        cur[_nm] = int(_t.view(torch.int32).to(torch.int64).sum())
+    # (FINDINGS 12.59.15) X_EG on EVERY step, not only the baseline's: it is the one value the host (or, in a
+    # single-segment graph, the captured derivation) feeds an Engram layer, so whether it drifted is what separates
+    # "the input was different" from "the kernel read the same input and wrote different bits". Hashed inside the
+    # baseline branch it could never appear in a drift list, which is exactly when the question gets asked.
+    cur["X_EG"] = int(X_EG.view(torch.int32).to(torch.int64).sum())
+    # (FINDINGS 12.59.18) the hop's INPUT, i.e. the partial the layer's kernel wrote. HOPIN holds the tensor objects
+    # handed to AllReduceMHC (capture-time handles to fixed device buffers), so hashing them reads the live memory and
+    # separates "the producer kernel wrote something else" from "the hop read the right input and produced other bits".
+    for _i, _t in HOPIN.items():
+        if torch.is_tensor(_t) and _t.numel():
+            cur[f"hopin{_i}"] = int(_t.view(torch.int32).to(torch.int64).sum())
+    if _SIG_FIRST[0] is None:
+        # do NOT restart `cur`: the baseline must include every layer's outputs (else layers past the detailed
+        # range read as "new" and the SIG reports a drift that is only its own scope)
+        # every tensor of the first few layers (not just the outputs): attn1 is a Reuse layer, so it reads its source
+        # layer's compress_cache / compress_idx, and a drift in one of THOSE with an unchanged x_out names the kernel
+        # whose side buffer is not being re-armed. X_EG is the host-written Engram input, hashed to separate "the host
+        # fed a different x" from "the kernel read the same x and wrote different bits".
+        for i in range(min(3, a.layers)):
+            for nm, lay in (("attn", attn[i]), ("moe", moe[i])):
+                for k, v in list(lay.w.items()):
+                    if torch.is_tensor(v) and v.numel():
+                        cur[f"{nm}{i}.{k}"] = int(v.view(torch.int32).to(torch.int64).sum()) \
+                            if v.dtype != torch.uint8 else int(v.to(torch.int64).sum())
+                b = lay.bufs[0] if lay.bufs else None
+                for k, v in (b or {}).items():
+                    if torch.is_tensor(v) and v.numel():
+                        cur[f"{nm}{i}/buf.{k}"] = int(v.view(torch.int32).to(torch.int64).sum()) \
+                            if v.dtype != torch.uint8 else int(v.to(torch.int64).sum())
+        _SIG_FIRST[0] = cur
+        _SIG_PREV[0] = cur
+        if SIG_DIFF:
+            _SIG_KEEP[0] = {k: v.clone() for k, v in tb.items()}
+        log(f"  sig step {_SIG_IDX[0]:>2}: baseline ({len(cur)} tensors, all {a.layers} layers + layers 0-2 detail)")
+        return
+    bad = [k for k in cur if _SIG_FIRST[0].get(k) != cur[k]]
+    tag = "" if not bad else f"  <- {len(bad)} differ: {bad[:4]}"
+    log(f"  sig step {_SIG_IDX[0]:>2}: {'same' if not bad else 'drift'}{tag}")
+    if _SIG_PREV[0] is not None:
+        chg = [k for k in cur if _SIG_PREV[0].get(k) != cur[k]]
+        log(f"    vs prev: {'same' if not chg else f'{len(chg)} differ {chg[:4]}'}")
+    _SIG_PREV[0] = cur
+    if SIG_SAVE:
+        os.makedirs(SIG_SAVE, exist_ok=True)
+        with open(os.path.join(SIG_SAVE, f"sig_{_SIG_IDX[0]:02d}.json"), "w") as _fh:
+            json.dump(cur, _fh)
+    if HOP_PTR and HOP is not None:
+        st = HOP._stage_state.tolist()
+        sent = int((HOP._mailbox.view(torch.int16) == -32768).sum())
+        if len(HOPOUT) <= 8:
+            desc = []
+            for i, (so, xo) in HOPOUT.items():
+                xi = HOPIN.get(i)
+                desc.append(f"hop{i} x={xi.data_ptr():#x} so={so.data_ptr():#x} xo={xo.data_ptr():#x}")
+            log(f"    ptr stage {st} sentinels {sent}/{HOP._mailbox.numel()} " + " | ".join(desc))
+        if _SIG_IDX[0] == 2:
+            def _groups(d, f):
+                g = {}
+                for i, t in d.items():
+                    g.setdefault(f(t), []).append(i)
+                return {p: ls for p, ls in g.items() if len(ls) > 1}
+            xg = _groups(HOPIN, lambda t: t.data_ptr())
+            sog = _groups({i: v[0] for i, v in HOPOUT.items()}, lambda t: t.data_ptr())
+            xog = _groups({i: v[1] for i, v in HOPOUT.items()}, lambda t: t.data_ptr())
+            log(f"    alias stage {st} sent {sent} x {xg} so {sog} xo {xog}")
+    if SIG_DIFF and bad and _SIG_IDX[0] <= 4:
+        for k in bad:
+            ref = (_SIG_KEEP[0] or {}).get(k)
+            now = tb.get(k)
+            if ref is None or now is None:
+                continue
+            d = (now.float() - ref.float()).abs().flatten()
+            nz = int((d != 0).sum())
+            if not nz:
+                continue
+            idx = torch.nonzero(d).flatten()[:8].tolist()
+            rel = d / (ref.float().abs().flatten() + 1e-6)
+            log(f"    diff {k}: nz {nz}/{d.numel()} max {float(d.max()):.3e} "
+                f"relmax {float(rel.max()):.3e} first {idx}")
+
+
+_SIG_LOG = []
+_SIG_FIRST = [None]
+SIG_DIFF = os.environ.get("DSV41_E2E_SIG_DIFF", "0") != "0"
+SIG_SAVE = os.environ.get("DSV41_E2E_SIG_SAVE", "")   # a dir: every step's fingerprint as JSON (eager vs graph)
+_SIG_KEEP = [None]
+_SIG_PREV = [None]
+_SIG_IDX = [0]
+HOPOUT = {}
+HOPOUT_A = {}
+# (12.62.68) A segment's entry buffers for a NON-Engram cut, one pair per cut layer: stable, never rotated.
+# HOPOUT's tensors are AllReduceMHC._obuf slots keyed by x.data_ptr() (all_reduce_mhc.py _obuf), and the hop's
+# mailbox rotates over 3 generations, so a graph that BINDS one of those pointers as a segment entry reads a
+# different generation every 3 replays. Measured with DSV41_E2E_SIG_DIFF: hop1.so/hop1.xo drift at replay 3,
+# hop2 at 5, hop3 at 8 -- one layer further every 3 steps, which is the generation count. Filling these on the
+# host at the boundary (_refresh_entry, after the segment's synchronize) gives the graph a pointer whose
+# meaning does not move.
+_SEG_ENTRY = {}
+_HOP_SNAP = {}      # per layer, the hop's (streams_out, x_out) tensors (the SIG's real per-layer state)
+HOPIN = {}       # per layer, the hop's x (the TP partial it publishes)
+
+
+_PIN_LOGGED = False
+
+
+def _pin_all(mods):
+    """Test copy only (13.ar.112): redirect a launch-number pin from attn[0].sk to every module
+    the graph launches. Under FUSE the attn modules exist but no launch from the graph targets
+    them, so the original pin wrote a gen_sm nothing read."""
+    class _All:
+        def zero_gen_sm(self, stream, value):
+            global _PIN_LOGGED
+            if not _PIN_LOGGED:
+                _PIN_LOGGED = True
+                if RANK == 0:
+                    log(f"  [pin] {len(mods)} module(s), first {type(mods[0]).__name__}, "
+                        f"gen_sm <- {value} (next launch reads {value + 1}), "
+                        f"{'FUSE' if FUSE else 'chain'}")
+            for m in mods:
+                m.sk.zero_gen_sm(stream, value)
+    assert mods, "pin target list is empty"
+    return _All()
+
+
+def step():
+    _STEP_NO[0] += 1
+    # TEST COPY (13.ar.112): the eager probe step runs before capture, when _G is empty, so the
+    # PIN_GEN block below (inside `if _G:`) never covered its launch; the fused kernel hung there at
+    # gen 1 (odd) with no pin written. Pin the eager path with the same value.
+    if not _G and os.environ.get("DSV41_E2E_PIN_GEN", "0") != "0":
+        _pin_all(fused if FUSE else attn).zero_gen_sm(
+            torch.cuda.current_stream().cuda_stream,
+            int(os.environ.get("DSV41_E2E_PIN_GEN", "0")) - 1)
+        torch.cuda.synchronize(dev)
+    # (13.ar.18) DIAGNOSIS: DSV41_E2E_STEP_GEN_PIN keeps the generation constant, so the step's device state no
+    # longer advances; the question it answers is whether the step alternation is carried by the generation at all.
+    if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
+        STEP_GEN.add_(1)   # (12.59.6) every rank the same value: the 3-generation kv reads gen % 3
+    if STEP_GEN_OFF is not None:   # (12.59.10) the gate's index, deliberately off: the sentinel's negative control
+        STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
+    """One decode step: the layers' launches in order (the last MoE's kernel also runs the head), as 3 graph replays
+    joined by the 2 host-side Engram derivations."""
+    global _SX, _SR
+    if CLR_IDX:                              # diagnosis: the Reuse layers' top-k back to the pre-producer value
+        done = set()
+        for sa in attn:
+            t = sa.w.get("compress_idx")
+            if t is not None and t.data_ptr() not in done:
+                done.add(t.data_ptr())
+                t.fill_(-1)
+    if DEBUG:
+        print(f"[e2e] rank {RANK} entering the step: rows {T}, positions {int(p[0])}", flush=True)
+    if TABLES is not None:                   # once for the step: every attention layer reads these (see attn's build)
+        Lm.attn_demo.window_tables(TABLES)
+        if SA_MEGA_DSM:
+            for sa in attn:
+                Lm.attn_demo.compress_lengths(sa.w, sa.ratio)
+    Lm.set_launch_stream()                   # (all 80 launches are on this step's stream: cached, see _launch)
+    if DRIFT_US is not None and RANK == DRIFT_US[0]:   # (12.59.10) this rank starts its step late: the drift injection
+        torch.cuda._sleep(int(DRIFT_US[1] * 1e-6 * _DRIFT_CLK))
+    if HOP_ON and HOP is not None and HOP_RESET:
+        # (12.59.7) DIAGNOSIS ONLY, and it deadlocks: the ring advances itself -- the publisher reads stage_state[0]
+        # (NEXT_STAGE), writes generation `stage`, then sets stage_state[1] = stage; the consumer polls
+        # stage_state[1] and re-arms the generation it read. Forcing both words back to 0 and wiping all three
+        # generations every step is not a re-arm, it is a protocol reset in the middle of one: a rank that is still
+        # polling generation g in step n has its fragments overwritten with sentinels by a rank that already entered
+        # step n + 1, so it never sees them, never finishes, never publishes its own contribution, and every rank
+        # ends up spinning. Measured (8 ranks, 1 layer, --pdl 1, GATE_LAUNCH=0): step 1 clean, step 2 hangs
+        # in the hop with all SMs idle, 7 ranks exit on the watchdog, 1 spins at 100%. The ring needs no per-step
+        # host op: 3 generations tolerate a drift of 2 steps, which is the whole point of it.
+        HOP._stage_state.zero_()
+        HOP._mailbox.view(torch.int16).fill_(-32768)
+        if HOP_SYNC:                         # diagnosis: is the re-arm ordered before the replay?
+            torch.cuda.synchronize(dev)
+    # (13.ar.18) DIAGNOSIS: DSV41_E2E_HEAD_SYNC drains the step's one host-side op (the generation bump) before the
+    # graph is launched, so the replay's head (reset_gen) cannot race a kernel still in flight from the host stream.
+    # The question it answers is whether the step alternation comes from the step boundary's ordering.
+    if os.environ.get("DSV41_E2E_HEAD_SYNC", "0") != "0":
+        torch.cuda.synchronize(dev)
+    if _G:
+        # (13.ar.21) PIN_GEN: zero the per-SM launch number before the replay, so every step runs the graph on the
+        # same side of the parity it indexes its double-buffered state with. Measured, that parity is worth 760 us a
+        # replay (even 2888-2934, odd 3640-3668), and a step is one replay, so a step pinned to the even side is the
+        # whole alternation removed. It is a stream op in front of the replay, i.e. outside the timed interval.
+        if os.environ.get("DSV41_E2E_PIN_GEN", "0") != "0":
+            # the value written is one less than the launch number the replay will run with, so PIN_GEN=1 makes the
+            # replay run on gen 2 (even), the fast side. The sync is not optional: the fill is on the caller's stream
+            # and the replay is on the graph's captured one, and unordered the fill lands on either side of it
+            # (measured: without it the pin alternated anyway).
+            _pin_all(fused if FUSE else attn).zero_gen_sm(torch.cuda.current_stream().cuda_stream,
+                                   int(os.environ.get("DSV41_E2E_PIN_GEN", "0")) - 1)
+            torch.cuda.synchronize(dev)
+        # (13.ar.19) DIAGNOSIS: a step is exactly one cudaGraphLaunch, so a step-index period and a launch-count
+        # period are the same thing here. DSV41_E2E_EXTRA_REPLAYS replays the graph again with each replay timed
+        # separately: a pair that differs is a property of the launch sequence, not of the step boundary.
+        _xf = os.environ.get("DSV41_E2E_EXTRA_REPLAYS", "0") != "0"
+        _fe0, _fe1 = torch.cuda.Event(True), torch.cuda.Event(True)
+        _gen0 = None
+        if _xf:
+            _fe0.record()
+            if RANK == 0 and os.environ.get("DSV41_E2E_READ_GEN", "0") != "0":
+                attn[0].sk.wait()
+                _gen0 = attn[0].sk.read_gen()
+                log(f"  gen before replay: {_gen0}")
+        for k, (lo, hi) in enumerate(_SEGS):
+            if lo:
+                # The break itself: a host synchronize is what a captured graph cannot contain, and it is the
+                # variable under test (FINDINGS 12.59.18). (12.59.18) only an Engram layer's entry needs the
+                # re-derivation; a plain cut takes its entry from the previous hop's fixed buffers.
+                torch.cuda.synchronize(dev)
+                if (not EG_ASYNC) and EG_ON and lo in EG_LAYERS and not EG_X_ON:
+                    eg_next_x_into(X_EG[0], moe[lo - 1], lo, dev)
+                    # (12.62.67) R'' too, exactly as the eager path below does. _seg_entry bound R_EG's POINTER into
+                    # the graph, so replaying without this refreshes x and leaves R'' at its CAPTURE-TIME contents:
+                    # the Engram layer then mixes the wrong residual, and the answer drifts with the number of
+                    # replays (measured: EG_ASYNC=0, 40 layers, REPS=1 -> the correct value, REPS=8 -> two different
+                    # wrong ones across runs). The eager path never had this because it re-copies R_EG per layer.
+                    R_EG.copy_(moe[lo - 1].w["streams_eg"].view(T, HC, HID))
+                _refresh_entry(lo)       # (12.62.68) the non-Engram cut's stable pair, from this segment's result
+            _G[k].replay()
+        _gr = None
+        if _xf:
+            _fe1.record()
+            torch.cuda.synchronize(dev)
+            if RANK == 0 and _gen0 is not None:
+                _gr = attn[0].sk.read_gen()
+                log(f"  gen after replay: {_gr} (delta {_gr - _gen0})")
+            # (13.ar.26) DSV41_E2E_PIN_EACH: re-pin the launch number before every replay, so dbuf_par (and egen)
+            # is the SAME on every replay. The only difference between two back-to-back replays is which set of the
+            # double buffer they use; with the parity held constant that difference is gone. Timing only: a set that
+            # is never re-reset does not carry the right accumulators, so correctness is expected to fail here.
+            _pin_each = int(os.environ.get("DSV41_E2E_PIN_EACH", "0"))
+            for _r in range(int(os.environ.get("DSV41_E2E_EXTRA_REPLAYS", "0"))):
+                if _pin_each:
+                    _pin_all(fused if FUSE else attn).zero_gen_sm(torch.cuda.current_stream().cuda_stream, _pin_each - 1)
+                    torch.cuda.synchronize(dev)
+                # (13.ar.46) --flush-l2-mb only flushed inside the timed loop, so the extra-replay probe this
+                # section reads was always measured with a warm L2: every "L2 residency does not explain it" reading
+                # taken here was taken without the flush. Flush here too, before the replay's event, so a replay that
+                # starts cold can be compared with one that starts warm.
+                if a.flush_l2_mb > 0:
+                    torch.empty(a.flush_l2_mb << 20, dtype=torch.uint8, device=dev).zero_()
+                _pe0, _pe1 = torch.cuda.Event(True), torch.cuda.Event(True)
+                _pe0.record()
+                for k in range(len(_G)):
+                    _G[k].replay()
+                _pe1.record()
+                torch.cuda.synchronize(dev)
+                # (13.ar.25) DSV41_E2E_REPLAY_SPAN: split each replay into its prologue and its task phase, using the
+                # stamps the kernel already writes (STAMP_START at the SM's first instruction, g.start_barrier after
+                # the reset loop and the cross-rank barrier, STAMP_END at the last task). Layer 0 is the first launch
+                # of the replay, so it carries the alternation. entry->barrier is the prologue, barrier->end the work.
+                _sp = int(os.environ.get("DSV41_E2E_REPLAY_SPAN", "0"))
+                if RANK == 0 and _sp:
+                    # (13.ar.27) _sp == 1: layer 0 only (prologue vs task phase). _sp == 2: every launch, as one
+                    # compact row of (name, entry->end) so a fast replay and a slow replay can be diffed layer by
+                    # layer. The span is entry->end on GPU 0: both stamps are globaltimer on that one GPU, so no
+                    # cross-rank basis is needed.
+                    import numpy as _np2
+                    from mirage.mpk.static_harness import Harness as _H2
+                    _launches = ([(f"a{i}", attn[i].sk) for i in range(a.layers)] +
+                                 [(f"m{i}", moe[i].sk) for i in range(a.layers)])
+                    if _sp == 1:
+                        _launches = _launches[:1]
+                    _parts = []
+                    _tot = 0.0
+                    for _nm2, _sk2 in _launches:
+                        _ld = _sk2.layout()
+                        _st = _H2(_sk2)._array(0, "stamps", _np2.int64).reshape(_ld["num_sms"], _ld["num_stamps"])
+                        _e = int(_st[:, _ld["stamp_start"]].min())
+                        _b = int(_H2(_sk2)._array(0, "start_barrier", _np2.int64)[0])
+                        _x = int(_st[:, _ld["stamp_end"]].max())
+                        _parts.append((_nm2, (_x - _e) / 1e3, (_b - _e) / 1e3))
+                        _tot += (_x - _e) / 1e3
+                    if _sp == 1:
+                        _nm2, _ee, _eb = _parts[0]
+                        log(f"    span entry->bar {_eb:.1f} us  bar->end {_ee - _eb:.1f} us  entry->end {_ee:.1f} us")
+                    else:
+                        # (13.ar.30) the gap in front of each launch: previous end -> this entry, from the absolute
+                        # stamps. A boundary with the Engram torch chain between the two megakernels (EG_LAYERS: the
+                        # chain sits after moe[L-1] and before attn[L]) shows it as a gap, a plain boundary does not.
+                        _abs, _ret, _str, _ends_by, _pro = [], [], [], {}, []
+                        for _nm2, _sk2 in _launches:
+                            _ld = _sk2.layout()
+                            _st = _H2(_sk2)._array(0, "stamps", _np2.int64).reshape(_ld["num_sms"], _ld["num_stamps"])
+                            _abs.append((int(_st[:, _ld["stamp_start"]].min()), int(_st[:, _ld["stamp_end"]].max())))
+                            # (13.ar.44) how far apart in time this launch's CTAs retire: with one CTA per SM the
+                            # next launch's CTA can only land once the CTA on that SM has retired, so this window
+                            # bounds the overlap the boundary in front of this launch can get. Also the same spread
+                            # on first instruction, which is the window CTAs land in.
+                            _ret.append((int(_st[:, _ld["stamp_end"]].max()) - int(_st[:, _ld["stamp_end"]].min())) / 1e3)
+                            # (13.ar.45) the head launch's whole retirement distribution, which the spread alone cannot
+                            # describe: a smooth ramp and two groups of equal size have the same max - min.
+                            if _nm2 in ("a0", "m0"):
+                                _ends_by[_nm2] = _st[:, _ld["stamp_end"]].astype(_np2.int64)
+                            _str.append((int(_st[:, _ld["stamp_start"]].max()) - int(_st[:, _ld["stamp_start"]].min())) / 1e3)
+                            # (13.ar.45) TASK0 is the first task after the reset loop and the cross-rank start_barrier,
+                            # so (TASK0 - START) is this launch's prologue including that barrier, per SM. Its spread
+                            # says whether the branch's difference is a wait in front of the work.
+                            # (13.ar.45) only SMs that actually ran a task write TASK0 (a CTA with no entry returns
+                            # before the stamp), so both the spread and the mean are taken over the non-zero ones:
+                            # including the zeros made max - min enormous and the mean meaningless.
+                            _t0 = _st[:, _ld["stamp_task0"]].astype(_np2.int64)
+                            _s0 = _st[:, _ld["stamp_start"]].astype(_np2.int64)
+                            _m = _t0 > 0
+                            _dly = (_t0[_m] - _s0[_m]) / 1e3 if _m.any() else _np2.zeros(1)
+                            _pro.append(((int(_dly.max()) - float(_dly.min())) if len(_dly) > 1 else 0.0,
+                                         float(_dly.mean()), float(_dly.max()), float(_dly.min())))
+                        # (13.ar.43) A boundary gap only means anything between launches that actually ran next to
+                        # each other, so order by the absolute entry stamp rather than by the node's position in the
+                        # list (which is 40 attention nodes then 40 MoE nodes, so a1 - a0 spans a whole m0 and the
+                        # probe reported a per-layer number as if it were a boundary). 13.ar.27-30's gaps were read
+                        # off that ordering.
+                        _ord = sorted(range(len(_abs)), key=lambda _i: _abs[_i][0])
+                        _names2 = [_launches[_i][0] for _i in _ord]
+                        _span2 = [(_abs[_i][1] - _abs[_i][0]) / 1e3 for _i in _ord]
+                        _gap2 = [(_abs[_ord[i]][0] - _abs[_ord[i - 1]][1]) / 1e3 for i in range(1, len(_ord))]
+                        _floor = (_abs[_ord[-1]][1] - _abs[_ord[0]][0]) / 1e3
+                        log(f"    serial floor {_floor:.1f} us = span sum {sum(_span2):.1f} + gaps {sum(_gap2):.1f}"
+                            f"  (gap mean {sum(_gap2) / max(len(_gap2), 1):.2f}, max {max(_gap2) if _gap2 else 0:.2f})")
+                        # (13.ar.43) a gap is negative when the launch started before the previous one ended, so the
+                        # distribution (not its extremes) is what tells a uniform loss of overlap from a few stalls.
+                        _gs = sorted(_gap2)
+                        _gq = lambda _p: _gs[min(len(_gs) - 1, int(_p * len(_gs)))]
+                        log(f"    overlap per boundary: min {_gs[0]:.1f} p10 {_gq(0.1):.1f} "
+                            f"p50 {_gq(0.5):.1f} p90 {_gq(0.9):.1f} max {_gs[-1]:.1f} us"
+                            f"  ({sum(1 for _g in _gs if _g >= 0)} of {len(_gs)} boundaries do not overlap)")
+                        log("    spans " + " ".join(f"{_n2}={_ee:.0f}" for _n2, _ee in zip(_names2, _span2)))
+                        # (13.ar.48) the 80 launches' retirement spreads in execution order. Two things this can show
+                        # that the totals cannot: whether the excess alternates launch by launch, and whether it drifts
+                        # along the chain (which would point at state that accumulates) rather than being periodic.
+                        log("    retspread " + " ".join(f"{_ret[_i]:.0f}" for _i in _ord))
+                        log("    landspread " + " ".join(f"{_str[_i]:.0f}" for _i in _ord))
+                        _rr = [_ret[_i] for _i in _ord]
+                        _ss = [_str[_i] for _i in _ord]
+                        _rq = lambda _v, _p: sorted(_v)[min(len(_v) - 1, int(_p * len(_v)))]
+                        log(f"    retirement spread: p10 {_rq(_rr, .1):.1f} p50 {_rq(_rr, .5):.1f} "
+                            f"p90 {_rq(_rr, .9):.1f} mean {sum(_rr) / len(_rr):.1f} us"
+                            f"  | landing spread p50 {_rq(_ss, .5):.1f} mean {sum(_ss) / len(_ss):.1f} us")
+                        # (13.ar.44) the head of the chain: attn0 has no predecessor, so its landing spread is the
+                        # dispatch rate itself rather than what the previous kernel left behind. If the alternation
+                        # is already visible there, it is a per-replay global state; if not, it is generated inside
+                        # the chain.
+                        log("    head " + " ".join(
+                            f"{_names2[_i]}:land={_ss[_i]:.1f}/ret={_rr[_i]:.1f}"
+                            for _i in range(min(4, len(_names2)))))
+                        _pp = [_pro[_i] for _i in _ord]
+                        log(f"    prologue (START->first task, per SM): spread p50 {_rq([_x[0] for _x in _pp], .5):.1f}"
+                            f" mean p50 {_rq([_x[1] for _x in _pp], .5):.1f}"
+                            f" max p50 {_rq([_x[2] for _x in _pp], .5):.1f} us")
+                        log("    prologue a0/m0/a1/m1: " + " ".join(
+                            f"{_names2[_i]}:spr={_pp[_i][0]:.1f}/mean={_pp[_i][1]:.1f}/max={_pp[_i][2]:.1f}"
+                            for _i in range(min(4, len(_pp)))))
+                        for _hn in ("a0", "m0"):
+                            _ev = _ends_by.get(_hn)
+                            if _ev is None:
+                                continue
+                            _d = (_ev - _ev.min()) / 1e3
+                            _nb = 16
+                            _w = max(float(_d.max()) / _nb, 0.5)
+                            _cnt = [int(((_d >= _i * _w) & (_d < (_i + 1) * _w)).sum()) for _i in range(_nb)]
+                            log(f"    {_hn} retire hist (2us~{_w:.1f}us buckets): " + " ".join(str(_c) for _c in _cnt))
+                    # (13.ar.34) the Engram boundary's own breakdown, from CUPTI-free wall stamps on the stream: time
+                    # moe[i-1] until the fused kernel starts, the fused kernel itself, and it until attn[i] starts.
+                    if os.environ.get("DSV41_E2E_EG_DIVIDE", "0") != "0" and RANK == 0:
+                        for _L in EG_LAYERS:
+                            if not (0 < _L < a.layers):
+                                continue
+                            _k = torch.cuda.Event(True)
+                            _k.record()
+                            torch.cuda.synchronize()
+                            _e = []
+                            for _ in range(3):
+                                _p = torch.cuda.Event(True)
+                                _p.record()
+                                eg_next_x_into(X_EG[0], moe[_L - 1], _L, dev)
+                                _q = torch.cuda.Event(True)
+                                _q.record()
+                                torch.cuda.synchronize()
+                                _e.append(_p.elapsed_time(_q) * 1e3)
+                            log(f"    eg-divide L{_L}: fused kernel alone {min(_e):.2f} us (of 3)")
+                # (13.ar.47) every rank's own replay time, because the 8 ranks are tied together by the start barrier:
+                # if they alternate in opposite phase, the 2-cycle is a convoy on that barrier rather than a state on
+                # any one GPU, which is why pinning the per-GPU state (gen parity, L2, clocks) left it in place.
+                print(f"[rk] {RANK} {_r + 1} {_pe0.elapsed_time(_pe1) * 1e3:.1f}", flush=True)
+                _ga = None
+                if RANK == 0 and _gen0 is not None:
+                    _ga = attn[0].sk.read_gen()
+                if RANK == 0:
+                    # the counter was advanced by the launch that ran INSIDE this interval, so the parity printed
+                    # here is the one this interval executed with
+                    _first = _fe0.elapsed_time(_fe1) * 1e3 if _r == 0 else None
+                    _msg = f"  extra replay {_r + 1}: {_pe0.elapsed_time(_pe1) * 1e3:.1f} us"
+                    if _ga is not None:
+                        _msg += f" (gen {_ga}, parity {_ga & 1})"
+                        _gen0 = _ga
+                    if _first is not None:
+                        _gt = "" if _gr is None else f" (gen {_gr}, parity {_gr & 1})"
+                        _msg = f"  step replay: {_first:.1f} us" + _gt + _msg
+                    log(_msg)
+        return
+    _SX, _SR = _seg_entry(0)
+    for i in range(a.layers):
+        if EG_ON and i in EG_LAYERS:
+            if EG_X_ON:
+                pass
+            else:
+                if not EG_ASYNC:                 # (the device-side re-derivation needs no host sync, FINDINGS 12.53.3)
+                    torch.cuda.synchronize(dev)
+                eg_next_x_into(X_EG[0], moe[i - 1], i, dev)
+            _SX = X_EG
+            if EG_X_ON:
+                _SR = moe[i - 1].w["streams_eg"].view(T, HC, HID)
+            elif RBIND:
+                # (13.ar.34) DSV41_EG_RBIND: bind R' where the MoE already wrote it instead of copying it into
+                # R_EG. streams_eg is a static buffer of the producing layer, so its address is fixed for the
+                # graph -- the copy exists only because 12.59.20 could not bind the view while the derive chain
+                # was captured. With the derive now one kernel (13.ar.32) there is nothing left to alias, and
+                # this removes one memcpy node and its two synchronous edges from every Engram boundary.
+                _SR = moe[i - 1].w["streams_eg"].view(T, HC, HID)
+            else:
+                R_EG.copy_(moe[i - 1].w["streams_eg"].view(T, HC, HID))
+                _SR = R_EG
+            if os.environ.get("DSV41_E2E_EG_RCHECK", "0") != "0" and RANK == 0:
+                torch.cuda.synchronize(dev)
+                _so = HOPOUT.get(i - 1, (None, None))[0]
+                _eg = moe[i - 1].w["streams_eg"]
+                def _fp(t):
+                    return int(t.view(torch.int32).to(torch.int64).sum()) if t is not None else None
+                log(f"[eg-rcheck] L{i} hop.so ptr={None if _so is None else _so.data_ptr()} fp={_fp(_so)} "
+                    f"streams_eg ptr={_eg.data_ptr()} fp={_fp(_eg)} same_ptr={(_so is not None and _so.data_ptr()==_eg.data_ptr())} "
+                    f"same_fp={_fp(_so)==_fp(_eg)}")
+        _sublayer(i)
+
+
+def _sync():
+    """The ranks back in lockstep. A static layer's sum_store collects every rank's part through the exchange regions,
+    so all ranks must run the same kernel: their streams are independent, so without this they drift apart.
+
+    DEPRECATED (FINDINGS_correctness.md 12.59, 2026-11-29): the barrier route is abolished on the hop chain. The
+    cross-rank reduction is the 3-generation Lamport mailbox (AllReduceMHC): sum_store writes a LOCAL_ONLY partial and
+    the hop publishes/polls it. Nothing below should be enabled for a hop run; it stays as the diagnostic/fallback
+    path of the pre-hop builds."""
+    # torch.cuda.synchronize() waits for THIS process's GPU only: it leaves the ranks free to be at different
+    # launches, and sum_store then writes exchange set (n+1)%2 while a peer polls set n%2 (hc_post_combine's 4
+    # CTAs never end). The barrier is what launch_func does host-side for a one-process run.
+    # With mailbox-driven in-kernel ordering (before resets), the host
+    # round trip is only paid when the build has no kernel barrier -- the timed path stays pure otherwise.
+    if FULL_SYNC:
+        # The decisive variant for a reuse layer: its compress_idx is the SOURCE layer's indexer_topk output, written
+        # by the launch before it. A host barrier does not wait for the GPU, so the next launch can read that buffer
+        # mid-write; this waits for the kernel to be DONE, then lines the ranks up. (Paid per sublayer: not the
+        # timed path.)
+        torch.cuda.synchronize()
+        dist.barrier()
+        return
+    if NOSYNC or not FORCE_BAR:
+        return
+    dist.barrier()
+
+
+def _wait(layer, tag: str, timeout: float = None):
+    """DEBUG: a watchdog over the layer's launch. A thread dumps the spinning kernel's counters and ends the process
+    when the launch outlives `timeout` (sk.done() is useless here: its event belongs to launch_func, not
+    launch_stream, so it says done at once). DSV41_E2E_ASYNC=1 skips the host synchronize, so the watchdog times the
+    launches exactly as the fast path queues them."""
+    if not DEBUG:
+        return
+    import os as _os
+    import threading
+    timeout = timeout if timeout is not None else float(_os.environ.get("DSV41_E2E_TIMEOUT", "60"))
+    fired = []
+    t0 = time.monotonic()
+
+    def watchdog():
+        while not fired and time.monotonic() - t0 < timeout:
+            time.sleep(0.1)
+        if not fired:
+            log(f"  HUNG at {tag} (>{timeout:g}s)")
+            _progress(layer, tag)
+            time.sleep(45)          # the other ranks' watchdogs fire a little later: give them their dump first
+            _progress(layer, tag + "+45s")   # a second sample: a count that creeps is slowness, a frozen one a deadlock
+            time.sleep(30)
+            _os._exit(3)
+
+    th = threading.Thread(target=watchdog, daemon=True)
+    th.start()
+    if _os.environ.get("DSV41_E2E_ASYNC", "0") == "0":
+        torch.cuda.synchronize()
+    fired.append(1)
+    if _os.environ.get("DSV41_E2E_ASYNC", "0") == "0":
+        wl = getattr(layer, "sm", layer).w      # (a fused layer's own w is prefixed: its MoE's is the same dict the
+        xo = wl.get("x_out")                    #  two-kernel path reads here)
+        so = wl.get("streams_out")
+        log(f"  ok {tag}: x_out norm {xo.float().norm():.4g} rms {xo.float().square().mean().sqrt():.4g}"
+            + (f", streams_out rms {so.float().square().mean().sqrt():.4g}" if so is not None else ""))
+
+
+if PTRS:                                      # diagnosis: two names on one address would explain a 0xFF write into a
+    for li, lay in enumerate(attn):           # buffer nothing resets (o_q: reset -1, by_reader 0)
+        seen = {}
+        for sd in (lay.bufs or []):
+            for nm, t in (sd or {}).items():
+                if not torch.is_tensor(t) or t.numel() == 0:
+                    continue
+                p = t.data_ptr()
+                alias = seen.get(p)
+                seen[p] = nm
+                log(f"  L{li} attn {nm:20s} 0x{p:x} {t.numel() * t.element_size():7d}B"
+                    + (f"  ALIASES {alias}" if alias else ""))
+
+if HOP_ON:
+    assert not FUSE, "DSV41_E2E_HOP needs DSV41_E2E_FUSE=0 (the two-kernel chain)"
+    import sys as _sys
+    _sys.path.insert(0, "/opt/dlami/nvme/saboxu/sgl-nvidia-mega")
+    from sgl_nvidia_mega.deepseek_v41.sm103.all_reduce_mhc import AllReduceMHC
+    _cfg = json.load(open(os.path.join(a.checkpoint, "config.json")))["text_config"]
+    HOP = AllReduceMHC(hidden_size=HID, hc_mult=HC, max_num_tokens=T,
+                       top_k=int(_cfg["num_experts_per_tok"]), device=dev, group=GROUP)
+    HOP_EPS = float(_cfg["rms_norm_eps"])
+    log(f"[hop] AllReduceMHC built: hidden {HID} hc {HC} top_k {int(_cfg['num_experts_per_tok'])} eps {HOP_EPS:g}")
+    if HOP_PROF:
+        _hop_prof(HOP)
+# ---- WO_B_LL: convert each attn layer's wo_b weights to mxfp8_ll layout once ----
+WO_B_WQ = WO_B_WS = None
+OL_LOCAL = 1024  # G*OL at TP8 (G=1)
+if WO_B_LL:
+    import sys as _sys
+    if HERE not in _sys.path:
+        _sys.path.insert(0, HERE)
+    _sys.path.insert(0, "/opt/dlami/nvme/saboxu/sgl-nvidia-mega")
+    import wo_b_ll as _wo_b_ll
+    assert T == 1, f"DSV41_WO_B_LL measured for B=1/T=1, got T={T}"
+    WO_B_WQ, WO_B_WS = [], []
+    for _i, _sa in enumerate(attn):
+        _w = _sa.w["wo_b_weight"]
+        _s = _sa.w["wo_b_scales"]
+        _wq, _ws = _wo_b_ll.prepare_wo_b_ll(_w, _s)
+        WO_B_WQ.append(_wq)
+        WO_B_WS.append(_ws)
+        # act K must match weight K
+        assert _wq.shape[1] == OL_LOCAL, (_wq.shape, OL_LOCAL)
+    log(f"[wo_b_ll] prepared mxfp8 weights for {len(attn)} attn layers (N={WO_B_WQ[0].shape[0]}, K={OL_LOCAL})")
+
+SA_CORES = None
+ATTN_TAIL = []
+if SA_FLASHMLA:
+    import flashmla_attn_core as _fmc
+    SA_CORES = []
+    for _i, _sa in enumerate(attn):
+        _core = _fmc.FlashMlaWoA(dev, max_pos=int(_sa.w["freqs_cis"].shape[0]), mega_swapab=SA_MEGA_SWAPAB)
+        _w = _sa.w["wo_a_weight"]
+        if _w.dtype != torch.bfloat16:
+            raise SystemExit(f"SA_FLASHMLA needs bf16 wo_a, got {_w.dtype}")
+        if SA_FLASHMLA_OQ:
+            _core.set_weights(torch.zeros(1024, 4096, dtype=torch.bfloat16, device=dev), _sa.w["freqs_cis"])
+            if "o_q" not in _sa.w:
+                _sa.w["o_q"] = torch.zeros(T, 8 * 512, dtype=torch.bfloat16, device=dev)
+        else:
+            _ww = _w if _w.dim() == 2 else _w.view(-1, _w.shape[-1])
+            assert _ww.shape[-1] == 4096 and _ww.shape[0] == 1024, _ww.shape
+            _core.set_weights(_ww, _sa.w["freqs_cis"])
+            if SA_FLASHMLA_EINSUM:
+                _core.enable_stock_einsum()
+            # Both projection variants consume the same live compressed KV.
+            if _sa.variant != "swa":
+                _core.bind_compressed(_sa.w["compress_cache"], _sa.w["compress_idx"],
+                                      _sa.w["compress_pages"])
+        SA_CORES.append(_core)
+    log(f"[sa_flashmla] prepared FlashMlaWoA x {len(SA_CORES)} oq={int(SA_FLASHMLA_OQ)}")
+    if SA_FLASHMLA_OQ:
+        log(f"[sa_flashmla_oq] building StaticAttnTail x {len(attn)}")
+        for _i, _sa in enumerate(attn):
+            ATTN_TAIL.append(Lm.StaticAttnTail(
+                _i, _sa.w, RANK, WORLD, dev, a.out, bool(a.pdl), exchange_pool=pool, heads=8))
+        log(f"[sa_flashmla_oq] built {len(ATTN_TAIL)} attn_tail kernels")
+
+attn_post = []
+fused_pm = []
+if WO_B_LL and WO_B_POST:
+    log(f"[wo_b_post] building StaticAttnPost x {len(attn)}")
+    for _i, _sa in enumerate(attn):
+        attn_post.append(Lm.StaticAttnPost(_i, _sa.w, RANK, WORLD, dev, a.out, bool(a.pdl), exchange_pool=pool))
+    log(f"[wo_b_post] built {len(attn_post)} post kernels")
+    if WO_B_FUSE_POST:
+        log(f"[wo_b_postmoe] building StaticFusedPostMoE x {len(attn)}")
+        for _i in range(len(attn)):
+            fused_pm.append(Lm.StaticFusedPostMoE(attn_post[_i], moe[_i], pool, WORLD, RANK, dev, out_root=a.out))
+        log(f"[wo_b_postmoe] built {len(fused_pm)} post+moe kernels")
+
+_prepare_sublayers()      # (the per-layer tensors _sublayer binds: constant from here on, see its docstring)
+if HOP_ON and HOP is not None:
+    # (12.59.7) the ring's arming has to be ordered across the ranks, ONCE: the constructor filled every slot with the
+    # BF16 negative-zero sentinel on this rank's stream, and the first publish of any rank must not land before every
+    # rank's fill (otherwise the same wipe-from-ahead that the per-step reset caused). The symmetric-memory rendezvous
+    # orders the allocation, not this fill. Nothing per step: after this the ring advances itself.
+    torch.cuda.synchronize(dev)
+    dist.barrier()
+step()
+torch.cuda.synchronize()
+log("one step done" + (f"; logits {tuple(moe[-1].w['logits'].shape)}" if moe[-1].head else ""))
+if os.environ.get("DSV41_E2E_HOP_PROBE"):
+    # (hop prototype, sgl-nvidia-mega 3-gen mailbox) The L3 sublayer's partials and mHC triplet, as the plugin's
+    # AllReduceMHC takes them: print every tensor of the static layer and the 32 fp32 coefficients.
+    def _pt(tag, d):
+        for k, v in (d or {}).items():
+            if torch.is_tensor(v):
+                print(f"[probe] {tag}.{k}: shape={tuple(v.shape)} dtype={v.dtype} "
+                      f"bytes={v.numel() * v.element_size()}", flush=True)
+    _i = a.layers - 1
+    _ab = (attn[_i].bufs[0] if attn[_i].bufs else None) or {}
+    _mb = (moe[_i].bufs[0] if moe[_i].bufs else None) or {}
+    _pt(f"attn{_i}.w", attn[_i].w)
+    _pt(f"attn{_i}.bufs[0]", _ab)
+    _pt(f"moe{_i}.w", moe[_i].w)
+    _pt(f"moe{_i}.bufs[0]", _mb)
+    _c = _ab.get("hc_coef")
+    if _c is not None:
+        print(f"[probe] attn{_i}.hc_coef shape={tuple(_c.shape)} dtype={_c.dtype} "
+              f"vals={_c.flatten()[:32].float().tolist()}", flush=True)
+    for _n in ("wo_b_part", "oa_q", "o_q", "streams", "streams_out", "x_out", "y_sent",
+               "hc_mix", "wo_a_part"):
+        for _tag, _d in ((f"attn{_i}.w", attn[_i].w), (f"attn{_i}.bufs[0]", _ab),
+                         (f"moe{_i}.w", moe[_i].w), (f"moe{_i}.bufs[0]", _mb)):
+            _v = _d.get(_n)
+            if torch.is_tensor(_v):
+                print(f"[probe] HOP {_tag}.{_n}: shape={tuple(_v.shape)} dtype={_v.dtype} "
+                      f"bytes={_v.numel() * _v.element_size()}", flush=True)
+if os.environ.get("DSV41_E2E_HOP_SHAPE"):
+    # Where the sum_store exchange actually lives: attn.shared, the node buffers, or the fused layer's fresh buffers.
+    _i = a.layers - 1
+    for _tag, _d in (("attn.shared", getattr(attn[_i], "shared", None)),
+                     ("attn.bufs", attn[_i].bufs[0] if attn[_i].bufs else None),
+                     ("fused.w", fused[_i].w if FUSE else None),
+                     ("fused.bufs", fused[_i].bufs[0] if (FUSE and fused[_i].bufs) else None)):
+        if not isinstance(_d, dict):
+            print(f"[shape] {_tag}: not a dict ({type(_d).__name__})", flush=True)
+            continue
+        for _k, _v in _d.items():
+            if torch.is_tensor(_v) and ("sent" in _k or _k.split(".")[-1] in ("y", "y_sent", "sent")):
+                print(f"[shape] {_tag}.{_k}: {tuple(_v.shape)} {_v.dtype} "
+                      f"bytes={_v.numel() * _v.element_size()} "
+                      f"finite={bool(torch.isfinite(_v.float()).all())}", flush=True)
+if os.environ.get("DSV41_E2E_HOP_RUN"):
+    # (hop prototype) Run sgl-nvidia-mega's AllReduceMHC on the static L3 partial and compare it with the static
+    # post. x = the local K-sum of wo_b_part (sum_store's pre-cross-rank step); residual = streams; the mHC triplet
+    # is the 32 fp32 in hc_coef (pre[HC], post[HC], comb[HC][HC], zeros).
+    import sys as _sys
+    import json as _json
+    _sys.path.insert(0, "/opt/dlami/nvme/saboxu/sgl-nvidia-mega")
+    from sgl_nvidia_mega.deepseek_v41.sm103.all_reduce_mhc import AllReduceMHC
+    _i = a.layers - 1
+    _cfg = _json.load(open(os.path.join(a.checkpoint, "config.json")))["text_config"]
+    _hc = int(_cfg["hc_mult"])
+    _hid = int(_cfg["hidden_size"])
+    _topk = int(_cfg["num_experts_per_tok"])
+    _bufs = (fused[_i].bufs[0] if (FUSE and fused[_i].bufs) else None) or {}
+    if FUSE:
+        # The fused kernel keeps the sum_store exchange in its own fresh buffers: a.y_sent [tp, T, H] holds each
+        # rank's TP-partial (a.wo_b_part is a dead scratch, read back NaN). a.hc_coef/a.y/a.x_out/a.streams_out
+        # are the post's I/O; the residual is the previous MoE's streams_out (the actual R the chain passes).
+        _src = fused[_i].w
+        _parts_t, _coef_t = _bufs["a.y_sent"], _src["a.hc_coef"]
+        _gamma_t, _y_t = _src["a.gamma_next"], _src["a.y"]
+        _xout_t, _sout_t = _src["a.x_out"], _src["a.streams_out"]
+        _prev = moe[_i - 1].w
+        _res_t = _prev["streams_eg"] if "streams_eg" in _prev else _prev["streams_out"]
+    else:
+        _ab = (attn[_i].bufs[0] if attn[_i].bufs else None) or {}
+        _parts_t, _coef_t = _ab["wo_b_part"], _ab["hc_coef"]
+        _gamma_t, _y_t = attn[_i].w["gamma_next"], attn[_i].w["y"]
+        _xout_t, _sout_t = attn[_i].w["x_out"], attn[_i].w["streams_out"]
+        _res_t = attn[_i].w["streams"]
+    _sent = None
+    for _d in (_bufs, (fused[_i].w if FUSE else {}), attn[_i].w):
+        for _k, _v in (_d or {}).items():
+            if "sent" in _k and torch.is_tensor(_v):
+                if RANK == 0:
+                    print(f"[hop] SENT candidate {_k}: shape={tuple(_v.shape)} dtype={_v.dtype}", flush=True)
+                if _sent is None or _k.startswith("a."):
+                    _sent = _v
+    _parts = _parts_t.view(torch.bfloat16).view(-1, _hid)             # [K-parts, HID]
+    _x = _parts.float().sum(0).to(torch.bfloat16).view(T, _hid).contiguous()
+    if _sent is not None:
+        # The sum_store's exchange holds each rank's TP-partial: sent [tp x T, N] (the docstring) or [T, tp, N].
+        _sv = _sent.view(torch.bfloat16) if _sent.dtype == torch.uint8 else _sent
+        _f = _sv.reshape(-1)
+        if _f.numel() == WORLD * T * _hid:
+            _x = _f.view(WORLD, T, _hid)[RANK].view(T, _hid).contiguous()
+        elif _f.numel() == T * WORLD * _hid:
+            _x = _f.view(T, WORLD, _hid)[:, RANK].view(T, _hid).contiguous()
+        if RANK == 0:
+            print(f"[hop] SENT used {tuple(_sv.shape)} -> x {tuple(_x.shape)} "
+                  f"finite={bool(torch.isfinite(_x.float()).all())}", flush=True)
+    _res = _res_t.view(T, _hc, _hid).contiguous()
+    _coef = _coef_t.view(torch.float32)                               # [32]
+    _pre = _coef[0:_hc].view(T, _hc).contiguous()
+    _post = _coef[_hc:2 * _hc].view(T, _hc).contiguous()
+    _comb = _coef[2 * _hc:2 * _hc + _hc * _hc].view(T, _hc, _hc).contiguous()
+    _gamma = _gamma_t.contiguous()
+    _eps = float(_cfg["rms_norm_eps"])
+    log(f"[hop] partials {tuple(_parts.shape)} -> x {tuple(_x.shape)}; residual {tuple(_res.shape)}; "
+        f"pre {tuple(_pre.shape)} post {tuple(_post.shape)} comb {tuple(_comb.shape)} eps {_eps:g}")
+    _hop = AllReduceMHC(hidden_size=_hid, hc_mult=_hc, max_num_tokens=T, top_k=_topk, device=dev, group=GROUP)
+    _so, _xo = _hop(_x, _res, _post, _comb, _pre, _gamma, _eps)
+    torch.cuda.synchronize()
+
+    def _cmp(tag, got, ref):
+        g = got.detach().float().double().reshape(-1)
+        r = ref.detach().float().double().reshape(-1)
+        rr = (((g - r) ** 2).sum() / (r ** 2).sum()).sqrt().item()
+        beq = (got.detach().view(torch.int16).reshape(-1) == ref.detach().view(torch.int16).reshape(-1)).float().mean().item()
+        print(f"[hop] {tag}: got={tuple(got.shape)} ref={tuple(ref.shape)} bit_eq={beq:.4f} relRMS={rr:.3e}", flush=True)
+
+    def _st(tag, t):
+        tt = t.detach().float().reshape(-1)
+        print(f"[hop] IN {tag}: shape={tuple(t.shape)} finite={bool(torch.isfinite(tt).all())} "
+              f"min={tt.min().item():.4g} max={tt.max().item():.4g} mean={tt.mean().item():.4g}", flush=True)
+
+    # A second call on the already-all-reduced y isolates the post/triplet from the partial's all-reduce. It is a
+    # parity probe only (the hop all-reduces y again, so its value is not the reference); a finite answer means the
+    # mailbox + post run, a NaN means the inputs/triplet are wrong.
+    _y = _y_t.view(T, _hid).contiguous()
+    _so2, _xo2 = _hop(_y, _res, _post, _comb, _pre, _gamma, _eps)
+    torch.cuda.synchronize()
+    if RANK == 0:
+        for _tag, _t in (("wo_b_part", _parts), ("x_local", _x), ("residual", _res),
+                         ("pre", _pre), ("post", _post), ("comb", _comb), ("gamma", _gamma),
+                         ("static_x_out", _xout_t),
+                         ("static_streams_out", _sout_t),
+                         ("hop_x_out", _xo), ("hop_streams_out", _so),
+                         ("hop2_y_x_out", _xo2), ("hop2_y_streams_out", _so2)):
+            _st(_tag, _t)
+        _cmp("x_out", _xo, _xout_t)
+        _cmp("streams_out", _so.view(T, _hc * _hid), _sout_t)
+    dist.barrier()
+if os.environ.get("DSV41_E2E_HOP_POOL"):
+    # The real sum_store exchange: the pool's local view (a.y_sent at offset 0, both launch sets). The layer.cu's
+    # "exchange" tensors are placeholders; a.wo_b_part is a dead scratch (both read NaN).
+    import sys as _sys2
+    import json as _json2
+    _sys2.path.insert(0, "/opt/dlami/nvme/saboxu/sgl-nvidia-mega")
+    from sgl_nvidia_mega.deepseek_v41.sm103.all_reduce_mhc import AllReduceMHC
+    _i = a.layers - 1
+    _cfg = _json2.load(open(os.path.join(a.checkpoint, "config.json")))["text_config"]
+    _hc, _hid, _topk = int(_cfg["hc_mult"]), int(_cfg["hidden_size"]), int(_cfg["num_experts_per_tok"])
+    _eps = float(_cfg["rms_norm_eps"])
+    _src = fused[_i].w
+    _prev = moe[_i - 1].w
+    _res = (_prev["streams_eg"] if "streams_eg" in _prev else _prev["streams_out"]).view(T, _hc, _hid).contiguous()
+    _coef = _src["a.hc_coef"].view(torch.float32)
+    _pre = _coef[0:_hc].view(T, _hc).contiguous()
+    _post = _coef[_hc:2 * _hc].view(T, _hc).contiguous()
+    _comb = _coef[2 * _hc:2 * _hc + _hc * _hc].view(T, _hc, _hc).contiguous()
+    _gamma = _src["a.gamma_next"].contiguous()
+    _xout_t, _sout_t = _src["a.x_out"], _src["a.streams_out"]
+    _exv = getattr(fused[_i], "exchange_view", None)
+    _hop = AllReduceMHC(hidden_size=_hid, hc_mult=_hc, max_num_tokens=T, top_k=_topk, device=dev, group=GROUP)
+    _sets = []
+    if _exv is not None:
+        _setb = _exv.numel() // 2
+        for _s in (0, 1):
+            _raw = _exv[_s * _setb:_s * _setb + 81920].view(torch.bfloat16)
+            _sets.append((_s, _raw.view(WORLD, T, _hid)[RANK].view(T, _hid).contiguous()))
+    else:
+        _sets.append((None, _src["a.y"].view(T, _hid).contiguous()))
+    for _s, _x in _sets:
+        _so, _xo = _hop(_x, _res, _post, _comb, _pre, _gamma, _eps)
+        torch.cuda.synchronize()
+        if RANK == 0:
+            print(f"[pool] set={_s} x finite={bool(torch.isfinite(_x.float()).all())} "
+                  f"x_out finite={bool(torch.isfinite(_xo.float()).all())}", flush=True)
+            for _tag, _g, _r in (("x_out", _xo, _xout_t),
+                                 ("streams_out", _so.view(T, _hc * _hid), _sout_t)):
+                _gg = _g.detach().float().double().reshape(-1)
+                _rr = _r.detach().float().double().reshape(-1)
+                _eq = (_g.detach().view(torch.int16).reshape(-1) ==
+                       _r.detach().view(torch.int16).reshape(-1)).float().mean().item()
+                _rms = (((_gg - _rr) ** 2).sum() / (_rr ** 2).sum()).sqrt().item()
+                print(f"[pool] set={_s} {_tag}: bit_eq={_eq:.4f} relRMS={_rms:.3e}", flush=True)
+    dist.barrier()
+# Which sublayer first went bad. Every layer keeps its own x_out, so one pass locates the break: this is the line
+# that turns "the output is NaN" into "L3 or L4, by timing" (FINDINGS_correctness.md §4). Ran on the default path
+# too, not only under DEBUG: a run whose numbers are NaN must not read as a clean step.
+def _fin(t):
+    if t is None:
+        return not (SA_MEGA_DSM or MEGA_PROJECTION_SLOTS)
+    return t.numel() > 0 and bool(torch.isfinite(t).all())
+
+if MEGA_PROJECTION_SLOTS and os.environ.get("DSV41_E2E_ONE", "0") != "0":
+    capture_graph()
+    step()
+    torch.cuda.synchronize(dev)
+    log("Mega projection slots: one CUDA Graph replay done")
+
+bad = []
+for i in range(a.layers):
+    if not _fin(attn[i].w.get("x_out")):
+        bad.append(f"attn L{i}")
+    if not _fin(moe[i].w.get("x_out")):
+        bad.append(f"moe L{i}")
+lg = moe[-1].w.get("logits") if moe[-1].head else None
+# The head is built only in the full 40 layer stack (the builder's `_head` guard), so a
+# partial run (--layers 1, the crash repro) has no logits and must not be asked for
+# them: doing that failed every probe on "head" while every layer it did produce was
+# finite. The full stack must still materialize finite logits, and any logits that do
+# exist are still checked.
+if lg is None:
+    if a.layers == 40:
+        bad.append("head")
+elif not _fin(lg):
+    bad.append("head")
+if SA_MEGA_DSM or MEGA_PROJECTION_SLOTS:
+    failures = [None] * WORLD
+    dist.all_gather_object(failures, bad, group=GROUP)
+    # Measurement builds (SA_TIME_*) compute on purpose-invalid data; the finiteness gate is off for them.
+    if any(failures) and os.environ.get("DSV41_E2E_ALLOW_NONFINITE", "0") != "1":
+        raise RuntimeError(f"Mega decode output validation failed by TP rank: {failures}")
+    if MEGA_PROJECTION_SLOTS:
+        log(f"Mega projection slots: finite validation passed on all {WORLD} TP ranks")
+if RANK == 0:
+    if bad:
+        log(f"NOT FINITE in {len(bad)} sublayers, the first is {bad[0]}: {', '.join(bad[:8])}"
+            + (f", ... ({len(bad)})" if len(bad) > 8 else ""))
+        # WHERE THE NaN CAME FROM: 0xFF is this codebase's "not written yet" sentinel (config.cuh REARM), so a NaN whose
+        # payload is all ones is a buffer nobody wrote, not arithmetic. A real arithmetic NaN has a payload of zeros.
+        who = bad[0].split()[0]
+        idx = int(bad[0].split("L")[1]) if "L" in bad[0] else None
+        lay = (attn if who == "attn" else moe)[idx] if idx is not None else None
+        t = lay.w.get("x_out") if lay is not None else None
+        if t is not None:
+            bits = t.detach().view(torch.int16 if t.dtype == torch.bfloat16 else torch.int32).flatten()
+            fin = torch.isfinite(t.detach().flatten())
+            pat = torch.unique(bits[~fin]).tolist()
+            log(f"  {bad[0]} x_out: {int((~fin).sum())}/{t.numel()} not finite; their bit patterns "
+                f"{[hex(b & 0xFFFFFFFF) for b in pat[:8]]}")
+            if t.dtype == torch.bfloat16:
+                cnt = {hex(b & 0xFFFF): int((bits == b).sum()) for b in pat[:4]}
+                log(f"  same bits elsewhere in the tensor: {cnt}")
+        # The shared tensors: a `reuse` layer reads the source layer's compress_cache/compress_idx by reference, so a
+        # reset protocol that fires in the source's launch is visible here. 0xFF is the not-written-yet sentinel.
+        # WHICH BUFFER first went non-finite: x_out is the last thing the kernel writes, so a NaN there says nothing
+        # about where it started. Every other float tensor this sublayer (and the one before it) wrote is checked, so
+        # the first bad value names the node instead of leaving it to inference.
+        for L in (max(0, (idx or 0) - 1), idx or 0):
+            src = attn if L < (idx or 0) else (attn if who == "attn" else moe)
+            lay2 = src[L]
+            for nm2, t2 in (lay2.w or {}).items():
+                if not torch.is_tensor(t2) or t2.numel() == 0 or not t2.is_floating_point():
+                    continue
+                nf = int((~torch.isfinite(t2.detach().flatten())).sum())
+                if nf:
+                    log(f"  {type(lay2).__name__} L{L}.{nm2} {tuple(t2.shape)} {t2.dtype}: {nf}/{t2.numel()} not finite")
+        for nm in ("compress_cache", "compress_idx", "candidates", "index_k"):
+            for L in (max(0, (idx or 0) - 1), idx or 0):
+                tt = (attn[L].w or {}).get(nm) if L < len(attn) else None
+                if not torch.is_tensor(tt) or tt.numel() == 0:
+                    continue
+                bb = tt.detach().view(torch.uint8)
+                log(f"  attn L{L}.{nm} {tuple(tt.shape)} {tt.dtype}: 0xFF {int((bb == 0xFF).sum())}/{bb.numel()} bytes, "
+                    f"same object as L{idx}: {tt.data_ptr() == attn[idx].w.get(nm, tt).data_ptr()}")
+    else:
+        log(f"all {a.layers} attn + {a.layers} moe x_out finite"
+            + (f", logits {tuple(lg.shape)} finite" if lg is not None else ""))
+
+if DEBUG:   # now the GPU is idle: what the polled buffers hold AFTER the step says whether a producer
+            # wrote late (a missing release/order) or never wrote the region at all (a tiling bug)
+    with open(f"{a.out}/post_rank{RANK}.txt", "w") as fh:
+        for i, lay in enumerate(attn):
+            for nm, t in lay.w.items():
+                if not torch.is_tensor(t) or t.numel() == 0 or t.dtype != torch.float32:
+                    continue
+                b = t.detach().view(torch.uint8)
+                nff = int((b == 0xFF).sum())
+                if nff == 0:
+                    continue
+                fh.write(f"attn{i}.{nm} {tuple(t.shape)}: 0xFF {nff}/{b.numel()}")
+                if t.ndim >= 2 and t.shape[0] == T:
+                    per = (b.reshape(T, -1) == 0xFF).sum(1).tolist()
+                    fh.write(f" per token {per}")
+                fh.write("\n")
+
+    # The exchange region: the ONLY cross-rank state (FINDINGS 4.3), and the one thing the dump above cannot see --
+    # it lists the layer's declared tensors, not the region the sum_store publishes into. It is zero-filled at
+    # allocation (_exchange_region), so on its own a region that a peer never wrote reads all zero, and a 0xFF here
+    # can only have been pushed in by someone: either says which witness failed.
+    if pool.buf is not None:
+        with open(f"{a.out}/exchange_rank{RANK}.txt", "w") as fh:
+            b = pool.buf.detach().contiguous().view(torch.uint8)
+            slot = int(pool.slot)
+            for k in range(int(pool.taken)):
+                r = b[k * slot:(k + 1) * slot]
+                nz = int((r != 0).sum())
+                nff = int((r == 0xFF).sum())
+                fh.write(f"region {k:>2} slot {slot}: nonzero {nz} of {r.numel()}, 0xFF {nff}\n")
+
+    # The kernel's own scratch (wo_a_part, sparse_attn_ml, the exchange y_sent of each layer ...): 0xFF-filled and
+    # polled, and invisible to the dumps above. DSV41_RESET_DEBUG=1 makes each layer print their addresses on
+    # stderr before the run ([rl] lines: core.cuh / host.cuh), so with the stderr captured to DSV41_E2E_DBGLOG
+    # this reads every one of them back IN THIS PROCESS -- the pointers are this process's, so another process
+    # cannot read them (dump_buffers.py documents that and is for the standalone case).
+    # It is the state at the END of the step, so a NaN cascade smears everything after the first bad layer: to
+    # read the census right at the failure, run DSV41_E2E_LAYERS=5, whose last layer is the first one that goes
+    # NaN (attn L4), instead of a 6-layer chain where L5 is last.
+    # (dbglog, not log: `log` is this module's print helper at line 72, and naming a local `log` here shadowed it
+    # -- ast.parse cannot see that, the run fails with "'str' object is not callable" at the census print.)
+    dbglog = os.environ.get("DSV41_E2E_DBGLOG")
+    if dbglog and os.path.exists(dbglog):
+        import ctypes
+        import importlib.util
+        from cuda.bindings import runtime as rt
+
+        def _dev_bytes(ptr, n):
+            """n bytes at a raw device address of THIS process (the layer's own allocation)."""
+            buf = ctypes.create_string_buffer(n)
+            (err,) = rt.cudaMemcpy(buf, ptr, n, rt.cudaMemcpyKind.cudaMemcpyDeviceToHost)
+            if err != rt.cudaError_t.cudaSuccess:
+                raise RuntimeError(f"cudaMemcpy({ptr:#x}, {n}): {err}")
+            return buf.raw[:n]
+
+        spec = importlib.util.spec_from_file_location(
+            "_db", os.path.join(os.path.dirname(os.path.abspath(__file__)), "dump_buffers.py"))
+        db = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(db)
+        ents = [e for e in db.resets(dbglog) if e["rank"] == RANK]
+        # the layer's declarations, for the buffer names: <out>/rank<R>/<attn|moe><layer>_t<T>/build/layer.cu
+        def _cu(kind):
+            return os.path.join(a.out, f"rank{RANK}", f"{kind}0_t{T}", "build", "layer.cu")
+        cu = next((p for p in map(_cu, ("attn", "moe")) if os.path.exists(p)), None)
+        decls = db.declarations(cu) if cu else []
+        with open(f"{a.out}/buffers_rank{RANK}.txt", "w") as fh:
+            if not ents:
+                fh.write(f"no [rl] rank {RANK} line in {dbglog}: DSV41_RESET_DEBUG=1 was not on, or the stderr went "
+                         "elsewhere\n")
+            for label, n, v, rd, n_nan, nff, nz, first in db.analyze(
+                    RANK, ents, decls, copy=lambda p, k: _dev_bytes(p, k)):
+                fh.write(f"{label} bytes {n} v {v} by_reader {rd}: NaN {n_nan} 0xFF {nff} nonzero {nz}"
+                         f" first NaN {first}\n")
+        log(f"buffer census -> {a.out}/buffers_rank{RANK}.txt ({len(ents)} reset entries)")
+
+if a.dump:
+    # The step above ran every layer once from the deterministic init (random_inputs seeds each tensor's own
+    # generator), so two processes with the same arguments start from the same bytes: the dumps must match bit
+    # for bit. That is what proves the async (no host synchronize) path equals the fully synchronized one.
+    import numpy as np
+    os.makedirs(a.dump, exist_ok=True)
+    # eight ranks write into this one directory: rank 0 keeps the legacy names, the others suffix their own
+    _rsuf = "" if RANK == 0 else f"_r{RANK}"
+    for i in range(a.layers):
+        for name, lay in (("attn", attn[i]), ("moe", moe[i])):
+            for t in ("x_out", "streams_out", "streams_eg", "h_pre"):
+                v = lay.w.get(t)
+                # HOP: static w placeholders are dead; dump the AllReduceMHC outputs (same names as sgl/fuse dumps)
+                if HOP_ON and t in ("x_out", "streams_out"):
+                    _hop = (HOPOUT_A if name == "attn" else HOPOUT).get(i)
+                    if _hop is not None:
+                        so, xo = _hop
+                        v = xo.view(T, HID) if t == "x_out" else so.view(T, HC * HID)
+                if v is not None:
+                    # numpy has no bf16: the raw bits (the CHAINDUMP block does the same)
+                    w = v.detach().contiguous().cpu()
+                    w = w.view(torch.uint16) if w.dtype == torch.bfloat16 else w
+                    w.numpy().tofile(os.path.join(a.dump, f"{name}{i:02d}_{t}{_rsuf}.bin"))
+            for t, v in ((lay.bufs or [{}])[0] or {}).items():
+                if not torch.is_tensor(v) or v.numel() == 0:   # (a node's own buffers: the Engram re-derivation
+                    continue                                   #  reads hc_coef; a census is what localizes a break)
+                w = v.detach().contiguous().cpu()
+                w = w.view(torch.uint16) if w.dtype == torch.bfloat16 else w
+                if w.dtype in (torch.int64, torch.float64):
+                    w = w.view(torch.uint8) if w.dtype == torch.int64 else w
+                w.numpy().tofile(os.path.join(a.dump, f"{name}{i:02d}_buf_{t}{_rsuf}.bin"))
+    if os.environ.get("DSV41_DBG_HEAD"):
+        _hl = bool(moe[-1].head)
+        _hw = "logits" in moe[-1].w
+        log("[dbg] head=%s logits_in_w=%s wkeys=%d rank=%d" % (_hl, _hw, len(moe[-1].w), RANK))
+    if moe[-1].head and "logits" in moe[-1].w:
+        moe[-1].w["logits"].detach().cpu().contiguous().numpy().tofile(os.path.join(a.dump, "logits.bin"))
+    for i, (xv, rv) in enumerate(XIN):        # (DSV41_E2E_DUMPX) the launch inputs: the first divergence, layer by layer
+        for tag, v in (("x", xv), ("R", rv)):
+            if v is None:
+                continue
+            w = v.detach().contiguous().cpu()
+            w = w.view(torch.uint16) if w.dtype == torch.bfloat16 else w
+            w.numpy().tofile(os.path.join(a.dump, f"in{i:02d}_{tag}{_rsuf}.bin"))
+    log(f"dumped {a.layers} layers' x_out/streams_out and the logits to {a.dump}")
+
+
+def _graceful_teardown(timeout_s=None):
+    """Ordered exit so NCCL destroy does not hang after CUDA-graph / static-kernel runs.
+
+    Drain GPU, drop graphs, finalize each StaticKernel once, barrier, destroy_process_group —
+    all on the main thread (CUDA is not thread-safe here). A daemon watchdog enforces
+    DSV41_E2E_TEARDOWN_S seconds (default 30); on timeout or after a clean destroy, os._exit
+    so interpreter GC cannot re-enter NCCL/multicast teardown.
+    """
+    import gc
+    import threading
+    timeout_s = float(os.environ.get(
+        "DSV41_E2E_TEARDOWN_S",
+        "30" if timeout_s is None else str(timeout_s),
+    ))
+    done = threading.Event()
+
+    def _watchdog():
+        if not done.wait(timeout_s):
+            # Rank-0 log may never flush if the main thread is stuck in NCCL; print unconditionally.
+            print(f"[e2e] teardown: timed out after {timeout_s:g}s; hard exit", flush=True)
+            os._exit(0)
+
+    threading.Thread(target=_watchdog, daemon=True).start()
+    try:
+        torch.cuda.synchronize()
+    except Exception:
+        pass
+    # Graphs pin streams and captured mailbox/NCCL state; drop them before any collective teardown.
+    global _G
+    try:
+        _G.clear()
+    except Exception:
+        pass
+    gc.collect()
+    seen = set()
+    for name in ("fused", "attn", "moe"):
+        layers = globals().get(name) or []
+        for lay in layers:
+            sk = getattr(lay, "sk", None)
+            if sk is None or id(sk) in seen:
+                continue
+            seen.add(id(sk))
+            try:
+                sk.finalize()
+            except Exception:
+                pass
+    try:
+        torch.cuda.synchronize()
+    except Exception:
+        pass
+    try:
+        if dist.is_initialized():
+            dist.barrier()
+            dist.destroy_process_group()
+    except Exception as e:
+        print(f"[e2e] teardown: {e!r}; hard exit", flush=True)
+        os._exit(0)
+    done.set()
+    log("teardown: process group destroyed")
+    # Skip atexit/GC: post-destroy free of graphs/IPC has hung with GPU util at 0.
+    os._exit(0)
+
+
+def _one_step_dumps() -> None:
+    """The dumps the timing tail writes, taken while the one step's buffers are still live.
+
+    DSV41_E2E_ONE tears the process group down before the tail, so every dump in the tail (logits, the per-rank
+    layer snapshots, the routing pairs) never ran in one-step mode -- which is the only mode the accuracy chase
+    uses. Same tensors, same file names; the tail stays for the timing runs.
+    """
+    if DUMP_LOGITS and RANK == 0:
+        last = moe[-1].w
+        torch.save({k: last[k].detach().float().cpu() for k in ("x_out", "streams_out", "logits")
+                    if last.get(k) is not None}, os.path.join(a.out, DUMP_LOGITS))
+        log(f"wrote {os.path.join(a.out, DUMP_LOGITS)}")
+    _all = os.environ.get("DSV41_E2E_DUMP_ALL")
+    if _all:
+        os.makedirs(_all, exist_ok=True)
+        _keep = {"positions", "x_out", "streams_out", "h_pre", "hc_coef", "hc_mix",
+                 "x_q", "wq_a_part", "qr_q", "wkv_part", "o_q",
+                 "wo_a_part", "oa_q", "wo_b_part", "y"}
+        torch.cuda.synchronize(dev)
+        for _i in range(a.layers):
+            for _tag, _lay in (("attn", (fused if FUSE else attn)[_i]), ("moe", (fused if FUSE else moe)[_i])):
+                _snap = {}
+                for _ns, _ts in (("w", _lay.w), ("buf", (_lay.bufs or [{}])[0] or {})):
+                    for _nm in sorted(_keep.intersection(_ts)):
+                        _t = _ts[_nm]
+                        if torch.is_tensor(_t) and _t.numel():
+                            # keep the buffer's own dtype: a byte buffer read through .float() is its bytes
+                            _snap[f"{_ns}.{_nm}"] = _t.detach().cpu()
+                torch.save(_snap, os.path.join(_all, f"{_tag}{_i:02d}_rank{RANK}.pt"))
+        log(f"wrote the per-rank chain dump under {_all}")
+    _nodes_dir = os.environ.get("DSV41_E2E_DUMP_NODES")
+    if _nodes_dir:
+        # The graph tensors by name: the only handles that carry the buffers' real dtypes (a module `bufs` slot is
+        # reused, so it holds whatever the last writer left there).
+        os.makedirs(_nodes_dir, exist_ok=True)
+        _want = {"o_q", "x_q", "wo_a_part", "oa_q", "wo_b_part", "qr_q", "wq_a_part", "wkv_part"}
+        torch.cuda.synchronize(dev)
+        for _i in range(a.layers):
+            for _tag, _lay in (("attn", (fused if FUSE else attn)[_i]), ("moe", (fused if FUSE else moe)[_i])):
+                _cap = getattr(_lay, "captured", None) or {}
+                _snap = {k: v.detach().cpu() for k, v in _cap.items()
+                         if torch.is_tensor(v) and v.numel() and k.split(".", 1)[-1] in _want}
+                if _snap:
+                    torch.save(_snap, os.path.join(_nodes_dir, f"{_tag}{_i:02d}_rank{RANK}.pt"))
+        log(f"wrote the per-node chain dump under {_nodes_dir}")
+    _pairs_dir = os.environ.get("DSV41_E2E_DUMP_PAIRS")
+    if _pairs_dir and RANK == 0:
+        os.makedirs(_pairs_dir, exist_ok=True)
+        for _i, _lay in enumerate(fused if FUSE else moe):
+            _bufs = {**(_lay.w or {}), **((_lay.bufs or [{}])[0] or {})}
+            _p = _bufs.get("m.pairs" if FUSE else "pairs")
+            if torch.is_tensor(_p):
+                _p.detach().contiguous().cpu().view(torch.uint8).numpy().tofile(
+                    os.path.join(_pairs_dir, f"moe{_i:02d}_buf_pairs.bin"))
+        log(f"wrote the routing dumps under {_pairs_dir}")
+
+
+if os.environ.get("DSV41_E2E_ONE", "0") != "0":
+    # One step and the verdict. The finite check above is the whole point of this mode: a chain without a barrier
+    # can spin in the *next* launch (the drift shows up as a hang once the first step has run), so it must not walk
+    # into the warmup's dist.barrier() and the timing loop.
+    log("DSV41_E2E_ONE: the one step and its verdict, no timing loop")
+    _one_step_dumps()
+    _graceful_teardown()
+
+if GRAPH and SA_FLASHMLA:
+    # Prefer child graphs from the first step(); parent capture inlines via FlashMlaWoA.run()
+    # because nested cuGraphLaunch is unsupported (12.62.101).
+    _nchild = sum(1 for c in SA_CORES if c._graph is not None)
+    if RANK == 0:
+        log(f"[sa_flashmla] before step GRAPH: {_nchild}/{len(SA_CORES)} child graphs (inline under capture)")
+if GRAPH:
+    capture_graph()
+
+_replay_checks = int(os.environ.get("DSV41_MEGA_CHECK_REPLAYS", "0"))
+if _replay_checks:
+    if _replay_checks < 2 or not (GRAPH and MEGA_PROJECTION_SLOTS):
+        raise ValueError("Mega replay validation requires projection slots, a graph and at least two replays")
+    # Separate from timing: compare the complete output bytes on every rank, rather
+    # than relying on rank-0 fingerprints. Compare each rank with its own first replay.
+    outputs = {}
+    for i, (al, ml) in enumerate(zip(attn, moe)):
+        for kind, layer in (("attn", al), ("moe", ml)):
+            for key in ("x_out", "streams_out"):
+                outputs[f"{kind}[{i}].{key}"] = layer.w.get(key)
+    if a.layers == 40 or lg is not None:
+        outputs["logits"] = lg
+    reference = {}
+    for replay in range(_replay_checks):
+        step()
+        bad_replay = []
+        for key, output in outputs.items():
+            if output is None or not _fin(output):
+                bad_replay.append(f"{key}: missing or nonfinite")
+                continue
+            bits = output.detach().contiguous().reshape(-1).view(torch.uint8)
+            if replay == 0:
+                reference[key] = bits.clone()
+            elif not torch.equal(bits, reference[key]):
+                bad_replay.append(f"{key}: differs from replay 1")
+        failures = [None] * WORLD
+        dist.all_gather_object(failures, bad_replay, group=GROUP)
+        if any(failures):
+            raise RuntimeError(f"Mega Graph replay {replay + 1} failed by TP rank: {failures}")
+    log(f"Mega Graph replay validation: {_replay_checks} finite, bitwise identical replays; "
+        f"{len(outputs)} outputs per rank across {WORLD} TP ranks")
+
+for _ in range(a.warmup):
+    step()
+    _sig()
+torch.cuda.synchronize()
+dist.barrier()
+_route_probes = int(os.environ.get("DSV41_E2E_ROUTE_PROBES", "0"))
+if _route_probes:
+    if _route_probes < 1 or T != 1 or not FUSE or not GRAPH or len(_G) != 1:
+        raise ValueError("route probes require T=1, one fused graph and a positive sample count")
+    # Change the first layer's input in place, preserving the graph's addresses. This is
+    # a route workload probe at a fixed KV/position, not autoregressive generation.
+    candidates = list(dict.fromkeys([dec_tok, *reversed(ids)]))[:_route_probes]
+    if len(candidates) != _route_probes:
+        raise ValueError("prompt has too few distinct token IDs for the route probe")
+    traces = []
+    with safe_open(os.path.join(a.checkpoint, idx["embed.weight"]), "pt") as h:
+        table = h.get_slice("embed.weight")
+        for token in candidates:
+            e = table[token:token + 1].view(HID).to(torch.bfloat16)
+            v = e.float()
+            x[0].copy_((v * torch.rsqrt(v.square().mean() + cfg["norm_eps"]) * g0.float()).to(dev, dtype=torch.bfloat16))
+            zeros_R[0].copy_(e.to(dev).expand(HC, HID))
+            step()
+            torch.cuda.synchronize(dev)
+            if RANK == 0:
+                rows = []
+                for layer in fused:
+                    pairs = layer.bufs[0].get("m.pairs", layer.w.get("m.pairs"))
+                    rows.append((pairs.view(torch.int64).reshape(-1).cpu() >> 32).tolist())
+                if len(rows) != a.layers or any(len(set(r)) != 6 or min(r) < 0 or max(r) >= 384 for r in rows):
+                    raise ValueError(f"invalid top-6 routes for input token {token}")
+                traces.append({"token": token, "position": pos, "experts": rows})
+            dist.barrier()
+    if RANK == 0:
+        path = os.path.join(a.out, "route_probes.json")
+        with open(path, "w") as f:
+            json.dump(traces, f)
+        log(f"wrote {len(traces)} route probes to {path}")
+    # The timing loop must replay the original benchmark input.
+    x[0].copy_(X0.to(dev))
+    zeros_R[0].copy_(S0.view(HC, HID).to(dev))
+    torch.cuda.synchronize(dev)
+    dist.barrier()
+if a.dump:
+    # After graph capture + warmup: dump the live chain the timing loop will replay (eager dump above is pre-graph).
+    step()
+    torch.cuda.synchronize()
+    import numpy as np
+    os.makedirs(a.dump, exist_ok=True)
+    # eight ranks write into this one directory: rank 0 keeps the legacy names, the others suffix their own
+    _rsuf = "" if RANK == 0 else f"_r{RANK}"
+    for i in range(a.layers):
+        for name, lay in (("attn", attn[i]), ("moe", moe[i])):
+            for t in ("x_out", "streams_out", "streams_eg", "h_pre"):
+                v = lay.w.get(t)
+                if HOP_ON and t in ("x_out", "streams_out"):
+                    _hop = (HOPOUT_A if name == "attn" else HOPOUT).get(i)
+                    if _hop is not None:
+                        so, xo = _hop
+                        v = xo.view(T, HID) if t == "x_out" else so.view(T, HC * HID)
+                if v is not None:
+                    w = v.detach().contiguous().cpu()
+                    w = w.view(torch.uint16) if w.dtype == torch.bfloat16 else w
+                    w.numpy().tofile(os.path.join(a.dump, f"{name}{i:02d}_{t}{_rsuf}.bin"))
+            for t, v in ((lay.bufs or [{}])[0] or {}).items():
+                if not torch.is_tensor(v) or v.numel() == 0:
+                    continue
+                w = v.detach().contiguous().cpu()
+                w = w.view(torch.uint16) if w.dtype == torch.bfloat16 else w
+                if w.dtype in (torch.int64, torch.float64):
+                    w = w.view(torch.uint8) if w.dtype == torch.int64 else w
+                w.numpy().tofile(os.path.join(a.dump, f"{name}{i:02d}_buf_{t}{_rsuf}.bin"))
+    if os.environ.get("DSV41_DBG_HEAD"):
+        _hl = bool(moe[-1].head)
+        _hw = "logits" in moe[-1].w
+        log("[dbg] head=%s logits_in_w=%s wkeys=%d rank=%d" % (_hl, _hw, len(moe[-1].w), RANK))
+    if moe[-1].head and "logits" in moe[-1].w:
+        moe[-1].w["logits"].detach().cpu().contiguous().numpy().tofile(os.path.join(a.dump, "logits.bin"))
+    if RANK == 0:
+        log(f"re-dumped post-graph live chain to {a.dump}")
+dist.barrier()
+start, end = torch.cuda.Event(True), torch.cuda.Event(True)
+evs = []
+_evs_all = []   # (13.ar.24) the per-step event pairs when the loop does not synchronize between steps
+# DSV41_E2E_NSYS=1: bracket the timed reps for nsys --capture-range=cudaProfilerApi
+# (build/warmup stay out of the capture).
+_NSYS = os.environ.get("DSV41_E2E_NSYS", "0") != "0"
+_NCU_RANGE = os.environ.get("DSV41_E2E_NCU_RANGE", "0") != "0"
+_prof = None
+if PROFILE:
+    import cProfile
+    _prof = cProfile.Profile()
+    _prof.enable()
+def _kv_census(tag: str) -> None:
+    """(FINDINGS 12.59.6/12.59.9) diagnosis: the kv's generation isolation, counted rather than argued. A single-generation
+    write dirties ONE generation per step, so the dirty generations are the steps taken (up to 3) and a generation nobody
+    wrote stays exactly all 0xFF. A three-generation write dirties all three on the FIRST step. Watch it per step
+    (DSV41_E2E_KVGEN=2) with DSV41_E2E_GATE_LAUNCH=0 and --warmup 0: nothing re-arms then, so each step adds one."""
+    if not EG_ON:
+        return
+    torch.cuda.synchronize(dev)
+    for _hl in sorted(EG_HOST):
+        if _hl >= a.layers or _hl not in EG_KV:
+            continue
+        _kv = EG_KV[_hl][0]                       # [TP*T, W] bf16: generation 0's view of a 3-generation allocation
+        _n = _kv.numel() * 2
+        _flat = EG_KV[_hl][1][0].view(torch.uint8).flatten()   # the allocation itself (3 generations; the view is 1)
+        assert _flat.numel() == 3 * _n, f"kv {_flat.numel()} bytes, expected 3 x {_n}"
+        _per = [int((_flat[_g * _n:(_g + 1) * _n] == 0xFF).sum()) for _g in range(3)]
+        if RANK == 0:
+            log(f"  kvgen[{tag}] L{_hl}: step_gen {int(STEP_GEN.item())} (= gen {int(STEP_GEN.item()) % 3} written "
+                f"last), all-0xFF generations {[c == _n for c in _per]} at 0xFF bytes "
+                + " ".join(f"{c}/{_n}" for c in _per))
+
+
+if _NSYS:
+    torch.cuda.synchronize()
+    dist.barrier()
+    torch.cuda.cudart().cudaProfilerStart()
+    log("nsys: cudaProfilerStart (timed reps)")
+if _NCU_RANGE:
+    torch.cuda.synchronize()
+    dist.barrier()
+    torch.cuda.nvtx.range_push("e2e_timed")
+    log("ncu: nvtx range_push e2e_timed")
+# (13.ar.24) DSV41_E2E_NO_STEP_SYNC: submit the timed steps back to back, each with its own event pair, and
+# synchronize once at the end instead of once per step. A serving loop does exactly this -- it never drains between
+# tokens -- and the per-step synchronize the harness was doing is what the slow side of the alternation was measured
+# after (13.ar.22: a replay that follows another replay costs 2873-2934, one that follows a drain costs 3750-3798).
+# The events give the same per-step numbers; the device is simply never idle inside the loop.
+_NO_STEP_SYNC = os.environ.get("DSV41_E2E_NO_STEP_SYNC", "0") != "0"
+for _ in range(a.reps):
+    if a.flush_l2_mb > 0:
+        torch.empty(a.flush_l2_mb << 20, dtype=torch.uint8, device=dev).zero_()
+    if not _NO_STEP_SYNC:
+        torch.cuda.synchronize()
+    if HOSTT:
+        _HW.clear()
+    # (13.ar.23) DSV41_E2E_SPACER=<cycles>: one trivial kernel on the step's stream just before the timed region.
+    # The alternation flips once per graph launch (13.ar.21) and the step's replay is always the same side of it, so
+    # the question here is what a kernel that is NOT a graph launch does to that phase: if the replay after it is fast
+    # every step, the flip is cheap to absorb outside the timed region; if nothing moves, it is keyed to the graph
+    # launch itself and no kernel inserted before it can help.
+    if os.environ.get("DSV41_E2E_SPACER", "0") != "0":
+        torch.cuda._sleep(int(os.environ.get("DSV41_E2E_SPACER", "0")))
+    if _NO_STEP_SYNC:
+        start, end = torch.cuda.Event(True), torch.cuda.Event(True)
+    start.record()
+    step()
+    end.record()
+    if _NO_STEP_SYNC:
+        _evs_all.append((start, end))
+    else:
+        torch.cuda.synchronize()
+    # (FINDINGS 12.59.16) DIAGNOSIS: a cross-rank step barrier. torch.cuda.synchronize() above is per-rank, so the
+    # step boundary is only a local one: this rank can finish step n, sync, and enter step n+1 while a peer is still
+    # polling in step n -- and the ring re-arms every fragment it consumed at the end of a step, so the generation
+    # this rank then publishes is the exact one the peer is waiting for. A host barrier closes that window; the
+    # question it answers is whether the drift is purely "no step barrier" or something inside the ring itself.
+    if STEP_BAR:
+        import torch.distributed as _d
+        _d.barrier()
+        torch.cuda.synchronize()
+    _sig()
+    if os.environ.get("DSV41_E2E_KVGEN", "0") == "2":   # per step: exactly one generation per step, under the same sync
+        _kv_census(f"step {_ + 1}")
+    if not _NO_STEP_SYNC:
+        evs.append(start.elapsed_time(end) * 1e3)
+    # (13.ar.22) DSV41_E2E_CLOCKS: the SM and memory clock and the power draw right after the step, next to its time.
+    # The slow steps run every kernel ~25% slower (13.ar.18), with the host-side gap unchanged, and the penalty scales
+    # with the layer count (175 us at 10, 730 at 40) -- the signature of a throughput difference and not of a stall,
+    # so the clock is read at the step instead of sampled from outside (a 3.4 ms step alternating at ~147 Hz aliases
+    # against any sampler slower than the step).
+    if os.environ.get("DSV41_E2E_CLOCKS", "0") != "0" and RANK == 0:
+        if _NVB is None:
+            import pynvml as _nv
+            _nv.nvmlInit()
+            _NVB = (_nv, _nv.nvmlDeviceGetHandleByIndex(0))
+        _nv, _h = _NVB
+        _sm = _nv.nvmlDeviceGetClockInfo(_h, _nv.NVML_CLOCK_SM)
+        _mem = _nv.nvmlDeviceGetClockInfo(_h, _nv.NVML_CLOCK_MEM)
+        _pw = _nv.nvmlDeviceGetPowerUsage(_h) / 1000.0
+        log(f"  clk {_ + 1}: sm {_sm} mem {_mem} pwr {_pw:.0f} W  step {evs[-1]:.1f} us")
+    if os.environ.get("DSV41_E2E_STEPS", "0") != "0" and RANK == 0 and not _NO_STEP_SYNC:
+        log(f"  step {_ + 1}: {evs[-1]:.1f} us")
+    if os.environ.get("DSV41_E2E_STEP_SPANS", "0") != "0" and RANK == 0 and not FUSE:
+        from mirage.mpk.static_harness import Harness as _H
+        _as = sum(_H(attn[_i].sk).span_us() for _i in range(a.layers))
+        _ms = sum(_H(moe[_i].sk).span_us() for _i in range(a.layers))
+        log(f"  step {_ + 1} spans: attn {_as:.1f} moe {_ms:.1f} sum {_as + _ms:.1f} "
+            f"gap {evs[-1] - _as - _ms:.1f} us")
+        json.dump({"step": _ + 1, "step_us": evs[-1],
+                   "attn": [_H(attn[_i].sk).span_us() for _i in range(a.layers)],
+                   "moe": [_H(moe[_i].sk).span_us() for _i in range(a.layers)]},
+                  open(os.path.join(a.out, "step_spans_%d.json" % (_ + 1)), "w"))
+        # (13.ar.12) the same step split by launch segment: entry -> barrier is the prologue (the reset loop for the
+        # OTHER buffer set, and, on a start-barrier build, the wait for the last rank); barrier -> end is the tasks.
+        # start_barrier is one word written by every SM, so it holds the LAST SM's prologue end; stamp_start's min is
+        # the FIRST SM's entry. Both terms are differences inside one launch on one GPU, so no cross-rank basis.
+        _sk = {}
+        for _tag, _sks in (("attn", [attn[_i].sk for _i in range(a.layers)]),
+                           ("moe", [moe[_i].sk for _i in range(a.layers)])):
+            _e, _b, _n = 0, 0, 0
+            for _sk1 in _sks:
+                _d = _sk1.layout()
+                _st = _H(_sk1)._array(0, "stamps", _np.int64).reshape(_d["num_sms"], _d["num_stamps"])
+                _e0 = int(_st[:, _d["stamp_start"]].min())
+                _b0 = int(_H(_sk1)._array(0, "start_barrier", _np.int64)[0])
+                _e1 = int(_st[:, _d["stamp_end"]].max())
+                _e += _b0 - _e0
+                _b += _e1 - _b0
+                _n += 1
+            _sk[_tag] = (_e / 1e3, _b / 1e3)
+        log(f"  step {_ + 1} segs: attn prologue {_sk['attn'][0]:.1f} work {_sk['attn'][1]:.1f} | "
+            f"moe prologue {_sk['moe'][0]:.1f} work {_sk['moe'][1]:.1f} us")
+    if os.environ.get("DSV41_E2E_STEP_CURVE", "0") != "0" and RANK == 0 and not FUSE:
+        # (13.ar.16) is the slow step's 700 us injected at the step boundary, or accumulated layer by layer?
+        # Print every launch's own span for this step, so the two shapes separate: a boundary offset makes layer 0
+        # already slow and the rest follow; accumulation makes the early layers fast and the late ones slow by a
+        # growing amount. Per-launch spans are within one GPU, so no cross-rank timer basis is involved.
+        from mirage.mpk.static_harness import Harness as _HC
+        _curve = [(_HC(attn[_i].sk).span_us(), _HC(moe[_i].sk).span_us()) for _i in range(a.layers)]
+        log("  step %d curve: " % (_ + 1) + " ".join("%.0f/%.0f" % (av, mv) for av, mv in _curve))
+        json.dump({"step": _ + 1, "step_us": evs[-1], "curve": _curve},
+                  open(os.path.join(a.out, "step_curve_%d.json" % (_ + 1)), "w"))
+    if HOSTT and RANK == 0:
+        at, mo = _HW.get("attn", 0.0) * 1e6, _HW.get("moe", 0.0) * 1e6
+        fu = _HW.get("fused", 0.0) * 1e6            # (--fuse-sublayers: one launch a layer, attn and moe above are 0)
+        prep = _HW.get("sa_flash_prep", 0.0) * 1e6
+        rep = _HW.get("sa_flash_replay", 0.0) * 1e6
+        wob = _HW.get("sa_flash_wob", 0.0) * 1e6
+        sf = prep + rep + wob
+        log(f"  host per step: attn {at:.0f} prep {prep:.0f} replay {rep:.0f} wob {wob:.0f} "
+            f"moe {mo:.0f} total {at + sf + mo:.0f} of {evs[-1]:.0f} us "
+            f"({100 * (at + sf + mo) / evs[-1]:.0f}%)")
+        if Lm.HT_ON:
+            tot = sum(Lm.HT.values()) * 1e6
+            log("  fused host by section: " + ", ".join(f"{k} {v * 1e6:.0f}" for k, v in Lm.HT.items()) +
+                f" (sum {tot:.0f} us a step = {tot / a.layers:.1f} us a launch)")
+if _NCU_RANGE:
+    torch.cuda.synchronize()
+    torch.cuda.nvtx.range_pop()
+    log("ncu: nvtx range_pop e2e_timed")
+if _NSYS:
+    torch.cuda.synchronize()
+    torch.cuda.cudart().cudaProfilerStop()
+    log("nsys: cudaProfilerStop")
+if HOP_PROF and _HOP_SPANS:
+    _per = {}
+    for _n, _s, _e in _HOP_SPANS:
+        _per.setdefault(_n, []).append(_s.elapsed_time(_e) * 1e3)
+    _steps = max(1, a.reps)
+    if RANK == 0:
+        for _n, _v in _per.items():
+            _v.sort()
+            _tot = sum(_v)
+            log(f"  hopprof {_n}: median {_v[len(_v) // 2]:.2f} us  n {len(_v)}  total {_tot / 1e3:.2f} ms "
+                f"({_tot / _steps:.1f} us a step, {100 * _tot / (sum(sum(x) for x in _per.values())):.0f}% of the hop)")
+# (13.ar.28) DSV41_E2E_POST_HASH: a fingerprint of the logits AFTER the timed loop, which is the only place a
+# host-side write racing an in-flight replay could show up. The loop's one host write is STEP_GEN.add_(1) (the kv's
+# generation index); with no per-step synchronize it lands while the previous replay may still be reading that word.
+# Equal hashes between NOSYNC=0 and NOSYNC=1 over the same reps is what makes the no-sync measurement a measurement
+# rather than a different computation.
+if os.environ.get("DSV41_E2E_POST_HASH", "0") != "0":
+    torch.cuda.synchronize()
+    import hashlib as _hl
+    _lf = moe[-1].w["logits"].detach().float().cpu()
+    _h = _hl.sha256(_lf.numpy().tobytes()).hexdigest()[:16]
+    _am = int(_lf.argmax(dim=-1)[0])
+    if RANK == 0:
+        log(f"  post-loop logits: sha256 {_h} argmax {_am} sum {float(_lf.sum()):+.6f} "
+            f"absmax {float(_lf.abs().max()):.6f}")
+if _NO_STEP_SYNC:
+    # (13.ar.24) the loop never drained, so the per-step times come from its event pairs now
+    torch.cuda.synchronize()
+    evs = [s0.elapsed_time(e0) * 1e3 for s0, e0 in _evs_all]
+    # (13.ar.100) DIAGNOSIS: every rank's ordered step list. The step is one replay on each rank, and the
+    # alternation was localised to attn0 by 13.ar.44 but never compared across the eight ranks (13.ar.45's closing
+    # proposal): if all eight drop on the same steps the 2-cycle is one global convoy; if one rank's list is flat or
+    # out of phase, the step time is that rank's max and the lag is a load imbalance to find.
+    if os.environ.get("DSV41_E2E_RANK_STEPS", "0") != "0":
+        print("[rank %d] steps_ordered " % RANK + " ".join("%.1f" % x for x in evs), flush=True)
+    if RANK == 0 and os.environ.get("DSV41_E2E_STEPS", "0") != "0":
+        for _i, _v in enumerate(evs):
+            log(f"  step {_i + 1}: {_v:.1f} us")
+evs.sort()
+med = evs[len(evs) // 2]
+if _prof is not None:
+    _prof.disable()
+    if RANK == 0:
+        import pstats
+        st = pstats.Stats(_prof)
+        st.sort_stats("tottime")
+        print(f"\n[e2e] cProfile over {a.reps} steps, top 25 by self time (accumulated over all {a.reps} steps):",
+              flush=True)
+        st.print_stats(25)
+        print("[e2e] top 25 by cumulative time:", flush=True)
+        st.sort_stats("cumulative")
+        st.print_stats(25)
+_mean = sum(evs) / len(evs)
+log(f"{a.layers} layers at position {pos}: median step {med:.1f} us = {med / 1000:.2f} ms "
+    f"(min {evs[0]:.1f}, p10 {evs[len(evs) // 10]:.1f}, p90 {evs[9 * len(evs) // 10]:.1f}); {1e6 / med:.0f} tok/s")
+log(f"  mean step {_mean:.1f} us = {_mean / 1000:.2f} ms ({1e6 / _mean:.0f} tok/s): the throughput number when the steps "
+    f"alternate; the median of a two-peaked sample is one peak, not the rate")
+if os.environ.get("DSV41_E2E_KVGEN", "0") != "0":
+    _kv_census("end")
+if RANK == 0:
+    os.makedirs(a.out, exist_ok=True)
+    json.dump({"row": row["id"], "pos": pos, "layers": a.layers, "tp": WORLD, "reps": a.reps,
+               "step_us_median": med, "step_us_p10": evs[len(evs) // 10], "step_us_p90": evs[9 * len(evs) // 10],
+               "step_us_min": evs[0], "step_us_all": [round(x, 1) for x in evs],
+               "tok_s": 1e6 / med, "variants": variants[:a.layers]},
+              open(os.path.join(a.out, "e2e_decode.json"), "w"), indent=1)
+    log(f"wrote {os.path.join(a.out, 'e2e_decode.json')}")
+    if DUMP_LOGITS:
+        # The last sublayer's output is the chain's answer for any layer count (logits only exist when the last MoE has
+        # the head, i.e. at the model's own depth): both spellings must agree bit for bit.
+        last = moe[-1].w
+        torch.save({k: last[k].detach().float().cpu() for k in ("x_out", "streams_out", "logits") if last.get(k) is not None},
+                   os.path.join(a.out, DUMP_LOGITS))
+        log(f"wrote {os.path.join(a.out, DUMP_LOGITS)}")
+    if CHAINDUMP:
+        os.makedirs(CHAINDUMP, exist_ok=True)
+        for li in range(a.layers):
+            for pre, lay in (("attn", attn[li]), ("moe", moe[li])):
+                for key in ("x_out", "streams_out"):
+                    t = lay.w.get(key)
+                    if t is not None:
+                        # raw bf16 bytes, as the chain dump writes them (numpy has no bf16: view as uint16)
+                        t.detach().contiguous().cpu().view(torch.uint16).numpy().tofile(
+                            os.path.join(CHAINDUMP, f"{pre}{li}_{key}.bin"))
+        log(f"wrote the chain dump to {CHAINDUMP}")
+
+# Capture attention boundary tensors outside the timing region, with dtype and rank retained.
+_dump_attn = os.environ.get("DSV41_E2E_DUMP_ATTN_LAYER")
+if _dump_attn is None and os.environ.get("DSV41_E2E_DUMP_ATTN0", "0") == "1":
+    _dump_attn = "0"
+if _dump_attn is not None:
+    _dump_attn_i = int(_dump_attn)
+    if not 0 <= _dump_attn_i < a.layers:
+        raise ValueError("attention dump layer must be within the configured layer count")
+    layer = attn[_dump_attn_i]
+    names = {"positions", "x_out", "streams_out", "h_pre", "hc_coef", "hc_mix",
+             "x_q", "wq_a_part", "qr_q", "wq_b_part", "wkv_part", "o_q",
+             "wo_a_part", "oa_q", "wo_b_part", "y"}
+    torch.cuda.synchronize(dev)
+    if _dump_attn_i == PIN_LAYER and PIN_INPUT is not None:
+        _dump_x, _dump_r = PIN_INPUT
+    elif _dump_attn_i == 0:
+        _dump_x, _dump_r = x, zeros_R
+    else:
+        _prev = moe[_dump_attn_i - 1].w
+        _dump_x, _dump_r = _prev.get("x_out"), _prev.get("streams_out")
+    snapshot = {name: tensor.detach().cpu() for name, tensor in
+                (("input_x", _dump_x), ("input_streams", _dump_r)) if tensor is not None}
+    for namespace, tensors in (("w", layer.w), ("buf", (layer.bufs or [{}])[0] or {})):
+        for name in sorted(names.intersection(tensors)):
+            tensor = tensors[name]
+            if torch.is_tensor(tensor) and tensor.numel():
+                snapshot[f"{namespace}.{name}"] = tensor.detach().cpu()
+    torch.save(snapshot, os.path.join(a.out, f"attn{_dump_attn_i}_rank{RANK}.pt"))
+
+# Every layer's boundary buffers on every rank, so each stage can be diffed
+# against the reference path rank by rank instead of on one rank alone.
+_dump_all = os.environ.get("DSV41_E2E_DUMP_ALL")
+if _dump_all:
+    os.makedirs(_dump_all, exist_ok=True)
+    _names = {"positions", "x_out", "streams_out", "h_pre", "hc_coef", "hc_mix",
+              "x_q", "wq_a_part", "qr_q", "wq_b_part", "wkv_part", "o_q",
+              "wo_a_part", "oa_q", "wo_b_part", "y"}
+    torch.cuda.synchronize(dev)
+    for _i, _layer in enumerate(fused if FUSE else attn):
+        _snap = {}
+        for _ns, _tensors in (("w", _layer.w), ("buf", (_layer.bufs or [{}])[0] or {})):
+            for _name in sorted(_names.intersection(_tensors)):
+                _t = _tensors[_name]
+                if torch.is_tensor(_t) and _t.numel():
+                    _snap[f"{_ns}.{_name}"] = _t.detach().cpu()
+        torch.save(_snap, os.path.join(_dump_all, f"attn{_i:02d}_rank{RANK}.pt"))
+        _moe = (fused if FUSE else moe)[_i]
+        _snap = {}
+        for _ns, _tensors in (("w", _moe.w), ("buf", (_moe.bufs or [{}])[0] or {})):
+            for _name in sorted(_names.intersection(_tensors)):
+                _t = _tensors[_name]
+                if torch.is_tensor(_t) and _t.numel():
+                    _snap[f"{_ns}.{_name}"] = _t.detach().cpu()
+        torch.save(_snap, os.path.join(_dump_all, f"moe{_i:02d}_rank{RANK}.pt"))
+    log(f"wrote the per-rank chain dump under {_dump_all}")
+
+# The routing decision of every layer, named like the reference dump, so the
+# first layer whose expert set or route weights move is named directly.
+_pairs_dump = os.environ.get("DSV41_E2E_DUMP_PAIRS")
+if _pairs_dump and RANK == 0:
+    os.makedirs(_pairs_dump, exist_ok=True)
+    for _i, _layer in enumerate(fused if FUSE else moe):
+        _bufs = {**(_layer.w or {}), **((_layer.bufs or [{}])[0] or {})}
+        _pairs = _bufs.get("m.pairs" if FUSE else "pairs")
+        if torch.is_tensor(_pairs):
+            _pairs.detach().contiguous().cpu().view(torch.uint8).numpy().tofile(
+                os.path.join(_pairs_dump, f"moe{_i:02d}_buf_pairs.bin"))
+    log(f"wrote {len(fused if FUSE else moe)} routing dumps under {_pairs_dump}")
+
+# Keep rank-local MoE rows separate: only their cross-rank sum represents
+# the same logical experts in both TP layouts.
+if os.environ.get("DSV41_E2E_DUMP_MOE0", "0") == "1":
+    layer = fused[0] if FUSE else moe[0]
+    prefix = "m." if FUSE else ""
+    buffers = {**layer.w, **layer.bufs[0]}
+    keys = ("pairs", "routed_rows", "sd_part")
+    torch.save({k: buffers[prefix + k].detach().cpu() for k in keys},
+               os.path.join(a.out, f"moe0_rank{RANK}.pt"))
+# (13.ar.47) the --task-times dump runs one step, and that step's branch decides whether the per-task table shows
+# the fast or the slow replay. The alternation is one replay long, so a fixed number of un-timed replays before the dump
+# selects the branch: DSV41_TT_PREROLL=1 runs one replay first and makes the dump slow. Measurement only.
+if a.task_times and int(os.environ.get("DSV41_TT_PREROLL", "0")):
+    for _pr in range(int(os.environ.get("DSV41_TT_PREROLL", "0"))):
+        if os.environ.get("DSV41_E2E_PIN_EACH"):
+            _pin_all(fused if FUSE else attn).zero_gen_sm(torch.cuda.current_stream().cuda_stream,
+                                   int(os.environ["DSV41_E2E_PIN_EACH"]) - 1)
+        _pr0, _pr1 = torch.cuda.Event(True), torch.cuda.Event(True)
+        _pr0.record()
+        for _k in range(len(_G)):
+            _G[_k].replay()
+        _pr1.record()
+        torch.cuda.synchronize(dev)
+        log(f"  preroll {_pr + 1}: {_pr0.elapsed_time(_pr1) * 1e3:.1f} us")
+if a.task_times:
+    # The span's own composition: per SM, the tasks it ran and how long each took (an entry's start to the next entry's
+    # start; the last one's end is its own last warp). Needs the timing build (DSV41_STATIC_TIMING=1).
+    import numpy as _np
+    from mirage.mpk.static_harness import Harness
+    step()
+    torch.cuda.synchronize()
+    dist.barrier()
+    def _plan_of(outdir):
+        """A single-sublayer build's own lists: per SM, its (graph_idx, pos) entries in order, and graph_idx -> name."""
+        d = json.load(open(os.path.join(outdir, "schedules", "schedule_gpu0.json")))
+        nm = {int(k): v["name"] for k, v in d["nodes"].items()}
+        per = [[(int(d["all_tasks"][t]["node"]), tuple(d["all_tasks"][t]["pos"])) for t in q]
+               for q in d["worker_task_queues"]]
+        return per, nm
+    out = {}
+    for i in range(a.layers):
+        if not FUSE:      # the two-kernel chain: the same per-task table, two layers (attn then its moe)
+            for tag, lay in (("attn", attn[i]), ("moe", moe[i])):
+                tt = Harness(lay.sk).task_times()[0]
+                per_sm, node_names = _plan_of(lay.out)
+                rows = []
+                for sm, entries in enumerate(tt):
+                    lst = per_sm[sm]
+                    proc = []
+                    for k, (st, en, s0, s1) in enumerate(entries):
+                        if not st or k >= len(lst):
+                            break
+                        proc.append({"node": node_names[lst[k][0]], "pos": list(lst[k][1]),
+                                     "start": int(st), "end": int(en), "stage0": int(s0), "stage1": int(s1)})
+                    for k in range(len(proc) - 1):
+                        proc[k]["busy"] = proc[k + 1]["start"] - proc[k]["start"]
+                    if proc:
+                        proc[-1]["busy"] = max(0, proc[-1]["end"] - proc[-1]["start"])
+                    rows.append({"sm": sm, "tasks": proc})
+                out[f"{tag}{i}"] = {"t0": min(r["tasks"][0]["start"] for r in rows if r["tasks"]), "rows": rows}
+            continue
+        sk = fused[i].sk
+        tt = Harness(sk).task_times()[0]           # this rank's GPU: [sm][entry] = (start, last warp end, st0, st1)
+        rows = []
+        for sm, entries in enumerate(tt):
+            lst = fused[i].per_sm[sm]
+            proc = []
+            for k, (st, en, s0, s1) in enumerate(entries):
+                if not st or k >= len(lst):
+                    break
+                proc.append({"node": fused[i].node_names[lst[k][0]], "pos": list(lst[k][1]),
+                             "start": int(st), "end": int(en), "stage0": int(s0), "stage1": int(s1)})
+            for k in range(len(proc) - 1):         # how long the SM spent on the entry: to the next entry's start
+                proc[k]["busy"] = proc[k + 1]["start"] - proc[k]["start"]
+            if proc:
+                proc[-1]["busy"] = max(0, proc[-1]["end"] - proc[-1]["start"])
+            rows.append({"sm": sm, "tasks": proc})
+        out[f"fused{i}"] = {"t0": min(r["tasks"][0]["start"] for r in rows if r["tasks"]),
+                            "rows": rows}
+        if RANK == 0:
+            busy = {f"sm{r['sm']}": sum(t["busy"] for t in r["tasks"]) / 1e3 for r in rows}
+            tot = sum(busy.values())
+            worst = sorted(busy.items(), key=lambda kv: -kv[1])[:3]
+            many = sorted(rows, key=lambda r: -sum(t["busy"] for t in r["tasks"]))[0]
+            print(f"[tasks] fused{i}: {len(rows)} SMs, task-busy total {tot:.1f} us, mean {tot / len(busy):.1f}, "
+                  f"worst " + " ".join(f"{k} {v:.0f}" for k, v in worst), flush=True)
+            print("[tasks]    its heaviest SM runs: " + "  ".join(
+                f"{t['node']} {t['busy'] / 1e3:.1f}" for t in many["tasks"]), flush=True)
+    if RANK == 0:
+        json.dump(out, open(a.task_times, "w"))
+
+
+if a.spans:
+    # Per-launch attribution. The spans must be read AFTER the launches finish: span_us() is a host read of the
+    # kernel's own stamps, so calling it inside the loop would synchronize and destroy the very gaps being measured.
+    # Every kernel stamps [start barrier, last SM end] in globaltimer, so the values survive to be read here.
+    from mirage.mpk.static_harness import Harness
+    step()
+    torch.cuda.synchronize()
+    dist.barrier()
+    names, spans = [], []
+    if FUSE:                       # one kernel a layer: the fused launch's own span (the two sublayers' kernels did not run)
+        for i in range(a.layers):
+            names.append(f"fused{i}")
+            spans.append(Harness(fused[i].sk).span_us())
+    else:
+        for i in range(a.layers):
+            names += [f"attn{i}", f"moe{i}"]
+            spans += [Harness(attn[i].sk).span_us(), Harness(moe[i].sk).span_us()]
+    if RANK == 0:
+        tot = sum(spans)
+        for n, v in zip(names, spans):
+            print(f"[span] {n:8s} {v:8.1f} us", flush=True)
+        print(f"[span] sum {tot:.1f} us over {len(spans)} launches; the timed step was {med:.1f} us "
+              f"-> host gaps {med - tot:.1f} us ({100 * (med - tot) / med:.1f}%)", flush=True)
+        top = sorted(zip(spans, names), reverse=True)[:8]
+        print("[span] the 8 heaviest: " + "  ".join(f"{n} {v:.0f}" for v, n in top), flush=True)
+        attn_sum = sum(v for n, v in zip(names, spans) if n.startswith("attn"))
+        moe_sum = tot - attn_sum
+        # Per-SM spread: a launch's span is either one long list (imbalance: fixable by moving tasks) or every list
+        # finishing late (the work itself). Read the end stamp of each SM, keep the ones that ran.
+        import numpy as _np
+        for _tag, _sk in (("attn0", attn[0].sk), ("moe0", moe[0].sk), ("attn1", attn[1].sk), ("moe1", moe[1].sk)):
+            try:
+                _h = Harness(_sk)
+                _lay = _h.layout
+                _st = _h._array(0, "stamps", _np.int64).reshape(_lay["num_sms"], _lay["num_stamps"])
+                _s0 = int(_h._array(0, "start_barrier", _np.int64)[0])
+                _d = (_st[:, _lay["stamp_end"]] - _s0) / 1e3
+                _d = _d[_d > 0]
+                if _d.size:
+                    _top = _np.argsort(_d)[-5:][::-1]
+                    print(f"[span] {_tag} per-SM end: n {_d.size} min {_d.min():.1f} p50 {_np.median(_d):.1f} "
+                          f"p90 {_np.percentile(_d, 90):.1f} max {_d.max():.1f} us | slowest lists "
+                          + " ".join(f"{int(i)}:{_d[i]:.1f}" for i in _top), flush=True)
+            except Exception as _e:
+                print(f"[span] {_tag} per-SM end unavailable ({_e})", flush=True)
+        print(f"[span] attention total {attn_sum:.1f} us ({100 * attn_sum / med:.0f}% of the step), "
+              f"MoE total {moe_sum:.1f} us ({100 * moe_sum / med:.0f}%)", flush=True)
+        os.makedirs(a.out, exist_ok=True)
+        json.dump({"spans_us": dict(zip(names, spans)), "sum_us": tot, "step_us_median": med},
+                  open(os.path.join(a.out, "spans.json"), "w"), indent=1)
+
+if os.environ.get("DSV41_E2E_EGX_CHECK", "0") != "0":
+    # (13.ar.32) DIAGNOSIS: with DSV41_EG_X the gate's NX writes X_EG device-side, and the e2e run lands at relRMS 0.19
+    # against golden while the host chain is 0.041. The NX block itself is bit-exact against SGLang's hc_combine_norm
+    # (test_nx.py: 5120/5120 bits). So the difference is in what e2e hands it. This compares the gate's X_EG against the
+    # host chain run with the two candidate `pre` vectors -- hc_coef[:HC] (what the host path uses) and h_pre (what
+    # SGLang's mhc_pre publishes and what mhc_check's x_ref uses) -- and prints the two vectors.
+    step()
+    torch.cuda.synchronize()
+    dist.barrier()
+    if RANK == 0:
+        import numpy as _np4
+        def _rr4(x, y):
+            x = x.float().reshape(-1)
+            y = y.float().reshape(-1)
+            return float(((x - y).pow(2).mean().sqrt() / x.pow(2).mean().sqrt()))
+        for _L in EG_LAYERS:
+            if not (0 < _L < a.layers):
+                continue
+            _host = moe[_L - 1]
+            _c = _host.bufs[0].get("hc_coef")
+            if _c is None:
+                log(f"[egx] L{_L}: no hc_coef")
+                continue
+            _cf = _c.view(torch.float32).reshape(-1) if _c.dtype != torch.float32 else _c.reshape(-1)
+            _hp = _host.w["h_pre"].reshape(-1)[:HC].float()
+            _R = _streams_eg_row(_host)
+            _t1 = torch.empty(T, HID, dtype=torch.bfloat16, device=dev)
+            _apply_pre_into(_t1, _R, _cf[:HC], _L, "attn", dev)
+            _t2 = torch.empty(T, HID, dtype=torch.bfloat16, device=dev)
+            _apply_pre_into(_t2, _R, _hp, _L, "attn", dev)
+            _got = X_EG[0] if isinstance(X_EG, (list, tuple)) else X_EG
+            log(f"[egx] L{_L}: norms  R {float(_R.float().norm()):.4f}  chain1 {float(_t1.float().norm()):.4f}"
+                f"  chain2 {float(_t2.float().norm()):.4f}  X_EG {float(_got.float().norm()):.4f}"
+                f"  finite {bool(torch.isfinite(_got).all())}/{bool(torch.isfinite(_R).all())}")
+            log(f"[egx] L{_L}: gate vs hc_coef-chain {_rr4(_got, _t1):.6f}   gate vs h_pre-chain {_rr4(_got, _t2):.6f}"
+                f"   hc_coef vs h_pre chain {_rr4(_t1, _t2):.6f}")
+            log(f"[egx] L{_L}: hc_coef[:HC] {_cf[:HC].float().tolist()}")
+            log(f"[egx] L{_L}: h_pre        {_hp.tolist()}   max|d| {float((_cf[:HC].float() - _hp).abs().max()):.3e}")
+if os.environ.get("DSV41_E2E_NXINK_CHECK", "0") != "0":
+    # (13.ar.35) the in-kernel gate writes x_out itself; this compares it against the same arithmetic done on the
+    # buffers it read, so a difference is attributable to the gate's inputs (gamma's dtype, the sum order) rather than
+    # to the wiring.
+    step()
+    torch.cuda.synchronize()
+    dist.barrier()
+    if RANK == 0:
+        def _rr5(x, y):
+            x = x.float().reshape(-1)
+            y = y.float().reshape(-1)
+            return float(((x - y).pow(2).mean().sqrt() / x.pow(2).mean().sqrt()))
+        import engram_pre_norm as _pn5
+        for _L in EG_LAYERS:
+            if not (0 < _L < a.layers):
+                continue
+            _m = moe[_L - 1]
+            _R = _m.w["streams_eg"].reshape(-1)
+            _hp = _m.w["h_pre"].reshape(-1)[:HC].float().contiguous()
+            _g32 = _read(f"layers.{_L}.attn_norm.weight").float().to(dev).contiguous()
+            _got = _m.w["x_out"].reshape(-1)
+            _ref = torch.empty(HID, dtype=torch.bfloat16, device=dev)
+            _pn5.engram_pre_norm(_R, _hp, _g32, _ref, float(cfg["norm_eps"]))
+            torch.cuda.synchronize()
+            _gbf = _g32.bfloat16().float().contiguous()
+            _refbf = torch.empty(HID, dtype=torch.bfloat16, device=dev)
+            _pn5.engram_pre_norm(_R, _hp, _gbf, _refbf, float(cfg["norm_eps"]))
+            torch.cuda.synchronize()
+            log(f"[nxink] L{_L}: x_out vs ref(fp32 gamma) {_rr5(_got, _ref):.6f}"
+                f"   vs ref(bf16 gamma) {_rr5(_got, _refbf):.6f}"
+                f"   fp32-vs-bf16 gamma {_rr5(_ref, _refbf):.6f}")
+            log(f"[nxink] L{_L}: norms x_out {float(_got.float().norm()):.4f} ref {float(_ref.float().norm()):.4f}"
+                f"  R {float(_R.float().norm()):.4f}  pre {_hp.tolist()}")
+            # (13.ar.35) R'' itself: the reference chain's dump of the same layer. With GATE_ON the attention gathers
+            # the engram kv (DSV41_ENGRAM=2) instead of the MoE, so if the two gathers disagree this is where it shows.
+            import numpy as _np5
+            _f = os.path.join(PRE, "layers", "step1", f"L{_L:02d}_eg_x.f32")
+            if os.path.exists(_f):
+                _gx = torch.from_numpy(_np5.fromfile(_f, dtype=_np5.float32)).to(dev)
+                _gx = _gx.bfloat16().reshape(-1)
+                log(f"[nxink] L{_L}: dump {_gx.numel()}  R'' {_R.numel()}  x_out {_got.numel()}")
+                if _gx.numel() == _R.numel():
+                    log(f"[nxink] L{_L}: R'' vs golden {_rr5(_R, _gx):.6f}"
+                        f"  bits {(_gx.view(torch.int16) == _R.view(torch.int16)).sum().item()}/{_R.numel()}"
+                        f"  norms golden {float(_gx.float().norm()):.4f} ours {float(_R.float().norm()):.4f}")
+if a.skew:
+    # Where the inter-launch gap actually goes, per GPU per launch. Every kernel stamps STAMP_START (t_start: the SM's
+    # first instruction, before the TP start barrier and before the reset loop) and STAMP_END (its last task), and writes
+    # g.start_barrier after the barrier and the resets -- so three quantities that the 17.8 us/launch gap is made of:
+    #   launch->entry   unknown (no stamp before the kernel exists)
+    #   entry->barrier  the start barrier's wait for the last rank + this launch's resets   <- the suspect
+    #   barrier->end    the kernel's own work (this is what span_us reports)
+    # and the gap between two launches, per GPU: start(n + 1) - end(n).
+    import numpy as _np
+    from mirage.mpk.static_harness import Harness
+    step()
+    torch.cuda.synchronize()
+    dist.barrier()
+    lay = []
+    if FUSE:
+        lay = [(f"fused{i}", fused[i].sk) for i in range(a.layers)]
+    else:
+        for i in range(a.layers):
+            lay += [(f"attn{i}", attn[i].sk), (f"moe{i}", moe[i].sk)]
+    rows = []   # (name, [(entry, barrier, end) per GPU])
+    for nm, sk in lay:
+        lay_d = sk.layout()
+        per = []
+        for g in range(sk.num_gpus):
+            st = Harness(sk)._array(g, "stamps", _np.int64).reshape(lay_d["num_sms"], lay_d["num_stamps"])
+            per.append((int(st[:, lay_d["stamp_start"]].min()), int(Harness(sk)._array(g, "start_barrier", _np.int64)[0]),
+                        int(st[:, lay_d["stamp_end"]].max())))
+        rows.append((nm, per))
+    if RANK == 0 and rows:
+        # (B68) where each launch's time goes INSIDE the kernel, measured from that launch's own entry stamp:
+        #   entry -> barrier  the prologue: the reset loop and the cross-rank start barrier
+        #   barrier -> end    the task phase; compare with --task-times' t0..last-end span
+        #   entry -> end      the launch's whole span; step_us / layers - this = the inter-kernel gap.
+        # Every term is a difference within one launch on one GPU, so globaltimer needs no cross-rank basis.
+        def _arr(i, j):
+            return _np.array([[(p_[i] - p_[j]) / 1e3 for p_ in per] for _, per in rows])
+        for _nm, _a in (("entry->barrier", _arr(1, 0)), ("barrier->end", _arr(2, 1)), ("entry->end", _arr(2, 0))):
+            print("[span] %-15s per launch: p50 %6.2f mean %6.2f p90 %6.2f max %6.2f"
+                  % (_nm, _np.median(_a), _a.mean(), _np.percentile(_a, 90), _a.max()), flush=True)
+    # The barrier's 6.3 us: is it a fixed cost, or this rank waiting for a laggard? Each process only sees its own GPU's
+    # stamps, so gather them: per launch, the spread of the barriers across the 8 ranks is exactly how long the first
+    # rank to arrive waited, and the spread of the ends is the skew the next barrier has to absorb.
+    _t = torch.tensor([[p[0], p[1], p[2]] for _, per in rows for p in per], dtype=torch.int64,
+                      device=f"cuda:{torch.cuda.current_device()}")
+    _all = [torch.zeros_like(_t) for _ in range(WORLD)]
+    dist.all_gather(_all, _t)
+    _all = torch.stack(_all).cpu().numpy()          # (WORLD, launches, 3)
+    if RANK == 0:
+        bar_spread = (_all[:, :, 1].max(axis=0) - _all[:, :, 1].min(axis=0)) / 1e3
+        end_spread = (_all[:, :, 2].max(axis=0) - _all[:, :, 2].min(axis=0)) / 1e3
+        ent_spread = (_all[:, :, 0].max(axis=0) - _all[:, :, 0].min(axis=0)) / 1e3
+        q = lambda x: (f"p50 {_np.median(x):5.1f}  p90 {_np.percentile(x, 90):5.1f}  mean {x.mean():5.1f}  "
+                       f"max {x.max():6.1f}")
+        print(f"[skew] across {WORLD} ranks, per launch: barrier spread {q(bar_spread)}", flush=True)
+        print(f"[skew]                                entry spread  {q(ent_spread)}", flush=True)
+        print(f"[skew]                                end spread    {q(end_spread)}", flush=True)
+        gap_r = [None] * (len(rows) - 1)
+        for k in range(1, len(rows)):
+            prev_end = _all[:, k - 1, 2]
+            gap_r[k - 1] = ((_all[:, k, 1] - prev_end) / 1e3)
+        gap_r = _np.array(gap_r)
+        print(f"[skew] prev end -> this barrier (per rank) {q(gap_r.ravel())}", flush=True)
+        wo = _np.argsort(-gap_r.max(axis=0))[:10]
+        print("[skew] the 10 worst launches (rank-mean gap us): " +
+              "  ".join(f"{rows[k + 1][0]} {gap_r[:, k].mean():.0f}" for k in wo), flush=True)
+    if RANK == 0:
+        bc, sk_e, gap = [], [], []
+        for k, (nm, per) in enumerate(rows):
+            e = _np.array([p[0] for p in per], dtype=_np.int64)
+            b = _np.array([p[1] for p in per], dtype=_np.int64)
+            d = _np.array([p[2] for p in per], dtype=_np.int64)
+            bc.append((b - e) / 1e3)                      # entry -> past the barrier (per GPU)
+            sk_e.append((d.max() - d.min()) / 1e3)        # ends' skew
+            if k:
+                prev_end = _np.array([p[2] for p in rows[k - 1][1]], dtype=_np.int64)
+                gap.append((b - prev_end) / 1e3)          # last launch's end -> this launch's barrier
+        bc, sk_e, gap = (_np.array(x) for x in (bc, sk_e, gap))
+        f = lambda x, t: (f"{t:22s} mean {x.mean():7.1f} us  p50 {_np.median(x):6.1f}  p90 {_np.percentile(x, 90):6.1f}  "
+                          f"max {x.max():6.1f}")
+        print(f"[skew] {len(rows)} launches on {len(rows[0][1])} GPUs", flush=True)
+        print("[skew] " + f(bc, "entry->past barrier"), flush=True)
+        print("[skew] " + f(sk_e[1:], "ends' skew (max-min)"), flush=True)
+        print("[skew] " + f(gap, "prev end->barrier"), flush=True)
+        work = _np.array([[(p[2] - p[1]) / 1e3 for p in per] for _, per in rows])
+        print(f"[skew] sum(barrier->end) {work.max(axis=1).sum():.1f} us; the timed step was {med:.1f} us -> "
+              f"gaps {med - work.max(axis=1).sum():.1f} us", flush=True)
+        print(f"[skew] sum(entry->barrier) {bc.sum():.1f} us over {bc.size} launches = "
+              f"{bc.sum() / len(rows):.1f} us/launch", flush=True)
+        # the worst layers by barrier cost, and by ends' skew
+        wb = sorted(zip(bc.mean(axis=1), [n for n, _ in rows]), reverse=True)[:6]
+        ws = sorted(zip(sk_e[1:], [n for n, _ in rows[1:]]), reverse=True)[:6]
+        print("[skew] the 6 costliest barriers: " + "  ".join(f"{n} {v:.0f}" for v, n in wb), flush=True)
+        print("[skew] the 6 most skewed ends:  " + "  ".join(f"{n} {v:.0f}" for v, n in ws), flush=True)
+        # one layer in full: the distribution across the 8 ranks
+        for nm in (("fused0", "fused20") if FUSE else ("attn0", "moe0", "attn20", "moe20")):
+            k = [i for i, (n, _) in enumerate(rows) if n == nm][0]
+            per = rows[k][1]
+            print(f"[skew] {nm:6s} entry->barrier per GPU " + " ".join(f"{c:.1f}" for c in bc[k]) +
+                  f" | ends " + " ".join(f"{(p[2] - p[1]) / 1e3:.1f}" for p in per), flush=True)
+        json.dump({"barrier_us": bc.tolist(), "end_skew_us": sk_e[1:].tolist(), "gap_us": gap.tolist(),
+                   "names": [n for n, _ in rows], "step_us_median": med},
+                  open(os.path.join(a.out, "skew.json"), "w"), indent=1)
+
+_graceful_teardown()
+
