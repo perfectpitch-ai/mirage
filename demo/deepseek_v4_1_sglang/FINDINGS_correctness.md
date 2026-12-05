@@ -15456,3 +15456,94 @@ egen/x_gen_s constant for every launch in every step -- and that is exactly what
 vanished. What the arm does not separate is dbuf_par = 0 from egen = 2 / x_gen_s = 2 (all three are held constant by
 the same fill); the gen=1 companion separates them only partly (dbuf_par 1, egen 1), so a full separation, if it is
 ever needed, is a two-step sweep over constant launch numbers 2/3/4.
+
+### 13.ar.145 The 2-cycle is the reset of the live set: the gen=3/gen=4 pins exonerate the exchange generation and put the level on `dbuf_par` alone, the reason is that this build's second `G` is dead so `dbuf_par = 1` re-arms the set the tasks use, and pinning `dbuf_par` to 0 in a private header mirror (no host fills, `x_gen_s` left monotone) removes the reset's 1080 us
+
+**The separation grid is complete.** 13.ar.144 pinned every module's launch number to a constant and got two uniform levels, but
+`dbuf_par`, `egen = gen % EXCHANGE_SETS` and `x_gen_s = gen` all move together under a constant launch number, so that pair
+could not say which one carried the level. Two more constant pins separate them. `e2e40_pin141c.uuGvT3` holds gen 3
+(`dbuf_par` 1, `egen` 0), `e2e40_pin141d.lLid2m` holds gen 4 (`dbuf_par` 0, `egen` 1), same instrumentation, same private
+driver, gate exact on both:
+
+    pin      gen  dbuf_par  egen  steps 3-12 (all 8 ranks)     verdict
+    gen 1     1     1        1     3450.3 +- 9.7                slow
+    gen 2     2     0        2     2371.8 +- 7.4                fast
+    gen 3     3     1        0     ~3450 uniform                 slow
+    gen 4     4     0        1     ~2375 (one 20221.8 outlier)   fast
+
+`egen` = 1 appears in a slow pin (gen 1) and a fast one (gen 4); `egen` = 0 is slow. `dbuf_par` = 1 is slow in both pins that
+have it and `dbuf_par` = 0 fast in both. `x_gen_s` is perfectly correlated with `dbuf_par` under constant pins, but its only
+runtime use is an equality compare (`cnt_ld(g.xflag_in + tid) != want`), which cannot cost 1 ms. **The level is the parity of
+the launch number.** The rank-2 step-10 reading of 20221.8 us in the gen 4 arm is a single co-tenant/stall outlier; the other
+79 measurements sit at 2368-2385.
+
+**Why this build makes the parity decide the set: the second `G` is dead code.** `STATIC_G1_PARAM`, `STATIC_G1_ARG`,
+`g1_of` and `g_par1` exist (`core.cuh:206-210`, `host.cuh:372-380`), but nothing references them: a grep over `python/` and
+`include/` finds only the definitions, the generated NBAR kernel's signature is
+`layer_kernel(const __grid_constant__ static_mk::Maps maps, static_mk::G g, StaticTask const *static_tasks)` and calls
+`kernel_begin(g, L)`, and the arm's `layer.cu` has zero `g_par1` occurrences. The tasks therefore address `g.buf[]`, i.e. **set
+0 of every two-set buffer, on every launch**, and `g.par_bytes` is consumed only by `g1_of` (`host.cuh:375`), which has no
+callers. The only runtime consumer of `dbuf_par` is `reset_next_set`'s `unsigned const other = dbuf_par ^ 1u;`
+(`core.cuh:608`), which picks the half of each `resets` entry to zero at the top of the kernel.
+
+So on a `dbuf_par = 1` launch the reset targets **set 0, the set this launch's tasks use** (its comment says "no task of this
+launch touches it"; in this build that is false) -- and because `reset_next_set` runs before the PDL wait, it also lands on
+the previous launch's still-draining work. On a `dbuf_par = 0` launch the same volume is written into set 1, which no task in
+this build ever reads or writes, so it is free. That is the whole 1080 us: the alternation is the chain paying the reset on
+half its steps. The gate is exact on every arm because the reset buffers are written before they are read (they are
+`scratch`/`out` slots and counters), so the race changes the cost and not the answer. It is not the stores' bandwidth:
+the reset list totals **17.8 MB a step** over the 80 launches (~9 us at 2 TB/s), so the 1080 us is *where* they land -- on the
+lines this launch (and, before the PDL wait, the draining previous launch) is about to use -- not how much they move. 13.ar.17's and 13.ar.21's search for a
+position-dependent carrier, and 13.ar.20/21/22's old-build invariants, do not apply to this build for the same reason: the
+carrier is a buffer-set reset, not the graph-launch path.
+
+**Consequence for 13.ar.144's three routes.** (a) `DSV41_PAR_ALIGN` only moves set 1's base address (`par_bytes` is dead for
+addressing), so it cannot be the lever -- it can only change the cost of the already-hidden half. (b) the runtime pin at
+constant 2 works but pays 194 us of host fills inside the timed region and holds `x_gen_s` constant, which the x-flag poll
+compares for equality. (c) the kernel-side constant is the honest one: leave `gen`, `egen` and `x_gen_s` monotone, pin only
+`dbuf_par`. It needs a header edit, so it was built in a private mirror rather than the shared checkout.
+
+**The private mirror and the arm.** `/opt/dlami/nvme/saboxu/mirage_priv` is a copy of `include/` (4 MB) with `deps` and
+`third_party` symlinked to the shared tree; `MIRAGE_ROOT` points the build at it while `DSV41_STATIC_ROOT` keeps the driver
+package shared (`python/mirage/kernel.py:104-130`). `code_tag()` md5-hashes the headers under `get_key_paths()`, so the
+patched core.cuh gets a new cache key and cannot collide with the shared cache. Two lines change, the only two active
+`dbuf_par = gen & 1u;` (`core.cuh:649` in `kernel_begin`, `:892` in `kernel_resume`; the other occurrences at `:760`/`:822`
+are in the non-compiled `#elif` branches) -> `dbuf_par = 0u;`. `run_e2e40_priv.sh` is the private driver with
+`MIRAGE_ROOT=$ROOT/mirage_priv` and a private build cache; no `PIN_GEN`, so there are no host fills and `x_gen_s` is honest.
+Arm `e2e40_privpar.3m9zlr` (launched 22:14:04, REPS=12): steps 3-12 on all eight ranks are **2164.5-2193.5**
+(rank 4: 2164.5 2170.9 2172.7 2174.7 2175.0 2179.2 2181.0 2181.2 2172.8 2175.0; rank 5: 2176.8-2183.1), with **no
+two-step structure on any rank**; the harness reports **median step 2185.4 us = 2.19 ms, min 2179.0, p10 2181.0, 458 tok/s**
+(the p90 2408.6 is one first-replay/co-tenant step, rank 0 step 2; over the 80 samples of steps 3-12 on the eight
+ranks the mean is 2179.9, sd 5.7, min 2164.5, max 2193.5). Gate:
+`relRMS 0.03816 scale 0.994483 resid 0.03776 argmax 343/343 |l| 2001.14` -- **exact**. That is 13.ar.144's prediction to the
+microsecond: the gen-2 pin's 2371.8 minus its own 194 us of fills = 2177, measured 2179-2185. Against the shipped control's
+mean (2710.0) the rate goes **-19.6 pct, 369 -> 458 tok/s**, with no host work in the timed region and no constant
+`x_gen_s`.
+
+**Even the reset of the unused set is not free: 22.6 us.** `mirage_priv2` is priv1 plus `-DPRIV2_NO_RESET`, which makes
+`reset_next_set` return immediately; the function (`core.cuh:607`) is pure 16-B `uint4` stores with no barrier and no other
+effect, called once (`:667`) after the prologue's `__syncthreads()` and before the PDL wait. Arm `e2e40_priv2.wXQBNi`
+(REPS=12): **median step 2162.8 us = 2.16 ms, min 2156.7, p10 2158.6, 462 tok/s**; over the 80 samples of steps 3-12 on
+the eight ranks the mean is 2166.8, sd 4.6, min 2156.4, max 2176.9, uniform on all eight ranks. Gate
+`relRMS 0.03816 scale 0.994483 resid 0.03776 argmax 343/343 |l| 2001.14` -- **exact**. So the 17.8 MB of distributed stores
+into a set no task reads costs 13.1 us on the mean basis (22.6 us on the harness median basis): real but small, and worth
+taking since the stores are provably dead. Against priv1's 2179.9 +- 5.7 (mean) the variant is adopted as the deployment
+candidate.
+
+**Deployment safety.** With `dbuf_par` pinned, set 0 is never re-zeroed after construction. That is not new behaviour: in the
+shipped alternating build every `dbuf_par = 0` step already runs on a set 0 left dirty by the previous step (only the
+`dbuf_par = 1` steps re-zero it), so a persistent set 0 is exactly the shipped even-step case with the odd-step's reset
+removed -- and it is that reset whose result the exact gate says the arithmetic does not need. priv2 adds nothing new to
+that argument: it only stops writing the set that priv1 already writes to and nothing reads. The deployment check is still a
+long gate (REPS>=64) because the stale interval goes from one step to unbounded. Arm `e2e40_priv264.cK3Tvj` (REPS=64)
+**passes it**: median 2176.9 us = 2.18 ms, min 2164.5, p10 2171.1, p90 2185.0, 459 tok/s; over the 496 samples of steps
+3-64 the mean is 2170.3, sd 5.6, min 2152.4, max 2191.5, **no step above 2200 us**, and **no drift** (steps 3-12 mean
+2169.7, steps 55-64 mean 2169.8, +0.1). Gate exact at step 64. The only difference from the 12-rep arm is rank 0, 15.1 us
+higher here (2177.0 vs 2161.9) while the other seven ranks move by 1.9 us -- between-run placement, not decay of the stale
+set.
+
+**Objective.** This is the first change since 13.ar.43 that moves the *rate* by more than a percent: 2710 -> 2163-2177 us is
+a real -20.2 to -19.6 pct at the median basis (3248.2 -> 2162.8/2176.9, -33.4/-33.0 pct), not an average artefact, because
+there is no alternation left to average. The 2 ms target needs another ~163-177 us; with the reset cost now removed, what remains is the chain's
+per-launch dependency latency that 13.ar.143 measured (both launches have 28 idle SMs, and the step is the sum of their
+spans).
