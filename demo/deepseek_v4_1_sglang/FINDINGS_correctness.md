@@ -15325,3 +15325,134 @@ ends in an eight-rank exchange, the utilization ceiling is a property of that ch
 (13.ar.127's 4.2 TB/s is the ceiling *if* the SMs were kept loaded, which they are not). Raising utilization therefore
 requires either merging the two launches' chains (outside the two-launch invariant) or shortening the cross-GPU
 exchange at their ends, which is the only measured-sensitive term left.
+
+### 13.ar.144 The 2-cycle is the double buffer's set parity: the complete launch-number pin (80 modules, whole array) makes all eight ranks uniform at 2371.8 +- 7.4 us on gen 2 and 3450.3 +- 9.7 us on gen 1, each level reconstructing one of the control's two branches plus the pin's own 194 us of fills, so every step runs one branch and the shipped mean is their average
+
+**What the 21:01 arm actually ran.** `e2e40_pinbase.a38NkO` (TAG=pinbase, DSV41_E2E_PIN_GEN=2, CLOCKS=1,
+RANK_STEPS=1) logged `[pin] 40 module(s), first StaticAttn, gen_sm <- 1 (next launch reads 2), chain` -- the
+pre-13.ar.143 instrument: the `attn` list only (under FUSE=0 the chain launches 40 attention modules *and* 40 MoE
+modules) and with `s.g.gen_sm` left at whatever slot the last `set_slot(self.gen_slot)` bound. Its numbers, rank 0,
+steps 1-12:
+
+    2882.7 3112.7 2295.7 2641.0 2286.4 2644.0 2280.5 2625.6 2287.7 2640.0 2283.7 2628.6
+
+Steps 3-12 are a clean F,S alternation: fast {2280.5, 2283.7, 2286.4, 2287.7, 2295.7} median **2286.4**, slow
+{2625.6, 2628.6, 2640.0, 2641.0, 2644.0} median **2640.0**, mean of the ten **2461.3**. Against the shipped control
+`e2e40_clk2.dCggPq` (fast 2165-2190, slow 3248-3267, mean 2710.0, median 3248.2): the fast branch is +108 us, the
+slow branch is **-612 us**, the mean **-249 us (-9.2 pct)**, and the reported median step 2628.6 vs 3248.2
+(380 vs 308 tok/s). Gate: `relRMS 0.03816 scale 0.994483 resid 0.03776 argmax 343/343 |l| 2001.14` -- **exact**, so
+this pin keeps the chain's arithmetic on the recorded answer even though one buffer set is never re-armed.
+
+**The two instrument bugs (13.ar.141 was the first complete statement of 1, this run exposed 2).**
+1. `_pin_all(fused if FUSE else attn)` at four call sites: the MoE half's launch numbers kept advancing a step, so a
+   "pinned" arm left half the chain's dbuf_par/egen alternating.
+2. `static_zero_gen_sm` fills `NSM * STATIC_SHARE_SLOTS` words from `s.g.gen_sm`, which `set_slot(self.gen_slot)`
+   leaves mid-array for a shared module: historically the fill covered only slots >= the last bound one (and overran
+   from a high one). `DSV41_E2E_PIN_BASE=1` calls `set_slot(0)` before each fill, so the whole launch-number array is
+   written. The 21:01 arm ran neither fix, so **its level change cannot be attributed to a known coverage** and
+   neither can the survival of F,S; it is a data point, not an answer.
+
+**Why the 21:01 arm ran the wrong file, and the fix.** The PIN_BASE and PIN_BOTH patches were applied to
+`e2e_decode_pin.py` at ~20:50 and that file was restored to HEAD (git clean; the earlier ALT_GRAPHS patch also gone)
+at **20:58:00**, between the patch and the launch. `run_e2e40_pin.sh` does not regenerate it, so the arm executed the
+pristine file and logged exactly what the pristine `_pin_all` prints. 13.ar.142 uses private copies,
+`e2e_decode_pin141.py` + `run_e2e40_pin141.sh` (this entry's number moved from 142 to 143 to 144 because the parallel
+session committed its 13.ar.142, the cross-launch-chain measurement, at 7405bd42, and its 13.ar.143, the
+span-sum/latency measurement, at 853f65b1, while this text was being written), which no restore of the shared file
+can touch, and the waiter logs
+`md5sum` + the patch-marker count immediately before launch.
+
+**The complete pin: F,S is gone on every rank, gate exact.** `e2e40_pin141.QV9wMV`, launched 21:50:26 on attempt 2
+(attempt 1, 21:18:32, was killed at 21:20:17 by my own waiter when the parallel session started a run -- the
+shared-machine rule). The instrument line proves both fixes at once: `[pin] 80 module(s), first StaticAttn, gen_sm
+<- 1 (next launch reads 2), chain [PIN_BASE: slot 0, whole array], slots [-1], 80 distinct sk`, and the capture is
+`1 graphs over segments [(0, 39)]`. Rank 0, steps 1-12:
+
+    3295.3 3168.6 2373.3 2378.9 2378.5 2374.1 2367.3 2355.2 2365.6 2368.5 2373.8 2373.7
+
+Steps 3-12 over all eight ranks (80 measurements): mean **2371.8**, sd **7.4**, min 2355.0, max 2390.0. There is no
+two-step structure on any rank. Step 1 is 3282-3329 on all eight (first replay); step 2 is 2363-2385 on seven ranks
+and 3168.6 on rank 0 -- one single-step outlier, not a phase (rank 0 over steps 3-12: mean 2370.9, median 2373.5).
+Clocks are 2032 MHz / 243 W on all twelve steps, as in 13.ar.137. Gate: `relRMS 0.03816 scale 0.994483 resid 0.03776
+argmax 343/343 |l| 2001.14` -- **exact**.
+
+**The level decomposes to the microsecond: 2371.8 = 2177 + 194, and 194 is the pin itself.** The pin's 80
+`zero_gen_sm` fills are 80 CUDA memcpys plus a device sync, and they are *inside* the timed region: the loop does
+`start.record(); step(); end.record()`, and the PIN_GEN block is the first thing step() does inside `if _G:`. The
+21:01 attention-only pin cost +108 us on its fast branch (2286.4 against the control's fast 2165-2190, i.e. ~2.7 us
+a module); 80 modules at the same rate is ~194 us, and 2177 + 194 = 2371 against the 2371.8 measured. So the
+complete pin does not split the difference between the branches: **it makes every step the fast branch**, and the
+residual 194 us is instrumentation, not physics.
+
+**The gen=1 companion: also uniform, but at 3450 -- the level is the set's, not the alternation's.** `e2e40_pin141b.cPvBQu`
+(the same instrumentation and private file, `DSV41_E2E_PIN_GEN=1`: the fill value is 0, so every launch reads launch
+number 1 -- dbuf_par 1, egen 1, x_gen_s 1), launched 21:56:10, logged the same pin line, the same
+`captured 1 graphs over segments [(0, 39)]`, and the gate exact. Rank 0, steps 1-12:
+
+    4368.8 4073.3 3451.7 3450.9 3447.8 3445.9 3459.3 3463.0 3459.1 3458.1 3447.6 3454.8
+
+Steps 3-12 over all eight ranks: mean **3450.3**, sd **9.7**, min 3431.4, max 3471.2 -- uniform, no two-step
+structure. So *every* constant launch number removes the alternation; what the value decides is the level. Subtract the
+pin's 194 us and the two levels are **2178** (gen 2) and **3256** (gen 1) -- the control's fast branch (2165-2190) and
+its slow branch (3248-3267) to within a few microseconds. The pin does not average the branches: it fixes which branch
+every step runs, and the unpinned alternation is the chain visiting both. This pair does not yet separate `dbuf_par`
+from `egen`/`x_gen_s`, which move together under a constant launch number (egen = gen mod 3, x_gen_s = gen); the grid
+that does is constant 3 (par 1, egen 0) and constant 4 (par 0, egen 1), queued at the time of writing.
+
+**What this settles.** The carrier is `dbuf_par` -- which half of the double buffer a launch uses. The pin holds
+`dbuf_par` = 0 and `egen`/`x_gen_s` = 2 constant; the unpinned alternation is strictly 2-periodic (ten steps, all
+eight ranks in phase, 13.ar.137) while `egen`/`x_gen_s` have period EXCHANGE_SETS = 3, so the 3-periodic quantity
+cannot be its initiator, and the only remaining two-periodic state in this path is the parity. 13.ar.21's
+position-in-the-launch-sequence invariant does not reproduce in this build: there is no drain/replay alternation
+here, only set identity, and the mean is movable because the slow half is the *same work on the other set*. The gen=1
+companion sharpens the last clause into a measurement: holding *either* set constant is flat (3450.3 at gen 1 against
+2371.8 at gen 2, each +-10), so switching sets is not itself a cost; what costs is being on set 1, the second half of
+the allocation. Under the unpinned run every module's counter advances 1 per step, so all 80 launches of a step share a
+parity, the parity flips every step, half the steps run the 2178-us branch and half the 3256-us one, and the shipped
+2710-us mean is that average (2717 predicted from the two branch levels).
+
+**Consequence for the objective.** The two pinned levels reproduce the control's two branches (2178 and 3256 us net of
+the fills), so the shipped mean is the average of a fast and a slow step, and making every step fast is worth the full
+difference at the mean: **2710.0 -> 2371.8** measured with the instrumentation included (+12.5 pct; 369 -> 422 tok/s on
+the same mean basis, 459 tok/s once the 194 us is gone). This is a rate gain, not a median artefact, and it is evidence
+against 13.ar.143's closing position that the alternation is "not a defect to remove" because the mean is the rate --
+the mean is exactly what the pin moves, from 2710.0 to 2371.8 in the same harness, same position, same clocks.
+Three routes to it, in order of preference. (a) **Address congruence**: `DSV41_PAR_ALIGN` (host.cuh, the stride from
+set 0 to set 1, `bytes` unless set) makes set 1 start at a power-of-two multiple of set 0 -- the variable 13.ar.17
+named as the separator, and this build is the first in which the alternation is not keyed to the graph-launch
+position, so the knob has not been tested under the conditions it was built for. (b) **The runtime pin at constant
+2**: 2371.8 proven, but its 194 us is host work inside the timed region and it holds `x_gen_s` constant, which
+`x_flag_poll` compares against the previous kernel's store (`STATIC_X_FLAG` is compiled here,
+`dsv41_static_layer.py:1926`), so a stale 2 can pass the poll; a `REPS>=64` gate would have to pass before this is a
+product change. (c) **A kernel-side constant `dbuf_par` with the counter left monotone**: keeps the x-flag handshake
+honest but needs a core.cuh edit, i.e. a private checkout of the 5.4 GB tree. The gen=3 (par 1, egen 0) and gen=4
+(par 0, egen 1) arms, now running, decide whether (a) is aimed at `par_bytes` or at the exchange region.
+
+**Prior art this arm is reading against.** 13.ar.21 ran the discriminating experiment in the pre-13.ar.43 build:
+`EXTRA_REPLAYS` showed the sawtooth flips once per `cudaGraphLaunch` (an even count a step reads slow,fast every step;
+an odd count moves the phase), and pinning `gen` to 1, 2 and 3 left each replay's cost with its POSITION in the
+sequence (after a drain ~3630, after another replay ~2900). 13.ar.22 concluded from that plus the clock and drain arms
+that the carrier sits in the graph-launch path, outside `include/mirage` and the buffers the layers own. Two things are
+different in this build: (a) it is 13.ar.43+, where the fast branch is 30 pct shorter and the slow branch is 1.5x it
+rather than 1.25x (13.ar.139.1), so the carrier need not be the same one; (b) the 21:01 attention-only pin moved the
+mean -249 us, which the 13.ar.20 pin did not do, so this chain's level does respond to launch-number/set state in a way
+the old one's did not. The complete pin leaves no F,S: 13.ar.21's position invariant is the old build's, and in this
+build the flip is keyed to which buffer half the launches use. 13.ar.143 (853f65b1), committed while this text was
+being written, puts each span's end in an eight-rank exchange and calls that the only measured-sensitive term; if the
+gen=3/4 grid puts the level on `egen`, the slow set is the exchange region's and the two measurements meet there.
+
+**What `gen` controls under this build, and why the complete pin is the right discriminator.** NBAR=1 is the default
+and `core.cuh:632` makes `STATIC_NO_START_BARRIER` the active branch: `gen = *gw + 1` from this SM's word, then
+`dbuf_par = gen & 1`, `egen = gen % EXCHANGE_SETS`, `x_gen_s = gen`, and `reset_next_set` re-arms `dbuf_par ^ 1`.
+The `gen_ptr` / `STATIC_L2_PREFETCH` block (`:669`-`:808`, `g.pf.ctr` indexed by `gen & 1`) is the `#elif` and is **not
+compiled**, and the weights prefetch is off in any case (no `[pf]` line in the control run logs), so the prefetch
+confound recorded earlier cannot touch this arm. `DSV41_E2E_GRAPH_RESET` defaults to 0 (`:1722`, with its own
+datalock note), so launch numbers persist across steps. The capture in this config is one graph over one segment -- `[e2e]
+captured 1 graphs over segments [(0, 39)] (40 layers, 40 sublayer pairs)` in the killed run's log -- so a step is
+exactly one graph replay and each module is launched once per step; every module's slot therefore advances **+1
+per step**: the whole chain's set assignment flips parity every step, and nothing else in this
+path has a two-step period. The complete pin (all slots, both halves) holds every slot at gen 2, so dbuf_par = 0 and
+egen/x_gen_s constant for every launch in every step -- and that is exactly what the arm measured: the alternation
+vanished. What the arm does not separate is dbuf_par = 0 from egen = 2 / x_gen_s = 2 (all three are held constant by
+the same fill); the gen=1 companion separates them only partly (dbuf_par 1, egen 1), so a full separation, if it is
+ever needed, is a two-step sweep over constant launch numbers 2/3/4.
