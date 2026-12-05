@@ -13859,3 +13859,35 @@ anything measured here, but it is also not validated, because no run so far prod
 it. The next move is to restore the logits write under sharing and compare that one number against `e2e40_c0`, and
 then, if it differs, to give each sharing layer its own out-buffer by letting `static_host_rebind` follow the
 `("b", slot)` map sources and rebinding them per layer.
+### 13.ar.110 The end-to-end judge exists now, and it says sharing is broken -- for 41 us
+
+13.ar.109 left the sharing question open because the 8-layer runs cannot produce the one clean judge: the LM head is
+built only on the last layer of a 40-layer model (`_head = L == a.layers - 1 and a.layers == 40`), so an 8-layer run
+prints "dumped ... and the logits" while the write's condition is false. The judge is `logits.bin` of a 40-layer run.
+
+Three runs, one tree, position 31906, same fixture:
+
+| run | logits md5 | relRMS vs c0 | argmax | median step |
+|---|---|---|---|---|
+| `e2e40_c0` (the recorded 40-layer gate) | `c5a2407267dd` | 0 | 343 | -- |
+| `e2e40_ns40` sharing off, this tree | `c5a2407267dd` | 0.0 | 343 | 2393.1 us |
+| `e2e40_g40` `DSV41_SHARE_KINDS=attn` | `8b7bae116ffb` | **1.1272** | **30** | 2352.0 us |
+
+`ns40` is byte-identical to the recorded gate, so 13.ar.108's per-layer launch slots are bit-exact when nothing shares
+-- they are not the cause. `g40` moves the prediction to a different token, so attention module sharing is broken at 40
+layers, not merely unmeasured. The earlier per-layer counts (1230 / 920 / 1237) remain artifacts of the aliased dump
+(13.ar.109); they are consistent with a real break and never contradicted it, but they never proved one.
+
+**Cause.** `y`, the layer's output, is not rebindable: the generated kernel reaches it through a tensor map whose source
+is a buffer slot (`("b", slot)`), and `static_host_rebind` follows only slots declared `"tensor"`. So every sharing
+layer of a kind writes the same physical buffer -- 15 layers for reuse r2, 15 for r1 -- while this chain deliberately
+overlaps consecutive layers (the PDL relay between a layer's MoE and the next layer's attention). A later attention
+layer overwrites the buffer a previous MoE still reads. One buffer, fifteen writers, overlapping launches.
+
+**Worth.** Sharing buys 41 us of a 2393.1 us step (1.7 pct), against the 40-560 us this line was estimated at. The
+14.02 us of cold-code entry per window layer does not convert: the modules still fetch their code, and what sharing
+saves is smaller than the estimate's floor. Fixing the output buffer would cost a protocol change (rebind a named out
+slot and rebuild every map over it per launch) to chase 1.7 pct.
+
+State: `DSV41_SHARE_MODULES` off by default and should stay off. The slot machinery of 13.ar.108 is in the tree, is
+bit-exact under `ns40`, and is the prerequisite if sharing is ever revisited; it costs nothing when nothing shares.

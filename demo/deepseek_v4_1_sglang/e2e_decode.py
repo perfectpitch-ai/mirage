@@ -2966,6 +2966,10 @@ if a.dump:
                 if w.dtype in (torch.int64, torch.float64):
                     w = w.view(torch.uint8) if w.dtype == torch.int64 else w
                 w.numpy().tofile(os.path.join(a.dump, f"{name}{i:02d}_buf_{t}{_rsuf}.bin"))
+    if os.environ.get("DSV41_DBG_HEAD"):
+        _hl = bool(moe[-1].head)
+        _hw = "logits" in moe[-1].w
+        log("[dbg] head=%s logits_in_w=%s wkeys=%d rank=%d" % (_hl, _hw, len(moe[-1].w), RANK))
     if moe[-1].head and "logits" in moe[-1].w:
         moe[-1].w["logits"].detach().cpu().contiguous().numpy().tofile(os.path.join(a.dump, "logits.bin"))
     for i, (xv, rv) in enumerate(XIN):        # (DSV41_E2E_DUMPX) the launch inputs: the first divergence, layer by layer
@@ -3220,6 +3224,10 @@ if a.dump:
                 if w.dtype in (torch.int64, torch.float64):
                     w = w.view(torch.uint8) if w.dtype == torch.int64 else w
                 w.numpy().tofile(os.path.join(a.dump, f"{name}{i:02d}_buf_{t}{_rsuf}.bin"))
+    if os.environ.get("DSV41_DBG_HEAD"):
+        _hl = bool(moe[-1].head)
+        _hw = "logits" in moe[-1].w
+        log("[dbg] head=%s logits_in_w=%s wkeys=%d rank=%d" % (_hl, _hw, len(moe[-1].w), RANK))
     if moe[-1].head and "logits" in moe[-1].w:
         moe[-1].w["logits"].detach().cpu().contiguous().numpy().tofile(os.path.join(a.dump, "logits.bin"))
     if RANK == 0:
