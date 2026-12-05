@@ -15547,3 +15547,40 @@ a real -20.2 to -19.6 pct at the median basis (3248.2 -> 2162.8/2176.9, -33.4/-3
 there is no alternation left to average. The 2 ms target needs another ~163-177 us; with the reset cost now removed, what remains is the chain's
 per-launch dependency latency that 13.ar.143 measured (both launches have 28 idle SMs, and the step is the sum of their
 spans).
+
+### 13.ar.146 An attention launch that loses 28 of its 148 SMs without slowing is not bandwidth-bound at all, so no byte-count change inside it can shorten its span; and the two GEMMs on its chain are already at the widest K split the planner will allow
+
+13.ar.143 left one reading to close: if each launch's span were "bytes / achieved TB/s", taking a fifth of the SMs away
+would have to cost time. It did not (`STATIC_FREE_SMS_ATTN` 0 -> 28: 2741.6 -> 2730.0 us; `STATIC_FREE_SMS_MOE`:
+2737.1 -> 2737.4). The attention launch therefore has no bandwidth term left to attack: its 35.17 us is the latency of
+`wq_b` -> `sparse_attn` -> `wo_a` -> `wo_b`, four dependent stages (8.8 / 14.2 / 3.5 / 8.2 us) plus 0.5 us of
+`hc_post_combine`, and every one of them is a weight fetch that cannot start before the previous stage's output exists.
+Reducing bytes inside a stage shortens nothing unless it shortens *that* stage's own latency, which 13.ar.135's
+dequant work and 13.ar.141's four arms both failed to convert into step time.
+
+**The grids are already as wide as the tile geometry allows.** Read from the attention plan the build prints
+(`plan: grids {...} | plain launch`):
+
+| node | grid | CTAs | note |
+|---|---|---|---|
+| `wq_a` (`#7`) | `(10, 4, 1)` | 40 | N 1280 = 10 row blocks, K 5120 = 20 units of 256 in 4 parts |
+| `wq_b` (`#13`) | `(32, 1, 1)` | 32 | N 4096; K 1280 = **5** units of 256, and 5 is prime to the planner's 2..3 range |
+| `wo_a` (`#30`) | `(8, 8, 1)` | 64 | N 1024, K 4096 |
+| `wo_b` (`#34`) | `(40, 2, 1)` | 80 | **already two K parts**, which is why the y=2 arm in 13.ar.141 was exactly flat |
+
+So `wo_b` was never at 40 CTAs: the `(40, 2, 1)` grid is 80, and the 13.ar.141 arm that set "y = 2" changed nothing
+because it was already 2 -- the flatness was a no-op, not evidence. Corrected here.
+
+**`wq_b` cannot be widened.** Its K is 1280 = 5 units of 256, so the only K splits are 1 and 5, and the planner's
+`changeable_grid_dims` is `(256, lo, hi)` in *units per task*: `lo = 2` forbids a one-unit task and `hi = RING_STAGES
+// 2 = 3` forbids a five-unit task, so 5 parts has no valid setting and the node stays at one. Pinning it by hand is
+refused by `candidate_grids`, which cuts *every* tensor map on the axis at once: with `N = 4096` needing `s = 16` and
+`K = 1280` needing `s = 5`, the set of admissible `s` is empty (measured: "grid (32, 1, 1) is not one of []"). Reaching
+5 parts means changing what the planner's spec means, and the SM-count control above says it would not move the step.
+
+**What that leaves.** The four stages are serial by data dependency, and each stage's cost is one weight fetch that
+cannot overlap with the previous stage. The only shapes that beat it are the two already recorded as outside the
+current structure: overlap two layers (the residual stream gates it, and `DSV41_MEGA_XLAYER_PDL` needs
+`DSV41_MEGA_PROJECTION_SLOTS=1`, i.e. the five-launch plan), or remove a stage from the chain. Within two launches a
+layer, the attention span is at its floor for this tiling, which is why five independent shortenings (13.ar.135,
+13.ar.136, 13.ar.141, 13.ar.146) all measured zero.
