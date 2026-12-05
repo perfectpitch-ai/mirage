@@ -132,6 +132,15 @@ constexpr int MAX_MAPS = STATIC_MAX_MAPS; // tensor map slots (Maps::m)
                                   // (StaticMegakernel.max_counter_lines)
 #define STATIC_NODE_COUNTER_LINES 16
 #endif
+// (IS_SHARDS) indexer_score's arrival counter, split over S words: chunk c adds to word c % S and indexer_topk waits
+// for all S. red.release.gpu is fire-and-forget but its ops reach L2 one at a time on the same address, so 125 chunks
+// drained 11.65 us after the last one ended and 63 drained 3.65 (13.ar.84) -- a tail that scales with the chunk count.
+// Power of 2. The words stay inside the node's one 128-B counter line for T * S <= 32, so no line is added.
+#ifndef IS_SHARDS
+#define IS_SHARDS 1
+#endif
+static_assert(IS_SHARDS >= 1 && (IS_SHARDS & (IS_SHARDS - 1)) == 0,
+              "IS_SHARDS must be a power of 2 (indexer_score uses c & (S - 1))");
 constexpr int NODE_COUNTER_LINES = STATIC_NODE_COUNTER_LINES;
 constexpr int NCNT = 32 * NODE_COUNTER_LINES;
 

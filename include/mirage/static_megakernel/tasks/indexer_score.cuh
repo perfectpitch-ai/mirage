@@ -282,7 +282,9 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
       }
     }
   } else if (tid == 0) {
-    cnt_add(done_cnt + t, 1); // release: the CTA's stores before (the barrier)
+    // (IS_SHARDS) chunk c of the token arrives on word c % S, so the token's chunks do not queue on one address
+    cnt_add(done_cnt + t * IS_SHARDS + (c & (IS_SHARDS - 1)),
+            1); // release: the CTA's stores before (the barrier)
   }
 }
 
@@ -671,6 +673,9 @@ __device__ __forceinline__ void
   if (k0 < n) {
     IS_MARK(3)
   }
+  static_assert(IS_SHARDS == 1 || !REARM,
+                "IS_SHARDS needs the non-REARM protocol: REARM finds the token's last chunk from this add's return "
+                "value, which a counter split over S words cannot answer");
   if constexpr (REARM) { // as indexer_score_task
     __shared__ uint32_t last_s;
     if (tid == 0) {
@@ -698,7 +703,9 @@ __device__ __forceinline__ void
       }
     }
   } else if (tid == 0) {
-    cnt_add(done_cnt + t, 1); // release: the CTA's stores before (the barrier)
+    // (IS_SHARDS) chunk c of the token arrives on word c % S, so the token's chunks do not queue on one address
+    cnt_add(done_cnt + t * IS_SHARDS + (c & (IS_SHARDS - 1)),
+            1); // release: the CTA's stores before (the barrier)
   }
 }
 #endif // IS_TCGEN05

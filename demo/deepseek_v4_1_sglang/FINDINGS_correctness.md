@@ -14047,3 +14047,45 @@ result above says it would lose.
 `sparse_attn`'s span is now closed from three independent directions: the features are used (this entry), the compute is
 30 pct of it (13.ar.106), and the structure that would spread it over more SMs costs 41 pct (this entry). The 14 us is
 per-task code entry; that is the `entry-cut` item, and its only known lever is code residency.
+
+### 13.ar.114 Sharding indexer_score's arrival counter is neutral at 4 words and 2.7x worse at 8: the 27 us wait is the producer computing, not its release landing
+
+13.ar.84 measured a tail after the scores' last chunk: 3.65 us with 63 chunks, 11.65 us with 125, scaling with the chunk
+count, and attributed it to `red.release.gpu` ops on one word queuing. This shards the arrival and measures it.
+
+**What was built.** `IS_SHARDS` (config.cuh, default 1): chunk `c` of token `t` adds to word `c & (S - 1)` of the token's
+arrival counter, and the reader waits for all S words (`cnt_wait_shards`, runtime.cuh), each with `ld.acquire.gpu`, so
+every producer's stores are ordered before the read and not only the fastest word's. Word s needs
+`(chunks - s + S - 1) / S` arrivals. `indexer_score_layer` reserves `T * S` counters. The REARM path reads the add's
+return value to find the token's last chunk and cannot be sharded, so the two are made mutually exclusive by a
+`static_assert`; REARM is off in this build (`STATIC_RESET_IN_KERNEL` undefined, no `ACQ_REL` in the SASS), so the
+sharded path is the one that compiles.
+
+**It is numerically exact.** At 8 layers the dump is 1552/1552 files byte-identical against `IS_SHARDS=1`. At 40 layers
+the logits are `943186ff19f0c16d` -- the recorded gate's hash -- in both the S=1 and the S=8 arm. So everything below is
+a rate result, not a correctness one.
+
+**40 layers, 10 steps a run, mean (13.ar.112's instrument):**
+
+| arm | words | mean step | against S=1 |
+|---|---|---|---|
+| A1 `IS_SHARDS=1` (default) | 1 | 2735.5 us | -- |
+| B1 `IS_SHARDS=4` | 4 | 2743.4 us | +7.9 |
+| C1 `IS_SHARDS=8` | 8 | 7346.5 us | +4611.0 |
+
+S=1 at 2735.5 also re-confirms the shipped default is where 13.ar.112 left it (2738.3), so the knob costs nothing when
+it is off. The arm was stopped after one round: S=4 is flat and S=8 is 2.7x, so a second round cannot change either.
+
+**Why S=8 collapses is measured only as far as "not the shards' arithmetic".** The targets sum to the chunk count, the
+add is unconditional (every chunk counts itself whether or not `k0 < n` did work), and the logits match the hash, so the
+wait is satisfied and satisfied at the right time. What changes at S=8 is the poll: eight `ld.acquire.gpu` per round
+instead of one, on a 32-B span that producers are `red.release`-ing at ~93 ns an op. The mechanism behind the 2.7x is
+not separately instrumented, and the entry does not claim one.
+
+**The conclusion is what matters, and it retires the open item's framing.** Sharding the arrival from 1 word to 4 buys
+nothing, so 13.ar.84's drain tail -- real, and reproduced there -- is **not** what indexer_topk's 27.18 us `cnt_wait` is
+waiting on. That wait ends when the producer's *work* ends, not when its last release lands. So the 27.18 us is
+indexer_score's span seen from downstream, and the only thing that shortens it is a shorter indexer_score, not a wider
+counter. The `cnt` item is closed with that answer rather than with a fix.
+
+Default stays `IS_SHARDS=1`; the code is kept as an off-by-default knob with the two rates above as its record.

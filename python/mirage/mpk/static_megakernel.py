@@ -1333,7 +1333,10 @@ class StaticMegakernel(PersistentKernel):
                        [q, weights, index_k, positions] + cand + [output],
                        [(0, -1, -1), (0, -1, -1), (0, -1, -1), (0, -1, -1)] + [(0, -1, -1)] * len(cand) + [(0, -1, -1)],
                        [H, HD, CAP, ratio, int(candidates is not None)],
-                       out_buffer=lambda n: (T * CAP * 2, -1, False), counters=T,
+                       out_buffer=lambda n: (T * CAP * 2, -1, False),
+                       # (IS_SHARDS) the arrival counter split over S words (indexer_score.cuh): T * S counters, still
+                       # one 128-B line while T * S <= 32, read by indexer_topk's cnt_wait_shards
+                       counters=T * _flag_int("IS_SHARDS", 1),
                        buf_slots=[self._tensor_slot(index_k), self._tensor_slot(positions), self._tensor_slot(pages)]
                        + [self._tensor_slot(c) for c in cand])
 

@@ -482,6 +482,38 @@ __device__ __forceinline__ void cnt_wait(uint32_t const *c, uint32_t target) {
     poll_pause(STATIC_CNT_POLL_NS);
   }
 }
+// (IS_SHARDS) the same wait over S words: chunk c of `chunks` adds to word c % S, so word s has (chunks - s + S - 1) / S
+// arrivals. Every word is acquired, not just the one that is slowest: an acquire on word s synchronises only with the
+// releases to word s, and the reader needs the stores of all of them. The S loads are issued before the first compare so
+// they pipeline; one round costs ~S x the line's latency, paid once, against a drain of ~chunks x 93 ns.
+template <int S>
+__device__ __forceinline__ void cnt_wait_shards(uint32_t const *c, uint32_t chunks) {
+  if constexpr (S == 1) {
+    cnt_wait(c, chunks);
+  } else {
+    uint32_t tgt[S];
+#pragma unroll
+    for (int s = 0; s < S; s++) {
+      tgt[s] = uint32_t(chunks) > uint32_t(s) ? (chunks - s + S - 1) / S : 0u;
+    }
+    while (true) {
+      uint32_t v[S];
+#pragma unroll
+      for (int s = 0; s < S; s++) {
+        v[s] = cnt_ld(c + s);
+      }
+      bool done = true;
+#pragma unroll
+      for (int s = 0; s < S; s++) {
+        done &= v[s] >= tgt[s];
+      }
+      if (done) {
+        break;
+      }
+      poll_pause(STATIC_CNT_POLL_NS);
+    }
+  }
+}
 // sums several SMs add into (shared gate_up's K parts, gemm_tile.cuh): int64
 // fixed point, scale 2^40 (step 9e-13, range +-8.4e6). Integer adds give the
 // same sum in any order, so the result is the same every launch (fp32 atomics:

@@ -392,7 +392,7 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
     int const kd = real ? k : min(k, nd);
     if (real) {
       if (tid == 0) {
-        cnt_wait(s_cnt + t, s_target); // indexer_score's chunk tasks of token t
+        cnt_wait_shards<IS_SHARDS>(s_cnt + t * IS_SHARDS, s_target); // indexer_score's chunk tasks of token t
       }
       __syncthreads();
       IT_MARK(1)
@@ -564,7 +564,7 @@ __device__ __forceinline__ void
 
   (void)warm;  // no dry pass here: this task always does the real work and releases
   if (c == 0 && tid == 0) {
-    cnt_wait(s_cnt + t, s_target);
+    cnt_wait_shards<IS_SHARDS>(s_cnt + t * IS_SHARDS, s_target);
   }
   // scratch reset already zeros meta; do not clear meta here — races first barrier tickets
   if (c == 0 && tid < 258) {
@@ -935,7 +935,7 @@ __device__ __forceinline__ void
 
   __syncthreads(); // the shared memory may be the ring of a GEMM before
   if (c == 0 && tid == 0) {
-    cnt_wait(s_cnt + t, s_target);
+    cnt_wait_shards<IS_SHARDS>(s_cnt + t * IS_SHARDS, s_target);
   }
   if (tid < 258) {
     hist[tid] = 0;
