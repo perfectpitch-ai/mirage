@@ -15269,3 +15269,59 @@ attention behind a 60 us producer wait and the other 32 run it behind a GEMM cha
 hides. Neither is a bandwidth problem in the sense the objective states. The only measured way to the step is to shorten
 the index layers -- and inside them the lever is `indexer_topk`'s 59.5 us span, of which ~27 is the wait for
 `indexer_score` and the rest is four sequential phases (13.ar.132: fill 4.13, select 9.01, compact 8.94).
+
+### 13.ar.143 Both launches have 28 SMs of slack and the step is the sum of their spans, so each span is dependency latency (a chain ending in a cross-GPU exchange), not throughput -- and that is why five separate per-node shortenings all measured zero
+
+This entry answers the question 13.ar.141 left open: if the step is not any node's span, what is it? The answer is
+that each layer's two launches are back-to-back and each one's span is *latency*, not work, so shortening work inside
+either one buys nothing. The measurements, all 40 layers / 10 reps / position 31906 unless stated.
+
+**The step is the sum of the two spans, almost exactly.** Per-layer spans from the timing build: `attn3` 35.17 us and
+`moe3` 32.38 us; 40 x (35.17 + 32.38) = 2702 against the measured 2739-2741 mean. The 80 spans' own sum on a fast step
+was 3013.6 us for a 2405.4 us step, i.e. 25.3 pct overlap, and the fast step is the low peak below, so on the mean the
+overlap is smaller and the two launches are close to strictly serial.
+
+**Marginal cost per layer, measured by fitting the layer count.** `LAYERS` 10 / 20 / 40 at 10 reps: 718.7 / 1360.0 /
+2738.7 us. Slopes 64.1 (10->20) and 68.9 (20->40) us a layer, intercept within +-77 us of zero. So there is no fixed
+step overhead to attack: the rate is the per-layer cost, and the per-layer cost is the two spans.
+
+**Neither launch is work-bound: 28 SMs can be taken from either one for free.**
+
+- `STATIC_FREE_SMS_ATTN` 0 -> 28 (the attention launch 148 -> 120 CTAs): **2741.6 -> 2730.0 us**, i.e. *faster*.
+- `STATIC_FREE_SMS_MOE` 0 -> 28: **2737.1 -> 2737.4 us**.
+
+Taking a fifth of the SMs away from a launch and losing nothing means the launch's span is the time its dependency
+chain takes, with most SMs idle behind it -- the same parking the attention timeline showed (13.ar.125). This is the
+mechanism behind 13.ar.141's four flat arms and 13.ar.135's: a node finishing 3.5 us earlier is not on the chain that
+ends the launch, or its saving is absorbed by the barrier at the end of the chain.
+
+**The chain ends in a cross-GPU exchange in both launches.** `attn3` ends at 35.17 with `hc_post_combine` (which
+`allreduce_land`s `y` over the eight ranks); `moe3` ends at 32.38 the same way after `sum_store` (27.04 -> 32.22). So a
+launch's span is the max over the eight GPUs of a chain that includes a memory-mailbox allreduce of 8-16 values, whose
+own duration is 6.5 us in `moe3` (25.76 -> 32.22 for 4 tasks). That floor is what a per-GPU node shortening cannot
+reach.
+
+**Placement is the one class that moves it, and the defaults are already close.** `HCP_SMS=0` (put `hc_post_combine`
+behind everything on the first SMs rather than in its round-robin place) costs **2739.1 -> 2868.3 us**, +129 us, which
+is the same magnitude `TOPK_SM_EXCL` recovered in the other direction (13.ar.85). `HC_SMS=fit` is neutral (2743.0).
+So the two remaining knobs of that class are already at their optimum.
+
+**Closed here, so they are not retried.**
+
+- `DSV41_MOE_HCP_FIRST` (place the MoE launch's `streams_out` ahead of that SM's expert task instead of behind it) is
+  refused by the deadlock check: "the task lists can deadlock: 52 of 321 tasks wait for each other in a circle". The
+  MoE launch's `hc_post_combine` reads its own `sum_store` output, so it genuinely cannot move earlier. Reverted.
+- `DSV41_ATTN_FP32_MAILBOX=1` raises "FP32 attention mailbox requires native four-split wo_b", i.e. it is gated behind
+  `DSV41_WOB_CLUSTER=2`, which is the 2.43x configuration (13.ar.125). Not reachable.
+- `DSV41_WO_B_NOP=1` is stale: the build exits with "Mega decode chain requires native KV, B=1 TP8, CUDA Graph and
+  in-kernel mHC".
+- `SA_V4_PIPE=2` re-confirmed at 40 layers on this window: 2760.8 against 2738.9 / 2744.5 (the third arm, 6873.1, was
+  a contaminated run). Matches 13.ar.135.
+- The 2173 / 3270 two-peak alternation is not a defect to remove: 13.ar.10 recorded that the step a slow one gives up
+  is spent on the next, so `(2173 + 3270) / 2` is the rate and the mean already measures it.
+
+**Consequence for the objective.** With both launches carrying 28 SMs of slack and each span pinned by a chain that
+ends in an eight-rank exchange, the utilization ceiling is a property of that chain, not of per-CTA bandwidth alone
+(13.ar.127's 4.2 TB/s is the ceiling *if* the SMs were kept loaded, which they are not). Raising utilization therefore
+requires either merging the two launches' chains (outside the two-launch invariant) or shortening the cross-GPU
+exchange at their ends, which is the only measured-sensitive term left.
