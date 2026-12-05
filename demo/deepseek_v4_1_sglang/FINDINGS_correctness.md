@@ -15081,3 +15081,37 @@ also does `DSV41_WOA_INVERSE_ROPE` and `output_mxfp8` (`demo.py:279-287`), and `
 between bf16 and e4m3+scales on the same flag. Keeping the fp8 bytes means the inverse-RoPE epilogue would have to run
 on the MMA's fp32 output either way, and `sparse_attn` would have to write e4m3 + scale chunks instead of bf16 -- three
 coupled switches, so it is a restructure rather than a byte-count change, and it moves `wo_a`'s 3.6 us at best.
+
+### 13.ar.137 Per-step clocks at 2032 MHz and 246 W on every step: the 2209/3250 alternation is not DVFS and not a power cap; it is a step-parity convoy at a constant device clock, in phase on all eight ranks
+
+One diagnostic arm (`DSV41_E2E_CLOCKS=1`, `DSV41_E2E_RANK_STEPS=1`, REPS=12, 40 layers, the shipped chain), run twice: the first is void (co-tenant on GPUs 0-1), the second is clean. The gate is exact on both dumps.
+
+**Numbering.** This entry was drafted as 13.ar.135; while the arm was running the parallel session in this same checkout committed its own 13.ar.135 (shortening `sparse_attn`'s dequant) and 13.ar.136 (the layer's four-node critical path and its 10.9 us tail). This entry is therefore 13.ar.137 and cross-references both.
+
+**1. The clocks hook crashed on the unsynced path, and the fix is env-gated.** `e2e_decode_pin.py:3369` printed `evs[-1]`, but `evs` is only appended when `not _NO_STEP_SYNC` (`:3353-3354`); under the runner's default `NOSYNC=1` the list is filled at the end from `_evs_all` (`:3459-3462`), so the first timed step raised `IndexError`. Replaced by a three-line guard that prints `step (no-sync: see steps_ordered)` when `evs` is empty; `DSV41_E2E_CLOCKS` defaults to 0, so the shipped path is byte-identical. The 12 per-step samples are taken inside the timed loop; the ordered per-step times come from `DSV41_E2E_RANK_STEPS=1` (`:3465-3466`), which prints every rank's `steps_ordered` before `evs.sort()`.
+
+**2. The first run is void: the co-tenant was on GPUs 0 and 1.** `e2e40_clkx.sk0cjJ` (19:46:53): rank 0 `steps_ordered` 5901.2 8721.4 4908.0 8700.0 4913.2 8709.1 4918.0 8714.1 4881.2 8716.3 4849.3 8726.6, rank 1 4916.4 5993.6 7636.1 ..., ranks 3-7 the normal 2168-2185 / 3247-3265. `nvidia-smi` during it: GPU 0 at 79 pct util / 566.87 W with junming's vLLM pid 745747, GPU 1 at 100 pct / 568.61 W with pid 745748. So rank 0 and rank 1 were sharing a device with an active 82 GB vLLM, and the run's median (8700.0) is rank 0's contended time. This is the same signature as the `m56`/`p2e2.jwoDLU` run that 13.ar.131 section 3 called void (median 8674.0, min 4933.5): **rank 0 or 1 on an occupied GPU produces the ~4900/~8700 pattern, and every such run must be discarded on sight.** The gate still printed the reference line, so bit-exactness does not detect machine-state pollution.
+
+**3. The clean run.** `e2e40_clk2.dCggPq` (19:54:27, the vLLM's pids absent from `nvidia-smi --query-compute-apps` immediately before launch, only skyhappy 797205 at 1002 MiB left): median step 3248.2 us (min 2164.8, p10 2172.9, p90 3260.5), 308 tok/s. Per-rank ordered steps, all eight in phase:
+
+| rank | fast steps | slow steps |
+| --- | --- | --- |
+| 0 | 2390.9, 2164.8, 2179.1, 2175.0, 2172.9, 2177.2 | 3467.4, 3253.3, 3248.2, 3248.9, 3260.5, 3251.2 |
+| 1 | 2408.6, 2183.3, 2177.0, 2182.9, 2176.9, 2174.6 | 3251.9, 3261.4, 3258.3, 3263.1, 3248.2, 3253.2 |
+| 2-7 | 2171-2189 | 3246-3274 |
+
+Step 1 is a 2385-2415 us transient on every rank and step 2 the longest (3467.4 on rank 0); steps 3-12 are the clean 2-cycle. Every rank drops on the same steps, which answers 13.ar.100's cross-rank question: the alternation is one global convoy, not a per-rank lag.
+
+**4. The clocks are identical on fast and slow steps.** The 12 per-step readings on rank 0, in step order: `sm 2032 mem 3996 pwr 246 W` twelve times. That is the same sample on a 2164.8 us step and on a 3467.4 us one. The 2 s `nvidia-smi` sampler alongside the run shows every GPU at 2032 MHz through the whole run (before it, GPUs 1-7 sleep at 120 MHz and 184-196 W while GPU 0 sits at 2032/250 W), power per GPU 237-260 W, and no throttle anywhere.
+
+Two reconciliations:
+- **Against 13.ar.22** (under `-lgc 2032,2032`, sm 1905 / 247 W on all ten steps): the unlocked arm reads 2032 MHz at 246 W. The power is the same at 1905 and 2032 MHz, i.e. this workload's draw is insensitive to the SM clock in that range and sits at a quarter of the 1100 W limit. There is no power reason for a governor to reduce the clock, and it does not.
+- **Against 13.ar.102** (median 1312 MHz at 1081 W with `clocks_event_reasons` 0x4, a software power cap): 1081 W is 4.4x the 246 W this arm draws. Whatever produced that capped plateau, it is not the e2e arm's regime; on this arm the cap's precondition never occurs.
+
+**5. What that means.** 13.ar.18's inference from "every kernel ~25 pct slower, penalty scaling with layer count" to "a throughput difference and not a stall" is now half-wrong: the device clock is unchanged, so the slow step is not running at a lower rate. At a constant 2032 MHz and constant 246 W a step takes 3248 us instead of 2173, and it is the same every other step, on every rank, deterministically. That is a step-parity timing state (a convoy/stall pattern), and the parity-state candidates are all software-visible: NBAR=1's two buffer sets use `launch n % 2` (run_e2e40_pin.sh's comment), the cross-GPU ring re-arms per generation, and the graph launch itself was shown to flip the phase once per replay (13.ar.21). The next diagnostic is NBAR=0 with clocks on: if the 2-cycle disappears, the buffer-set parity is the carrier; if it persists without the start barrier, it is the ring's generation state.
+
+It is also complementary to 13.ar.136. That entry times the fast step's layer as 23.0 us of head chain plus a strictly serial 10.9 us tail (`wo_a` + `wo_b`), and concludes the tail's structure is the fast-branch target. This entry shows the slow branch is the same step at the same clocks running ~1.5x longer: the 1075 us median difference is larger than every fast-branch item on the list (13.ar.136's 10.9 us tail x 40 layers is ~0.44 ms at best; 13.ar.127's wo_a read is 92 us), and unlike them it has just been shown to be software state rather than hardware. Both are real; they are on different branches of the same alternation.
+
+**Why this is the lever that matters.** The fast branch is already 2165-2190 us. If the alternation were removed, the median step would be ~2173 us - 173 us above the 2 ms goal, and 13.ar.127's wo_a arm (92 us) would leave ~80 us. Conversely, the alternation costs the median 1075 us, far more than any kernel-level item left on the list, and it has just been shown not to be a hardware state.
+
+**Validity.** Window protocol: `wait_window.sh` before both launches, no `bin/python -u e2e_decode[.]py` in the guard, and in the clean run no e2e process at the recheck; the other session's sweep (`u0` 19:43:15-19:45:20, `u2` 19:40:55-19:43:07) had finished before it, and the monitor loop that watched `/tmp/clk2.out` printed no `OTHER_SESSION_STARTED_HERE`. Co-tenants: the poll at 19:54:26 (right before the launch) showed only skyhappy 797205 at 1002 MiB; junming's 745747/745748 (82 GB each, GPUs 0-1) were present during the void run and absent during the clean one. The gate on both dumps is `relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`. The `e2e_decode_pin.py` diff is the three-line no-sync guard described in section 1, nothing else.
