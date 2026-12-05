@@ -14131,3 +14131,57 @@ bounds that treat the handshake as free, and it is not. So the idea's whole rang
 **Closed.** Not because it is hard but because the 96.6 pct / 1.41 us uniform gap says the serialisation is dataflow, and
 no launch-structure change touches dataflow. The two-launch invariant was the visible constraint; the residual stream
 behind it is the actual one.
+
+### 13.ar.116 The 8 index layers cost +42.5 us each and it is all sparse_attn blocking on indexer_topk, not on arithmetic
+
+Cross-layer overlap measured at a 3.4 pct ceiling (13.ar.115), so the same 40-layer `--task-times` dump was read per node
+to see whether the boundary was the only place the chain wastes time. It is not: the 8 index layers are 2.2x the plain
+ones, and the difference is one node waiting.
+
+**Layer classes, all 40, the timing build (`DSV41_STATIC_TIMING=1`):**
+
+| class | n | layer span | `sparse_attn` span |
+| --- | --- | --- | --- |
+| window only | 32 | 35.74 | 22.99 |
+| index (L2, 8, 14, 20, 24, 28, 32, 36) | 8 | 78.26 | **63.87** |
+
+Per index layer: span **+42.52**, of which `sparse_attn` **+40.88**. Over the 8: **327.0 us** in this build, ~276 us at
+the shipped 2735.5 us rate (x 0.844), i.e. **10.1 pct of the step**. For scale, the entire cross-layer overlap ceiling is
+94 us.
+
+**It is blocking, not arithmetic.** L20's nodes by start, span 86.7 us:
+
+```
+sparse_attn        0.03   70.94    10 tasks
+indexer_topk       0.29   60.35     1 task     (ends 60.64)
+indexer_score      4.80   13.12   125 tasks    (ends 17.92)
+hc_post_combine   71.07   15.58     4 tasks    (starts 0.10 after sparse_attn ends)
+```
+
+`sparse_attn` is resident from 0.03 but its compressed rows come from `indexer_topk`'s `compress_idx`, published at
+60.64: its own work is the last ~10 us. So an index layer's chain is
+
+```
+indexer_score (4.80 -> 17.92) -> indexer_topk (-> 60.64) -> sparse_attn (-> 70.97) -> hc_post_combine (-> 86.65)
+```
+
+and `sparse_attn`'s 63.87 is 50 us of waiting plus ~10 of work. The indexer side is already concurrent with the rest: both
+`indexer_topk` and `sparse_attn` start at ~0.2, so 13.ar.85's `TOPK_SM_EXCL` placement is doing its job. What is serial is
+the three-node chain's own length.
+
+**This corrects the scope of two earlier entries, which both stand only for window layers.**
+
+- 13.ar.106's decomposition (22.02 = 14.02 cold fetch + 1.46 q wait + 6.50 core + 0.61 tail) was measured on a window
+  layer. The index layers' 63.87 us has never been attributed, and its time is waiting, not the fetch or the MMAs.
+- 13.ar.114's result is the same fact from the other side. Sharding the arrival word 1 -> 4 was neutral because the wait
+  ends when the producer's *work* ends; here the producer's work is visibly 43 us of `indexer_topk` after its own 27 us
+  wait, and that 43 us is what delays `sparse_attn`, not the release landing.
+
+**The structural opening, and why it is legal.** `sparse_attn` consumes `compress_idx` for its compressed rows, so that
+part must wait for `indexer_topk`. Its **window** part does not: the 128 window keys are read from `window_cache`, which
+`kv_post` publishes at ~6 us. So the window half can be computed during the wait instead of after it, which converts
+part of the 50 us of blocking into work. Unlike cross-layer overlap this needs no change to the launch count or to which
+node reads which buffer -- both halves already run inside the same task.
+
+Not measured yet, and the 40.88 us is a timing-build figure: the stamping build reads 3239.4 where the shipped rate is
+2735.5, so the 276 us shipped estimate is a scaling of a measured ratio, not a measurement at the shipped rate.
