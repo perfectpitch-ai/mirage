@@ -13783,3 +13783,41 @@ relays a step contains by fusing the attention and MoE launches into one kernel 
 under the "penalty is per launch" accounting halves the 738 us mean relay bill), or change the launch geometry so a
 launch's retirement window cannot take two widths. The fused path is testable from the existing code (`FUSE=1`,
 `GSLOTS=0`); its cost is a fresh build of 40 fused kernels.
+### 13.ar.107 Sharing one attention module across layers is a numeric failure, and it is not the alias check
+
+The 14.02 us in front of `sparse_attn` is cold instruction fetch, and 13.ar.68's note names the mechanism: each of the
+40 layers is its own compiled binary, so each re-fetches its code from HBM after eviction. `DSV41_SHARE_MODULES`
+(3605bc0a) exists exactly for that -- same generated source, one module, code fetched once a step and found in L2 --
+and it is verified elsewhere: 4 x B300, TP4, bs 8, prompt 4000, 4093.8 -> 3796.9 us, every run's record tokens. In the
+two-launch TP8 B=1 chain it does not work.
+
+**First result: it cannot be enabled at all.** `StaticAttn L4` raises "graph tensors the module cannot rebind":
+`['wo_a_scales', 'wo_b_weight']`. Probing with `sk.rebind` shows both raise `KeyError`, i.e. the module has no buffer
+slot and no tensor map for them (`seen=False`) -- the share key is the md5 of the generated source plus flags, device,
+rank and schedule count, and it never looks at `w`, so two layers reach one source while binding different `w`
+entries. The guard is right to refuse: these are weights, and forcing the share on aliases them to another layer's.
+
+**Second result: relaxing the guard does not recover it either, so the guard is not what is in the way.** With a
+`DSV41_SHARE_UNREAD` experiment that aliases only names the module provably has no slot or map for, 8 layers run
+(562.7 us) and **1230 of 1552 dumped tensors differ** from the golden dump.
+
+A first attempt of that experiment moved the same 1232 tensors, and its cause was found and removed: the probe
+rebound each name to a stand-in tensor's address, while `static_host_rebind` assigns `s.tensors[name] = p` *before* it
+knows whether any slot or map reads the name, so a failing probe left the map build reading the wrong pointer. The
+corrected probe rebinds each name to its own address (a failing one then stores the right pointer). The count barely
+moved (1232 -> 1230), so the instrumentation was not the cause.
+
+**What the diff distribution says the cause is.** Clean: `attn0`, `attn1`, `moe0`. Dirty from `moe1` onward -- every
+dumped `attn` and `moe` tensor of layers 2..7. The first *sharing* attention layer is L4, and `moe1` **built its own
+module**; a layer that never shared is already wrong, so the break is not in the aliased names but in module-level
+state shared between layers. `3605bc0a` says which state that is: *"The launch numbers, both buffer sets and the
+exchange region follow the module's own launches."* A module's launch number advances once per launch of that module.
+Sharing collapses 40 layers' modules into one, so that counter now advances ~40 times a step instead of staying low
+per layer, and the mailbox generations (`EXCHANGE_SETS`, the REARM last-one detection) and the parity the step's
+2-cycle is made of (13.ar.105/106) no longer line up with the layer that reads them.
+
+That makes the fix a protocol change, not a flag: the generation/parity state would have to be per layer while the
+module is shared, which means pinning it before each shared layer's launch -- a launch per layer, which is the host
+work sharing exists to avoid -- or a per-layer slot in the module's state. Either way it is not reachable by relaxing
+`_init_binds`, and the shipped default stays `DSV41_SHARE_MODULES=0`. The tree is clean; nothing from this entry is
+committed to the kernels.
