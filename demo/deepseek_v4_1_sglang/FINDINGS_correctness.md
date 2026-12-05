@@ -15179,3 +15179,48 @@ Both branches sit where the shipped control put them (fast 2165-2190, median 324
 **4. What this supersedes.** 13.ar.27's pre-ordering-fix claim ("slow attention spans shorter, MoE longer") and 13.ar.43's "-629 of overlap" balance are both properties of a build whose fast launches were already as long as today's slow launches. They are not contradictions to be resolved; they describe the same slow branch. The useful statement today is directional: a launch-time optimization is a fast-state optimization unless it also shortens the slow state, and none of those landed between 13.ar.43 and this build did. This is the macro form of 13.ar.139's finding that the slow replay's excess is inside the launches: the slow replay runs the unoptimized launch, not a delayed one.
 
 **5. What it implies for the mechanism.** The slow state is not "the fast launch plus a stall"; it is a launch that never acquires whatever the fast state has (13.ar.139: the modal layers' attention 36-38 -> 55-58 us, the eight indexer/topk layers with +46 to +54 us). The optimizations since 13.ar.43 are a list of things the fast state benefits from and the slow state does not - i.e. a list of candidate mechanisms, each of which can be asked whether it is missing on the slow side. The next experiment (13.ar.140) asks it of the graph object itself.
+
+### 13.ar.141 The 40-layer mean step is not set by any node's span: four span changes of -10, -3.5, +10 and +25 us a layer all land within +-10 us of 2740, so the rate is set by placement and cross-launch queueing, and the MoE launch is where the idle SMs are
+
+Four independent levers were built and measured paired over 40 layers, 10 reps, position 31906. Every one of them
+changes how long a *node* takes and none of them changes the step:
+
+| arm | what it changes | 40-layer mean step |
+|---|---|---|
+| `-DIS_SHARDS=8` | `indexer_score`'s arrival counter over 8 words instead of 1 | 2751.1 / 2748.1 against 2740.3 / 2741.8 |
+| `wo_b` at grid y = 2 | `wo_b` 40 CTAs -> 80 (two K parts of 512) | 2736.7 / 2740.1 against 2735.8 / 2740.1 |
+| `HT=8` | `sparse_attn` one task per head instead of two of four | 2749.9 |
+| `XSETS=4` / `XSETS=6` | the exchange region's generations | 2763.0 / 2821.4 |
+
+`IS_SHARDS=8` is the sharpest of them because it is visibly right at small layer counts: at 3 layers it takes the step
+382.6 -> 372.8 us, exactly the ~10 us its node should save, and the two builds' 632 dump files are byte-identical. At
+40 layers the same build is 8-11 us *worse* on both pairs. `wo_b` y=2 is the same story from the other side: 40 -> 80
+CTAs is bit-identical too (632 files) and flat to 0.9 us on the step.
+
+**What that means.** A window layer's chain (13.ar.125: `wq_b` 8.8 -> `sparse_attn` 23.0 -> `wo_a` 27.6 -> `wo_b` 34.7)
+is real inside one launch, but 40 launches back to back do not add up that way: the next launch's CTAs are already
+resident and pulling while this one drains (the PDL edge, `DSV41_GRAPH_PDL`), so a node finishing 3.5 us earlier buys
+nothing. What did move the step was `TOPK_SM_EXCL` (13.ar.85, -108 us): not a span, a *placement*. The rate is set by
+which SM each task sits on and what is queued behind it, not by how fast an individual node runs.
+
+**Where the idle SMs are.** Per-SM busy time inside each launch, from the timing build:
+
+- `attn3`: 22.4 / 32.8 / 34.3 / 35.1 us (p0 / p50 / p90 / max) against a 35.17 us span -- every SM is occupied the
+  whole launch, because what "busy" counts is residency and polling (13.ar.125).
+- `moe3`: **7.2 / 24.1 / 27.1 / 32.2 us** against a 32.38 us span.
+
+So the MoE launch is the one with SMs that genuinely run out of work: the lightest six (128, 135, 142, 144, 145, 146) get
+one small expert, are done at 9.70 us, and sit idle for the remaining 22.6. The heaviest (38-43) carry 2-3 experts
+(19.5 us) *and* `gemm_fp8_tile` (6.2) *and* `hc_post_combine` (6.5, and 19.9 on sm43) or `sum_store` (14.7 on sm39).
+The 148 expert tasks themselves spread 4.6 .. 20.5 us.
+
+**Two structural limits measured on the way, both recorded so they are not retried.** (a) The 128-row N block is not a
+choice: `gemm_fp8_tile`'s block-scaled MMA has M = 128 and the TMA box, the TMEM accumulator and `drain_acc<128>` are
+all built on it, so a stage cannot be made narrower to get more CTAs -- that is the real cap on every attention grid
+(wq_a 10 x-blocks, wq_b 32, wo_b 40). (b) K parts cannot stand in for it: a part must hold whole 256-column pieces
+of K in 2-tile stages, and `wq_b`'s K is 1280 = 5 such pieces, so y=2 is 2.5 stages and does not exist; `wo_b`'s
+K = 1024 gives only y in {1, 2, 4}, and y=2 is the arm measured flat above.
+
+**Consequence.** The next lever is MoE-side placement: the expert tasks and the post nodes (`sum_store`,
+`hc_post_combine`) that currently share SMs 38-43 with the 2-3-expert CTAs should sit on the SMs that finish at 9.7 us,
+which is the same class of change as `TOPK_SM_EXCL` and the only class that has moved the step so far.
