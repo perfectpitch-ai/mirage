@@ -15754,3 +15754,84 @@ to shorten a serial queue is to overlap two of them, and the only in-tree mechan
 objective's own invariant -- two launches a layer -- the utilization ceiling is therefore what 13.ar.147 measured, and
 the honest statement is that 80 pct is not reachable from this configuration by any change of kernel or plan that keeps
 the invariant.
+
+### 13.ar.151 `SA_V4_PIPE` on priv2 is a 37 us regression (2199.8 against 2162.8, gate exact) -- the dequant cut is real but the 4 register rows cost more than 8 layers x 3 us can buy; the CNODE question is closed from the compiled node (both true) and becomes a sharper one (with the counters never reset the waits cannot gate, yet 64 steps stay digit-exact)
+
+**Arm `e2e40_priv2v4p12`.** `EXTRA="-DPRIV2_NO_RESET -DSA_V4_PIPE=1"`, REPS=12, same runner as the
+`e2e40_priv2.wXQBNi` screen. Result: median **2199.8 us** (min 2189.5, p10 2191.2, p90 2400.6; the p90 is the
+run's two cold reps, every steady rep lands 2189-2214), 455 tok/s, gate EXACT
+`relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`. Against the baseline's
+median 2162.8 / min 2156.7 / p10 2158.6 that is **+37.0 median / +32.8 min**: a clean regression, not noise --
+the arm's *fastest* rep is 30 us slower than the baseline's slowest. nvcc proof `sa_v4_pipe=11 cached_layers=629`,
+compute apps before/after only `797205, 1002 MiB`, clocks sm 2032 / mem 3996 / pwr 242 W.
+
+The prediction was about 3 us x 8 index layers = 24 us, and the premise was measured, not guessed: in `privtt`
+the pair CTA *is* the ender of all 8 index launches (`sa_end == span`), and 13.ar.90 measured the V4 pipe cutting
+the pair's staged-row dequant 10.35 -> 7.31 us bit-exact. So the dequant cut happened and is still invisible.
+The source's own 13.ar.90 record says why: the pipe "takes sparse_attn off the critical path on 40/40 layers --
+where hc_post_combine then ends 2.1 us later, which is the whole of what it can buy. At the step it measured
+20 us worse on p10 ... for 4 rows of registers". On priv2 sparse *is* the ender, so the useful part is at most the
+post-mark1 compute (O staging to end), and the 4 rows of registers still cost the whole build. **Off.** Note the
+mechanism (register pressure) is 13.ar.90's, not measured in this arm: the arm's build dir holds only `layer.cu`
+and the `.so` (no ptxas stats, no `-maxrregcount`).
+
+**The CNODE/CCNODE question is closed from the compiled node.** The generated `layer.cu` instantiates
+`run_sparse_attn<StaticNode<1,2,5,288,31>, StaticParams<8,512,128,64,1026884851,512,16128,1>,
+StaticBufSlots<10,8,9,29,30,17,26,18,27,28>, StaticMapSlots<>, StaticNode<32,1,1,-1,5,0,1280,4096,1,1>,
+StaticNode<1,1,1,64,-1,512,128,64,507307272,1>, null, null, null, StaticNode<1,1,1,128,-1,512,64,2,16128,1>,
+StaticNode<1,1,1,256,-1,16128,512,2,0,2048>>(maps, g, L, tk)` (`layer.cu:115`; `StaticNode` is the generated
+`template <int X, int Y, int Z, int C=-1, int B=-1, int... P> struct` at `layer.cu:37`). Q has counter -1,
+kv_post 64, then three nulls, ckv_post 128, indexer_topk 256. `run_sparse_attn` passes `g.cnt + 128` and
+`g.cnt + 256` as `cc_cnt`/`ci_cnt` whenever `sa_rest_counter<3>/<4> >= 0` (`sparse_attn.cuh:2838-2845`), and with
+`sizeof...(REST) = 5` both are. So **CNODE = CCNODE = true**; 13.ar.149's first candidate (they are false in the
+compiled schedule) is dead.
+
+That makes the timestamps a sharper puzzle, not a softer one. `cnt_add` is a plain
+`red.release.gpu.global.add.u32 ..., 1` and `cnt_wait(c, 1)` spins until `ld.acquire >= 1`
+(`runtime.cuh:440-491`). Under `STATIC_NO_START_BARRIER` every buffer the start would reset has two sets -- "and so
+do the counters" -- and launch n is supposed to use set n % 2, with `reset_next_set` zeroing the *other* set each
+launch. `PRIV2_NO_RESET` makes `reset_next_set` a no-op (`core.cuh:607-612`, called at 667) and `dbuf_par` is pinned to 0
+(`core.cuh:652`), so there is no zeroing at all and every launch adds to the same counter word. **The ci/cc waits
+are therefore vacuous from the first publish on** (target 1, monotonically increasing counter), and cannot impose
+the current-launch order the source comment claims ("indexer_topk wrote token t's list"). The stamps agree with
+that: in attn2 the pairs stamp `SA_MARK(1)` at 21.6-22.6 while `indexer_topk` publishes (`IT_MARK(5)`, immediately
+before its `out[]` store and `cnt_add`) at 24.7; in attn20 the pair is at 21.6-22.6 against a publish at 33.7. And
+`SA_MARK(1)` is *after* the split staging (`sparse_attn.cuh:1493-1515`: `sa_q_parts` -> mark10 -> the two waits ->
+mark19 -> `load_ids` -> `sa_stage_k` -> `cp.async.wait_all` -> mark20/mark47 -> `sa_unpack_k` -> the kv wait ->
+mark1), so the pair did its `load_ids` before the topk's release by the stamps.
+
+**And yet the gate is digit-exact over 64 steps, every arm, including this one.** So the ids the pair stages are
+the right ids, and the mechanism is not the ci/cc counters as compiled. Something else orders them; candidates we
+have not yet separated: the pair's `load_ids` reads a different, earlier-published buffer than the `out[]` that
+`IT_MARK(5)` sits before (the topk file has several `cnt_add` sites, 468/599/791/965/1090, one per CTAS variant),
+or the pinned-buffer reuse happens to be ordered by the layer sequence in a way the per-CTA stamps cannot see.
+Next probe if the index layers are revisited: an arm with `SA_STAMP0=19` (times the wait itself, post-`cnt_wait`,
+pre-`load_ids`) and `STAMP`-instrumented counter values, not another flag. Until then the rule from 13.ar.149
+stands: do not model the pair as topk-gated; the pair's pre-mark1 body is its own stage+dequant, and that pool is
+already shown to be closed to `SA_V4_PIPE`.
+
+**Budget ledger, corrected and refreshed** (`privtt.w9Z0dZ`, 40 layers, REPS=1, gate exact; the timing build's
+own step is 2465.8, the stamps' cost -- the decomposition lands at 2172.5 and is the production step).
+attn n=40 median **23.41** (min 21.54, max 46.94); moe n=40 median **25.06** (min 24.00, max 44.99); spans
+**2063.4**, gaps **109.2** over **79** inter-launch handoffs (mean **1.382**; 13.ar.149 said 80 and 1.364 -- that
+was wrong, the count is the number of consecutive pairs: 79), sum **2172.5**, within 4.4 us of the 64-rep median
+2176.9. Positive excess against these medians **+144.2**, negative **-19.3**, net +124.8. The positive list:
+attn20 +23.5, moe39 +19.9, attn14 +11.5, attn2 +11.2, attn8 +10.7, attn36 +9.9, moe0 +9.4, attn32 +8.7,
+attn24 +8.6, attn28 +7.3, moe13 +6.2, attn13 +4.9, attn0 +4.8; the rest <= +0.7; most negative attn26 -1.9.
+
+- **engram is structural, 2 layers.** `engram_gate` tasks exist only in moe0 (4 tasks, start 13.2, end 34.5) and
+  moe13 (4, start 11.9, end 31.3), and in both the last one *is* the launch's ender -- a data-dependent straggler
+  inside the two engram layers, +9.4/+6.2 over the moe median, about 15.6 us together.
+- **moe39 is the head, not a lever.** 608 tasks against moe38's 317 (+148 `allreduce_send`, +16 `gather_f32`,
+  `gemm_tile` 183 against 56): the last-layer head GEMM (129280 rows / 8 ranks, about 82.7 MB fp8 per rank) plus
+  the TP logits allreduce is inherent to producing logits. +19.9 us is the price of the output layer.
+- The 8 index layers are the largest *accessible* pool (the +23.5/+11.5/+11.2/+10.7/+9.9/+8.7/+8.6/+7.3 above,
+  about 92 us of excess), but their two candidate cuts -- the pair's staging (`SA_V4_PIPE`, this entry) and the
+  topk's tail (`IT_CSRC_FAST` covers only `kb >= nb`; attn20's 13.2 us is the other path) -- are closed or
+  unprofitable as measured. attn0/attn13's +4.8/+4.9 are the other session's over-subscribed attention launch
+  (13.ar.147), and the modal bodies sit in shared files.
+
+**Window.** The other session launched an 8-rank `e2e_decode.py` run (`e2e40_h8c1.UTQKX0`, 8 x about 53 GB) at
+23:45:46, right after this arm ended (23:35:37); no arm of mine runs against it. Next: re-rank the remaining
+levers on the ledger above (`IT_CSRC_FAST`'s uncovered `kb < nb` path, the engram straggler, and an env-only
+`EPDL`/`STATIC_CNT_POLL_NS` probe) and take the clean window when it opens.
