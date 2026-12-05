@@ -14655,3 +14655,62 @@ Those 74 launches carry 978.7 of the 1037.6 us; the remaining 6 are within a few
 **What the mechanism must therefore be, stated as narrowly as the data allows.** Between arming the first TMA (1.6 us, identical) and its completion (2.8 vs 54.4 us), nothing in the task executes; the only difference is what the memory system does with the request. The candidates are an L2 miss served from an HBM queue that is saturated by the launch's own t=0 traffic (13.ar.125: all CTAs resident from t=0) or a TMA/queue backpressure in the same window. What is excluded by this dump: any instruction-level or per-task explanation, any change in placement (schedules identical), and any change in the producers (head stamps identical). The lever this points at is the traffic schedule at t=0 -- when and in what order the launch's loads enter the memory system -- not the per-task code, and not the kernel's internal waits.
 
 **Validity.** `e2e40_ttf2.reK45U`'s timed steps (8775.7/10967.3 us) are void: skyhappy's yosys pid 996760 was running from 17:48:13, inside the run. The freeze dump is device-side, taken from the same run, and is bit-exact: `relRMS 0.03816 scale 0.994483 resid 0.03776 argmax 343/343 |l| 2001.14`. Its span sum (2070.3) matches the fast branch's step, so the per-launch table above is valid even though the run's own step time is not quoted. Slow dump `e2e40_nb.pX3UPs` was taken with the box otherwise clear.
+
+### 13.ar.127 The layer is a six-stage serial chain at 9-32 GB/s a CTA; `wo_a` is the one weight carrying 4.19 MB of information in 8.39 MB of bytes
+
+13.ar.122 and 13.ar.125 left the layer as a chain whose stages cannot be shortened from inside. This entry puts a
+number on what each stage actually delivers, because that is what decides whether a stage can be shortened at all.
+
+**`SA_V4_PIPE` is a dead probe in this tree, and the dequant does not move the span.** 13.ar.90 built
+`SA_V4_PIPE` (four rows' loads in flight instead of one) and measured `SA_MARK(47) -> SA_MARK(0)` fall from 10.35 to
+7.31 us. Re-measured now, `-DSA_STAMP0=47 -DSA_STAMP1=0`, 40 layers, 240 window tasks a row:
+
+| arm | 47 -> 0 (the dequant) | start -> mark 0 | task span |
+| --- | --- | --- | --- |
+| `SA_V4_PIPE=0` | 11.06 | 12.75 | 22.33 |
+| `SA_V4_PIPE=1` | 11.18 | 12.92 | 22.44 |
+
+The flag no longer shortens the dequant, so the paired step A/B that came out neutral (means 2812.5/2737.1 against
+2737.7/2743.1, p10 indistinguishable) says nothing about the idea -- it says the probe did not fire. 13.ar.90's
+measurement stands for the code it was taken on; this one does not reproduce it, and the difference is not
+diagnosed. Recorded so the next reader does not read the neutral A/B as a refutation.
+
+**Per-CTA delivery, `attn3`, 40 layers, timing build.** `us` is the stage's contribution to the critical path
+(the end of the stage minus the end of the one before it), `MB` is the weight bytes the node reads a layer:
+
+| stage | dtype | MB | CTAs | us on the path | TB/s | GB/s per CTA |
+| --- | --- | --- | --- | --- | --- | --- |
+| `wq_a` [1280, 5120] | fp8 | 6.55 | 40 | 7.9 (to its end) | 0.83 | 20.7 |
+| `wq_b` [4096, 1280] | fp8 | 5.24 | 32 | 8.8 (to its end) | 0.60 | 18.6 |
+| `wkv_a` [512, 5120] | fp8 | 2.62 | 8 | 10.3 (to its end) | -- | 31.8 |
+| `hc_proj` [128, 20480] | bf16 | 5.24 | 32 | 11.0 (to its end) | -- | 14.9 |
+| `wo_a` [1024, 4096] | **bf16** | **8.39** | 64 | 4.6 | 1.82 | **28.5** |
+| `wo_b` [5120, 1024] | fp8 | 5.24 | 80 | 7.1 | 0.74 | 9.2 |
+
+The first four overlap each other in 0-11 us, so only their own end times are comparable, not their TB/s; `wo_a` and
+`wo_b` are strictly serial after `sparse_attn` and their intervals are real.
+
+**Two facts fall out.**
+
+*1. Per-CTA delivery is 9-32 GB/s, and that is the ceiling on the whole idea.* At a ~600 ns HBM latency, 28.5 GB/s a
+CTA is about 17 KB in flight per CTA. Even with all 148 CTAs at `wo_a`'s 28.5 GB/s the launch would reach 4.2 TB/s,
+and 80 pct of the device (6.4 TB/s) needs ~43 GB/s a CTA. Every stage measured here is 1.5-3x short of that, and the
+ring depth that would raise the in-flight bytes is capped at 6 stages by 227 KB of SMEM. So the objective's 80 pct
+is not reachable by widening grids: `DSV41_WOB_CLUSTER=2` widened `wo_b` from 80 to 320 CTAs and was 2.43x slower
+(13.ar.125), which is the same wall seen from the other side.
+
+*2. `wo_a` is the one weight whose bytes are twice its information.* The checkpoint stores `wo_a` as fp8 and SGLang's
+`convert.py` dequantizes it to bf16 at load (`attn_nodes.py:282`, `deq_fp8(p + "wo_a")`), because SGLang's wo_a
+linear is bf16 when the scales are not 128 x 128 blocks. So the chain reads **8.39 MB of bf16 where 4.19 MB of fp8
+holds the same values**, and `wo_a` is the largest single weight in the layer. Reading the fp8 and dequantizing it in
+the kernel reproduces the bf16 values exactly -- the bf16 tensor is a pure promotion of the fp8 one -- so the MMA
+inputs, and therefore the result, are bit-identical while the bytes halve.
+
+At `wo_a`'s measured 1.82 TB/s and 64 CTAs, that is 8.39 -> 4.19 MB on a 4.6 us interval: about **2.3 us a layer, 92 us
+over 40 layers, with no numerics change at all** (as opposed to quantizing the activation, which would change them).
+It is the largest single bite left that does not touch the arithmetic, and it is the next arm.
+
+**Bookkeeping.** The 33.29 MB in the table is the six weights; the objective's 50.5 MB a layer also counts the KV the
+attention reads and the o/wkv intermediates, so the two numbers are not comparable. What is comparable is the layer's
+own rate: 35.2 us for 50.5 MB is 1.43 TB/s, 17.9 pct of the device, against the 14 pct recorded when the objective
+was written.
