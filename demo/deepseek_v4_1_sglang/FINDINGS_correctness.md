@@ -13926,3 +13926,36 @@ What the numbers do say: the cost tracks the whole sparse_attn path, so the move
 that path -- the mma/ldmatrix asm and the RMSNorm/softmax loops are 7.0 KB of it -- or that stop it being fetched cold
 at all, which the L2 prefetch experiment already measured as a loss (13.ar.pfw). Shrinking the dequant is not worth a
 build.
+### 13.ar.112 The dequant's unroll is load-bearing: cutting 2 KB costs 23.4 us, and the 3-step numbers were noise
+
+Measured with the right instrument, and the previous entry's reasoning was right about the size but wrong about the
+trade.
+
+**First, the measurement that had to be fixed.** Every timing comparison before this one used `REPS=3`
+(`run_e2e40.sh` has `--reps ${REPS:-1}`), and the printed median is `evs[len(evs)//2]`. With three samples the whole
+report is those three numbers (`min` is `evs[0]`, `p10` is `evs[0]` because `3//10 = 0`, `p90` is `evs[2]`). The chain
+alternates between two peaks (13.ar.105/106), so a 3-sample median lands on whichever peak the middle sample hit. The
+numbers quoted earlier in this session -- `ns40` 2393.1, `g40` 2352.0, `un40` 2435.5, and the A/B's `A1` 2397.2 -- are
+all 3-step medians and are not measurements of the rate. The rate is the **mean**, which `e2e_decode.py` prints on the
+next line and which the 3-sample runs never showed.
+
+**The A/B, 10 steps a run, alternating order, serial:**
+
+| round | A: committed (fully unrolled) | B: the two loops at `unroll 1` | B - A |
+|---|---|---|---|
+| 1 | 2736.6 us | 2760.0 us | +23.4 |
+| 2 | 2739.9 us | 2763.3 us | +23.4 |
+| mean | 2738.3 | 2761.7 | +23.4 |
+
+The A side repeats to 3.3 us, and the paired difference is identical in both rounds, so the sign and the size are
+settled: **`unroll 1` is 23.4 us slower over 40 layers**, about 0.6 us a layer.
+
+**Why the code-size argument did not carry.** `unroll 1` on the softmax `expf` loop (line 1748) and the RMSNorm
+`__fdiv_rn` loop (line 1999) does shrink `layer_kernel` from 0x28e80 (167,040 B) to 0x28480 (165,472 B) -- exactly 2,048 B,
+1.2 pct. Both variants are bit-identical: `logits.bin` is `c5a2407267dd` in every arm, the recorded gate's hash. But the
+14 us of cold fetch that 13.ar.111 measured is spread over the whole 163.6 KB path, and these two loops are not on the
+part of it that misses: they run once near the tail of each task, after the accumulator is complete. Paying eight
+loop-back branches a task to save 1.2 pct of a residency effect costs more than it saves.
+
+So the kernel keeps both loops fully unrolled. 13.ar.111's conclusion stands and this closes its follow-up: the byte
+counts said the dequant was too small to cut, and the clock now says cutting the loops it could reach is a loss anyway.
