@@ -14468,3 +14468,41 @@ alone are 4.4 us at the MoE's measured 3.57 TB/s.
 before the real pass) deadlocks the whole step: the task never reaches its `done_cnt` release, so every downstream
 `cnt_wait` spins and all eight GPUs sit at 100 pct. Any probe inside a task has to keep every counter it owns.
 
+### 13.ar.123 A window layer's wall clock is set by the GEMM chain, not by `sparse_attn`: 5.0 pct of the layer's SM time is attention, 93 pct is the two GEMM nodes, and `sparse_attn` finished 12 us before the layer did
+
+`13.ar.66` and `13.ar.116` framed a window layer's span as `sparse_attn` plus `hc_post_combine`. The per-task
+timeline does not support that framing, and this is the number every remaining arm has to be aimed against.
+
+Timing build, 40 layers, `attn3` (a window layer, 35.2 us wall), node groups keyed by their grid x so the GEMMs
+separate. `busy` is the host's own per-SM interval for a task, so the sum over the layer's tasks divided by 148 is
+the average SM occupancy and the node shares below are of that sum:
+
+| node | share of the layer's SM time | first start -> last end (us) |
+| --- | --- | --- |
+| `gemm_fp8_tile` | **62.0 pct** | 0.0 -> 34.6 |
+| `gemm_tile` | **31.4 pct** | 3.6 -> 27.6 |
+| `sparse_attn` | **5.0 pct** | 0.0 -> **23.0** |
+| `hc_post_combine` | 1.1 pct | 22.8 -> **34.8** |
+| `hc_coef` | 0.2 pct | 0.5 -> 10.0 |
+| `q_norm`, `act_quant`, `kv_post` | 0.4 pct together | 0.3 -> 5.6 |
+
+Same shape on `attn5` (35.5 us wall): 62.5 / 30.8 / 5.0, `sparse_attn` ends 21.8, `hc_post_combine` ends 35.5. On
+`attn20` (an index layer, 86.9 us wall) the shares move but not the conclusion: 47.6 `gemm_fp8_tile`, 33.2
+`gemm_tile`, 11.7 `indexer_score`, 6.1 `sparse_attn`.
+
+**Reading it.** `sparse_attn` occupies its 10 SMs for 22.5 us each, but the layer does not end there: the GEMMs run to
+34.6 and `hc_post_combine` to 34.8-35.5. So the wall clock is not `sparse_attn`'s span, and shortening `sparse_attn`
+cannot move the layer below ~34 us no matter how fast it gets -- which is what 13.ar.122's zero-effect probes were
+already saying from inside the kernel. `hc_post_combine` starts at 22.8, i.e. as soon as `sparse_attn`'s output
+exists, and its 13.3 us then runs on the critical path to the end of the layer.
+
+**What this redirects.** The objective's lever is the two GEMM nodes, which own 93 pct of the layer's SM time and
+determine the 34 us completion, not the attention kernel, which is 5 pct. That is consistent with 13.ar.121's
+arithmetic from the other direction: attention moves 15.87 MB and takes 44.2 us (0.98 TB/s, 12.2 pct) while the MoE
+reaches 3.57 TB/s on the same device, so the missing factor is in how the B=1 GEMM chain issues its weight stream,
+not in the attention kernel that waits behind it. The next arm is aimed there.
+
+**A caveat on `busy`.** It is the interval from a task's start to the next task's start on that SM, so on an SM with
+gaps it counts idle time, and `sum(busy) / 148 / wall` (82-92 pct here) is an upper bound on occupancy, not the
+occupancy 13.ar.106 sampled (59.2 of 148). The rankings and the completion times above are what this entry uses; the
+percentage-packed figure is not.
