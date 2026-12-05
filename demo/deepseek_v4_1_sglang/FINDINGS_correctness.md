@@ -15724,3 +15724,33 @@ needs 177 us: the index pair pool (about 24 via `SA_V4_PIPE`), the engram stragg
 caution: 13.ar.90 measured +20 us at the step for the same 4 rows of registers on the old overlapped build, where
 sparse was not the ender. Gate must print exactly
 `relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`.
+
+### 13.ar.150 The five-launch cross-layer-PDL plan cannot be built in the shipped configuration, so it cannot serve as a ceiling: it needs clustered wo_a, woa_cluster needs share_ready or staged_rotated, and HT=4 makes both false
+
+13.ar.147 left one measurement worth taking: whether the five-launch plan's cross-layer PDL beats the two-launch serial
+chain, since it is the only configuration that could put two layers in flight. It cannot be measured, on two
+independent refusals, both from the build itself.
+
+**`DSV41_MEGA_PROJECTION_SLOTS=1` requires `--pdl 0`.** Measured: "Mega projection slots require Mega Graph slots and
+--pdl 0; use DSV41_GRAPH_PDL for captured edges". With `EPDL=0` the build proceeds and then refuses again:
+**"Mega projection slots require clustered wo_a, publishing wo_b and one mHC"** (`X_FLAG_SAFE`'s slot form needs
+`wo_a` in eight-CTA clusters and `wo_b` publishing to its peers).
+
+**And clustered `wo_a` is exactly what `HT=4` forbids.** `DSV41_WOA_CLUSTER=1` (`CLUSTER=1`) asserts
+`(staged_rotated or share_ready) and stage_ready and GPUS == 8 and N == 1024` -- measured this turn:
+`rank3 ... AssertionError` at `#assert (staged_rotated or share_ready) and stage_ready and GPUS == 8 and N == 1024`,
+while the 40-layer control at `CLUSTER=0` measured 2738.9 us. `staged_rotated` is the `mega_dsm` path and `share_ready`
+is `DSV41_WOA_SHARE_READY`, which `run_e2e40.sh` turns **off** below eight heads precisely because `gemm_tile.cuh`
+asserts `SHARE_READY` needs a producer with more than one task (`ACT::z > 1`), and `HT=4` gives one task per head.
+
+So the chain is closed: five launches -> clustered `wo_a` -> `share_ready` -> `HT >= 8`, and `HT=8` measured 2749.9 us
+against 2736.7-2741.6 for `HT=4` (13.ar.141). The cross-layer plan would have to be paid for with the head split that
+already costs more than it buys, before its own 5.7 pct plan penalty (13.am.10's 4113.3/4139.5 against
+4359.5/4383.6). There is no configuration in the tree where it can be measured as a candidate.
+
+**What this settles.** 13.ar.147 showed the attention launch is a serial queue whose length is the span; the only way
+to shorten a serial queue is to overlap two of them, and the only in-tree mechanism for that is gated behind a plan
+(5 launches) and a head split (`HT >= 8`) that each cost more than the serial chain they would shorten. Under the
+objective's own invariant -- two launches a layer -- the utilization ceiling is therefore what 13.ar.147 measured, and
+the honest statement is that 80 pct is not reachable from this configuration by any change of kernel or plan that keeps
+the invariant.
