@@ -14506,3 +14506,61 @@ not in the attention kernel that waits behind it. The next arm is aimed there.
 gaps it counts idle time, and `sum(busy) / 148 / wall` (82-92 pct here) is an upper bound on occupancy, not the
 occupancy 13.ar.106 sampled (59.2 of 148). The rankings and the completion times above are what this entry uses; the
 percentage-packed figure is not.
+
+### 13.ar.124 The 2-cycle is autonomous per GPU: a 60 us/step skew injected on rank 0 leaves ranks 1-7 in the control's exact phase from step 2 on, so the alternation is not a convoy and cannot be broken at the rendezvous
+
+13.ar.45 closed by naming its remaining hypothesis: the alternation is "the *coupling* -- eight ranks tied by the
+start barrier and the PDL dependency, which is where a convoy settles into a 2-phase limit cycle on its own", and
+asked for a test comparing the eight ranks' replay times. This is that test, made stronger by perturbing one rank
+instead of only observing them.
+
+**Setup.** The shipped default (`HT=4`, `NBAR=1`, i.e. `STATIC_NO_START_BARRIER`, `REPS=12`),
+`DSV41_E2E_RANK_STEPS=1` for the per-rank `steps_ordered` lists. Control `runs/e2e40_fzv13c3.hXC0Lp`:
+mean step 2738.5 us, gate `relRMS 0.03816  argmax 343/343`. Arm `runs/e2e40_fzv13d3.kY64V2`: identical plus
+`DSV41_E2E_DRIFT_US=0:60`, which makes rank 0 execute `torch.cuda._sleep` of 60 us of clock inside the timed region,
+in front of every step's launch sequence (`e2e_decode_pin.py:2188`). Gate identical: `relRMS 0.03816
+argmax 343/343`. Box: co-tenants unchanged (797205 at 1002 MiB; 745747/745748 at 82,604 MiB), control in the clean
+2735-2760 us band (13.ar.119's state rule).
+
+**Per-rank `steps_ordered`, us, steps 1-12.**
+
+```
+control
+  r0  2429 3252 2187 3256 2187 3250 2181 3262 2188 3236 2183 3249   (mean 2738.5)
+  r1  2435 3260 2181 3261 2173 3258 2177 3257 2173 3236 2183 3252   (mean 2737.3)
+  ...  all eight are the same alternating list within +-30 us
+drift 0:60
+  r0  4979 6052 7693 8775 4968 8758 4973 8789 4968 8790 4971 8769   (mean 6873.9)
+  r1  4490 3260 2175 3243 2177 3267 2179 3263 2173 3262 2179 3251   (mean 2909.9)
+  r2  4471 3257 2187 3239 2177 3240 2177 3262 2169 3270 2175 3245   (mean 2905.8)
+  ...  r1-r7 step 1 lands 4471-4496, then every value is the control's within 27 us
+```
+
+Per-step difference from the control, steps 2-12: rank 0 **+4280 us on average** (max +5554), ranks 1-7
+**+1.5, -3.7, +1.1, +1.8, +4.1, +4.3, +0.1 us** (max |difference| 27 us, one instrument step). The fast/slow
+letter pattern from step 2 on is `SFSFSFSFSFS` for all of ranks 1-7 in both runs: same phase, not merely the same
+mean.
+
+**What this says.**
+
+1. **The coupling does not carry the cycle.** A rank 4.3 ms late on *every* step moves its peers by one instrument
+   step. If eight ranks were settling into a convoy, rank 0's persistent lag would define the convoy's period for
+   everyone; it defines nothing. The lockstep of the control is shared initial conditions of an autonomous
+   per-GPU dynamics, not mutual entrainment. 13.ar.45's coupling hypothesis is refuted for the shipped `NBAR=1`
+   config, and consistently with 13.ar.105 (lockstep at 20 reps, a dummy graph launch does not move it) and with the
+   host-side nulls (13.ar.20/21/23: `PIN_GEN`, `SPACER`, a dead `_sleep` before the replay).
+2. **The one real coupling is a startup stall, not a steady-state tie.** At step 1 ranks 1-7 rise to 4471-4496
+   (control 2429-2451), a single +2.0 ms. That is the pipeline filling: `allreduce_send` is a send-only node, so the
+   peers can consume a constant laggard by running one step behind once the pipeline is full. Consistent with this,
+   after step 1 a persistent 1.7-5.5 ms lag costs the peers nothing. (Mechanism inferred from the node semantics;
+   the datum is that the stall is exactly one step.)
+3. **The 60 us nudge does not add -- it switches rank 0's orbit.** Control's two phases are 3.25 / 2.18 ms; drift
+   rank 0's are 4.97 / 8.78 ms. The *fast* branch of the switched orbit is 1.7 ms worse than the *slow* branch of the
+   normal one, i.e. an out-of-phase rank is punished ~25x the perturbation. So the alternation the 2 ms objective
+   needs to remove (13.ar.121) is a fragile attractor: any arm that de-phases a rank to probe "what if the steps were
+   uniform" must not be read as a speed result, and any smoothing has to happen inside one rank's own replay chain
+   (the PDL relay orbit of 13.ar.48), not in the inter-rank protocol.
+4. **Throughput is the max over ranks, as it must be.** The drift run reads mean 6874.0 us (145 tok/s) because rank 0
+   alone sets the step rate; the other seven local chains read 2.91 ms means.
+
+**Files.** `runs/e2e40_fzv13c3.hXC0Lp` (control), `runs/e2e40_fzv13d3.kY64V2` (0:60). Both bit-exact.
