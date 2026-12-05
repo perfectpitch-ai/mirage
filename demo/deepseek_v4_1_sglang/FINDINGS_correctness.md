@@ -13683,3 +13683,47 @@ per-card head count is 8 (`num_attention_heads` 64 / TP8), the window is 128 KV 
 further, and it is the stage the whole layer waits behind. A configuration that raises the batch or the tokens in
 flight is what would fill those 334 tasks' waves; at B = 1 the schedule is forced to break the layer into more
 tasks than it has SMs per wave, and no amount of byte-trimming touches that.
+
+#### 13.ar.105 The shipped step list alternates on all eight ranks in lockstep at 20 reps, and a graph launch between steps does not move it
+
+13.ar.45 closed by asking for the eight ranks' replay times within one replay rather than only rank 0's.
+`DSV41_E2E_RANK_STEPS=1` prints each rank's *ordered* step list from `_evs_all`, before the harness sorts it -- the
+`step_us_all` in `e2e40*.json` is a sorted multiset and cannot show phase. Shipped config (HT=4, SA_DRY=0 default,
+NOSYNC=1, LAYERS=40, REPS=20), run `e2e40_rk1.MDZKgc`, bit-exact (relRMS 0.03816, scale 0.994483, argmax 343/343).
+Three of the eight ranks, in order:
+
+```
+rank 0  2443.0 3295.6 2209.7 3296.3 2219.9 3276.9 2213.8 3282.0 2207.6 3273.9 ...
+rank 1  2428.5 3284.7 2203.6 3308.5 2205.5 3289.2 2203.6 3287.8 2207.8 3291.9 ...
+rank 4  2450.0 3286.6 2218.0 3290.1 2211.6 3270.7 2212.1 3279.9 2209.8 3290.3 ...
+```
+
+All eight ranks alternate with the *same* phase from step 2 on: one transitional first step (2428-2450), then slow
+(3270-3308) and fast (2197-2219) strictly alternating through step 20. The rank spread within a step is 30-40 us, an
+order of magnitude below the 1.07 ms alternation, so the slow side is a global convoy -- not one rank lagging behind.
+
+**This corrects the absolute number in 13.ar.102, not its mechanism.** That section's ordered ten steps (four fast, one
+transitional, then a flat plateau) are not the shipped config's shape. In the async config the cycle has not decayed by
+step 20, so the mean over the alternation is a steady-state rate -- 2759.4 us, 362 tok/s, which is what the harness
+prints as "the throughput number when the steps alternate" -- and the median 3273.9 is one of the two peaks. 13.ar.102's
+nvidia-smi record (SW power cap active, median SM clock 1312 MHz, max 2025 over 1384 samples above 900 W) stands as the
+clock record; what is not established is that the fast steps are only the first few. Whether a fast step is fast
+*because* its clock is 2032 MHz is a separate question: 13.ar.45's `nvidia-smi -lgc 2032,2032` null is the only evidence
+against it, and a power cap can throttle below a `-lgc` range, so that null has to be re-read with the clock sampled
+*while* the lock is applied. 13.ar.106 does that.
+
+**A cudaGraphLaunch that is not the megakernel does not advance the phase.** 13.ar.21/23 showed that an extra megakernel
+replay flips the side and a plain kernel between steps does not; the untested middle case was a *graph* launch.
+`DSV41_E2E_DUMMY_GRAPHS=1` captures one 1-node graph (`dt.add_(1.0)`) and replays it after every timed step
+(`e2e40_dm1.NgFiFn`, 20 reps, bit-exact, median 3279.0, p10 2208.8). Had a graph launch counted like a replay, one
+dummy per gap would change the step-to-step phase by m + 1 = 2 and put every step on one side. The run gives 9 fast,
+1 transitional (2508.4) and 10 slow -- the same split as the baseline. So the phase is keyed to the *megakernel's*
+launch sequence, not to cudaGraphLaunch as such, and nothing inserted between steps from the host can absorb it.
+
+**What that leaves.** The cycle survives parity, L2 residency, a locked clock (as tested) and the prologue (13.ar.45);
+it is per step, not per launch (13.ar.14); it is global across the eight ranks; and an intervening graph launch does not
+move it. The remaining candidate is the PDL relay itself: within one replay the 80 launches alternate wide and narrow
+retirement and the branch swaps which kind is wide (13.ar.48), so a period-2 orbit of the relay whose phase is set
+where the previous replay's last launch retires into the next replay's `attn0` fits every observation. A relay orbit and
+a DVFS 2-cycle predict the same step list but not the same clock: the first runs at one clock, the second at 1312/2032
+in the same 10/10 split. That is the measurement 13.ar.106 makes.

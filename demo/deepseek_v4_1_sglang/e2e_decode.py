@@ -3420,6 +3420,12 @@ if _NO_STEP_SYNC:
     # (13.ar.24) the loop never drained, so the per-step times come from its event pairs now
     torch.cuda.synchronize()
     evs = [s0.elapsed_time(e0) * 1e3 for s0, e0 in _evs_all]
+    # (13.ar.100) DIAGNOSIS: every rank's ordered step list. The step is one replay on each rank, and the
+    # alternation was localised to attn0 by 13.ar.44 but never compared across the eight ranks (13.ar.45's closing
+    # proposal): if all eight drop on the same steps the 2-cycle is one global convoy; if one rank's list is flat or
+    # out of phase, the step time is that rank's max and the lag is a load imbalance to find.
+    if os.environ.get("DSV41_E2E_RANK_STEPS", "0") != "0":
+        print("[rank %d] steps_ordered " % RANK + " ".join("%.1f" % x for x in evs), flush=True)
     if RANK == 0 and os.environ.get("DSV41_E2E_STEPS", "0") != "0":
         for _i, _v in enumerate(evs):
             log(f"  step {_i + 1}: {_v:.1f} us")
