@@ -15626,3 +15626,101 @@ finished. This is why nine independent candidates across 13.ar.135/136/141/143/1
 block is pinned by the MMA, 13.ar.146), a fused `wq_a`+`wq_b` (blocked by the RMSNorm between them), or two layers
 in flight (blocked by the residual stream, and `DSV41_MEGA_XLAYER_PDL` needs the five-launch plan). Each is a
 restructure, and each breaks either the 128-row MMA shape or the two-launch invariant.
+
+### 13.ar.148 The 8 index layers' +95 us is the compressed pair CTAs' own work: mark1 (inputs ready) -> mark5 (O staged) is 12.2 us against 6.7 in a Reuse layer, all 10 CTAs of an index launch stamp O at one rendezvous, and `sparse_attn` -- not the GEMM chain -- ends those launches
+
+Method: the task-times dump `privtt.w9Z0dZ` (priv2, `-DPRIV2_NO_RESET`, `DSV41_STATIC_TIMING=1`, `--task-times`,
+40 layers, REPS=1; gate exact `relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`). For a
+`sparse_attn` task the dump's two stamps are `SA_MARK(1)` = "inputs ready" and `SA_MARK(5)` = "O staged as o_q"
+(`SA_STAMP0`/`SA_STAMP1` defaults, no overrides in the arm). `busy` is garbage for sparse tasks (about -1.79e15), so
+the table uses start/end/stamps only.
+
+Per CTA, pos is `[token, head group, split]`; split 0 is the window CTA and 1..4 the compressed pairs. Reuse layer
+attn3 against the 8 index launches, all times relative to the launch's first task start:
+
+| launch | span | pair mark1 | window mark1 | pair O | window O | sa_end |
+|---|---|---|---|---|---|---|
+| **attn3** (Reuse) | 23.8 | 13.7-14.8 | 16.1 | 20.3-20.7 | 22.3 / 23.3 | 21.0-21.3 / 22.8-23.8 |
+| attn2 | 34.6 | 21.7-22.5 | 19.1 | 33.9 (all) | 33.9 | 34.6 |
+| attn8 | 34.1 | 22.8-23.5 | 18.7 | 33.2-33.4 | 33.3 / 33.4 | 34.1 |
+| attn14 | 34.9 | 22.6-23.8 | 19.3 | 34.2-34.3 | 34.2-34.3 | 34.9 |
+| attn20 | 46.9 | 21.6-22.6 | 18.5-19.6 | 31.9-32.2 | 32.0-32.2 | 32.9 |
+| attn24 | 32.0 | 18.8-20.9 | 15.6 | 31.0-31.1 | 31.0-31.1 | 32.0 |
+| attn28 | 30.7 | 16.2-18.7 | 16.4 | 29.5-29.7 | 29.5-29.7 | 30.7 |
+| attn32 | 32.1 | 16.5-18.5 | 16.0 | 31.0 (all) | 31.0 | 32.1 |
+| attn36 | 33.3 | 16.5-18.8 | 17.8 | 32.4 (all) | 32.4 | 33.3 |
+
+Three things fall out.
+
+**The index layers have a group rendezvous at O.** In attn2, attn32 and attn36 all 10 CTAs stamp O at the same
+printed value (33.9, 31.0, 32.4; within 0.3 us elsewhere), whereas in the Reuse layer the window CTA lags its pairs by
+2.0-2.6 us (22.3/23.3 against 20.3-20.7). The window CTA's `mark1 -> O` is 6.2 us in attn3 but 12.6-13.5 us in the
+index launches -- it does no compressed staging, so that extra 6-7 us is it idling until the slowest participant
+arrives. The rendezvous is set by the pairs, so the pairs' own work is the lever.
+
+**The pairs' own `mark1 -> O` is 10.0-10.6 us in index launches against 6.6-7.0 in Reuse.** The SPLIT pair path
+(`sparse_attn.cuh:1476-1500`) stages its 128 compressed rows and dequantizes them *after* mark1 (`SA_MARK(47) ->
+SA_MARK(0)`, measured at 10.35 us in 13.ar.90), while a Reuse layer stages before q arrives (`load_ids(false)`,
+staging + unpack overlapped with the q loads). That is the whole difference, and it is exactly what `SA_V4_PIPE`
+shortens (10.35 -> 7.31 us, bit-exact per 13.ar.90).
+
+**`sa_end == span` in all 8 index launches.** The launch ender is the sparse CTA, not a GEMM (the dense layers end
+elsewhere: attn0 and attn13 on `gemm_fp8_tile` at 28.2/28.3, every non-index attn layer ends on `sparse_attn` or
+`hc_post_combine` at 21.5-24.1). So in the index layers the pair's staging+dequant is on the critical path and a
+3 us cut there is a 3 us cut of the step per layer.
+
+### 13.ar.149 The topk never gates the pair: in attn20 it publishes at 33.7 (and runs to 46.9) while the pairs marked input-ready at 21.6-22.6 and O at 31.9-32.2 -- the pair's staging is the target, the topk's only critical-path role is its own post-release tail (attn20, +13.2 us), and the CNODE wait under PRIV2_NO_RESET stays an open question
+
+Same dump. The topk's stamps are `indexer_score` ready (stage0) and `IT_MARK(5)` (stage1), which sits at
+`indexer_topk.cuh:458`, immediately *before* the coalesced list store (460-462) and the `cnt_add(done_cnt + t, 1)`
+release (468); the CSRC candidate block (470+) runs after the release.
+
+| launch | span | topk st | mark5 (publish) | tk_end | pair mark1 | window mark1 | pair O | sa_end |
+|---|---|---|---|---|---|---|---|---|
+| attn2 | 34.6 | 0.1 | 24.7 | 25.4 | 21.7-22.5 | 19.1 | 33.9 | 34.6 |
+| attn8 | 34.1 | 0.3 | 23.9 | 24.6 | 22.8-23.5 | 18.7 | 33.2-33.4 | 34.1 |
+| attn14 | 34.9 | 0.0 | 24.2 | 24.9 | 22.6-23.8 | 19.3 | 34.2-34.3 | 34.9 |
+| attn20 | 46.9 | 0.2 | 33.7 | **46.9** | 21.6-22.6 | 18.5-19.6 | 31.9-32.2 | 32.9 |
+| attn24 | 32.0 | 0.4 | 28.3 | 29.0 | 18.8-20.9 | 15.6 | 31.0-31.1 | 32.0 |
+| attn28 | 30.7 | 0.0 | 27.5 | 28.3 | 16.2-18.7 | 16.4 | 29.5-29.7 | 30.7 |
+| attn32 | 32.1 | 0.0 | 28.8 | 29.6 | 16.5-18.5 | 16.0 | 31.0 | 32.1 |
+| attn36 | 33.3 | 0.4 | 28.5 | 29.3 | 16.5-18.8 | 17.8 | 32.4 | 33.3 |
+
+**The pairs never track the publish** (mark1 precedes it by 0.4-11.1 us; in attn20 by 11-12 us). So the index-layer
+penalty is not a topk->sparse handoff: it is the pair's own serialized stage+dequant (13.ar.148), and the topk's
+24-34 us of single-SM work is pure over-subscription, not a gate.
+
+**The topk's tail is a launch ender in exactly one layer.** Its post-release CSRC block costs 0.7-0.8 us in the seven
+good launches but **13.2 us in attn20** (mark5 33.7 -> tk_end 46.9), where it is the ender by 14 us over everything
+else (sparse ends 32.9). `IT_CSRC_FAST=1` only fires on the `kb >= nb` path, and the good launches' 0.7 us looks like
+that path; attn20's 13.2 us is the `kb < nb` select+compact path, which `IT_CSRC_FAST` does not touch. So the fix for
+attn20 is not that flag; it is either moving the CSRC block off the ender's SM (its `bkeys`/`cb` stores are the
+recorded tail, 13.ar.99/100) or accepting it until the block-select work itself is scheduled elsewhere.
+
+**The CNODE wait is still unexplained.** By the schedule derivation the sparse node's inputs are `q`, `kv_post`,
+`null`, `null`, `null`, `ckv_post`, `indexer_topk`, so `sa_rest_counter<4>`/`<3>` both see a counter and
+`CNODE`/`CCNODE` are true; the SPLIT pair path then runs `cnt_wait(ci_cnt + t, 1)` before `SA_MARK(19)`/`load_ids`/
+`SA_MARK(1)` (`sparse_attn.cuh:1480-1515`). The stamps put mark1 before the publish on 8/8 launches, which the wait
+forbids. Ruled out: stamp overrides (none; `SA_STAMP0=1`, `SA_STAMP1=5` defaults), `IT_MARK(5)` being after the store
+(it is before), the mega path (this grid is `[1,2,5]`, split mode, not the mega stage), and end misattribution (the
+table uses stamps). Two candidates remain: the compiled node's `CNODE`/`CCNODE` are in fact false (the schedule I
+derived from may not be the compiled one), or the counters do not enforce under the pinned `dbuf_par` +
+`PRIV2_NO_RESET` (the add is a plain `red.release.gpu.add` with no epoch; a counter left at >= 1 by an earlier launch
+would satisfy `cnt_wait(..., 1)` instantly). Both are checkable by dumping the compiled node's template arguments.
+Until then: do not model the pair as topk-gated. The gate stays digit-exact on every accepted arm, so whatever the
+mechanism, the reads are self-consistent.
+
+**Budget ledger, updated.** With the same dump: spans 2063.4 us, gaps 109.2 us (80 gaps, mean 1.364, min 1.2, max 2.0
+after attn13), sum **2172.5** -- within 4.4 us of the 64-rep production median (2176.9), so this decomposition *is*
+the production step and the timing build's own 2465.8 us median is the stamps' cost, not extra work. Against the modal
+floor (1912 + 109 = 2021) the span excess is: the 8 index layers +95 (278.6 against 8 x 23), moe0 34.5 and moe13 31.3
+both ending on an `engram_gate` straggler (+16 over 25.0), attn0 28.2 / attn13 28.3 ending on `gemm_fp8_tile` (+10).
+The 80 gaps are uniform (1.2-2.0), i.e. the per-epoch handoff, not a concentrated pool. Reaching 2000 from 2176.9
+needs 177 us: the index pair pool (about 24 via `SA_V4_PIPE`), the engram stragglers (about 16), the attn0/13 tails
+(about 10) and roughly 21 us off the modal itself -- no one flag covers it, and 148 SMs are already used.
+
+**Arm running.** `e2e40_priv2v4p12`: `EXTRA="-DPRIV2_NO_RESET -DSA_V4_PIPE=1"`, REPS=12, screened against
+`e2e40_priv2.wXQBNi` (same REPS, median 2162.8). Prediction about 3 us x 8 = 24 us if the pair CTA stays the ender;
+caution: 13.ar.90 measured +20 us at the step for the same 4 rows of registers on the old overlapped build, where
+sparse was not the ender. Gate must print exactly
+`relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`.
