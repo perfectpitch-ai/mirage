@@ -14564,3 +14564,59 @@ mean.
    alone sets the step rate; the other seven local chains read 2.91 ms means.
 
 **Files.** `runs/e2e40_fzv13c3.hXC0Lp` (control), `runs/e2e40_fzv13d3.kY64V2` (0:60). Both bit-exact.
+
+### 13.ar.125 A window layer's 275 CTAs are all resident from t=0, so SM-time shares are residency, not work; the wall is a dependency DAG's critical path, and its tail is wo_b's 80-CTA limit
+
+13.ar.123 read the per-node `busy` sums as work and concluded "the GEMM chain owns 93 pct of the layer". The
+per-microsecond occupancy of the same dump corrects that, and the correction matters because it changes which stage a
+fix has to shorten.
+
+**Everything is resident from launch.** `attn3` has 275 tasks on 148 SMs and 144 of them are already marked running in
+the first microsecond. `sparse_attn`'s grid is `[1, 2, 5]` (10), `wo_b`'s is `[40, 2, 1]` (80), `wo_a`'s `[8, 8, 1]`
+(64). A task's `start` is when its CTA is resident and its `end` is when it finishes, so a task that polls its input
+counter for 20 us reports 20 us of `busy` without doing 20 us of work. The `busy` sums in 13.ar.123 are therefore
+**residency**, and the shares there (62 pct `gemm_fp8_tile`, 5 pct `sparse_attn`) say how long each stage holds SMs,
+not how much of the layer's bandwidth it moves.
+
+**What the layer actually looks like, `attn3`, 35.2 us wall, SMs active per microsecond:**
+
+| us | SMs | frontier |
+| --- | --- | --- |
+| 0-1 | 144-147 | all CTAs resident, head nodes running |
+| 2-10 | 148-226 | head: `wq_a` (7.9), `wq_b` (8.8), `wkv_a` (10.3), `hc_coef` (10.0) |
+| 11-21 | **148** | `sparse_attn` alone on its 10 SMs; the other 138 hold parked CTAs |
+| 22-26 | 148-155 | `hc_post_combine` (22.8) and `wo_a` (ends 27.6) |
+| 27-33 | **84** | `wo_b` (80 CTAs) plus `hc_post_combine`'s 4 |
+| 34-35 | 39 -> 2 | `wo_b`'s last CTAs and `hc_post_combine` to 35.2 |
+
+The 148 in 11-21 is not utilisation: it is 10 working CTAs plus ~138 parked ones. The only interval that is genuinely
+below the machine's CTA count is 27-33 at 84, and that is `wo_b`'s grid limit -- 80 CTAs cannot cover 148 SMs no
+matter how fast it finishes.
+
+**The critical path, which is what the wall is.** `wq_b` 8.8 -> `sparse_attn` 23.0 (the mark 1 stamp, after every
+input wait, is at 13.95, so attention computes 14.0-22.0 and its own span carries ~9 us of waiting for q) ->
+`wo_a` 27.6 (+4.6) -> `wo_b` 34.7 (+7.1) -> `hc_post_combine` 35.2 (+0.5). Four sequential stages after the head, and
+the layer is their sum. `13.ar.122`'s flat probes are the same fact from inside `sparse_attn`: nothing inside a stage
+can move the wall, only the stage's length or its place in the chain can.
+
+**The tail is a grid limit, and the obvious way to widen it is closed.** `wo_b`'s 7.1 us on the critical path is 80
+CTAs of `grid = (N / 128, 2, 1)`; the generator already carries a wider shape, `DSV41_WOB_CLUSTER=2`, which turns
+`wo_b` into `grid (N / 64, 4, 1)` = **320 CTAs** with a fixed four-way split-K behind an 8-CTA cluster. Measured
+paired, REPS=12, 40 layers, same machine state (13.ar.119's rule):
+
+| arm | mean step | tok/s |
+| --- | --- | --- |
+| `DSV41_WOB_CLUSTER=0` (shipped) | **2794.1 us** | 358 |
+| `DSV41_WOB_CLUSTER=2` | **6796.3 us** | 147 |
+
+2.43x worse. The wider grid does fill the SMs, but the 8-CTA cluster contract it requires costs far more than the
+3.3 us the extra CTAs could save, and it drags the whole layer's cluster width up (the fused graph's contract comes
+from whichever node asks for the widest cluster). So the tail cannot be fixed by making `wo_b` wider with the shape
+that exists.
+
+**Where that leaves the objective.** The wall is a chain of five stages, of which `sparse_attn` is 23.0 us from launch
+and `wo_a`+`wo_b`+`hc_post_combine` are 12.2 us after it. The layer's 50.5 MB over 35.2 us is 1.43 TB/s, and it is
+not low because SMs are idle -- they are all held -- but because at any instant only the DAG's frontier is moving
+bytes. Raising the number therefore means either shortening a stage (13.ar.122: closed for attention) or letting two
+stages run at once, and the head/tail split of the attention launch is the only place two stages are adjacent without
+the residual stream in between.
