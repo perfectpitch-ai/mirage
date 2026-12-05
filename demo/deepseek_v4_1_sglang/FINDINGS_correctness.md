@@ -13727,3 +13727,59 @@ retirement and the branch swaps which kind is wide (13.ar.48), so a period-2 orb
 where the previous replay's last launch retires into the next replay's `attn0` fits every observation. A relay orbit and
 a DVFS 2-cycle predict the same step list but not the same clock: the first runs at one clock, the second at 1312/2032
 in the same 10/10 split. That is the measurement 13.ar.106 makes.
+
+#### 13.ar.106 Both branches run at 2032 MHz and 244 W; a hard 1312 MHz lock leaves the 1.50x alternation intact, so it is the relay, not the clock
+
+13.ar.105 left one measurement between the two candidate mechanisms -- a period-2 orbit of the PDL relay and a DVFS
+2-cycle. They predict the same step list but not the same clock, and the two runs below settle it.
+
+**Per step, inside the shipped loop.** `e2e40_th2`: NOSYNC=0, REPS=60, `DSV41_E2E_CLOCKS=1`, 40 layers, bit-exact.
+The CLOCKS probe reads the SM clock, the memory clock and the power after every step, and all sixty records are one
+line:
+
+```
+clk 1: sm 2032 mem 3996 pwr 244 W step 2433.9 us
+...
+clk 60: sm 2032 mem 3996 pwr 244 W step 3405.7 us
+```
+
+| branch | steps | step us | sm MHz | mem MHz | pwr |
+| --- | --- | --- | --- | --- | --- |
+| fast | 29 | 2311-2346 | 2032 | 3996 | 244 W |
+| transitional | 1 | 2416.9 | 2032 | 3996 | 244 W |
+| slow | 30 | 3396-3432 | 2032 | 3996 | 244 W |
+
+(These steps read ~110 us above the shipped 2197/3290 pair because NOSYNC=0 times the step with events and
+synchronises after it; both branches move by the same amount.) **Not one step in either branch reads a different
+clock**: the fast and slow steps are the same 2032 MHz at the same 244 W. A DVFS 2-cycle would put the slow side at
+~1312 MHz; there is no such side. This also re-reads 13.ar.102 correctly: its 1312 MHz median over samples above
+900 W belongs to the high-power phases of those runs (the weight fill and the prefill-ish first steps before the
+loop), not to the decode loop, whose 244 W a GPU is a fifth of the 1100 W cap -- the cap is not active during the
+steps. 13.ar.102's other point stands: the mean over the alternation (2759.4) is the steady-state rate, not the
+first steps.
+
+**Under a hard lock.** `e2e40_lgc1312`, all eight GPUs at `nvidia-smi -lgc 1312,1312`, NOSYNC=1, REPS=12 (run dir
+`/opt/dlami/nvme/saboxu/runs/e2e40_lgc1312.Bmjch1`, clocks restored with `-rgc` afterwards). Sorted steps:
+
+```
+2883.1 2883.5 2887.5 2888.6 2896.7 4309.6 4312.0 4316.0 4320.0 4324.0 4329.2 4432.2
+```
+
+Five steps in 2883-2897, six in 4310-4329, one transitional 4432.2: **the two-branch structure survives a locked
+clock**, and both branches scale by the same 1.31x (2205 -> 2883, 3290 -> 4310) so the ratio stays 1.50. Under the
+DVFS hypothesis the lock would have collapsed the fast branch onto the slow one (every step at ~4310); instead the
+lock moved both branches and left the choice between them free. The alternation is structural.
+
+**Conclusion.** The 2-cycle is a period-2 orbit of the launch relay: two limit cycles of the same 80-launch
+dependency chain, one where attention retires wide and MoE narrow, one the reverse (13.ar.48), differing by
+1.07 ms of lost launch overlap and selected by the phase the previous replay's last launch retires into (13.ar.105).
+Clock, power, L2 residency, dbuf parity, exchange-set count and the PDL trigger threshold are all null against it
+(13.ar.26/27, 13.ar.45, 13.ar.15, 13.ar.48), and nothing inserted between replays from the host moves it
+(13.ar.105). The size of the prize is the point: breaking or averaging the orbit takes the mean from 2759.4 to
+~2209 us, a 20 pct step, and it is the only lever found so far of that size.
+
+**What that leaves.** Two structural attacks, both aimed at the relay rather than the kernels: halve the number of
+relays a step contains by fusing the attention and MoE launches into one kernel a layer (80 launches -> 40, which
+under the "penalty is per launch" accounting halves the 738 us mean relay bill), or change the launch geometry so a
+launch's retirement window cannot take two widths. The fused path is testable from the existing code (`FUSE=1`,
+`GSLOTS=0`); its cost is a fresh build of 40 fused kernels.
