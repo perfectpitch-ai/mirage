@@ -17317,3 +17317,41 @@ Three things this settles.
 **Correction to the shipped state.** The probe is left in the tree with its gate removed and the measurement recorded
 in its comment. No default changed: `SA_SLEEP_NS`, `GT_SLEEP_NS`, `HCP_SLEEP_NS` and `SA_WROUND_HALF` are all 0, so the
 shipped binary is the one 13.ar.170 gated at 1988.5 us median, 7769/7769 bit-identical.
+
+## 13.ar.174.  `sum_store` ends every MoE launch, but its fine-grained path is a loss: `MOE_ROWS_POLL` is bit-exact and +17.2 us
+
+13.ar.173's last-ending-task table gives the one node nobody in this ledger has attacked: **`sum_store` ends all 8 MoE
+launches** (7 directly, `moe0` through `engram_gate`), starting at 19.6-21.3 us of a 21.6-23.1 us launch. Its MoE path
+(`RK > 0`) waits for the whole expert node's counter before it reads any routed row, and the tree already carries the
+fine-grained alternative -- `-DMOE_ROWS_POLL` polls those rows as data (0xFF-prefilled, re-armed after use) so the node
+can start accumulating as each expert's rows land. It had never been measured.
+
+40 layers, 24 steps, one warmup, one build cache, A B B A:
+
+| arm | median step | min | p90 | tok/s |
+| --- | --- | --- | --- | --- |
+| baseline | 1990.6 | 1980.5 | 1996.9 | 502 |
+| **`-DMOE_ROWS_POLL`** | **2005.2** | **1994.5** | **2013.2** | 499 |
+| **`-DMOE_ROWS_POLL`** | **2007.1** | **1995.7** | **2014.4** | 498 |
+| baseline | 1986.4 | 1982.1 | 1991.0 | 503 |
+
+**+17.2 us, and the arm's minimum is above the control's median.** Closed on timing.
+
+**It is also bit-exact, which needed a second look to establish.** `diff -rq` against `runs/e2e40_c0.h7Yz4v` reports 320
+differences, and all 320 are `Only in <arm>/dump` -- 8 ranks x 40 layers of `moe*_buf_routed_rows`, a buffer that becomes
+dumpable once it is 0xFF-prefilled and re-armed instead of counter-completed. **Zero files differ in value**, so the
+contract's "the same adds in the same order: the same y bits" holds. Reporting the 320 as a numeric difference would
+have retired a correct mechanism on a false ground.
+
+**Why it loses.** The counter wait is one word: `sum_store` spins on a single count until the expert node has finished.
+The polled path replaces that with a sentinel check over `T * K * L * 4` bytes -- every routed row it needs, word by
+word, `!= 0xFFFFFFFF` -- so each of its tasks now pays a much larger polling footprint to save a wait that was already
+cheap. The node was never waiting because the counter is slow; it was waiting because the experts had not finished, and
+the polled path does not change when the experts finish. That is the same shape as 13.ar.136's finding that per-split
+and per-head-group release sit inside the combine barrier's shadow: the wait is real, and moving it finer costs more
+than it saves.
+
+So `sum_store` remains the MoE tail and remains unshortened. What this entry does close is the cheap route to it: the
+fine-grained producer-consumer mechanism this repository already implements for exactly that purpose is measured to be
+worth -17.2 us here, so shortening the MoE tail now requires the expert node itself (148 tasks, ~7.0 TB/s of streaming,
+13.ar.164) to end earlier, not `sum_store` to start earlier.
