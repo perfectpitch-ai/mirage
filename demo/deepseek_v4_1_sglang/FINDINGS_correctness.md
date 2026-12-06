@@ -17231,3 +17231,89 @@ replay alone, 1965.2 us, is now the whole 40-layer step, and everything left is 
 
 *(Numbering: `13.ar.166` appears twice in this file -- b14efe84 (mine, pre-graph fill) and 97684962 (theirs,
 hc_post_combine). This entry takes 174 because their 173 probe (run `e2e40_sa173_1`) was in flight at commit time.)*
+
+## 13.ar.173.  RETRACTION of 13.ar.171, correction of 13.ar.172's `sparse_attn` row, and what actually ends each launch
+
+**13.ar.171 is void.** Its probe wrapped the delay in
+
+```cpp
+if constexpr (!SPLIT) { __nanosleep(SA_SLEEP_NS); }
+```
+
+and `sparse_attn.cuh:1315` is `constexpr bool SPLIT = NS > 1`. Every `sparse_attn` instantiation in this model has
+`NS == 2` (a window layer) or `NS == 10` (a compressed one), so `SPLIT` is true everywhere and the delay was compiled
+out of every one of them. Both arms ran the baseline; the "0.0 us" was two identical binaries. The gate was put there
+for uniformity, which it was -- but it was also the condition that made the measurement empty.
+
+Re-run with the gate removed, 40 layers, 12 steps, one warmup, one build cache:
+
+| delay a `sparse_attn` task | median step | delta | per layer |
+| --- | --- | --- | --- |
+| 0 (control) | 1986.5 | -- | -- |
+| **+5 us** | 2125.7 | +139.2 | **+3.48** |
+| **+10 us** | 2191.4 | +204.9 | **+5.12** |
+| **+20 us** | 2684.7 | +698.2 | **+17.46** |
+| 0 (control) | 1990.5 | -- | -- |
+
+So `sparse_attn` is on the critical path, with an asymptotic coefficient of 0.87 -- the same as `hc_post_combine` --
+and a slack of roughly 10 us that absorbs the first increments (0.70 at +5, 0.51 at +10, 0.87 at +20). 13.ar.171's
+conclusion ("the node has more than 5 us of slack and every remaining shortening inside it is worth nothing") is
+withdrawn, and so is the story it built on top of it: `sparse_attn` was never "shortened until it fell behind the GEMM
+chain". 13.ar.153's -33.8 us and 13.ar.154's -11 us paid because the node was on the path, which is the ordinary
+explanation the measurements supported all along.
+
+**The method lesson, which cost three bad arms today.** 13.ar.169's `SA_WROUND_HALF` was validated by dump diff
+(7617/7769 differ), which is the right check for a probe that changes arithmetic. 13.ar.169's `DSV41_SA_WINDOW64` arm
+was caught the same way (0/7769). A *timing* probe changes no arithmetic, so dump diff cannot validate it, and today
+two of them were silently empty: 13.ar.171's above, and 13.ar.170's `SA_WPASS_HALF` (which edited the `HL == 8` fast
+path only, and `HT=4` gives `HL=4`). `cuobjdump -sass | grep -c NANOSLEEP` was tried as the replacement check and does
+not work either: it reports 0 for `GT_SLEEP_NS=10000`, a probe whose effect on the step is +578.6 us and therefore
+certainly compiled in. The only reliable validation for a timing probe is the effect itself at a large value, so every
+arm here now carries a +20 us point that must move the step before its smaller points are read.
+
+### What actually ends each launch, measured directly
+
+Rather than infer the tail, take the task that finishes last in each of the 16 launches (8 layers, one step, absolute
+globaltimer; `end` and `start` in us from the launch's first task):
+
+| launch | span | last-ending task | starts | ends |
+| --- | --- | --- | --- | --- |
+| attn0 | 25.82 | `gemm_fp8_tile` (SM 98) | 20.42 | 25.82 |
+| attn1 | 15.87 | `sparse_attn` (SM 1) | 0.35 | 15.87 |
+| attn2 | 28.61 | `sparse_attn` (SM 6) | 0.03 | 28.61 |
+| attn3 | 17.38 | `gemm_fp8_tile` (SM 14) | 9.31 | 17.38 |
+| attn4 | 19.17 | `sparse_attn` (SM 0) | 0.16 | 19.17 |
+| attn5 | 19.65 | `sparse_attn` (SM 0) | 0.19 | 19.65 |
+| attn6 | 19.46 | `sparse_attn` (SM 5) | 0.19 | 19.46 |
+| attn7 | 17.60 | `gemm_fp8_tile` (SM 15) | 9.09 | 17.60 |
+| moe0 | 29.09 | `engram_gate` (SM 44) | 15.17 | 29.09 |
+| moe1 | 22.59 | `sum_store` (SM 35) | 20.67 | 22.59 |
+| moe2 | 21.95 | `sum_store` (SM 34) | 19.97 | 21.95 |
+| moe3 | 22.37 | `sum_store` (SM 5) | 20.54 | 22.37 |
+| moe4 | 22.30 | `sum_store` (SM 5) | 20.29 | 22.30 |
+| moe5 | 23.07 | `sum_store` (SM 30) | 21.28 | 23.07 |
+| moe6 | 21.57 | `sum_store` (SM 1) | 19.55 | 21.57 |
+| moe7 | 21.57 | `sum_store` (SM 27) | 19.71 | 21.57 |
+
+Three things this settles.
+
+1. **`hc_post_combine` is never the last-ending task in any of the 16 launches.** In `attn1` its four tasks end at
+   12.67-12.93 while the launch ends at 15.87; in `moe1` they end at 21.02 while the launch ends at 22.59. Its 0.87
+   criticality (13.ar.172) is therefore not because it is the tail: putting a delay *before its completion signal*
+   delays a consumer inside the same launch, which is a different statement and one 13.ar.172 did not make. The
+   row should have read "its completion signal is 0.87 critical", not "it owns the tail", and its own bracketing in
+   13.ar.154 ("the last task of 4 of the 8 attention kinds") is contradicted by this table -- what 13.ar.154 saw was
+   the tail of *its* four SMs, not of the launch.
+2. **`sparse_attn` ends 5 of the 8 attention launches** (attn1, 2, 4, 5, 6) and `gemm_fp8_tile` the other 3 (attn0, 3,
+   7). So the attention launch has two shapes of tail, and the node that ends it is the one whose *start* is earliest
+   -- `sparse_attn` starts at 0.03-0.35 us and runs the entire span, i.e. it is the long pole and the rest of the
+   launch fits inside it.
+3. **All 8 MoE launches end in `sum_store`** (except `moe0`, which ends in `engram_gate`). `sum_store` starts at
+   19.6-21.3 us of a 21.6-23.1 us launch, so its own work is short and it ends the launch because it is the last
+   consumer of the expert chain. 13.ar.167 screened it as a NODRY candidate and measured +14.2 us with its dry pass
+   *skipped*, i.e. its stand-in is load-bearing; nothing in this ledger has ever attacked its own duration. MoE is 45
+   pct of the step, this node ends every MoE launch, and it is unexamined.
+
+**Correction to the shipped state.** The probe is left in the tree with its gate removed and the measurement recorded
+in its comment. No default changed: `SA_SLEEP_NS`, `GT_SLEEP_NS`, `HCP_SLEEP_NS` and `SA_WROUND_HALF` are all 0, so the
+shipped binary is the one 13.ar.170 gated at 1988.5 us median, 7769/7769 bit-identical.

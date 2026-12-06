@@ -2170,9 +2170,10 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     }
     __syncthreads();
 #if SA_SLEEP_NS > 0
-    if constexpr (!SPLIT) {   // every thread: uniform, so no barrier is needed here
-      __nanosleep(SA_SLEEP_NS);
-    }
+    // every thread: uniform, so no barrier is needed here. NOT gated on !SPLIT: SPLIT is NS > 1, and every
+    // instantiation in this model has NS 2 (a window layer) or 10 (a compressed one), so a !SPLIT gate compiles the
+    // delay out of all of them -- which is what the first version of this probe did, and why 13.ar.171 is retracted.
+    __nanosleep(SA_SLEEP_NS);
 #endif
     // the tail: the 256 32-column groups (16 heads x 16) over the 64 thread
     // quads, 4 rounds; quad thread q4 columns 8 q4 .. 8 q4 + 7 of the group (a
