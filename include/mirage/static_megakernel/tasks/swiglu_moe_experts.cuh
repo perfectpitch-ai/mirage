@@ -67,6 +67,16 @@
 #define SWIGLU_SWITCH_MARKS nullptr
 #endif
 
+// (13.ar.188) DIAGNOSTIC ONLY, never a default: bracket a W13 entry's stage issue and print it on the phase line.
+#ifndef W13_PROBE
+#define W13_PROBE 0
+#endif
+#if W13_PROBE
+#define W13_PROBE_ARG , w13mk
+#else
+#define W13_PROBE_ARG , nullptr
+#endif
+
 #ifndef SWIGLU_DEBUG_ENTRIES
 // (13.ar.176) DIAGNOSTIC ONLY, never a default: print, once per MoE launch, the expert node's per-CTA entry block
 // (idx_lo, idx_hi, and how many of them are W13 vs W2 entries). The additive probe (13.ar.175) priced this node's
@@ -549,7 +559,8 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                                             int &wt STAGE_STAMP_PARAM,
                                             int *out_lo = nullptr,
                                             int *out_hi = nullptr,
-                                            int *out_f = nullptr) {
+                                            int *out_f = nullptr,
+                                            unsigned long long *w13mk = nullptr) {
   constexpr int KT_LAT = RES::KT_LAT, MT13 = RES::MT13, OT2 = RES::OT2,
                 K = RES::K, LAT = RES::LAT, IRP = RES::IRP, KT2 = RES::KT2;
   int *const eid_s = RES::eid(), *const ntok_s = RES::ntok(),
@@ -751,9 +762,16 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         } else {
           TileJob j;
           w13_job(e, j);
-          load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, 0, W13_TAKE_AT);
+
+          // (13.ar.188) W13_PROBE: how long the loader takes to issue every stage of this entry. This thread is warp 0
+          // lane 0, the same thread the phase print reads, so the marks share one clock. A large value means the loader
+          // was back-pressured by a full ring, i.e. the entry is gated by its own MMA; a small value means it issued
+          // freely and the entry's time is its loads landing.
+          if (w13mk && !w13mk[2]) w13mk[0] = gtime();
+                    load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, 0, W13_TAKE_AT);
           take(en);
           load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, W13_TAKE_AT);
+          if (w13mk && !w13mk[2]) w13mk[1] = gtime();
           publish(en, qn + 1);
         }
         e = en;
@@ -1106,6 +1124,7 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   // (13.ar.185) filled by run_dynamic: this CTA's entry block and its first entry's family, for the phase print below.
   int out_lo = -1, out_hi = -1, out_f = -1;
   unsigned long long swk[4] = {0, 0, 0, 0}; // (13.ar.185) phase_switch's four interior marks
+  unsigned long long w13mk[3] = {0, 0, 0}; // (13.ar.188) W13_PROBE: this CTA's W13 entry issue bracket
 #if !(defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE)
   (void)out_lo; (void)out_hi; (void)out_f;
 #endif
@@ -1246,7 +1265,8 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
                                L.gi0,
                                L.gi1,
                                L.wt STAGE_STAMP_ARG(MOE_RD_STAMPS)
-                                   MOE_OUT_ARGS);
+                                   MOE_OUT_ARGS
+                                       W13_PROBE_ARG);
 #undef MOE_RD_STAMPS
 #undef MOE_OUT_ARGS
   if (threadIdx.x == 0) {
@@ -1262,9 +1282,11 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
       // mobile between runs (13.ar.183), and a printf inside the measured region perturbs it badly (426 us for a 24 us
       // node). This printf runs after ph[] is taken, so the numbers above are untouched.
       printf("[swigluph] sm=%d e=%d..%d f=%d wait_xq=%llu switch=%llu table=%llu mma=%llu "
-             "total=%llu d=%llu,%llu,%llu,%llu (ns)\n", sm_id, out_lo, out_hi, out_f,
+             "total=%llu d=%llu,%llu,%llu,%llu w13=%llu,%llu (ns)\n", sm_id, out_lo, out_hi, out_f,
              ph[1] - ph[0], ph[2] - ph[1], ph[3] - ph[2], ph[4] - ph[3], ph[4] - ph[0],
-             swk[0] - ph[1], swk[1] - swk[0], swk[2] - swk[1], swk[3] - swk[2]);
+             swk[0] - ph[1], swk[1] - swk[0], swk[2] - swk[1], swk[3] - swk[2],
+             w13mk[2] ? 0ull : (w13mk[1] > w13mk[0] ? w13mk[1] - w13mk[0] : 0ull),
+             w13mk[2] ? 0ull : (ph[4] > w13mk[1] ? ph[4] - w13mk[1] : 0ull));
 #endif
   }
   __syncthreads();

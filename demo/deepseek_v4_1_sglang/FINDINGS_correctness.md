@@ -17832,3 +17832,39 @@ entry. That is the next arm, and 13.ar.187's corrected number is what makes it w
 0.98-critical node, and it is running at 12.6 pct.
 
 **Nothing shipped.** Still bit-exact, still 1990.8 us / 502 tok/s at the default (13.ar.186's gate).
+
+## 13.ar.188.  The W13 head is paced by its consumer, not by its loads -- so neither more CTAs nor faster loads can shorten it
+
+13.ar.187's corrected figure made the W13 phase look CTA-starved: 8.965 MB over 27 of 148 CTAs at 37 GB/s each, 12.6 pct
+of 8 TB/s. `W13_PROBE` brackets the one place that decides what the 9.3 us is actually spent on -- the loader that serves
+the entry. The mark is taken on warp 0 lane 0, the same thread the phase print reads, so the clocks agree: `[0]` before
+the entry's first `load_job`, `[1]` after its last stage has been issued, `ph[4]` when the task ends.
+
+4 layers, `STATIC_SWIGLU_PHASE=2 -DW13_PROBE=1`, 83 W13-serving CTAs:
+
+| | p50 | p90 | max |
+| --- | --- | --- | --- |
+| issue all stages (`[1]-[0]`) | **6784** | 7808 | 7840 |
+| after the last stage until task end (`ph[4]-[1]`) | **832** | 992 | 1088 |
+| the entry's `mma` region | 9472 | -- | -- |
+
+**73 pct of the W13 entry is the loader blocked, and only 0.8 us is left once the last stage has been issued.** The loader
+stops issuing because the ring is full, and the ring is full because the consumer has not released the stage. So the entry
+is paced by its MMA pipeline at roughly `6784 / 20 = 340 ns` per stage, and by the time the last stage is on the bus there is
+almost nothing left to wait for.
+
+That is the decisive answer to 13.ar.187's question, and it is negative in the direction that matters:
+
+- **More CTAs cannot help.** The entry is not waiting for its own data. A K-split would give the entry more fetch
+  parallelism it does not need, and would change the fp32 accumulation order, so it cannot be bit-exact anyway.
+- **Faster loads cannot help.** Whatever the 37 GB/s per CTA is limited by, the entry is not consuming bandwidth faster
+  than it can; the loads are already ahead of the MMA.
+- **Deeper staging cannot help.** The ring is already full -- that is the entire reason the loader is blocked.
+
+What is left on this node is the consumer itself. 13.ar.168 measured that the MMA's M-tile is fixed at 16 rows while this
+layer carries T=8 tokens, so the W13 MMA runs a 16-row tile at half occupancy by construction, and that padded tile is now
+shown to be the thing the loader waits for.
+
+**No speedup, and nothing shipped to the default.** The value of this entry is that it retires three candidate fixes
+(K-split, wider serving, deeper ring) with one 70-second measurement instead of three builds, and it identifies the padded
+M-tile as the only remaining term. 13.ar.187's headline number stands and its comparison stays withdrawn.
