@@ -17068,3 +17068,18 @@ twenty tasks) and, in `run_e2e40.sh:119-122`, forces `DSV41_SA_FLASHMLA_FUSED`, 
 to 0 when `HT < 8`. The last three are already 0 at the shipped `HT=4` and the FlashMLA default is 0, so the arm does
 isolate the head split -- but the +860 us is not *proved* to be the M tile, and it is not claimed as such. What is
 proved is that `HT=2` is 43 pct worse and that the window K split is unreachable at the shipped HT.
+
+**Final gate on the shipped default after 13.ar.168/169's diagnostics** (fresh build cache, 40 layers, 24 steps, one
+warmup, two independent runs):
+
+| run | median | min | p90 | tok/s | dumps vs golden |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 4959.1 (stalled mode, 13.ar.155) | 4770.8 | 8587.0 | 202 | 0 of 7769 differ |
+| 2 | **1988.5** | **1982.6** | **1996.9** | **503** | **0 of 7769 differ** |
+
+80 nodes, no alternation, and every dump file bit-identical to `runs/e2e40_c0.h7Yz4v`. Run 1 is the persistent
+external-contention mode 13.ar.155 closed -- it is present in control arms too and is not a property of this build.
+
+So the ledger's deliverable now stands at **1988.5 us median for 40 layers (1.99 ms, 503 tok/s)**, against 2066.5 us
+before the NODRY work, **-78.0 us / -3.8 pct**, with the attention utilisation metric at 1.94 TB/s on the objective's own
+L0+L13 basis (24.3 pct of 8 TB/s) and 1.72 TB/s model-wide (21.5 pct).
