@@ -40,10 +40,18 @@ from typing import Dict, List, Optional
 # (13.ar.98) NODRY: comma-separated task names whose per-SM first-task dry pass (the warm flag) is skipped:
 # the generated loop declares `warm_{idx} = true` for them, so no task of that node runs its stand-in pass.
 # At B = 1 most nodes get one task per SM, so a dry pass never amortises.
-# (13.ar.164) act_quant is the default: the MoE launch's only dry pass was an act_quant stand-in, and skipping it
-# measured -14.2 us paired on the 40-layer step (32 of 32 launches improving, every dump bit-identical; 13.ar.161).
+# (13.ar.164/165) act_quant: the MoE launch's only dry pass, -14.5 us paired on the 40-layer step (3 arms against 2
+# controls, every dump bit-identical).
+# (13.ar.166) hc_post_combine: -57.3 us paired (2054.1/2054.1 against 1996.8/1996.9, and the arms' p90 is below the
+# controls' min). Its stand-in is the one dry pass here that fills nothing: the code after it is written to run "while
+# the sums are on their way", but with warm = false every wait is skipped, so on the SMs where this node is last (the
+# tail of 4 of the 8 attention kinds) the pass is pure serial execution added to the launch's span. The node is also
+# the only 4-CTA one, so it is the one whose dry pass repeats on 4 SMs at once. Bit-identical.
+# The other 7 names were screened and kept: gemm_tile/gemm_fp8_tile/sparse_attn/q_norm/hc_coef are within noise and
+# topk_route (+10) and sum_store (+14) are measurably WORSE off (their code stays cold), so the list is not
+# "all single-task nodes" but exactly these two.
 # NODRY= (explicitly empty) restores the pass for every name.
-NO_DRY_TASKS = frozenset(t for t in os.environ.get('NODRY', 'act_quant').split(',') if t)
+NO_DRY_TASKS = frozenset(t for t in os.environ.get('NODRY', 'act_quant,hc_post_combine').split(',') if t)
 
 
 # ---------------- schedule file ----------------

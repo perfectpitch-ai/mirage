@@ -16802,3 +16802,69 @@ host is no longer the lever. Both gates exact:
 int32 buffer, `TABLES` as views, one `copy_(..., non_blocking=True)` per step). At 2035.6 us the 40L step is
 below the 13.ar.163 decomposition's 2051.7; what remains is inside the replay (launch spans, boundary gaps,
 prologues, head GEMM, engram straggler).
+
+### 13.ar.166 -- shipped: hc_post_combine's dry pass is the one that fills nothing, -57.3 us paired (p90 below the control's min)
+
+13.ar.165 stopped at `act_quant` because that was the only name 13.ar.161 had measured. This entry screens every other
+task type the same way, because nothing in the tree had ever asked the question per node -- and it finds the largest
+single-node win of the thread's second half.
+
+**Method.** The control is the new default (`NODRY=act_quant`); each arm adds exactly one node name. 40 layers, REPS=12,
+WARMUP=1, one run an arm (a screen, not a claim):
+
+| arm (control + one name) | median step | vs control |
+| --- | --- | --- |
+| control (`act_quant`) | 2050.0 | -- |
+| **`hc_post_combine`** | **1994.6** | **-55.4** |
+| `hc_coef` | 2050.0 | 0.0 |
+| `q_norm` | 2050.2 | +0.2 |
+| `gemm_tile` | 2052.0 | +2.0 |
+| `sparse_attn` | 2052.2 | +2.2 |
+| `gemm_fp8_tile` | 2052.2 | +2.2 |
+| `topk_route` | 2060.1 | +10.1 |
+| `sum_store` | 2064.2 | +14.2 |
+
+Seven of the eight are inside the 12-step median's own spread or worse. Two are **measurably worse** with the pass off:
+`topk_route` (+10.1) and `sum_store` (+14.2) are nodes whose stand-in genuinely warms their code, so the list cannot be
+widened to "every node with one task per SM". That negative result is the reason this is a two-name default and not a
+mechanism-wide change.
+
+**Paired confirmation at the full setting, 40 layers, REPS=24, WARMUP=1, A B A B:**
+
+| run | `NODRY` | median | min | p90 | tok/s |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `act_quant` | 2054.1 | 2042.0 | 2058.2 | 487 |
+| 2 | `act_quant,hc_post_combine` | **1996.8** | 1988.5 | 2000.8 | 501 |
+| 3 | `act_quant` | 2054.1 | 2044.0 | 2060.2 | 487 |
+| 4 | `act_quant,hc_post_combine` | **1996.9** | 1988.5 | 2000.8 | 501 |
+
+**-57.3 us on the median, 2 of 2 pairs, and the arms' p90 (2000.8) is below the controls' min (2042.0)** -- the two
+distributions do not overlap at any point. The two controls agree to 0.0 us on the median and 2.0 us on the min, so the
+effect is 28 times the control-to-control spread. 487 -> **501 tok/s**.
+
+**Why this node and not the others.** Its stand-in is written as filler: `hc_post_combine.cuh:180-183` loops
+`for (pass = warm ? 1 : -HCP_EXTRA_DRY; pass < 2; pass++)` over the same code on stand-ins, commented "while the sums
+are on their way". That only holds when there is something to wait for -- and with `warm == false` the pass skips every
+wait and every store, so it neither overlaps a producer nor warms a cache line that the real pass will use. On the SM
+lists where this node is the last one (the tail of 4 of the 8 attention kinds, 13.ar.156/13.ar.154) that pure
+execution is added straight to the launch's span. It is also the only 4-CTA node among the names screened, so its dry
+pass repeats on four SMs at once, which is why the effect is ~4x `act_quant`'s while the node itself is smaller.
+
+**Final gate on the shipped default, `env -u NODRY`, no environment set at all, two independent runs:**
+
+| | run 1 | run 2 |
+| --- | --- | --- |
+| median step | **1994.8 us (1.99 ms)** | **1996.8 us (2.00 ms)** |
+| min / p10 / p90 | 1986.7 / 1988.4 / 2002.8 | 1980.6 / 1990.4 / 2005.0 |
+| tok/s | 501 | 501 |
+| relRMS / scale / resid | 0.03816 / 0.994483 / 0.03776 | the same |
+| argmax | 343/343 | 343/343 |
+| logits sha256 | `943186ff19f0c16d...` | `943186ff19f0c16d...` (identical) |
+| dump files | **7769 of 7769 bit-identical** | -- |
+| graph | 80 nodes, one graph over segments (0, 39) | -- |
+
+**Status.** Shipped in `python/mirage/mpk/static_schedule.py`: the default is now `act_quant,hc_post_combine`, so both
+entry points get it with no environment. Two launches a layer and all 7769 dump files are unchanged, as the gate above
+shows. With 13.ar.165 this is -71.8 us of the MoE launch's own overhead (-3.5 pct of the step) at no change to any
+arithmetic; the attention side's per-stage levers remain closed by 13.ar.135-164, so the launch overheads are where the
+remaining measurable wins are.
