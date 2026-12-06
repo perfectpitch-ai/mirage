@@ -718,17 +718,24 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     # starts only after o_q, delaying the wo_b tasks behind it (TP2 reuse +4, full_r2 +5 to +6 us in SGLang): start so that
     # the mHC tasks end at the last SM instead, never on sparse_attn's SMs)
     hc = os.environ.get("HC_SMS", "")
-    off = max(n, min(n + nwo, sms - len(mix) - len(coef))) if hc == "fit" else int(hc) if hc else n + nwo
-    for i, tk in enumerate(mix):
-        lists[(off + i) % sms].append(tk)
-    for i, tk in enumerate(coef):
-        lists[(off + len(mix) + i) % sms].append(tk)
+    hc_light = hc == "min"
+    off = (max(n, min(n + nwo, sms - len(mix) - len(coef))) if hc == "fit"
+           else int(hc) if hc and not hc_light else n + nwo)
+    if not hc_light:
+        for i, tk in enumerate(mix):
+            lists[(off + i) % sms].append(tk)
+        for i, tk in enumerate(coef):
+            lists[(off + len(mix) + i) % sms].append(tk)
     # (measurement: HCP_SMS = the first SM list of hc_post_combine's tasks, behind everything else on those SMs, instead of
     # their place in the round-robin of the nodes after sparse_attn)
     cluster_nodes = {node.graph_idx: node for node in nodes
                      if node.info.get("cluster_rank_axes") or compiler.wo_a_cluster_requested(node)}
-    hcp = [tk for tk in after if names[tk[0]] == "streams_out" and tk[0] not in cluster_nodes] \
-        if os.environ.get("HCP_SMS") else []
+    # (13.ar.156, default) min: the 4 CTAs go on the SM lists that hold the fewest tasks once everything else is
+    # placed, last on those lists, instead of the round-robin below. Measured: 40 layers, three paired runs, median
+    # 2134.7 -> 2067.1 us and mean 2144.9 -> 2077.8, 3 of 3 pairs, bit-exact. A number pins the first SM list instead,
+    # 0 restoring the round-robin.
+    hcp_env = os.environ.get("HCP_SMS", "min")
+    hcp = [tk for tk in after if names[tk[0]] == "streams_out" and tk[0] not in cluster_nodes] if hcp_env else []
     cluster_bases = {}
     placed_groups = {}
     # A cluster-8 node cannot have more resident clusters than the device allows (15 on B300: the occupancy API
@@ -761,8 +768,25 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
             sm = cand[i % len(cand)]
             j = next(k for k, t in enumerate(lists[sm]) if t[0] == wob)
             lists[sm].insert(j, tk)
+    # (13.ar.156) the lightest lists, for a placement that has to take a slot nobody else needs. Ties break on the SM
+    # index; the tasks are appended, so each is the LAST entry of its list and never sits in front of a GEMM.
+    # Only the SMs without a sparse_attn task: those lists are one long poll-bound task, light in count and the worst
+    # place to put anything behind (measured: placing hc_post_combine there takes attn2 from 27.6 to 42.1 us).
+    def _lightest(k):
+        order = sorted(range(m, sms), key=lambda x: (len(lists[x]), x))
+        return order[k % len(order)]
+
+    hcmin = hcp_env == "min"
     for i, tk in enumerate(hcp):
-        lists[(int(os.environ["HCP_SMS"]) + i) % sms].append(tk)
+        if hcmin:
+            lists[_lightest(i)].append(tk)
+        else:
+            lists[(int(hcp_env) + i) % sms].append(tk)
+    if hc_light:
+        for i, tk in enumerate(mix):
+            lists[_lightest(len(hcp) + i)].append(tk)
+        for i, tk in enumerate(coef):
+            lists[_lightest(len(hcp) + len(mix) + i)].append(tk)
     return {"grids": grids, "lists": [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]}
 
 

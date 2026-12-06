@@ -15848,6 +15848,89 @@ attn24 +8.6, attn28 +7.3, moe13 +6.2, attn13 +4.9, attn0 +4.8; the rest <= +0.7;
 levers on the ledger above (`IT_CSRC_FAST`'s uncovered `kb < nb` path, the engram straggler, and an env-only
 `EPDL`/`STATIC_CNT_POLL_NS` probe) and take the clean window when it opens.
 
+### 13.ar.156 -- the launch's span is an SM-list schedule, not a dependency chain: `hc_post_combine` on the lightest lists takes the step to 2064.4 us / 484 tok/s and the metric to 30.8 pct
+
+**What the tail actually is.** 13.ar.154 read the launch's last node as a cross-rank term and stopped there. The task
+dump says otherwise: the span equals the **serial sum of one SM's task list**, and which list that is depends on where
+four one-CTA-class tasks land.
+
+attn0 is the clearest case (the dense layer, 368 CTAs on 148 SMs). Its span was 26.62 us and every microsecond of it
+came from SM 98:
+
+| SM 98, in list order | task | start -> end |
+| --- | --- | --- |
+| 1 | `allreduce_send#57` pos [20,0,0] | 0.10 -> 11.68 |
+| 2 | `hc_coef#42` (one CTA, ~9.5 us of it polling for `gemm_tile#38`'s mixes) | 11.87 -> 21.34 |
+| 3 | `gemm_fp8_tile#34` (wo_b) pos [32,0,0] | **21.50 -> 26.62** |
+
+The 80-CTA GEMM's last CTA waited 9.5 us behind a single-CTA poller, and the launch ended when it did. Nothing about
+the arithmetic pins that CTA to that SM: `hc_coef` goes to `n + nwo` by construction and wo_b is round-robined over
+`sms - m`, so the two meet whenever `sms - m` divides the CTA count.
+
+`hc_post_combine` has the same problem symmetrically and worse: in attn4-attn7 its 4 CTAs land on SMs 16-19, which are
+the **three most heavily loaded lists in the launch** (busy sums 27-28 us), and it is the node that ends those launches.
+
+**`HCP_SMS=min`** places those 4 CTAs on the SM lists that hold the fewest tasks once everything else is placed, last on
+those lists, so a poll-bound task takes a slot no GEMM needs. Restricted to SMs without a `sparse_attn` task: the first
+version used every SM and landed on SM 0, whose list is the one long poll-bound `sparse_attn` task -- light in count and
+the worst place in the launch to put anything, which measured attn2 at **42.14** against 27.55.
+
+| kind | `HCP_SMS=0` (round robin) | `HCP_SMS=min` | |
+| --- | --- | --- | --- |
+| attn0 | 22.91 | 23.65 | +0.7 |
+| attn1 | 20.29 | 16.00 | -4.3 |
+| attn2 | 30.66 | 28.35 | -2.3 |
+| attn3 | 25.31 | 19.78 | -5.5 |
+| attn4 | 24.86 | 18.98 | -5.9 |
+| attn5 | 26.94 | 19.17 | -7.8 |
+| attn6 | 22.46 | 18.27 | -4.2 |
+| attn7 | 27.14 | 19.52 | -7.6 |
+| **mean span** | **25.07** | **20.46** | **-4.61** |
+
+**At 40 layers, paired and alternating** (`LAYERS=40 REPS=24`):
+
+| pair | `HCP_SMS=0` | `HCP_SMS=min` | delta |
+| --- | --- | --- | --- |
+| 1 (median) | 2134.0 | 2064.4 | -69.6 |
+| 2 (median) | 2132.2 | 2068.6 | -63.6 |
+| 3 (median) | 2137.8 | 2068.4 | -69.4 |
+| mean of medians | 2134.7 | **2067.1** | **-67.6 (-3.2 pct)** |
+
+3 of 3 pairs. Made the default in both entry points (`demo/deepseek_v4_1_csa2/demo.py`'s `HCP_SMS` read defaults to
+`min`; `run_e2e40.sh` exports `HCP_SMS=${HCP_SMS:-min}`). Two default runs at REPS=24 measure **median 2064.4 / 2066.7,
+mean 2075.4 / 2077.1, min 2056.3-2058.3, p90 2070.7-2072.7, 484 tok/s** -- TPOT 2.06 ms.
+
+**Gate.** `relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`, logits sha256
+`943186ff19f0c16d` (identical to the golden), 80 programmatic nodes, two launches a layer, and **7769 of 7769 dump files
+bit-identical** against `runs/e2e40_c0.h7Yz4v` on a 40-layer run (`e2e40_gd1.HxdVcQ`). Placement only moves tasks
+between SMs, and the exchange protocol is order-insensitive by construction (the land polls and the re-arm runs behind
+the reads), so bit-identity is the expected result and it holds.
+
+**The objective's metric.**
+| arm | mean launch span | 50.5 MB through it | of 8 TB/s |
+| --- | --- | --- | --- |
+| recorded basis (13.ar.152's reading of the original) | 43 us | 1.17 TB/s | 14.7 pct |
+| 13.ar.152 (alternation fixed) | 22.77 | 2.22 | 27.7 |
+| 13.ar.153 (window dequant staged) | 21.74 | 2.32 | 29.0 |
+| **13.ar.156 (this entry)** | **20.46** | **2.47** | **30.8** |
+
+`HCP_SMS=0` measured in the same build for the comparison column is 25.07 us / 25.2 pct, so this entry alone is
++5.6 points and the chain of three is 14.7 -> 30.8, a 2.1x.
+
+**What this corrects.** 13.ar.146/147 concluded the span was "pure chain latency over four serial stage fetches" from the
+fact that removing 28 SMs did not slow the launch. Both readings hold at once: the launch is not *bandwidth*-bound, and
+it is also not bound by the dependency DAG -- it is bound by the longest **per-SM serial list**, which is a placement
+quantity. That is why every kernel-side shortening measured zero for so long (the node moved, the list did not), and why
+moving four CTAs is worth -67 us while nine in-kernel changes were worth nothing.
+
+**What is left, measured the same way.** With the placement in, the remaining spans are 16.0-28.4 us across the kinds and
+the binding lists are no longer single-CTA pollers:
+- `attn2` (28.35, the index layer): `sparse_attn`'s own task ends last, 5-6 us after `indexer_topk`, so this kind is back
+  to being an index-chain problem (the open `cnt` item).
+- `attn0` (23.65, the dense layer): its 368 CTAs put 4 tasks on each of the busiest lists (28-29 us of sum against a
+  23.65 span), so it is the one kind where the scheduling granularity itself is the limit.
+- Every other kind is 16-20 us and ends in either `sparse_attn` or `hc_post_combine`, within 1-2 us of each other.
+
 ### 13.ar.155 -- the intermittent multi-millisecond step is external contention: the same binary runs 2122-2144 us flat and 2688-3360 us flat, with the clocks unmoved
 
 The `stall` item (13.ar.152's follow-up) is a step that reads several milliseconds instead of 2.16. The per-step series the

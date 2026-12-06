@@ -109,6 +109,10 @@ export SA_DRY
 # 2791.2 and 2791.5 us mean over two runs against 2899-2902, fast peak 2545 -> 2275, logits relRMS 0.03816 and
 # argmax 343/343 unchanged. 1 is the default; 0 restores the round-robin that includes it.
 export TOPK_SM_EXCL=${TOPK_SM_EXCL:-1}
+# HCP_SMS=min (13.ar.156): hc_post_combine's 4 CTAs on the SM lists that hold the fewest tasks once everything else is
+# placed, instead of the round-robin of the nodes after sparse_attn. 40 layers, three paired runs: median 2134.7 ->
+# 2067.1 us, mean 2144.9 -> 2077.8. A number pins the first SM list, 0 restores the round-robin.
+export HCP_SMS=${HCP_SMS:-min}
 HT=${HT:-4}
 case "${EXTRA:-}" in *SA_HEAD_TASK*) HTFLAG=;; *) HTFLAG="-DSA_HEAD_TASK=${HT}";; esac
 if [ "${HT}" -lt 8 ]; then
