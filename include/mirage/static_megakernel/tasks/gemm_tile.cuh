@@ -10,6 +10,10 @@
 #include "../core.cuh"
 #include "act_quant.cuh"
 
+#ifndef GT_SLEEP_NS
+#define GT_SLEEP_NS 0
+#endif
+
 namespace static_mk {
 
 // a bf16 job: weight rows [row0, row0 + ROWS), K tiles [k0, k0 + nk) (the rows
@@ -602,6 +606,12 @@ __device__ __forceinline__ void run_gemm_tile(
                          SELF::y);
     L.wt++;
   }
+#if GT_SLEEP_NS > 0
+  // (13.ar.172) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every gemm_tile node on this SM. The
+  // additive form of 13.ar.171s probe. A window layers chain is wq_b -> sparse_attn -> wo_a -> wo_b, and 13.ar.171
+  // showed the middle node has >5 us of slack; this asks whether the GEMM stages that bracket it do.
+  __nanosleep(GT_SLEEP_NS);
+#endif
 }
 
 // dynamic shared memory: the ring

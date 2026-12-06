@@ -17,6 +17,13 @@
 // shared memory); R and gamma are loaded before the waits. Then the node's
 // counter += 1.
 #pragma once
+#ifndef HCP_SLEEP_NS
+// (13.ar.172) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every hc_post_combine task. The node owns
+// the launch tail on 4 of the 8 layer kinds (13.ar.154) and its sibling probe (13.ar.171) showed the window layer's
+// sparse_attn has >5 us of slack, so the tail is the other candidate for what a window layer's span is made of.
+#define HCP_SLEEP_NS 0
+#endif
+
 #include "../core.cuh"
 #include "hc_pre.cuh"
 
@@ -521,6 +528,9 @@ __device__ HC_TASK_INLINE void
   }
   __syncthreads();
   }
+#if HCP_SLEEP_NS > 0
+  __nanosleep(HCP_SLEEP_NS);   // every thread: uniform, so no barrier is needed here
+#endif
   if (v == 0) {
 #ifdef HCP_FAST_END
     if constexpr (CLUSTER_WIDTH != 0) {

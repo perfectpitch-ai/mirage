@@ -17126,3 +17126,58 @@ hc_post_combine` with `sparse_attn`'s 16.5 us wholly absorbed by its neighbours'
 (co-resident from t=0, span is a dependency chain) and with 13.ar.152's stage bandwidths (a stage is dependency latency,
 not fetch efficiency). The next measurement has to be an additive probe of the same shape on `wo_b` and on
 `hc_post_combine`, in that order, since one of them must own the remaining span.
+
+## 13.ar.172.  The criticality of every remaining node, measured: `hc_post_combine` 0.87, the GEMM nodes 0.72, `sparse_attn` 0.02
+
+13.ar.171 established the additive probe -- a pure `__nanosleep` inside a node, whose effect on the 40-layer step is the
+node's criticality -- and used it to show that a window layer's `sparse_attn` has >5 us of slack. This applies it to the
+two families of nodes that bracket it. 40 layers, 12 steps, one warmup, one build cache for all six arms.
+
+| arm | +node time a launch (x2 launches a layer) | median step | delta | per layer |
+| --- | --- | --- | --- | --- |
+| baseline | -- | 1988.5 | -- | -- |
+| `GT_SLEEP_NS=5000` | +5 us x gemm tasks | 2152.3 | +161.7 | **+4.04** |
+| `HCP_SLEEP_NS=5000` | +5 us x 4 CTAs | 2172.7 | +182.1 | **+4.55** |
+| `GT_SLEEP_NS=10000` | +10 us x gemm tasks | 2569.2 | +578.6 | **+14.46** |
+| `HCP_SLEEP_NS=10000` | +10 us x 4 CTAs | 2684.9 | +694.3 | **+17.36** |
+| baseline | -- | 1992.8 | -- | -- |
+| *(13.ar.171: `SA_SLEEP_NS=10000`)* | *+10 us x 2 CTAs* | *1998.9* | *+9.3* | ***+0.23*** |
+
+**The two probes measure two different things, and the distinction is the result.** `hc_post_combine`'s sleep sits
+*before* its `cnt_add(done_cnt, 1)`, so it delays the node's completion signal -- that is **dependency** criticality.
+`gemm_tile`'s sits *after* every task has already stored its output and incremented its counters, so it delays nothing
+downstream and only occupies the SM -- that is **SM-time** criticality. `sparse_attn`'s (13.ar.171) sits before its tail
+stores `O`, so it is dependency criticality too.
+
+| node | probe delays | criticality | at +10 us |
+| --- | --- | --- | --- |
+| `hc_post_combine` | its completion signal | dependency | **0.87** (17.36 of 2x10 us a layer) |
+| `gemm_tile` (not `gemm_fp8_tile`) | the SM's timeline only | SM time | **0.72** (14.46 of 2x10 us) |
+| `sparse_attn` (window layers) | its completion signal | dependency | **0.02** (0.23 of 10 us) |
+
+**What this settles.** 13.ar.171 showed `sparse_attn` is off the path and left "something else must own the span". It is
+`hc_post_combine`: its completion is what the next launch waits on, at 87 cents on the dollar. The GEMM nodes' 0.72 is
+the other half of the same picture and is not a dependency result -- it says the SMs running them are genuinely busy, so
+taking time off the GEMM nodes is worth almost as much through occupancy alone. That is exactly 13.ar.147's finding
+("the span equals the longest SM list to two decimals") arriving from the opposite direction: the longest list is made
+of `gemm_tile` work and it ends at `hc_post_combine`.
+
+**And it explains why the `sparse_attn` work paid while it lasted.** 13.ar.153's `SA_V4_STAGE` took the window prologue
+14.46 -> 8.34 us and the step 2182.0 -> 2148.2 (-33.8 us). If the node has 5 us of slack *now*, then it did not then --
+the node was shortened until it fell behind the GEMM chain, and every shortening after that point is free of benefit.
+13.ar.135's repeated observation ("the node always moves and the step never improves") is the same fact seen from the
+other side, and `SA_V4_USTAGE`'s -11 us (13.ar.154) is the last one that still reached the step. The sequence
+`14.46 -> 8.34 -> 6.2 us` crossed the threshold somewhere in the middle, and this entry locates it: at 8.34 us of
+prologue the node is already off the path.
+
+**Where the leverage is now.** `hc_post_combine`, at 0.87, is the single node in the model whose time is nearly all
+step time. 13.ar.154 bracketed it: 4.5-6.6 us until the first columns of every rank land, 2.4-4.9 to combine, 1.5-2.0 to
+end -- so the eight-rank landing wait is the largest piece, and 13.ar.143 separately measured ~6.5 us of mailbox exchange
+at the end of *both* launches. It is also the node whose dry pass was the single biggest win in the NODRY series
+(13.ar.166, -57.3 us), which is what a 0.87 node looks like when something free is found inside it.
+
+**The `gemm_tile` result also closes a route by arithmetic.** 0.72 means the SM time is nearly all step time, so the
+only way to spend less of it is to do less work or do it with fewer SMs -- and 13.ar.143 measured that taking 28 SMs
+from attention measures 2741.6 -> 2730.0 (it is not work-bound in the sense of "more SMs would help") while 13.ar.147
+measured that adding them does not help either. A node that is 0.72 critical under occupancy but insensitive to SM count
+is one whose duration is a dependency chain being waited through, not a quantity of work being executed.
