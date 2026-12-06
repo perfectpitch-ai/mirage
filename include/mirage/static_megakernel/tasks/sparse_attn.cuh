@@ -97,6 +97,14 @@ constexpr int SA_OFF_Q = 0, // q [16][512] bf16; after S, o_q's bytes [16][512]
         SA_OFF_F + 32 * 8;       // O [16][SA_OSLD] fp32 for the tail (its own
                                  // place: the dry pass's tail must not touch K)
 constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
+#ifndef SA_WROUND_HALF
+// (13.ar.169) DIAGNOSTIC ONLY, never a default: stage only the first of a window task's two 32-row rounds, so the
+// node's decline is the rounds stage's linear part. The output is wrong by construction (the pass reads rows the
+// rounds did not write); this exists to answer one question -- is a window task's rounds stage a per-row chain (a
+// wider K split would divide it) or a fixed cost (it would not) -- before paying for a 4-way window split.
+// Measured: halving it moved the 40-layer step by 0.0 us, so the rounds are not the node's critical path.
+#define SA_WROUND_HALF 0
+#endif
 #ifndef SA_V4_STAGE
 // (13.ar.153) the default: 40 layers paired against the load-per-row path measures mean 2148.2 (2150.3/2146.4/2147.8)
 // against 2182.0 (2181.8/2183.6/2180.6) with it off, 3 of 3 pairs, and the window prologue 14.46 -> 8.34 us.
@@ -1461,7 +1469,8 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 // together) on one copy of the code (unroll 1): this code runs once, cold,
 // and its instruction fetch is most of its time
 #pragma unroll 1
-  for (int h = key0 / 32; !V4_TILE && win && h < key1 / 32; h++) {
+  for (int h = key0 / 32; !V4_TILE && win &&
+       h < key0 / 32 + (SA_WROUND_HALF ? 1 : (key1 - key0) / 32); h++) {
     uint4 v[4];
     uint32_t s[4];
     // (13.ar.91) SA_V4_PIPE: this round's 4 rows' loads issued before any of them is converted. As one row at a time

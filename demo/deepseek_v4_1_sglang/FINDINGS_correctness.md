@@ -17026,3 +17026,45 @@ So the open question is not "would it lose" but "how much of a window task's 16.
 Its rounds stage 64 positions x 8 heads x 576 B = 295 KB at 33 GB/s, i.e. latency-bound on a row chain, which is the
 one shape a wider split does shorten: four CTAs would each walk half as many rows. That is the measurement to make,
 and it needs the kernel path, not a flag.
+
+## 13.ar.169.  A window task's rounds staging is not its critical path (0.0 us), and the window split is unreachable at the shipped HT
+
+Two probes, both on the shipped default, 40 layers, 12 steps, one warmup.
+
+**1. The rounds staging, halved, moves nothing.** `SA_WROUND_HALF=1` (a diagnostic define, default 0) stages one of a
+window task's two 32-row rounds, so the node does half its window dequant work. The output is wrong by construction and
+demonstrably was: **7617 of 7769** dump files differ against the control, so the define reached the kernel.
+
+| arm | median step | tok/s |
+| --- | --- | --- |
+| `SA_WROUND_HALF=0` | 1990.5 | 502 |
+| **`SA_WROUND_HALF=1`** | **1990.7** | 502 |
+| `SA_WROUND_HALF=0` | 1990.6 | 502 |
+| **`SA_WROUND_HALF=1`** | **1990.6** | 502 |
+
+0.0 us, on two arms that differ in 98 pct of their tensors. The rounds stage -- 32 rows a round into SMEM with
+`cp.async`, two rounds a task, the whole of 13.ar.153/154's subject -- is **not** what a window task's 16.5 us is made
+of. Whatever `max(rounds_end, q_end)` is on a given layer, removing half of `rounds_end` does not move it, so the
+pass or the q wait owns the node and the staging sits behind them.
+
+**2. `DSV41_SA_WINDOW64` is inert at the shipped `HT=4`, and it cannot be probed from the environment.** The flag reads
+`DSV41_SA_WINDOW64=0` in the shell and 7769/7769 dump files stayed identical with the same `StaticNode<1, 2, 1, 96, 14>`
+-- because `e2e_decode.py:301` writes `os.environ["DSV41_SA_WINDOW64"] = "1"` into the child's environment, overriding
+the caller (the same failure mode as 13.ar.86, one line above, where the literal "0" made every arm the same build).
+And even at "1" it does nothing here, which the neighbouring comment already states: the two-CTA window split needs
+`H == HL == 8`, and `HT=4` sets `HL = 4`. **So a window layer's two `sparse_attn` CTAs are two head groups of four
+heads, not two halves of the window.** 13.ar.168 said the opposite and is corrected below.
+
+**What this closes.** A 4-way window **K** split is not reachable at the shipped HT by any flag: the only window-split
+machinery in the tree is gated on `H == HL == 8`, so raising it means changing `HT` (which costs 860 us, 13.ar.168) as
+well as writing the kernel path. And the one part of the window task that a K split would obviously divide -- the
+staging -- is measured to be free. The remaining candidate is the pass, which is one 16-row MMA tile per head group, the
+same fixed-cost shape as 13.ar.168's `HT`.
+
+**Correction to 13.ar.168.** Its mechanism paragraph says `HT=2` "loses because each task runs an M=16 MMA with rows
+[HL,16) zeroed, so halving the heads does not shorten it". That remains the most economical explanation of a task whose
+duration is flat in `HL`, but `HT=2` also changes `HL` for the indexer layers (five head groups become ten at `HL=2`,
+twenty tasks) and, in `run_e2e40.sh:119-122`, forces `DSV41_SA_FLASHMLA_FUSED`, `WOA_SHARE_READY` and `WOB_STAGE_READY`
+to 0 when `HT < 8`. The last three are already 0 at the shipped `HT=4` and the FlashMLA default is 0, so the arm does
+isolate the head split -- but the +860 us is not *proved* to be the M tile, and it is not claimed as such. What is
+proved is that `HT=2` is 43 pct worse and that the window K split is unreachable at the shipped HT.
