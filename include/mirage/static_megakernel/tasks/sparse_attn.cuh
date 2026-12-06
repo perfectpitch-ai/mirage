@@ -97,6 +97,19 @@ constexpr int SA_OFF_Q = 0, // q [16][512] bf16; after S, o_q's bytes [16][512]
         SA_OFF_F + 32 * 8;       // O [16][SA_OSLD] fp32 for the tail (its own
                                  // place: the dry pass's tail must not touch K)
 constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
+#ifndef SA_SLEEP_NS
+// (13.ar.171) DIAGNOSTIC ONLY, never a default: a pure delay inside a window task, just before its tail stores O. This
+// is the *additive* probe. 13.ar.169 measured that removing half the rounds changes the step by 0.0 us, which says the
+// rounds are hidden -- but a shortening can also measure zero because the thing shortened sits behind something else,
+// so it cannot tell "free" from "slack at the end of the node". Adding latency is monotone: if the step does not move
+// for +N ns with N well above the node's slack, the node's end is off the 30 window layers' critical path, and
+// every remaining shortening inside it -- the pass included -- is worth nothing. Values are nanoseconds.
+// Measured, 40 layers, 12 steps: 0 -> 1988.6, +2000 -> 1986.4, +5000 -> 1988.7, +10000 -> 1998.9, 0 -> 1990.7.
+// +5 us a task is +150 us of node time across the 30 window layers and 0.0 us of step; +10 us is +300 us of node
+// time and +10 us of step, so the shadowing factor is 1/30. The node's end has more than 5 us of slack on every
+// window layer, and 13.ar.171 records what that closes.
+#define SA_SLEEP_NS 0
+#endif
 #ifndef SA_WROUND_HALF
 // (13.ar.169) DIAGNOSTIC ONLY, never a default: stage only the first of a window task's two 32-row rounds, so the
 // node's decline is the rounds stage's linear part. The output is wrong by construction (the pass reads rows the
@@ -2156,6 +2169,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     }
     }
     __syncthreads();
+#if SA_SLEEP_NS > 0
+    if constexpr (!SPLIT) {   // every thread: uniform, so no barrier is needed here
+      __nanosleep(SA_SLEEP_NS);
+    }
+#endif
     // the tail: the 256 32-column groups (16 heads x 16) over the 64 thread
     // quads, 4 rounds; quad thread q4 columns 8 q4 .. 8 q4 + 7 of the group (a
     // half-warp 128 contiguous floats: no bank conflicts). o = O / denominator

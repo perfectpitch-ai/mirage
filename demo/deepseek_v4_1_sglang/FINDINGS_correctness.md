@@ -17083,3 +17083,46 @@ external-contention mode 13.ar.155 closed -- it is present in control arms too a
 So the ledger's deliverable now stands at **1988.5 us median for 40 layers (1.99 ms, 503 tok/s)**, against 2066.5 us
 before the NODRY work, **-78.0 us / -3.8 pct**, with the attention utilisation metric at 1.94 TB/s on the objective's own
 L0+L13 basis (24.3 pct of 8 TB/s) and 1.72 TB/s model-wide (21.5 pct).
+
+## 13.ar.171.  A window layer's span is NOT its `sparse_attn` task: that node has more than 5 us of slack
+
+13.ar.169 measured that removing half a window task's rounds staging changes the step by 0.0 us. That is necessary but
+not sufficient evidence, because a shortening can also measure zero when the thing shortened sits behind something else
+inside the node. So the complementary, **additive** probe: `SA_SLEEP_NS` puts a pure `__nanosleep` inside a window task
+just before its tail stores O. Adding latency is monotone -- if the step does not move, there is slack at the node's end,
+and slack of size S closes every shortening smaller than S however real it is.
+
+40 layers, 12 steps, one warmup, one build cache for all five arms:
+
+| delay a window task | node time added (x30 layers) | median step | delta |
+| --- | --- | --- | --- |
+| 0 (control) | -- | 1988.6 | -- |
+| **+2 us** | +60 us | 1986.4 | -2.2 |
+| **+5 us** | +150 us | 1988.7 | +0.1 |
+| **+10 us** | +300 us | 1998.9 | +10.3 |
+| 0 (control) | -- | 1990.7 | -- |
+
+**+150 us of node time is worth 0.0 us of step, and +300 us of node time is worth +10 us.** The shadowing factor is
+1/30: only about one window layer in thirty has its span set by this node, and the rest are set by something else and
+absorb up to 5 us.
+
+**This supersedes the per-layer attribution the ledger has been carrying.** 13.ar.167 and the entries before it record
+that "a window layer's span is one single `sparse_attn` task on SM 0 (0.00 -> 15.87 us, while all other 146 SMs finish
+by p50 12.19)". That was read from a task dump of one `LAYERS=8 REPS=1` launch, where the node's completion does co-occur
+with the launch's last stamp -- but a per-launch maximum is not a critical path. 13.ar.160 already retracted the
+per-SM-duration-sum reading for the same reason (everything is resident from t=0, so sums over a SM overestimate), and
+this is the same error one level down: the node that ends last by itself is not necessarily the one whose duration sets
+the launch. The additive probe is what separates them, and it says the node is off the path by more than 5 us.
+
+**What this closes, concretely.** It was the last argument for a 4-way window K split at the shipped `HT=4` -- the whole
+point of that engineering was to halve a pass whose duration was supposed to be the layer's span. With >5 us of slack
+the pass is free even if it were halved, exactly as 13.ar.169 found the staging free. So the window split is not worth
+writing, and neither is any further shortening of `sparse_attn` on window layers -- 13.ar.122's "nothing left to cut
+inside sparse_attn" turns out to be right for a stronger reason than the one it gave: not that every part is
+irreducible, but that the node is not where the time is.
+
+**Where the time is instead.** The window layer's span is the rest of the DAG: `wq_b -> sparse_attn -> wo_a -> wo_b ->
+hc_post_combine` with `sparse_attn`'s 16.5 us wholly absorbed by its neighbours' work. That is consistent with 13.ar.160
+(co-resident from t=0, span is a dependency chain) and with 13.ar.152's stage bandwidths (a stage is dependency latency,
+not fetch efficiency). The next measurement has to be an additive probe of the same shape on `wo_b` and on
+`hc_post_combine`, in that order, since one of them must own the remaining span.
