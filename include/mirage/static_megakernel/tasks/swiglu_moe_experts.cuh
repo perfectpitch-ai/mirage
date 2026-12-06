@@ -41,6 +41,14 @@
 // 0..191), x_q's scale chunks move past the h_q scales (TM_ZQ); the epilogues
 // drain T columns.
 #pragma once
+#ifndef MOE_SLEEP_NS
+// (13.ar.175) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every expert task, before its SM counts
+// its rows. 13.ar.173 measured that sum_store ends every MoE launch after waiting on this node's counter, and the task
+// dump shows this node's 148 tasks ending between 12.4 (p50) and 20.5 us (max) -- a 5.4-7.8 us tail. This says what
+// that tail is worth to the step; a large value is the validation that the probe compiled (13.ar.173's method note).
+#define MOE_SLEEP_NS 0
+#endif
+
 // SWIGLU_SWITCH_POLL_EARLY: poll the routing pairs concurrently with the phase switch's x_q scale-chunk TMA
 // (they are independent round trips; see phase_switch). 1 = overlap, 0 = the original serial order.
 #ifndef SWIGLU_SWITCH_POLL_EARLY
@@ -1160,6 +1168,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
 #endif
   }
   __syncthreads();
+#if MOE_SLEEP_NS > 0
+  __nanosleep(MOE_SLEEP_NS);   // every thread: uniform, so no barrier is needed here
+#endif
   if (threadIdx.x == 0) {
     cnt_add(g.cnt + SELF::counter, 1); // this SM's routed rows are written
   }

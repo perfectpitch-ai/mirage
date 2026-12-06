@@ -17355,3 +17355,53 @@ So `sum_store` remains the MoE tail and remains unshortened. What this entry doe
 fine-grained producer-consumer mechanism this repository already implements for exactly that purpose is measured to be
 worth -17.2 us here, so shortening the MoE tail now requires the expert node itself (148 tasks, ~7.0 TB/s of streaming,
 13.ar.164) to end earlier, not `sum_store` to start earlier.
+
+## 13.ar.175.  The expert node is the most critical single point in the step: coefficient 0.98-0.99, and its 5.4-7.8 us completion spread is the loss
+
+13.ar.174 closed the cheap route to the MoE tail (`MOE_ROWS_POLL`, +17.2 us) and concluded that `sum_store` can only end
+earlier if the expert node does. This measures what "the expert node ending earlier" is worth.
+
+It carries a real imbalance to fix. Its 148 tasks, from the task dump of four MoE launches:
+
+| launch | first start | p50 end | p90 end | max end | spread (max - p50) |
+| --- | --- | --- | --- | --- | --- |
+| moe1 | 0.16 | 15.10 | 18.18 | 20.54 | 5.44 |
+| moe2 | 0.06 | 12.67 | 18.66 | 19.84 | 7.17 |
+| moe3 | 0.00 | 12.67 | 18.75 | 20.38 | 7.71 |
+| moe4 | 0.16 | 12.38 | 18.78 | 20.22 | 7.84 |
+
+A p90 of 18.2-18.8 against a p50 of 12.4-15.1 is not a straggler, it is a third of the node; `sum_store` then waits on
+the maximum.
+
+Additive probe (`MOE_SLEEP_NS`, a pure `__nanosleep` before each task's counter increment), 40 layers, 12 steps, one
+warmup, one build cache:
+
+| delay an expert task | median step | delta | per layer |
+| --- | --- | --- | --- |
+| 0 (control) | 1982.8 | -- | -- |
+| **+5 us** | 2178.8 | +196.0 | **+4.90** |
+| **+20 us** | 2783.2 | +794.5 | **+19.86** |
+| 0 (control) | 1988.7 | -- | -- |
+
+**Coefficient 0.98 at +5 us and 0.99 at +20 us** -- the highest of any node measured, above `hc_post_combine`'s 0.87
+(13.ar.172), `sparse_attn`'s 0.87 (13.ar.173) and `gemm_tile`'s 0.72 (13.ar.172). The MoE launch ends in `sum_store`
+waiting on this node's counter (13.ar.174), so the node's maximum completion *is* the launch's end; there is no slack
+to absorb anything.
+
+Why this is the lever and not a curiosity: MoE is 45 pct of the step (13.ar.167), `sum_store` ends 7 of 8 MoE launches,
+and the gap between the node's p90 and its max -- 3.4-5.4 us -- is pure imbalance across its own 148 tasks, which is
+exactly the shape that a placement or work-split change fixes without touching arithmetic. Four independent probes now
+point at the same node from different directions: 13.ar.164 measured it at >=7.0 TB/s aggregate (so it is not
+bandwidth-starved), 13.ar.174 measured that starting its consumer earlier loses, and this entry measures that finishing
+it earlier pays at 0.98.
+
+**The arithmetic the objective is against, stated on this node.** 0.98 means 1 us off the expert node is 0.98 us off
+the step, per layer. The spread is 5.4-7.8 us of the node and 3.4-5.4 us of it is p90-to-max, so even a perfect
+balancing of the existing 148 tasks is a 3.4-5.4 us-per-layer proposition -- 136-216 us over 40 layers, 7-11 pct of the
+step. That is a larger and better-founded target than anything the attention side has offered since 13.ar.154, and it
+does not require breaking the two-launch invariant.
+
+**What is not claimed.** This entry measures worth, not cause. It does not say where the imbalance comes from: whether
+the 148 tasks differ in work (each takes its own block of the plan order, which is all W13 items then all W2 entries,
+so a late task may be pure W2), in weight residency, or in their x_q wait. `STATIC_SWIGLU_PHASE` already prints
+`wait_xq / switch / table / mma / total` per SM and is the instrument for that, and the split is the next measurement.
