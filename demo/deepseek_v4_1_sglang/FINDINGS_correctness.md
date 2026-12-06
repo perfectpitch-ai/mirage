@@ -16960,3 +16960,30 @@ no environment set. The gate run above (arm 2) is that configuration:
 
 With 13.ar.165 and 13.ar.166 that is **-79.3 us** of launch overhead at constant arithmetic, from 2066.5 us (the
 pre-13.ar.165 default) to 1990.6 us, 484 -> 502 tok/s.
+
+**Addendum: the 225.7 us measured, and it is not one block.** The gap above splits into three terms, from the
+per-task stamps of a timing build (8 layers, one step, absolute globaltimer):
+
+| term | per boundary | total (80 launches) | of the step |
+| --- | --- | --- | --- |
+| inter-launch boundary (previous launch's last task end -> next launch's first task start) | **1.26** (1.12-1.47) | 100.8 | 5.0 pct |
+| step bracket's two edges (host submit + timing bracket) | -- | ~125 | 6.3 pct |
+| attention spans | 21.6 | 863.2 | 43.2 pct |
+| MoE spans | 22.7 | 907.6 | 45.5 pct |
+
+So the 11.3 pct is ~5 pct of real inter-kernel handoff and ~6 pct of host-side bracket, and the first of those is
+**1.26 us, at the floor for a cross-kernel dependency wake**.
+
+**The boundary is not PDL's overlap, and this corrects a claim in this ledger.** 13.ar.161 recorded "the MoE launch's
+first stamp is 1.2-1.3 us *before* the attention launch's last end (PDL lets its CTAs start as the attention drains)".
+Measuring the same quantity on both sides of the boundary gives the opposite sign: the next launch's first task starts
+1.26 us *after* the previous launch's last task ends, in every one of the 15 boundaries, and `t0 -> first task` is
+0.00 us for all 16 launches. PDL does let the next launch's CTAs be resident early -- but their **first task** still
+waits for its producer, so no task-level overlap exists. That is also why 13.ar.161's -14.2 us had to be explained by
+"a -1.8 us launch-end change is worth about -0.36 us of step": there is no overlap to convert a node win into.
+
+**And it is not the cross-rank barrier.** `STATIC_TP_BARRIER` is not in this build: the generated `layer.cu` defines
+`STATIC_NO_START_BARRIER` and `STATIC_RESET_IN_KERNEL` and no `STATIC_TP_BARRIER`, and the whole rendezvous is behind
+`#ifdef STATIC_TP_BARRIER` (`core.cuh:707`). So the boundary cost is launch dispatch plus the serving reset pass, not
+a synchronisation design that could be relaxed. The cheapest idea -- which was to trade the cross-rank rendezvous
+against `STATIC_EXCHANGE_SETS` -- is therefore not available either: there is no such rendezvous in this build.
