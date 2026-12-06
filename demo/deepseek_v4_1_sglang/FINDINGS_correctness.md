@@ -16476,3 +16476,74 @@ next private arm drops `-DPRIV2_NO_RESET` (the shared core now pins `dbuf_par` u
 three sites) and measures the current frontier + `-DEG_NO_DRY=1` in the private cache (arm
 `priv2sync`, REPS=40). The measurement in this entry precedes that sync; its numbers belong to the
 13.ar.153/154-less base.
+
+### 13.ar.161 -- `NODRY=act_quant` skips the MoE launch's only dry pass: 2066.4 -> 2052.2 us median, 32 of 32 paired steps faster, gate exact; and the MoE launch's 22 us is a 5-6.7 us routing front + a 106 MB stream at >=7 TB/s (13.6-15.2) + a ~2 us sum tail
+
+**The knob, and its one reachable node.** `static_schedule.py` emits a per-SM `warm_<idx>` flag only for a node
+whose layer declares `dry` (line 412 guards on `node["dry"]`), initialised `true` when the node's *name* is in `NODRY`
+(line 411). In the whole 8-layer graph exactly one `act_quant` node is dry: the MoE launch's shared-expert input quant
+(nid 14, one task on SM 1), whose first task runs a stand-in pass that warms the instruction cache before the real
+pass. The attention launches also have `act_quant` nodes (two tasks each), but they are not dry, so the knob cannot
+reach them -- and their task stamps confirm it: the second MoE `act_quant` node (nid 8, also not dry) is unchanged by
+the arm (stage-0 gap 0.70-0.83 us in both runs). The generated source is rebuilt per schedule, so the flag is compiled
+in; the arm's task times prove it landed (below).
+
+**Paired 40-layer result** (REPS=32, both arms on the same pinned priv2 mirror: core `bc1dbea3`, sparse `7cb4b3e0`,
+engram `add710aa`; only the env differed; both gated):
+
+| arm | NODRY | median | min | p10 | p90 | tok/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| nda40 (e2e40_nda40.6heQ01) | -- | 2066.4 | 2058.3 | 2062.3 | 2074.8 | 484 |
+| ndb40 (e2e40_ndb40.SGoqA0) | `act_quant` | **2052.2** | **2045.9** | **2047.8** | **2060.4** | **487** |
+
+All 32 paired steps are faster in B: median **-14.2 us**, range -4.1 .. -76.3 (the two largest are the warm-up reps
+0-1). Gates, both exact and identical:
+
+    relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14
+
+**Mechanism, measured on the 8-layer pair** (`--layers 8`, REPS=1, `--task-times`, `diff -rq` of the two dump trees
+reports no differences: the pair is bit-exact). Stand-in = the SM-1 `act_quant` task's `[start, stage0]`; the same-SM
+expert is the `swiglu_moe_experts` CTA that cannot start until that task ends:
+
+| launch | stand-in (SM 1) A -> B | same-SM expert start A -> B | launch end A -> B | sum_store end A -> B |
+| --- | --- | --- | --- | --- |
+| moe0 | 5.70 -> 0.16 | 11.14 -> 6.08 (-5.06) | 29.44 -> 28.96 (-0.48) | 28.38 -> 24.03 (-4.35) |
+| moe1 | 4.22 -> 0.35 | 9.22 -> 6.27 (-2.94) | 25.02 -> 22.11 (-2.91) | 25.02 -> 22.11 |
+| moe2 | 4.83 -> 0.19 | 9.02 -> 6.46 (-2.56) | 24.32 -> 22.43 (-1.89) | 24.32 -> 22.43 |
+| moe3 | 4.03 -> 0.38 | 8.35 -> 6.85 (-1.50) | 23.90 -> 22.21 (-1.70) | 23.90 -> 22.21 |
+| moe4 | 3.42 -> 0.22 | 8.16 -> 4.61 (-3.55) | 23.26 -> 21.79 (-1.47) | 23.26 -> 21.79 |
+| moe5 | 4.38 -> 0.32 | 8.86 -> 6.11 (-2.75) | 24.06 -> 24.06 (0.00) | 24.06 -> 22.24 (-1.82) |
+| moe6 | 4.54 -> 0.38 | 9.06 -> 6.30 (-2.75) | 24.61 -> 21.70 (-2.91) | 24.61 -> 21.70 |
+| moe7 | 3.58 -> 0.22 | 7.78 -> 5.34 (-2.43) | 23.55 -> 21.73 (-1.82) | 23.55 -> 21.73 |
+
+Two launches' ends are held by other nodes: moe0's by the `engram_gate` tail (nid 43, 28.96) and moe5's by
+`hc_post_combine` (24.06 in both arms). The other six drop 1.5-2.9 us, median **-1.8**. The skipped pass is not all
+profit: the `act_quant` task's total duration shrinks by 1.6-5.3 us, not the 3.4-5.7 of the stand-in, because the real
+pass is slower cold (the mid-task segment `[stage0, stage1]` grows e.g. 0.99 -> 1.31 us in moe1).
+
+**Why the step gains 14 us and not 40 x 1.8 = 72.** The step is not a sum of launch ends. The MoE launch's first stamp
+is 1.2-1.3 us *before* the attention launch's last end on every layer (PDL lets its CTAs start as the attention
+drains), and the per-launch end is not the step's critical path across 80 launches, so a -1.8 us launch-end change is
+worth about -0.36 us of step. This is the same accounting lesson as 13.ar.160 on the attention side, now measured on
+the MoE side.
+
+**Where the MoE launch's 22 us sits** (NODRY arm, steady launches). The routing front chain finishes together at
+5.0-6.7 us: `gemm_tile` (logit_part, 24 tasks) 5.02-6.02, `topk_route` 5.09-6.43, `act_quant` 5.22-6.72,
+`gemm_fp8_tile` 5.82-6.66. The expert body then ends at 19.55-20.32. Six experts x 17.7 MB fp4 = 106 MB must move
+between `topk_route`'s end and the last expert end, a window of 13.6-15.2 us on the four sampled steady layers, so
+the stream runs at **>=7.0 TB/s (>=87 pct of the 8 TB/s peak)** and the expert phase has no bandwidth left in it. `sum_store` is fine-grained (it starts at 8.8-9.2 and accumulates as experts finish); its end is
+the launch end on most layers, 1.4-2.1 us after the last expert, and `hc_post_combine` (moe5) can be later still.
+Cross-kernel, `topk_route` lands 6.4-7.7 us after the attention launch's last end, so under FUSE=0 the whole front
+chain is exposed after attention rather than overlapped by PDL.
+
+**The plan cannot rebalance the experts.** `swiglu_moe_experts.cuh` gives CTA `blockIdx.x = k` the contiguous entry
+block `[k*nentries/ncta, (k+1)*nentries/ncta)` of the 281-entry list (216 W13 items + 43 + 22 splits at n_live = 6),
+computed from `blockIdx.x` alone; nothing is claimed (lines 544-550, 1170-1171). Moving `act_quant` off SM 1 -- or any
+other placement change -- therefore only relocates the delay onto another expert CTA and cannot shorten the phase.
+That closes the placement idea for the MoE: the levers left in the launch are the ~6 us routing front chain and the
+~1.4-2.1 us sum tail.
+
+**Status.** `NODRY=act_quant` is measured, exact, and worth -14.2 us median on the 40-layer step. It is not a default:
+the knob is empty by design in the shared `static_schedule.py`, and shipping it means flipping that one line and
+re-gating on the built-in path (this entry is the measurement, not the rollout). No shared file was edited for the
+arm; it is env only.
