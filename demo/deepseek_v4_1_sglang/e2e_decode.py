@@ -3663,6 +3663,44 @@ if a.spans:
         for i in range(a.layers):
             names += [f"attn{i}", f"moe{i}"]
             spans += [Harness(attn[i].sk).span_us(), Harness(moe[i].sk).span_us()]
+        # (13.ar.192) DIAGNOSTIC: the absolute globaltimer interval of each launch, so the gaps between them can be
+        # decomposed. Without it a launch's span says nothing about where it started relative to its neighbours.
+        if os.environ.get("DSV41_SPAN_ABS") and RANK == 0:
+            import sys as _s
+            prev_end = None
+            for i in range(a.layers):
+                for tag, h in (("attn", attn[i]), ("moe", moe[i])):
+                    st, en = max(Harness(h.sk).timing())
+                    gap = "" if prev_end is None else f" gap={st - prev_end}"
+                    print(f"[abs] {tag}{i} start={st} end={en} span={en - st}{gap}", file=_s.stderr, flush=True)
+                    prev_end = en
+            # (13.ar.192) DIAGNOSTIC: per-SM end stamps for the launches named in DSV41_SPAN_SMS, so an outlier span
+            # can be attributed to a straggler task or to every SM finishing late.
+            want = os.environ.get("DSV41_SPAN_SMS", "")
+            _sel = {}
+            for _spec in [w for w in want.split(",") if w]:
+                for _i in range(a.layers):
+                    if _spec == f"attn{_i}":
+                        _sel[_spec] = attn[_i]
+                    elif _spec == f"moe{_i}":
+                        _sel[_spec] = moe[_i]
+            for _nm, _h in _sel.items():
+                import numpy as _npx
+                _hh = Harness(_h.sk)
+                _lay = _hh.layout
+                _st = _hh._array(0, "start_barrier", _npx.int64)[0]
+                _sm = _hh._array(0, "stamps", _npx.int64).reshape(_lay["num_sms"], _lay["num_stamps"])
+                _end = _sm[:, _lay["stamp_end"]]
+                _beg = _sm[:, _lay["stamp_start"]] if "stamp_start" in _lay else _sm[:, 0]
+                _used = _end > 0
+                _e = _npx.sort(_end[_used] - _st) / 1e3
+                _b = _npx.sort(_beg[_used] - _st) / 1e3
+                if _e.size:
+                    print(f"[smv] {_nm} " + " ".join(f"{x:.1f}" for x in _e), file=_s.stderr, flush=True)
+                    print(f"[sms] {_nm} nsm={_e.size} end p0={_e[0]:.2f} p50={_e[_e.size//2]:.2f} "
+                          f"p90={_e[int(_e.size*0.9)]:.2f} p100={_e[-1]:.2f} | "
+                          f"start p0={_b[0]:.2f} p50={_b[_b.size//2]:.2f} p100={_b[-1]:.2f}",
+                          file=_s.stderr, flush=True)
     if RANK == 0:
         tot = sum(spans)
         for n, v in zip(names, spans):

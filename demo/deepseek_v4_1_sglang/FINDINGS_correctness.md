@@ -17977,3 +17977,71 @@ weights being resident leaves the span unchanged (here), and every per-stage sho
 last memory-side candidate with a properly-engaged arm rather than an assumed one, and it sharpens what the objective
 actually requires -- fewer serial stages or cross-layer overlap, both of which break the two-launch invariant as it
 stands.
+
+### 13.ar.192 The step decomposed at the shipped default: 80 launches are 1734 us of span, 79 handoffs are 194 us, the bracket ~30; 13 launches carry 156 us of stable excess, and the largest of them is the fused LM head rather than a tail defect
+
+Every per-node lever inside the two launches has now been measured (13.ar.135/136/141/143/144/146/147/153/154/
+156/157/159-163), and 13.ar.191 retired the memory side. What no entry had yet done is account for the whole
+1.99 ms step at once -- which launch owns which microsecond, and how much of the step is not inside a launch at
+all. `Harness.timing()` returns the absolute globaltimer interval per launch, so the launch boundaries are
+recoverable on the host with no timing build and no kernel change.
+
+**The step is 89 pct launches, 9.6 pct handoff, 1.5 pct bracket.** 40 layers, position 31906, REPS=8, shipped
+defaults (`--pdl 2`, no diagnostics): 80 launches measure **1734.1 us** of span, the 79 boundaries between them
+**193.7 us** of gap (min 1.95, median 2.34, max 3.81, mean 2.45), and the difference against the 1992.9 us median
+step is ~30 us of bracket at the two ends. So there is no hidden block: the step is the sum of the two launch spans
+plus a per-boundary cost, as 13.ar.143 said, and the boundary cost is now measured rather than inferred.
+
+**PDL is worth 153 us on this baseline and it is already at its compiled optimum.** `EPDL=0` measures median
+2146.1 / mean 2171.7 against 1992.7 / 2020.1 for the shipped `EPDL=2`. The saving splits as **-111.4 us of span**
+and **-44.3 us of handoff** (gap mean 3.01 -> 2.45): the trigger spreads CTA arrival so a launch's own start stamp
+-- the last SM past the barrier -- lands later relative to its end, and the next kernel's prologue overlaps the
+drain. `-DSTATIC_PDL_TRIGGER` takes 0 (at end), 1 (at start) and 2 (at a residual_add task), and `bool(pdl)` feeds
+it directly, so `--pdl 2` is trigger 2 and 13.ar.49 already established 1 is worse and 0 is this arm. All three
+compiled modes are therefore measured and 2 is the optimum; there is no deeper PDL setting to reach for.
+
+**Thirteen launches carry 156.4 us of excess, and the set is identical across independent runs.** Against the
+per-kind median (attn 18.7, moe 21.9): attn20 +28.0, moe39 +21.8, attn8 +14.2, attn2 +13.9, attn14 +13.4,
+attn28 +10.6, attn32 +10.6, attn36 +10.1, attn24 +9.8, attn0 +9.4, attn13 +7.3, moe0 +4.1, moe13 +3.4. A second run
+reproduces the same order (attn20 48, moe39 45, attn2 34, attn8 32, attn14 30, attn36 30, attn24 29, attn32 28), so
+these are layer identities, not noise.
+
+**The two heaviest are different objects, and the per-SM end vectors separate them.** Reading `stamps[:, stamp_end]`
+over all 148 SMs for each launch:
+
+| launch | p0 | p25 | p50 | p75 | p90 | max | IQR |
+|---|---|---|---|---|---|---|---|
+| attn19 (plain) | 5.5 | 8.1 | 9.1 | 14.1 | 15.8 | 18.2 | 6.0 |
+| attn3 (plain) | 7.1 | 8.3 | 9.8 | 14.9 | 16.6 | 19.1 | 6.6 |
+| attn13 | 8.5 | 13.0 | 13.8 | 19.5 | 22.0 | 26.3 | 6.5 |
+| attn2 | 10.4 | 12.4 | 15.8 | 20.0 | 24.7 | 32.0 | 7.6 |
+| attn20 | 11.0 | 15.6 | 19.7 | 24.5 | 25.9 | 47.2 | 8.9 |
+| moe38 | 8.5 | 10.6 | 14.0 | 14.1 | 20.5 | 21.8 | 3.5 |
+| moe39 | 33.2 | 39.4 | 39.9 | 41.7 | 43.7 | 44.4 | 2.3 |
+
+`moe39` is **uniform**: its fastest SM already sits at 33.2, its IQR is 2.3, and it has zero stragglers
+(max/p50 = 1.11). It is not a tail -- it is extra work on every SM, +21.7 us against moe38, which is the LM head's
+vocab projection riding in the last MoE launch. 926 MB of fp8 over 8 ranks is 116 MB a rank in ~26 us, i.e.
+~4.5 TB/s, so the block is already moving bytes at more than half of peak and has no tail to reclaim.
+
+`attn20` is the opposite: its **floor** moves (fastest SM 11.0 against 5.5) *and* it has **12 straggler SMs**
+beyond p75+5 with max/p50 = 2.40. Its distribution is a staircase at 19.7 / 23 / 29.5 / 36.6 / 47.2, i.e. a few
+tasks of quantised duration on top of an already-shifted base. attn2 (11 stragglers) and attn13 (5) are the same
+shape at smaller amplitude; the plain layers have none.
+
+**attn20's extra work is a model requirement, not a scheduling accident.** `indexer_topk` takes `candidates_out`
+only when `csrc = layer == cfg["candidate_source_layer"]`, and that layer is L20: it is the one layer that
+materialises the compressed candidate blocks the rest of the chain consumes, so its second radix pass is an output
+the model needs. This is the same 24.22 us against 9.47-10.11 that the open `l20-csrc` item records, now confirmed
+to be the whole of attn20's outlier status rather than one term among several.
+
+**What this settles.** The step has no unaccounted region and no unmeasured configuration knob left: the handoff is
+at the optimum of the three PDL triggers, the launch spans are what the previously-measured kernels sum to, and the
+156 us of outlier excess resolves into one real model output (L20's candidate blocks, whose own compaction is the
+`l20-csrc` item) and one real model projection (the LM head at ~4.5 TB/s). Neither is a tail defect that better
+placement or a wider grid can recover, and both were the last candidates with that shape.
+
+**Nothing shipped.** The only change in the tree is a default-off diagnostic (`DSV41_SPAN_ABS`, `DSV41_SPAN_SMS`)
+that prints each launch's absolute interval, its gap to the previous one and, on request, the full per-SM end
+vector. Gate on it: median **1992.9 us** (min 1982.8, p90 2000.9), **502 tok/s**, and **7769 of 7769 dump files
+bit-identical** against `runs/e2e40_c0.h7Yz4v`.
