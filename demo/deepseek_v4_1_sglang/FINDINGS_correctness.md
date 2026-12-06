@@ -18150,3 +18150,33 @@ task function is responsible for leaving shared memory safe for the next one on 
 On L20 that task is the **only** task on its SM (13.ar.192: SM 10 carries `n52` alone), so the barrier orders this CTA
 against a next task that does not exist. Eliding it for a last-in-list task needs a per-task bit in `StaticTask` from the
 scheduler -- a schedule-level change, and the concrete next step.
+
+### 13.ar.197 Every barrier in the CSRC block is now gated and none of them is the residue: skip=16 (trailing only) is neutral, skip=127 (all statements + all three barriers) stops at p100 41.2, and only IT_CSRC_NOP reaches 33.7 -- the remaining 7.5 us is the CSRC specialisation itself, not anything the block executes
+
+Bits added to `IT_CSRC_SKIP` (default 0): 16 trailing `__syncthreads()`, 32 after the fill, 64 after the clear. Same
+session as each other, flag verified in nvcc, L20's last SM:
+
+| arm | what it drops | L20 p100 | step |
+|---|---|---|---|
+| baseline | nothing | 46.24 | 1988.5 |
+| `skip=16` | trailing barrier only | 46.66 | 1994.9 |
+| `skip=31` | all four statements + trailing | 41.76 / 41.31 | 1990.6 |
+| `skip=127` | all statements + all three barriers | **41.22** | 1988.5 |
+| `IT_CSRC_NOP=1` | the whole `if constexpr` | **33.73 / 33.98** | 1976.0 |
+
+**The barriers are closed.** Trailing alone is noise. Adding the two middle ones on top of an emptied body moves
+p100 by 0.5 us. So 13.ar.196's guess that the trailing barrier was the 8 us residue is wrong, and the schedule-level
+"last-in-list elides its barrier" step that entry proposed would not have recovered it either: the body can already be
+empty with every barrier gone and the SM still ends at 41.
+
+**What remains between skip=127 and NOP.** ~7.5 us of L20 p100, released only when `if constexpr (CSRC &&
+!IT_CSRC_NOP)` is false at compile time. With `skip=127` the block is entered and every statement DCE'd; with NOP the
+block is not in the specialisation at all. The cost is therefore the CSRC=true path of `indexer_topk_task` keeping that
+region (and whatever register / code-shape tax comes with it), not any load, store or barrier the region executes.
+
+**Step conversion still unproven.** NOP's step (1976) is polluted by the zeroed candidate mask (2985 dump diffs from
+attn24 onward). skip=127's step matches the baseline. A bit-exact recovery has to produce the correct mask without
+keeping the CSRC block's shape -- fuse the block-max into the real pass's key fill, or write the degenerate `kb == nb`
+mask without a second select -- and be measured with EXTRA and a dump gate.
+
+**Nothing shipped.** Defaults untouched: ~1988-1995 us / ~503 tok/s.
