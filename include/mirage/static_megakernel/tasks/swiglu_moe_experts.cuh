@@ -564,6 +564,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
   int const ncta = (int)gridDim.x;
   int const idx_lo = (int)((long long)blockIdx.x * nentries / ncta);
   int const idx_hi = (int)((long long)(blockIdx.x + 1) * nentries / ncta);
+
 #if SWIGLU_DEBUG_ENTRIES
   if (threadIdx.x == 0) {
     int w13 = 0, w2 = 0;

@@ -17459,3 +17459,52 @@ cost-weighted without touching the queue's granularity at all.
 unknown. The phase table and the entry dump together make the cause known: it is the entry-cost mismatch (#2), amplified
 by the idle CTAs (#1). The phase split alone could not have separated them, because `wait_xq`, `switch` and `table` are
 all *inputs* to `mma` and stay flat while it moves.
+
+## 13.ar.177.  The expert node's split is already at its floor: a cost-weighted re-split is a no-op at this geometry, and my first attempt at one was also wrong
+
+13.ar.176 concluded that the imbalance was "split by entry count rather than entry cost". That was wrong, and this entry
+retracts it with arithmetic rather than with a GPU run, because the run would have measured a bug.
+
+**The geometry.** `[swiglu] LAT=5120 OT2=40 MT13=9 IRP=640 n_live=3 n13=27 n2=120 nentries=107` with a 148-CTA grid.
+Entry costs, in the units the split would use:
+
+| entry kind | count | work | weight (K x N / 1024) |
+| --- | --- | --- | --- |
+| W13 item (64 features, K = LAT) | 27 | 64 x 5120 | **320** |
+| W2 job, 2 output tiles (K = IRP) | 40 | 256 x 640 | **160** |
+| W2 job, 1 output tile (`t1` tail) | 40 | 128 x 640 | 160 (`IRP x 128 x 1`) |
+
+Total 18240 over 148 CTAs is a **share of 123**. Every entry costs 160 or 320 -- both *larger than a share*. So a
+cost-weighted boundary cannot move anything: each entry already spans at least one whole CTA's share, which is the same
+statement as "the count split already puts one entry on each of 107 CTAs and gives the other 41 nothing". Simulated
+both ways offline: cost per CTA p50 **160** and max **320** in both, i.e. identical.
+
+So the imbalance is not a placement defect. It is that **a W13 item costs twice a W2 job**, and the plan order is all
+W13 first, so the node is `max(W13) + max(W2)`: one 15.4 us W13 item on each of 27 CTAs (the `mma` column of
+13.ar.176's phase table), then a 6.7-7.7 us W2 job -- 23 us against the dump's 19.8-24.5 us total. Reproducing that
+chain needs no new measurement; it needs the two numbers already in this ledger.
+
+**My first implementation of it was also broken, and that is worth recording.** Before simulating, I wrote the
+cost-weighted boundary and it produced blocks with `hi < lo` -- negative widths, i.e. silently skipped entries and wrong
+output -- whenever a CTA's share window `[want_lo, want_hi)` fell entirely inside one entry, which at share 123 against
+costs of 160 and 320 is *most* of them. A GPU run of it would have measured a wrong kernel, and a bit-exactness gate
+would have caught it only after the build. It is reverted; the tree is back to the count split and builds and runs
+(`LAYERS=2` smoke, 351.5 us, finite output). **Letting the offline model reject an arm before it costs a build is the
+right order** and is what the rest of this section should have done in 13.ar.176.
+
+**What the floor implies, and it is the useful part.** With the split at one indivisible entry per CTA and the node
+0.98-0.99 critical (13.ar.175), there are exactly two ways left to shorten it, and they differ by cost:
+
+1. **Make one W13 item cheaper.** A W13 item is 64 features x K=5120: 163.8 KB of fp4 weights plus scales, taking
+   15.4 us -- **10.6 GB/s per SM**, which is latency, not bandwidth (one SM can stream several times that from L2, let
+   alone HBM). That is precisely the shape 13.ar.153's `SA_V4_STAGE` fixed for `sparse_attn` (a dependent global load a
+   row -> `cp.async` staging, 14.46 -> 8.34 us, -33.8 us on the step). This is a fetch-latency fix, it needs no
+   reduction, and it leaves the arithmetic alone.
+2. **Split one W13 item across CTAs.** That means splitting K = 5120, and it does **not** preserve bit-exactness: a
+   sequential fp32 accumulation over K rounds after every add, while `(a1..a2560) + (a2561..a5120)` rounds once at the
+   end, so the two differ in the last bits. It is available only with an ordered reduce that reproduces the chain, and
+   it is therefore the expensive option, not the cheap one.
+
+So the next arm is (1): stage the W13 item's weight fetch with `cp.async` the way 13.ar.153 staged the window rows, and
+measure the node's 15.4 us `mma` phase and the step, with the 0.98 coefficient already established to convert one into
+the other.
