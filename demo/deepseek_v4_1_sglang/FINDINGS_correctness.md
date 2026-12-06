@@ -17181,3 +17181,53 @@ only way to spend less of it is to do less work or do it with fewer SMs -- and 1
 from attention measures 2741.6 -> 2730.0 (it is not work-bound in the sense of "more SMs would help") while 13.ar.147
 measured that adding them does not help either. A node that is 0.72 critical under occupancy but insensitive to SM count
 is one whose duration is a dependency chain being waited through, not a quantity of work being executed.
+
+### 13.ar.174 -- shipped default independently reproduced at 1988.4 us (503 tok/s, gate exact), and the pinned H2D window-table fill adds another -18.4 us on top of it (1970.0)
+
+After 13.ar.166/167 shipped `hc_post_combine`, `indexer_topk` and `engram_gate` into NODRY's default and
+13.ar.170 put the final gate on the shipped default, I re-measured that default on an independent launcher and pin
+(`run_e2e40_priv162.sh` -> `e2e_decode_pin162.py`, md5 `32f69e70dcd2fc0dd0b25632f1038983`, `NODRY` unset, 40 layers,
+REPS=32). **vd40**: median step **1988.4 us** (min 1976.2, p10 1982.3, p90 1992.9), 503 tok/s; mean 1995.1 (501 tok/s,
+the alternating two-peak rate); replay alone 1967.3 us; event step minus replay 21.1 us; step host 115.9 us;
+`window_tables` host submission 91.0 us. 13.ar.170's own gate on the same shipped default read 1988.5 us median: the
+two agree to **0.1 us** on different launchers, which is the strongest statement available that the shipped 40-layer
+step is 1.99 ms and that the figure is not probe- or pin-specific.
+
+**On top of that default, the pre-graph fill still pays.** **vf40** is vd40 with one environment variable,
+`DSV41_E2E_HP_TABLES_HOST=1` (one pinned `[T + T*W]` int32 H2D copy per step, `TABLES` as views; 13.ar.166). Median
+**1970.0 us** (min 1959.9, p10 1964.1, p90 1978.0), 508 tok/s; mean 1972.7 (507 tok/s); replay alone **1965.2 us**;
+event step minus replay **4.8 us**; step host 26.3 us; `window_tables` 5.4 us. Paired median delta **18.4 us**
+(0.93 pct), p90 delta 14.9 us, mean delta 22.4 us. That reproduces 13.ar.166's 18.4 us exactly and shows the two
+levers compose: the NODRY ship moved launch work out of the graph, the fill moves the last pre-graph chain out of the
+step. The replay alone is unchanged within noise (1967.3 vs 1965.2, 2.1 us), so the whole delta is the pre-chain.
+
+| | vd40 (shipped default) | vf40 (default + host fill) |
+|---|---|---|
+| median step | 1988.4 us (min 1976.2, p10 1982.3, p90 1992.9) | **1970.0 us** (min 1959.9, p10 1964.1, p90 1978.0) |
+| mean step | 1995.1 us (501 tok/s) | 1972.7 us (507 tok/s) |
+| replay alone | 1967.3 us | 1965.2 us |
+| event step \(-\) replay | 21.1 us | **4.8 us** |
+| window_tables (host submission) | 91.0 us | 5.4 us |
+| step host | 115.9 us | 26.3 us |
+| gate | exact | exact |
+
+**Machine state.** Both arms ran back-to-back (vd40 at 06:47, vf40 at 06:53 UTC) with compute apps showing only the
+1002 MiB residual before and after each arm and no other decode process; the shared `static_schedule.py` md5
+`e843aee6d656cba2e3aee42c74c484be` (unchanged since 06:32:51) was the same in both arms, so both saw identical
+generated code, and the tree was at 69d66dfd. `gen bump` 15.6 / 16.8 us and `window_tables dev` 106.1 / 109.7 us in the
+probe are launch-gap-inflated isolated figures (13.ar.166); the in-step device costs are the event-minus-replay rows.
+Both gates exact: `relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`.
+
+**Cross-check on NODRY screening.** My own six-name screen (ndc40 2033.6 vs nda40 2032.0, +1.6 us) was taken while
+the shipped default was still `act_quant` only. It added `topk_route` and `sum_store`, which the per-name screen
+(13.ar.166/167) then showed are **+10.1 us and +14.2 us worse** when their dry pass is skipped -- the code stays cold
+-- so they cancelled the -7.5 us of `indexer_topk` + `engram_gate` and the aggregate read neutral. The individual
+signs and the shipped list are right; my aggregate was a cancellation, not counter-evidence.
+
+**Status.** The 1988.4 us figure is the independently verified shipped default. The 1970.0 us figure is measured and
+gated only in my pin (`DSV41_E2E_HP_TABLES_HOST=1`); shipping it needs the same fill block in the shared
+`e2e_decode.py`, which is the other session's file. Either way the pre-graph chain is no longer a lever (4.8 us): the
+replay alone, 1965.2 us, is now the whole 40-layer step, and everything left is inside it.
+
+*(Numbering: `13.ar.166` appears twice in this file -- b14efe84 (mine, pre-graph fill) and 97684962 (theirs,
+hc_post_combine). This entry takes 174 because their 173 probe (run `e2e40_sa173_1`) was in flight at commit time.)*
