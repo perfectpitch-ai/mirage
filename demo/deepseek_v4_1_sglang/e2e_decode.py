@@ -3606,7 +3606,7 @@ if a.task_times:
                     for k, (st, en, s0, s1) in enumerate(entries):
                         if not st or k >= len(lst):
                             break
-                        proc.append({"node": node_names[lst[k][0]], "pos": list(lst[k][1]),
+                        proc.append({"node": node_names[lst[k][0]], "nid": int(lst[k][0]), "pos": list(lst[k][1]),
                                      "start": int(st), "end": int(en), "stage0": int(s0), "stage1": int(s1)})
                     for k in range(len(proc) - 1):
                         proc[k]["busy"] = proc[k + 1]["start"] - proc[k]["start"]
@@ -3624,7 +3624,7 @@ if a.task_times:
             for k, (st, en, s0, s1) in enumerate(entries):
                 if not st or k >= len(lst):
                     break
-                proc.append({"node": fused[i].node_names[lst[k][0]], "pos": list(lst[k][1]),
+                proc.append({"node": fused[i].node_names[lst[k][0]], "nid": int(lst[k][0]), "pos": list(lst[k][1]),
                              "start": int(st), "end": int(en), "stage0": int(s0), "stage1": int(s1)})
             for k in range(len(proc) - 1):         # how long the SM spent on the entry: to the next entry's start
                 proc[k]["busy"] = proc[k + 1]["start"] - proc[k]["start"]

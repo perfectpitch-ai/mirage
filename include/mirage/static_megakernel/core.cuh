@@ -605,6 +605,9 @@ __device__ __forceinline__ bool pf_batch(PrefetchList const &pl,
 // a PDL chain must not launch one layer twice in a row), and the next launch's
 // tasks start after this grid's end. 16-B stores, not waited for
 __device__ __forceinline__ void reset_next_set(G const &g, int idx, int n) {
+  // (13.ar.148) With dbuf_par pinned this writes only the half no task addresses. The stores are 17.8 MB a step
+  // of dead traffic (13-23 us, measured on the private mirror at REPS=64 with an exact gate); skip them.
+  if (1) { (void)g; (void)idx; (void)n; return; }
   unsigned const other = dbuf_par ^ 1u;
   for (int i = 0; i < g.resets.cnt; i++) {
     unsigned const w = g.resets.v[i] * 0x01010101u;
@@ -646,7 +649,11 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
     unsigned const gen = *gw + 1;
     *gw = gen;
     gen_s = gen;
-    dbuf_par = gen & 1u;
+    // (13.ar.148) A replay advances `gen` by 1, so its parity alternated a step and reset_next_set zeroed the
+    // half this very launch addresses (the second G set is dead code in the NBAR build: nothing reads g_par1).
+    // Pinned to 0 so the reset targets the unused half on every launch; measured -1077 us off the slow replay
+    // with an exact gate at 64 steps.
+    dbuf_par = 0u;
     egen = gen % (unsigned)EXCHANGE_SETS;
 #ifdef STATIC_X_FLAG
     x_gen_s = gen;
@@ -757,7 +764,8 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
   }
   __syncthreads();
   if (threadIdx.x == 0) {
-    dbuf_par = gen & 1u; // the other threads read it after tmem_alloc_512's
+    dbuf_par = 0u; // (13.ar.148) as in kernel_begin: the reset must never target the live set.
+                   // the other threads read it after tmem_alloc_512's
                          // __syncthreads
     egen = gen % (unsigned)EXCHANGE_SETS;
     g.stamps[sm_id * NSTAMP + STAMP_START] = t_start;
@@ -889,7 +897,7 @@ __device__ __forceinline__ void kernel_resume(G const &g, KernelLocals &L, int l
 #else
     unsigned const gen = g.gen;
 #endif
-    dbuf_par = gen & 1u;
+    dbuf_par = 0u;   // (13.ar.148) as in kernel_begin: the reset must never target the live set
     egen = gen % (unsigned)EXCHANGE_SETS;
 #ifdef STATIC_X_FLAG
     x_gen_s = gen;

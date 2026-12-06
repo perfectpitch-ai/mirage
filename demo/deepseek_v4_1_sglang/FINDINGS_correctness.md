@@ -15847,3 +15847,49 @@ attn24 +8.6, attn28 +7.3, moe13 +6.2, attn13 +4.9, attn0 +4.8; the rest <= +0.7;
 23:45:46, right after this arm ended (23:35:37); no arm of mine runs against it. Next: re-rank the remaining
 levers on the ledger above (`IT_CSRC_FAST`'s uncovered `kb < nb` path, the engram straggler, and an env-only
 `EPDL`/`STATIC_CNT_POLL_NS` probe) and take the clean window when it opens.
+
+### 13.ar.152 The 1080 us alternation is now fixed in the shared checkout: `dbuf_par` pinned to 0 with the dead set's reset skipped measures mean 2175.9 against 2727.0 for the same settings, every step at the fast branch, and 7769 of 7769 dump files bit-identical
+
+13.ar.148 found the carrier and measured the fix at 2162.8 us, but built it in a private mirror (`mirage_priv2`) because it
+needs a header edit, so the shipped tree kept alternating: the gate runs at the top of this turn still read median 3242.1 /
+mean 2734.8. This entry moves the two edits into `include/mirage/static_megakernel/core.cuh` -- where they are now the
+default for every entry point, no flag to set -- and re-measures against the shipped build under identical settings.
+
+**The change.** `dbuf_par` is what selects the half of every two-set buffer a launch addresses, and `reset_next_set`
+zeroes `dbuf_par ^ 1`, i.e. the half it believed unused. In this build the second `G` set is dead code (`g_par1` has no
+callers, the generated `layer_kernel` takes one `G`), so both parities address set 0: on `dbuf_par = 1` launches the reset
+targeted the set the launch itself was about to read, and it ran before the PDL wait, so it also landed on the previous
+launch's draining work. That is the alternation. The patch sets `dbuf_par = 0u` at all three assignment sites (`kernel_begin`,
+`kernel_resume`, the `STATIC_RESET_IN_KERNEL` path) and makes `reset_next_set` return immediately, so the 17.8 MB a step of
+stores into a half nothing reads no longer happen.
+
+**Paired measurement**, 40 layers, position 31906, `DSV41_E2E_STEPS=1` on both arms so the comparison is per step, REPS=24:
+
+| arm | median | mean | per-step |
+| --- | --- | --- | --- |
+| shipped (`dbuf_par = gen & 1`) | 3240.9 | 2727.0 | strict F/S: 2438.7 3252.2 2179.0 3249.2 2173.0 3248.3 2168.8 3265.6 ... |
+| pinned (this entry) | **2166.9** | **2175.9** | every step 2158.7-2175.5, no two-step structure |
+
+Three pinned runs at REPS=24 give median 2170.7 / 2166.9 / 2172.7 and min 2160.7 / 2158.7 / 2156.5. Against the shipped
+mean that is **-20.2 pct** (2727.0 -> 2175.9) and **365 -> 460 tok/s**; on the median basis -33.1 pct (3240.9 -> 2166.9).
+The pinned arm is also below 3.0 ms on every step, which is the bar the objective started from: TPOT is 2.18 ms.
+
+**Gate, on the shared tree's own dump.** `relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`
+identical to the recorded golden, 80 programmatic nodes, two launches a layer, and a file-by-file comparison against
+`runs/e2e40_c0.h7Yz4v/dump` (the full-dry shipped baseline) **compares 7769 files, 0 differing** -- all 40 layers'
+`x_out`/`streams_out`, every node dump and `logits.bin` are bit-identical, not merely within tolerance. Verified on two
+independent pinned runs (`e2e40_pin1.y9bNBB`, `e2e40_pin3.wp5884`).
+
+**Why this is safe to make unconditional.** With the pin, set 0 is never re-zeroed after construction. That is not new
+state: in the shipped alternating build every `dbuf_par = 0` step already ran on a set 0 left dirty by the previous step
+(only the odd steps re-zeroed it), so a persistent set 0 is the shipped even-step case with the odd step's reset removed --
+and the bit-identical dump above says the arithmetic does not need that reset. 13.ar.148's long gate covers the remaining
+question (that the stale interval goes from one step to unbounded): REPS=64, 496 samples of steps 3-64, mean 2170.3, sd 5.6,
+no step above 2200 us, no drift (steps 3-12 mean 2169.7 against steps 55-64 mean 2169.8), gate exact at step 64.
+
+**What it does and does not do for the objective.** It does not raise attention's bandwidth utilization: the launches move
+the same 50.5 MB through the same serial chain (13.ar.147). What it removes is a device-wide, in-launch memory-service
+degradation that the slow replay paid on top of that chain (13.ar.137-13.ar.141 measured it as a per-launch latency
+elevation, not a bandwidth cut, at a constant 2032 MHz and 246 W). So the honest reading is that the TPOT number the
+objective targets moved by the one item that was never a bandwidth term, and the utilization ceiling 13.ar.147 proved still
+stands.
