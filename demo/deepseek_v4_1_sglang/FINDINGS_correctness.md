@@ -16868,3 +16868,95 @@ entry points get it with no environment. Two launches a layer and all 7769 dump 
 shows. With 13.ar.165 this is -71.8 us of the MoE launch's own overhead (-3.5 pct of the step) at no change to any
 arithmetic; the attention side's per-stage levers remain closed by 13.ar.135-164, so the launch overheads are where the
 remaining measurable wins are.
+
+### 13.ar.167 -- the 1996 us step decomposed at steady state, per layer kind: 43 pct attention, 45 pct MoE, and 11.3 pct in the boundaries that no entry has ever targeted
+
+The accounting in 13.ar.163 (attention 20.46, MoE 25.15, two gaps of 1.15-1.47) was taken from a 1-replay run, whose
+per-launch spans are cold. This measures the same three terms on the step that is actually shipped, from the last step
+of a 24-step run, so the terms and the step are the same measurement.
+
+**The three terms, 40 layers, `env -u NODRY`:**
+
+| | total | per layer | of the step |
+| --- | --- | --- | --- |
+| attention launches | 863.2 us | 21.6 | **43 pct** |
+| MoE launches | 907.6 us | 22.7 | **45 pct** |
+| everything outside the spans | **225.7 us** | 5.65 | **11.3 pct** |
+| step | 1996.5 us | 49.9 | |
+
+The third row is the harness's own residual (`[span] sum 1770.8 us over 80 launches; the timed step was 1996.5 us ->
+host gaps 225.7 us (11.3%)`), i.e. 2.82 us per launch boundary over 80 launches. 13.ar.163 recorded "two inter-launch
+boundary gaps: 1.15-1.47 us each (~2.4 us total, 5 pct)"; that figure is superseded -- the term is 225.7 us, not ~96,
+and it is the second largest single block in the step. It is not the L2 prefetch list (13.ar.53's
+`DSV41_STATIC_PREFETCH_MB` is 0, and no `[pf]` line appears), so what remains in it is each launch's CTA dispatch plus
+the per-SM arrival rendezvous, against a previous launch that PDL has already overlapped. No entry in this ledger has
+ever measured a candidate against it.
+
+**The attention launch, by layer kind, at steady state.** Eight kinds, and the span of each is a different object:
+
+| layer | span | what sets it |
+| --- | --- | --- |
+| a window layer (30 of 40) | 17.9-19.7 | **one `sparse_attn` task's own duration** |
+| L0, L13 (dense) | 27.6 / 26.5 | `allreduce_send` 14.6 -> `wo_a` 2.8 -> `wo_b` 7.8, serial on one SM |
+| L2, L8, L14 (indexer) | 30.6 / 30.6 / 30.3 | 10 `sparse_attn` tasks, **all 28.58 us**, all finishing together |
+| L20 | 47.1 | its indexer path (13.ar.150's `l20-csrc`) |
+| L24, L28, L32, L36 | 27.9-29.5 | the compressor layers |
+
+**A window layer is one task on one SM.** `sparse_attn` has 10 tasks (2 head groups x 5 splits) and they land on 10
+SMs; the launch's per-SM end distribution is `p50 12.19, p90 14.46, max 15.87` and SM 0 holds exactly one task from
+0.00 to 15.87 with nothing after it. Every GEMM finishes earlier. So for 30 of the 40 layers, no placement, no GEMM grid
+and no weight-fetch change can move the span: it is `sparse_attn`'s own 16.5 us, and it is what the objective's
+utilisation divides by.
+
+**Its interior, from the per-task stamps (`stage0`, `stage1`) over all 8 kinds:**
+
+| phase | window layer | indexer layer |
+| --- | --- | --- |
+| task start -> window rounds done | 8.0-12.4 | 16.2-17.1 |
+| rounds done -> pass done | 5.6-7.2 | 10.8-11.6 |
+| pass done -> task end | 0.58-0.83 | 0.64-0.74 |
+
+The indexer layers are not slower because of a skew: all ten of their tasks take 28.58 us to the hundredth and finish
+within 0.23 us of each other, while the layer's 138 GEMM SMs are done at p50 19.17. Their rounds and pass are both
+about double a window layer's, which is the compressed list they read instead of a 640-key window.
+
+**What this leaves, in the objective's own units.** A window layer is 32.34 MB over 18.6 us = 1.74 TB/s = 21.8 pct, and
+80 pct of 8 TB/s would need 5.05 us -- shorter than the 5.6-7.2 us pass that finishes after the window rounds. The
+indexer layers have 9.4 us of a 28.6 us span in which 138 SMs are idle, so they are the one shape where more CTAs would
+help, but `SA_HEAD_TASK` is a build flag that the Python grid derivation reads from the environment for the whole
+process, and every attention layer shares one module (13.ar.108), so it cannot be set for them alone without giving up
+the sharing.
+
+**Also corrected: the dry-pass sweep's own bookkeeping.** Enumerating the schedule entries with `dry = YES` gives, for
+the attention launch, `q_norm` (all layers) and `indexer_topk` (the 7 index layers); for the MoE launch, `act_quant` (2
+tasks), `topk_route`, `sum_store`, `hc_post_combine` (all layers) and `engram_gate` (L0 only). `gemm_tile`,
+`gemm_fp8_tile`, `sparse_attn` and `hc_coef` have **no dry pass at all**, so four of the nine names in 13.ar.166's
+screen were no-ops and their exact landing on the control is not evidence either way. The unscreened ones are
+`indexer_topk` and `engram_gate`; the paired result is in the entry that follows the confirmation run.
+
+**The two unscreened dry passes, measured (A B B A, 40 layers, 24 steps):**
+
+| run | `NODRY` | median | min | p90 | tok/s |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `act_quant,hc_post_combine` | 1995.6 | 1988.6 | 2001.2 | 501 |
+| 2 | `+indexer_topk,engram_gate` | **1990.6** | 1980.4 | 1995.0 | 502 |
+| 3 | `+indexer_topk,engram_gate` | **1990.7** | 1984.3 | 1994.9 | 502 |
+| 4 | `act_quant,hc_post_combine` | 2000.7 | 1992.6 | 2007.1 | 500 |
+
+Both arms beat both controls on the median, the min and p90, and the two arms agree to **0.1 us** while the two
+controls spread 5.1 us. Mean **-7.5 us** (`indexer_topk` alone in the REPS=12 screen was inconsistent, -4.0 and -0.4,
+which is why the pair was carried to the full setting). `indexer_topk` justifies it on its own terms: it is the longest
+node that carries a dry pass -- 10.8-11.6 us of pass on the index layers, 28.6 us of task -- and it has one task a
+SM, so its stand-in is an entire extra pass with nothing to overlap.
+
+**Shipped and gated.** The default is now `act_quant,hc_post_combine,indexer_topk,engram_gate`, verified to load with
+no environment set. The gate run above (arm 2) is that configuration:
+
+| | |
+| --- | --- |
+| dump files | **7769 of 7769 bit-identical** to `runs/e2e40_c0.h7Yz4v` |
+| logits | relRMS 0.03816, scale 0.994483, resid 0.03776, argmax 343/343 |
+| logits sha256 | `943186ff19f0c16d...` |
+
+With 13.ar.165 and 13.ar.166 that is **-79.3 us** of launch overhead at constant arithmetic, from 2066.5 us (the
+pre-13.ar.165 default) to 1990.6 us, 484 -> 502 tok/s.

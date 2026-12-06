@@ -47,11 +47,18 @@ from typing import Dict, List, Optional
 # the sums are on their way", but with warm = false every wait is skipped, so on the SMs where this node is last (the
 # tail of 4 of the 8 attention kinds) the pass is pure serial execution added to the launch's span. The node is also
 # the only 4-CTA one, so it is the one whose dry pass repeats on 4 SMs at once. Bit-identical.
-# The other 7 names were screened and kept: gemm_tile/gemm_fp8_tile/sparse_attn/q_norm/hc_coef are within noise and
-# topk_route (+10) and sum_store (+14) are measurably WORSE off (their code stays cold), so the list is not
-# "all single-task nodes" but exactly these two.
+# What else carries a dry pass, and why it is not in the list: enumerating the schedule entries with dry = YES gives
+# q_norm (all layers, screened: +0.2, neutral), topk_route (+10.1) and sum_store (+14.2) -- both measurably WORSE with
+# the pass off, their code stays cold -- and engram_gate (L0 only). gemm_tile, gemm_fp8_tile, sparse_attn and hc_coef
+# have no dry pass at all, so an arm naming them is a no-op and reads exactly on the control; they are not evidence
+# either way. So this list is not "all single-task nodes", it is the ones whose stand-in buys nothing.
+# (13.ar.167) indexer_topk and engram_gate join it: A B B A at 40 layers, 24 steps, the two arms 1990.6/1990.7
+# against controls 1995.6/2000.7 (-7.5 us; both arms beat both controls on median, min and p90, and the arms agree to
+# 0.1 us). indexer_topk is the longest node that carries a dry pass (28.6 us of pass on the index layers) and it has
+# one task per SM, so its stand-in is a whole extra pass; engram_gate is L0's only dry node.
 # NODRY= (explicitly empty) restores the pass for every name.
-NO_DRY_TASKS = frozenset(t for t in os.environ.get('NODRY', 'act_quant,hc_post_combine').split(',') if t)
+NO_DRY_TASKS = frozenset(t for t in os.environ.get('NODRY',
+                                                  'act_quant,hc_post_combine,indexer_topk,engram_gate').split(',') if t)
 
 
 # ---------------- schedule file ----------------
