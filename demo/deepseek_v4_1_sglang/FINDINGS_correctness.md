@@ -15848,6 +15848,60 @@ attn24 +8.6, attn28 +7.3, moe13 +6.2, attn13 +4.9, attn0 +4.8; the rest <= +0.7;
 levers on the ledger above (`IT_CSRC_FAST`'s uncovered `kb < nb` path, the engram straggler, and an env-only
 `EPDL`/`STATIC_CNT_POLL_NS` probe) and take the clean window when it opens.
 
+### 13.ar.163 -- sixth change inside the attention launch, and the methodology that explains all six: only the step responds, and the span metric has a +/-0.25 us floor
+
+**The epilogue's division, priced and then bounded.** The tail of `sparse_attn` divides 16 heads x 512 columns by the
+softmax denominator (`__fdiv_rn`, 32 per thread, all by the same per-head `den`) and rounds to bf16, behind a barrier
+that waits for the slowest warp. Replacing it with a multiply by a precomputed reciprocal -- a measurement build, not
+bit-exact, never shipped -- prices it:
+
+| build | attn0 | attn1 | attn2 | attn3 | attn4 | attn5 | attn6 | attn7 | mean | launch span mean |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `__fdiv_rn` | 1.70 | 1.70 | 6.67 | 3.91 | 4.65 | 3.38 | 3.69 | 4.16 | **3.73** | 20.20 |
+| multiply | 0.99 | 0.72 | 5.00 | 2.98 | 3.69 | 3.38 | 2.49 | 2.53 | **2.72** | 18.10 |
+
+1.01 us of the epilogue is the division, and the span moves 2.1 us. At 40 layers, `REPS=24`, paired:
+
+| pair | `__fdiv_rn` | multiply | |
+| --- | --- | --- | --- |
+| 1 | 2075.7 | 2079.3 | +3.6 |
+| 2 | 2277.1 (13.ar.155's contention mode) | 2076.4 | discarded |
+
+**Neutral, again -- and that is the sixth.** The list on this one node: 3-deep window ring (13.ar.158, +1.8), shared
+`prefetch.global.L2` (13.ar.159, +0.4 span), unrolled store loop (13.ar.159, +2.2), 576-B bulk rows (13.ar.160, +1.9),
+spread `evict_last` loads (13.ar.161, +2.4), the epilogue's division (this entry, +3.6). Two of them lowered the node's
+own measured time and none of them lowered the step.
+
+**The methodology, stated once so it stops being rediscovered.** Two facts taken together:
+
+1. **The `LAYERS=8 REPS=1` task-dump span has a floor of about +/-0.25 us, and up to +/-1.2 across differently-stamped
+   builds.** Identical-base builds measured 18.96, 19.18 and 19.46 us of mean launch span. Every "the span fell by 0.6"
+   in 13.ar.159-161 is inside that floor; the epilogue's 20.20 -> 18.10 is near its edge. Only the 40-layer
+   `REPS=24` step -- which averages 24 steps and runs the whole model -- is precise enough to separate a real effect
+   from noise, and it has said "no" six times while the node-level dumps said "yes".
+2. **The step responds to exactly one thing so far: placement** (13.ar.156, -67.6 us, 3 of 3 pairs). Not to any kernel
+   body. The consistent explanation is 13.ar.160's: a launch's span is `max` over its tasks' finish times, and a
+   shortening changes the step only when it shortens the task that *ends* the launch on the SM that carries it. Six
+   changes moved their own node; none moved that one.
+
+**Where the layer's time actually goes, from the same dump.** A clean layer's period is exactly its two launch spans
+plus the two boundary gaps: attn3 through attn4 is 47.04 us = 19.78 + 1.15 + 24.90 + 1.22. So at 40 layers the launches
+are 40 x 45.6 = 1824 us of the 2051.7 measured, the gaps 40 x 2.4 = 96 us, and the remaining ~130 us is the step
+bracket's own edges (the first launch's start and the last's completion).
+
+| term | us a layer | share | measured state |
+| --- | --- | --- | --- |
+| attention launch | 20.46 | 40 pct | span = `max(rounds, q) + pass + tail`; six shortenings measured zero |
+| MoE launch | 25.15 | 49 pct | chain-locked: route 0-5.25 -> topk 5.76 -> act_quant 8.48 -> sum_store 8.96-24.90 |
+| the two boundary gaps | 2.4 | 5 pct | 1.15-1.47 us each, a grid launch's floor |
+| the step bracket's edges | ~3 | 6 pct | first start, last completion |
+
+**The objective's metric.** 50.5 MB through the 20.46 us attention span is 2.47 TB/s, **30.8 pct** of 8 TB/s. The
+recorded basis was 14.7 pct. Nothing in this turn's work moved it, and the honest reading of six failed attempts plus
+13.ar.160's model is that the weight fetch is not where a factor of 2.6 remains: the launch spends ~13 us moving the
+bytes (3.9 TB/s while it does) and ~7.5 us in a tail with no bytes in it, and every attempt to compress either has
+been absorbed. Two launches a layer cannot produce 7.9 us.
+
 ### 13.ar.161 -- fifth request-shape change on the window fetch: real `evict_last` loads from the tasks that do not own the window, measured neutral
 
 13.ar.159's hint-only version (`prefetch.global.L2`) was *worse* because hints are droppable and only add queue
