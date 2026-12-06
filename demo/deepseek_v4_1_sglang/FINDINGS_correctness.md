@@ -17907,3 +17907,23 @@ bandwidth, 13.ar.188's padding) both came from attributing a measured number to 
 that decides it; the geometry is now on the record for the MoE node.
 
 **No code change, nothing shipped, default untouched** (1990.7 us / 502 tok/s, 7769/7769 bit-identical, 13.ar.188's gate).
+
+## 13.ar.190.  A limit on 13.ar.189's FLOP figure
+
+13.ar.189's shape claim is verified from the code and stands: M is the weight rows and is 128, fully used; N is `TW = T = 8`,
+which is the tensor core's minimum N granularity; no tile is padded. The retraction of 13.ar.188 rests on that and only that.
+
+The **derived** part does not carry the same weight and should not be quoted as if it did. 13.ar.189 stated "160 MMAs,
+41.9 MFLOP, 6.2 TFLOPS on one SM" by taking `nst = 20` stages x `na = 2` atoms x four `mma_mx` calls per atom at
+`M128 x N8 x K128`. What that misses: the four calls step the descriptor by +2, +4, +6 (`dw + 2` and so on), and `mkdesc`
+encodes its address as `(a & 0x3FFFF) >> 4` over a "128-B swizzled K-major tile, 1024-B stride". A +2 step is therefore 32
+bytes, which does not correspond to a whole 128-row or 128-K block, so the four calls are sub-tiles of the atom rather than
+four independent 128-row MMAs. The **count** of 160 accumulating MMAs and the 85 ns-per-MMA derivation are consequently not
+established, and neither is the 6.2 TFLOPS figure.
+
+What remains sound without that arithmetic: the accumulator is accumulated in place (`en = 1`) across the stages, the two
+issuers own separate accumulator regions, and the entry completes 832 ns after its last stage is issued (13.ar.188's direct
+measurement). The conclusion that the head is bound by the N=8 instruction shape rather than by fetch, staging or
+placement does not depend on the FLOP figure -- N=8 is stated by the code and the tensor core has no narrower N.
+
+Recorded so the next reader does not build on the 6.2 TFLOPS number. No code change.
