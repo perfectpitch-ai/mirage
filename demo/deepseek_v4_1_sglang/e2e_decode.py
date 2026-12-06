@@ -3696,7 +3696,11 @@ if a.spans:
                 _e = _npx.sort(_end[_used] - _st) / 1e3
                 _b = _npx.sort(_beg[_used] - _st) / 1e3
                 if _e.size:
-                    print(f"[smv] {_nm} " + " ".join(f"{x:.1f}" for x in _e), file=_s.stderr, flush=True)
+                    _idx = _npx.nonzero(_used)[0]
+                    _order = _npx.argsort(_end[_used] - _st)
+                    print(f"[smv] {_nm} " + " ".join(f"{int(_idx[k])}:{(_end[_used] - _st)[k] / 1e3:.1f}"
+                                                     for k in _order),
+                          file=_s.stderr, flush=True)
                     print(f"[sms] {_nm} nsm={_e.size} end p0={_e[0]:.2f} p50={_e[_e.size//2]:.2f} "
                           f"p90={_e[int(_e.size*0.9)]:.2f} p100={_e[-1]:.2f} | "
                           f"start p0={_b[0]:.2f} p50={_b[_b.size//2]:.2f} p100={_b[-1]:.2f}",

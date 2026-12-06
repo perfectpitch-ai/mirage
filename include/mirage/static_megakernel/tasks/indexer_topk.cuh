@@ -67,6 +67,26 @@ __host__ __device__ constexpr size_t it_cta_scratch_bytes(int tokens, int ktop,
     }                                                                          \
   }
 
+// (13.ar.193) DIAGNOSTIC ONLY, never a default: build the CSRC block out entirely (the clear, the bkeys fill, the
+// select and the mask write) to settle whether L20's post-release tail is that block at all. 13.ar.100 removed the
+// block's parts one at a time and the tail never moved, so this removes all of it and nothing else.
+#ifndef IT_CSRC_NOP
+#define IT_CSRC_NOP 0
+#endif
+// (13.ar.195) DIAGNOSTIC ONLY. Splits the CSRC block so its cost can be attributed: bit 0 skips the clear, bit 1
+// takes the degenerate path (kb == nb: no select, no compact), bit 2 skips the mask write. Arms other than 0 leave
+// the mask wrong for the Reindex layers downstream, so only the L20 span is a valid reading from them -- that span is
+// set by this block alone.
+#ifndef IT_CSRC_SKIP
+#define IT_CSRC_SKIP 0
+#endif
+// (13.ar.196) DIAGNOSTIC ONLY. With IT_CSRC_NOP on, adds a copy of the whole candidate-block body behind a guard the
+// compiler cannot fold (n < 0 never holds at runtime: n = min((p + 1) / R, CAP) >= 0). Emitted code, never executed:
+// if the span returns to its CSRC value the cost is the block's code bytes, not its arithmetic.
+#ifndef IT_CSRC_CODEBLOAT
+#define IT_CSRC_CODEBLOAT 0
+#endif
+
 // (13.ar.99) IT_CSRC_FAST: when TOPB >= nb the candidate blocks' select is a no-op -- every block is selected, so
 // the threshold is the minimum and the compaction emits all of them, and the only thing either computes is
 // `bkeys[b] != IT_KEY_NINF`. At n = 15953, nb = 1995 and TOPB = 2048, so that is always the case here. 0 restores
@@ -467,9 +487,10 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
   if (tid == 0) {
     cnt_add(done_cnt + t, 1); // release: the CTA's stores before (the barrier)
   }
-  if constexpr (CSRC) { // after the release: only later launches read them
-    int const nb = (n + 7) / 8, kb = min(TOPB, nb);
-    for (int b = tid; b < nb; b += 256) {
+#if IT_CSRC_CODEBLOAT
+  if (n < 0) { // unreachable at runtime (n >= 0); the same body, so the same code bytes
+    int const nb2 = (n + 7) / 8, kb2 = min(TOPB, nb2);
+    for (int b = tid; b < nb2; b += 256) {
       uint32_t m = 0;
       for (int i = 8 * b; i < min(8 * b + 8, n); i++) {
         m = max(m, (uint32_t)keys[i]);
@@ -477,24 +498,56 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       bkeys[b] = (uint16_t)(b == (n - 1) / 8 ? IT_KEY_PINF : m);
     }
     __syncthreads();
-    unsigned char *const cb = cand + (size_t)t * (CAP / 8);
+    unsigned char *const cb2 = cand + (size_t)t * (CAP / 8);
     for (int b = tid; b < CAP / 8; b += 256) {
-      cb[b] = 0;
+      cb2[b] = 0;
     }
     __syncthreads();
-    if (kb >= nb && IT_CSRC_FAST) {
+    if (kb2 > 0) {
+      uint32_t tk;
+      int gt;
+      it_select(bkeys, nb2, kb2, hist, tk, gt);
+      it_compact(bkeys, nb2, tk, kb2 - gt, red, nullptr, [&](int b, int) {
+        cb2[b] = bkeys[b] != IT_KEY_NINF;
+      });
+    }
+    __syncthreads();
+  }
+#endif
+  if constexpr (CSRC && !IT_CSRC_NOP) { // after the release: only later launches read them
+    int const nb = (n + 7) / 8, kb = min(TOPB, nb);
+    if (!(IT_CSRC_SKIP & 8)) {
+      for (int b = tid; b < nb; b += 256) {
+        uint32_t m = 0;
+        for (int i = 8 * b; i < min(8 * b + 8, n); i++) {
+          m = max(m, (uint32_t)keys[i]);
+        }
+        bkeys[b] = (uint16_t)(b == (n - 1) / 8 ? IT_KEY_PINF : m);
+      }
+    }
+    __syncthreads();
+    unsigned char *const cb = cand + (size_t)t * (CAP / 8);
+    if (!(IT_CSRC_SKIP & 1)) {
+      for (int b = tid; b < CAP / 8; b += 256) {
+        cb[b] = 0;
+      }
+    }
+    __syncthreads();
+    if (kb >= nb && (IT_CSRC_FAST || (IT_CSRC_SKIP & 2))) {
       // (13.ar.99/100) kb == nb: every block is selected, so the threshold is the minimum and the compaction
       // emits all nb of them. The only thing either computes is `bkeys[b] != IT_KEY_NINF`, and bkeys is only the
       // per-block minimum with the last block pinned -- so read `keys` directly and skip the bkeys array, the
       // clear, and both barriers. Skipping the select alone left the tail at 13.9 us: it was in the bkeys fill.
       // Same predicate, same bytes: a block is selected unless all 8 of its keys are -inf, and the last block's
       // pin (PINF) makes it selected, which IT_KEY_PINF != IT_KEY_NINF already says.
-      for (int b = tid; b < nb; b += 256) {
-        uint32_t m = 0;
-        for (int i = 8 * b; i < min(8 * b + 8, n); i++) {
-          m = max(m, (uint32_t)keys[i]);
+      if (!(IT_CSRC_SKIP & 4)) {
+        for (int b = tid; b < nb; b += 256) {
+          uint32_t m = 0;
+          for (int i = 8 * b; i < min(8 * b + 8, n); i++) {
+            m = max(m, (uint32_t)keys[i]);
+          }
+          cb[b] = b == (n - 1) / 8 || m != IT_KEY_NINF; // the last block keeps its pin
         }
-        cb[b] = b == (n - 1) / 8 || m != IT_KEY_NINF; // the last block keeps its pin
       }
     } else if (kb > 0) {
       uint32_t tk;

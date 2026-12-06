@@ -18045,3 +18045,108 @@ placement or a wider grid can recover, and both were the last candidates with th
 that prints each launch's absolute interval, its gap to the previous one and, on request, the full per-SM end
 vector. Gate on it: median **1992.9 us** (min 1982.8, p90 2000.9), **502 tok/s**, and **7769 of 7769 dump files
 bit-identical** against `runs/e2e40_c0.h7Yz4v`.
+
+### 13.ar.194 The flag that never reached nvcc: run_e2e40.sh overwrites DSV41_STATIC_FLAGS, so 13.ar.100's three "the fix changes nothing" readings were measurements of an unmodified kernel -- re-run through EXTRA, L20's candidate block is 14.3 us ON the critical path and its tail p100 falls 46.2 -> 33.5
+
+`run_e2e40.sh` line 123 assigns the variable outright:
+
+    export DSV41_STATIC_FLAGS="-DSTATIC_RING_STAGES_T16=${RING:-6} ${HTFLAG} ${DSV41_NBAR_FLAG} ${DSV41_XSETS_FLAG} ${EXTRA:-}"
+
+so anything passed as `DSV41_STATIC_FLAGS="..."` on the command line is replaced before the child process starts. `EXTRA=` is
+the only way in. Every arm recorded below therefore carries a check that its flag appears in the printed `building the
+layer:` nvcc command, and every arm without that check is void.
+
+**What this invalidates.** `13.ar.100` removed the candidate-block body three ways (`IT_CSRC_FAST` with the select
+skipped, `IT_CSRC_FAST` with `bkeys` gone, and the whole block) and read "the tail is unchanged, so L20's 14 us is not
+in the candidate-block selection". Those three arms were built with `DSV41_STATIC_FLAGS`, so `IT_CSRC_FAST` was 0 in all
+of them and all three measured the unmodified kernel. 13.ar.195/196 below re-measure the same changes through `EXTRA`.
+
+**The measurement that settles it.** 40 layers, position 31906, paired inside one session, flag verified in nvcc
+(11 build commands), L20's per-SM end stamps:
+
+| arm | L20 attention span | L20 p100 (its last SM) | L20 period |
+|---|---|---|---|
+| baseline | 46.2 | 46.18 | 71.87 |
+| `-DIT_CSRC_NOP=1` (block removed) | 34.0 | 34.02 | **61.22** |
+| `-DIS_SHARDS=8` (counter sharding, real this time) | -- | 47.84 | -- |
+
+Removing the block drops L20's own span by 12.2 us, its **period by 10.65 us** (71.87 -> 61.22), and the attention
+span sum by 17.5 us over the 40 layers. The candidate block is therefore on the critical path, and `IS_SHARDS=8` is
+neutral-to-worse (47.84 against 46.18) now that it actually compiles -- that candidate is closed for real.
+
+**Nothing shipped.** `IT_CSRC_NOP` leaves the candidate mask zero, which the Reindex layers read, so its dump differs
+from the baseline in 2985 of 7769 tensors from `attn24_buf_scores` onward and its step number is polluted by downstream
+layers doing less work (1984.3 against 1986.7 is not the win). Its L20 span reading is valid because that span is set
+by this block alone. The shipped default stays at 1986.7-1994.7 us / ~503 tok/s.
+
+### 13.ar.195 L20's candidate block decomposed: only the bkeys fill costs anything (5.4 us of 12.2), the clear, select and mask write are free, and the 8 us in between is released only by removing the whole `if constexpr`
+
+`IT_CSRC_SKIP` is a bitmask over the block's four parts (bit 0 the clear, bit 1 the select/compact, bit 2 the mask write,
+bit 3 the `bkeys` fill), added as a diagnostic. Each arm below is one 40-layer run with the flag verified in nvcc.
+
+| skip | what it drops | L20 p100 | vs baseline |
+|---|---|---|---|
+| 0 | nothing | 46.30 | -- |
+| 1 | clear | 46.08 | -0.2 |
+| 2 | select/compact | 47.87 | +1.6 |
+| 4 | mask write | 45.70 | -0.6 |
+| 7 | clear, select, mask write | 46.37 | +0.1 |
+| 8 | `bkeys` fill | **40.93** | **-5.4** |
+| 9 | clear, fill | 41.31 | -5.0 |
+| 15 | all four | 42.02 | -4.3 |
+| `IT_CSRC_FAST=1` | the real fix's fast path | 47.94 | +1.6 |
+
+**The fill is the only part with a cost.** 1995 blocks, each a max over 8 keys from shared memory: 5.4 us. Dropping the
+clear, the select, the compaction and the mask write all together recovers 4.3 us, i.e. nothing beyond the fill.
+
+**8 us is released only by the whole `if constexpr`.** `skip=15` leaves every statement out but keeps the block's
+trailing `__syncthreads()`, and measures 42.02; removing the block entirely measures 33.54-34.02 in the same session.
+So the residual 8 us is the trailing barrier plus what surrounds it, not any statement in the block. The barrier is
+what a decomposed fix has to avoid: a candidate-block change that still ends in a `__syncthreads()` on L20's single
+CTA cannot recover it.
+
+**`IT_CSRC_FAST=1` is now measured properly and it is a loss** (47.94 against 46.30): its fast path removes the fill,
+the clear and the select for the degenerate `kb == nb` case, but it also re-reads `keys` with a max over 8 for every
+block -- the same 5.4 us fill, just not writing to `bkeys` -- and it keeps the trailing barrier. `13.ar.100` read it as
+"neutral", which is the reading of an unmodified build.
+
+### 13.ar.196 The 8 us is not code bytes: emitting the same body behind an unreachable guard under `IT_CSRC_NOP` leaves the L20 span at 33.3, so the cost is the executed block and its barrier, not instruction fetch
+
+`IT_CSRC_CODEBLOAT` copies the entire candidate-block body behind `if (n < 0)`, which cannot hold at runtime (`n =
+min((p + 1) / R, CAP) >= 0`). The code is emitted, never executed:
+
+| arm | L20 p100 | step |
+|---|---|---|
+| `IT_CSRC_NOP=1` | 33.54 | 1980.3 |
+| `IT_CSRC_NOP=1 IT_CSRC_CODEBLOAT=1` | **33.34** | 1980.4 |
+
+The same instruction bytes, reachable but never taken, cost nothing. Combined with 13.ar.195 that leaves exactly one
+term: the block's executed `__syncthreads()` on the layer's single candidate CTA, at the very end of a launch whose
+other 147 SMs have already finished. This is the same failure shape 13.ar.156 measured for `hc_post_combine` -- a
+four-CTA tail on an otherwise empty grid -- and it means the fix is placement and dependency, not arithmetic.
+
+**Same-session ladder, and what does not reproduce.** Five arms in one session (cross-session drift on this machine is
+a few us, 13.ar.155), `REPS=8`, the flag verified in nvcc each time:
+
+| arm | median step |
+|---|---|
+| baseline | 1994.7 |
+| `skip=15` | 1986.6 |
+| `IT_CSRC_NOP` | 1980.4 |
+| baseline (repeat) | 1992.7 |
+| `skip=15` (repeat) | **1992.7** |
+
+`skip=15` does **not** reproduce: its second reading is identical to the second baseline, so its 8.1 us first reading is
+inside the drift. Only `IT_CSRC_NOP` separates from both baselines (1980.4 against 1994.7/1992.7), and that arm's step
+is not admissible because its dump differs in 2985 tensors. **The span reading is the reproducible result** -- L20 p100
+46.18 -> 33.54, its period 71.87 -> 61.22, both stable across four independent runs -- and the step-level conversion of
+that 12 us remains unproven. It cannot be proven with these arms, because the only arm that removes the block also
+removes the mask the Reindex layers read.
+
+**Why the trailing barrier cannot simply be deleted.** The generated task loop has no barrier between tasks
+(`static_schedule.py`: `for (int ti = 0; ti < MAX_TASKS_PER_SM; ti++) { ... switch (tk.node) { ... } ... }`), so every
+task function is responsible for leaving shared memory safe for the next one on its SM. The block's trailing
+`__syncthreads()` is that responsibility, which is why removing statements under it (13.ar.195) recovers almost nothing.
+On L20 that task is the **only** task on its SM (13.ar.192: SM 10 carries `n52` alone), so the barrier orders this CTA
+against a next task that does not exist. Eliding it for a last-in-list task needs a per-task bit in `StaticTask` from the
+scheduler -- a schedule-level change, and the concrete next step.
