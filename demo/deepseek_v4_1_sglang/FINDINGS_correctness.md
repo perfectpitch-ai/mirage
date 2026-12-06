@@ -15848,6 +15848,91 @@ attn24 +8.6, attn28 +7.3, moe13 +6.2, attn13 +4.9, attn0 +4.8; the rest <= +0.7;
 levers on the ledger above (`IT_CSRC_FAST`'s uncovered `kb < nb` path, the engram straggler, and an env-only
 `EPDL`/`STATIC_CNT_POLL_NS` probe) and take the clean window when it opens.
 
+### 13.ar.154 -- the compressed pair's unpack is a row-at-a-time global read too, and staging it moves the tail to `hc_post_combine`
+
+**The same defect, on the other six layers.** `sa_unpack_k`'s V4 branch is
+`for (int r = w; r < KEYS; r += 8) sa_v4_load16(cache, ids[pair * KEYS + r], l, ks + r * SA_QLD + 16 * l)` -- one
+dependent global load a row, 16 rows a warp -- and `sa_stage_k` is `if constexpr (!V4) sa_stage_rows<KEYS>(...)`, i.e. for
+a V4 row it stages nothing. The split path's `sa_stage_k` + `cp.async.wait_all` + `__syncthreads` in front of it is a
+barrier over an empty group: measured at 1.3-2.0 us of nothing on every compressed kind.
+
+Bracketing the pair (`SA_STAMP0=47`, `SA_STAMP1=48`) on the 13.ar.153 build gives the split's interior:
+
+| kind | stage + wait | **unpack** | the rest | task span |
+| --- | --- | --- | --- | --- |
+| attn3 | 1.34 | **10.69** | 7.07 | 19.10 |
+| attn4 | 1.95 | **10.32** | 7.82 | 20.10 |
+| attn5 | 1.73 | **10.74** | 7.81 | 20.27 |
+| attn6 | 1.54 | **10.82** | 7.79 | 20.14 |
+| attn7 | 1.92 | **10.66** | 7.26 | 19.84 |
+
+10.7 us is 16 round trips of ~0.67 us, which is what 16 dependent row loads cost. The conversion itself is not the cost:
+an in-isolation benchmark of the exact chain (`cvt.rn.f16x2.e2m1x2` x4, the shift/mask to bf16 and the 4 `hmul2`, eight
+chains in flight as the real 4-row group runs them, 8 warps a CTA) is ~1.5 ns a value per warp, i.e. ~0.8 us for the
+256 values a thread converts.
+
+**`SA_V4_USTAGE` stages it the way 13.ar.153 stages the window.** 32 rows a round (8 warps x 4) into two ping-pong buffers
+of `SA_OFF_X` -- the `!V4` staging area, which a V4 row's 576 B layout never uses (the 128 x 288 B layout is 36.9 KB and
+two 32-row buffers of 576 B are 36864 B exactly) and which is dead once the tail writes O -- with the next round's
+`cp.async` group in flight (`wait_group 1`) while this round converts out of SMEM. The 8 scale bytes a row go to a 2 x
+256 B region of the spare, taking `SA_SMEM` to 218.3 KB.
+
+| kind | unpack before | unpack after | node before | node after |
+| --- | --- | --- | --- | --- |
+| attn3 | 10.69 | 6.50 | 21.58 | 16.26 |
+| attn4 | 10.32 | 6.30 | 20.11 | 18.45 |
+| attn5 | 10.74 | 6.02 | 19.34 | 18.18 |
+| attn6 | 10.82 | 6.11 | 20.22 | 19.34 |
+| attn7 | 10.66 | 6.43 | 19.90 | 18.54 |
+
+The unpack is -4.3 us but the node only -2.1 on average: the segment after it (`MARK(48)` to the end, the pass) grows
+1.4-3.0 us. No register spill is reported and the staged rows are read back from the SMEM the copies already own, so the
+plausible cause is that the conversion's four rounds were previously spread over the row-at-a-time loads' latency and are
+now a concentrated burst of SMEM reads plus `ks` writes; it is recorded rather than explained.
+
+**And the launch tail moved off `sparse_attn`.** This is the entry's real content. With both stagings on, the last node
+of the attention launch is:
+
+| kind | 13.ar.153 span | tail | 13.ar.154 span | tail |
+| --- | --- | --- | --- | --- |
+| attn0 | 26.66 | gemm_fp8_tile | 26.62 | gemm_fp8_tile |
+| attn1 | 16.16 | sparse_attn | 16.00 | sparse_attn |
+| attn2 | 27.94 | sparse_attn | 27.55 | sparse_attn |
+| attn3 | 20.45 | sparse_attn | 19.10 | sparse_attn |
+| attn4 | 22.05 | sparse_attn | 21.89 | **hc_post_combine** |
+| attn5 | 20.13 | sparse_attn | 20.99 | **hc_post_combine** |
+| attn6 | 21.12 | sparse_attn | 21.98 | **hc_post_combine** |
+| attn7 | 19.42 | sparse_attn | 21.22 | **hc_post_combine** |
+
+On attn5/6/7 the two launch spans are *worse* by 0.9-1.8 us while the node they were priced against got 2 us faster: the
+`sparse_attn` win is exactly absorbed by `hc_post_combine`, which now ends after it. So `SA_V4_USTAGE` pays at the node
+and not at the step -- three paired 40-layer runs measure medians 2140.9 / 2134.0 against a control's 2139.9 / 2148.3 /
+2148.4 (one control-side run of the batch was lost to the intermittent multi-millisecond outlier storm, median 2707.4
+with p90 3260.5 and min 2126.7, the `stall` item, and is excluded). **-11 us on the median, which is real but is a
+sixth of what the node movement predicts.** Kept because it is bit-exact, because it is the prerequisite for anything
+that shortens `hc_post_combine`, and because a later compression of that node converts it into step time.
+
+**Gate.** `relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`, logits sha256
+`943186ff19f0c16d` (identical to the golden), 80 programmatic nodes, two launches a layer, and **7769 of 7769 dump files
+bit-identical** against `runs/e2e40_c0.h7Yz4v` on a 40-layer run (`e2e40_u1a3.rmMLQ4`). The ping-pong is exact because
+the staged bytes are the same bytes `sa_v4_load16` loads and `sa_dequant16` is the same call.
+
+**Where the objective now stands, and what sets it.** With `hc_post_combine` the tail on half the layer kinds, the
+attention launch's span is no longer a weight-fetch term at all. Its own brackets (13.ar.146's instrument,
+`HCP_STAMP0=0 HCP_STAMP1=1`, thread HCP_V, medians over the node's four parts):
+
+| kind | task start | start -> MARK(0) (the first 8 columns of every GPU landed) | MARK(0) -> MARK(1) (all columns combined) | MARK(1) -> end |
+| --- | --- | --- | --- | --- |
+| attn3 | 9.41 | 4.51 | 2.42 | 1.84 |
+| attn4 | 10.50 | 4.86 | 4.93 | 1.50 |
+| attn5 | 9.92 | 4.96 | 4.90 | 1.82 |
+| attn6 | 10.34 | 5.98 | 3.90 | 1.95 |
+| attn7 | 11.04 | 5.70 | 4.70 | 1.76 |
+
+So the launch's last 10-12 us is 4.5-6.6 us of waiting for the eight-rank land and 2.4-4.9 us of combining behind it, and
+that is now the term the objective's metric is divided by. `sparse_attn` is no longer the numerator's constraint; the
+eight-rank exchange at the end of every launch is (13.ar.143's item, now exposed rather than inferred).
+
 ### 13.ar.153 -- sparse_attn is the launch's tail now, and its prologue is one dependent load a row: cp.async takes the step to 2146.7 us / 468 tok/s
 
 **The tail moved.** With 13.ar.152's alternation gone every replay is the fast branch, so the launch's last node changed:

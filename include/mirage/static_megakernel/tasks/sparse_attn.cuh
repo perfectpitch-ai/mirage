@@ -103,6 +103,9 @@ constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
 // SA_V4_STAGE=0 restores the dependent global load a row.
 #define SA_V4_STAGE 1
 #endif
+#ifndef SA_V4_USTAGE
+#define SA_V4_USTAGE 1
+#endif
 constexpr int SA_WST_ROW = 576, // a V4 row: 448 B of fp8, then 128 B of bf16 RoPE
     SA_WST_N = 32;              // 8 warps x 4 rows a round
 constexpr int SA_CPAGE = 128;    // rows of a compressed page table's entry
@@ -124,7 +127,10 @@ constexpr int SA_OFF_X = SA_OFF_O,
     // four rows of registers (36 of them); this holds none.
     SA_OFF_W = SA_OFF_B + 16,
     SA_OFF_WF = SA_OFF_W + (SA_V4_STAGE ? SA_WST_N * SA_WST_ROW : 0),   // the rows 8 scale bytes each
-    SA_SMEM = SA_OFF_WF + (SA_V4_STAGE ? SA_WST_N * 8 : 0);
+    // (13.ar.154) the compressed pair's 32-row rounds ping-pong their rows in SA_OFF_X (the !V4 staging area: a V4 row
+    // is 576 B, so nothing else uses it, and it is dead once the tail writes O) and put their 8 scale bytes a row here.
+    SA_OFF_UF = SA_OFF_WF + (SA_V4_STAGE ? SA_WST_N * 8 : 0),
+    SA_SMEM = SA_OFF_UF + (SA_V4_STAGE ? 2 * SA_WST_N * 8 : 0);
 static_assert(SA_SMEM % 16 == 0 && SA_SMEM <= 220 * 1024,
               "sparse_attn: its shared memory from the base: the ring area "
               "and past it (no GEMM runs beside it on its SM; a GEMM refills "
@@ -1079,6 +1085,89 @@ __device__ __forceinline__ void sa_unpack_k(unsigned char const *cache,
           int const r = w + 8 * (base + g);
           sa_v4_place(a[g], b[g], sf[g], l, id[g], ks + r * SA_QLD + 16 * l);
         }
+      }
+    } else if (SA_V4_USTAGE && KEYS % SA_WST_N == 0) {
+      // (13.ar.154) the pair's rows 32 a round into two ping-pong buffers of SA_OFF_X, cp.async: one round trip exposed
+      // instead of KEYS / 8. The round's 4 rows a warp are the rows it converts, so the id it reads is the row it writes.
+      char *const ub = sm + SA_OFF_X;
+      char *const uf = sm + SA_OFF_UF;
+      uint32_t const ub0 = su32(ub), uf0 = su32(uf);
+      constexpr int R = KEYS / SA_WST_N;
+      auto u_issue = [&](int const rd) {
+        uint32_t const bb = ub0 + (uint32_t)((rd & 1) * (SA_WST_N * SA_WST_ROW));
+        uint32_t const fb = uf0 + (uint32_t)((rd & 1) * (SA_WST_N * 8));
+        char *const buf = ub + (rd & 1) * (SA_WST_N * SA_WST_ROW);
+        char *const sc = uf + (rd & 1) * (SA_WST_N * 8);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          int const r = rd * SA_WST_N + 4 * w + i;
+          int const id = ids[pair * KEYS + r];
+          char *const rowb = buf + (4 * w + i) * SA_WST_ROW;
+          uint32_t const d = bb + (uint32_t)((4 * w + i) * SA_WST_ROW);
+          if (id >= 0) {
+            auto const *row = sa_v4_data(cache, id);
+            if (l < 28) {
+              asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;" ::"r"(d + 16 * l),
+                           "l"(row + 16 * l)
+                           : "memory");
+              if (l == 0) {
+                auto const *sfp = row - (id % 128) * 576 + 128 * 576 + (id % 128) * 8;
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 8, 8;" ::"r"(
+                                 fb + (uint32_t)((4 * w + i) * 8)),
+                             "l"(sfp)
+                             : "memory");
+              }
+            } else {
+              auto const *rope = row + 448 + (l - 28) * 32;
+              asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;" ::"r"(
+                               d + 448 + (l - 28) * 32),
+                           "l"(rope)
+                           : "memory");
+              asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;" ::"r"(
+                               d + 448 + (l - 28) * 32 + 16),
+                           "l"(rope + 16)
+                           : "memory");
+            }
+          } else { // id -1: sa_v4_load16 writes a row of zeros
+            if (l < 28) {
+              *reinterpret_cast<uint4 *>(rowb + 16 * l) = make_uint4(0, 0, 0, 0);
+              if (l == 0) *reinterpret_cast<uint64_t *>(sc + (4 * w + i) * 8) = 0;
+            } else {
+              *reinterpret_cast<uint4 *>(rowb + 448 + (l - 28) * 32) = make_uint4(0, 0, 0, 0);
+              *reinterpret_cast<uint4 *>(rowb + 448 + (l - 28) * 32 + 16) = make_uint4(0, 0, 0, 0);
+            }
+          }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+      };
+      u_issue(0);
+#pragma unroll 1
+      for (int rd = 0; rd < R; rd++) {
+        if (rd + 1 < R) {
+          u_issue(rd + 1);
+          asm volatile("cp.async.wait_group 1;" ::: "memory"); // this round landed, the next is in flight
+        } else {
+          asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
+        __syncwarp(); // every lane's copies and zeros, and the scale byte lane 0 staged
+        char *const buf = ub + (rd & 1) * (SA_WST_N * SA_WST_ROW);
+        char *const sc = uf + (rd & 1) * (SA_WST_N * 8);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          int const r = rd * SA_WST_N + 4 * w + i;
+          char const *const st = buf + (4 * w + i) * SA_WST_ROW;
+          __nv_bfloat16 *const dst = ks + r * SA_QLD + 16 * l;
+          if (l < 28) {
+            sa_dequant16(*reinterpret_cast<uint4 const *>(st + 16 * l),
+                         (uint32_t)(unsigned char)*(sc + (4 * w + i) * 8 + l / 4), dst);
+          } else {
+            reinterpret_cast<uint4 *>(dst)[0] =
+                *reinterpret_cast<uint4 const *>(st + 448 + (l - 28) * 32);
+            reinterpret_cast<uint4 *>(dst)[1] =
+                *reinterpret_cast<uint4 const *>(st + 448 + (l - 28) * 32 + 16);
+          }
+        }
+        __syncwarp(); // this buffer is free for the round after next
       }
     } else {
 #pragma unroll 1
