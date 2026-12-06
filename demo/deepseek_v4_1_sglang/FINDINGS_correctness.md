@@ -17927,3 +17927,53 @@ measurement). The conclusion that the head is bound by the N=8 instruction shape
 placement does not depend on the FLOP figure -- N=8 is stated by the code and the tensor core has no narrower N.
 
 Recorded so the next reader does not build on the 6.2 TFLOPS number. No code change.
+
+## 13.ar.191.  The attention launch's span does not move when 99.4 pct of the layer's weights are already in L2 -- so its 22 us is a dependency chain, not a memory wait
+
+The whole-layer L2 prefetch (`DSV41_STATIC_PREFETCH_MB=64 DSV41_STATIC_PREFETCH_ALL=1 STATIC_PF_DRAIN=1`) was measured
+neutral twice (13.ar.29 at a 1.2 us window, 13.ar.55 and its re-test after the drain fix). Both nulls were taken on a shape
+that no longer exists: 13.ar.152 removed the two-step alternation (3240 -> 2175 us) and 13.ar.153/154 replaced the window
+and compressed-pair staging (span 28.7 -> 22.8 us). The record's own precedent is that such a null must be re-taken when
+the shape moves, so it was re-taken.
+
+**First, the arm has to be proven to have engaged**, because 13.ar.29 records exactly this trap -- a run that prefetched
+nothing and a run that prefetched and gained nothing look identical in the log. The generated code settles it:
+
+- `#define STATIC_L2_PREFETCH 8` in the attention layer's build.
+- The 8 ranges, read off the generated `static_host_init`'s `pf.` entries: `wq_a_weight` 6553600, `wq_a_scales` 204800,
+  `wq_b_weight` 5242880, `wq_b_scales` 163840, `wkv_weight` 2621440, `wkv_scales` 81920, `wo_a_weight` 8388608,
+  `wo_b_warp_weight` 5242880 -- **27.18 MB**.
+- That layer's weights plus scales are 27.34 MB, so the list is **99.4 pct** of them. Only `wo_b_scales` (0.16 MB per
+  rank) is outside it.
+
+So this is not a partial arm. Essentially the entire layer's weight working set is listed, and B300's L2 is 126.5 MB, so
+it fits with room to spare.
+
+**Result, paired and alternating, 40 layers, REPS=12, WARMUP=4:**
+
+| round | off | on |
+| --- | --- | --- |
+| 1 | 2610.0 (contention mode) | 1990.4 |
+| 2 | 1988.6 | 1988.4 |
+
+The fast-branch pairs are 1988.6 against 1988.4 and 1990.4: **neutral to within a microsecond, and the direction is
+slightly against the prefetch.** Min step is 1980.4-1984.5 on both. Round 1's `off` arm landed in the multi-ms contention
+mode 13.ar.155 identified, which is why the pairing is read from the fast branch rather than from the medians.
+
+**What this establishes, and it is more than another zero.** The objective's framing is that 50.5 MB through a 22 us span
+is 2.2 TB/s and should be pushed toward 8 TB/s. This measurement puts the whole working set in L2 *before the launch's
+GEMMs read it* and the span does not shorten by even 1 us. Therefore the GEMM stages are not waiting for their weights to
+arrive from HBM. The bytes are the right bytes, and moving them earlier changes nothing, so the time is spent somewhere
+else: in the serial chain of stages that cannot start until the previous stage's output exists.
+
+That closes the memory side of the objective against the only mechanism that could have worked at this level. The
+utilization figure is a *consequence* of the span, not a lever on it -- a 22 us span that is dependency-bound will read as
+2.2 TB/s no matter how the fetches are issued, and 80 pct of 8 TB/s would require 7.9 us, which is shorter than the chain's
+first stage alone. Three independent lines now agree: 28 fewer SMs leave the span unchanged (13.ar.147), 99.4 pct of the
+weights being resident leaves the span unchanged (here), and every per-stage shortening measured zero across
+13.ar.135/136/141/146/153/154.
+
+**Nothing shipped.** Default untouched: 1988.4-1990.4 us / ~503 tok/s. The value of the entry is that it retires the
+last memory-side candidate with a properly-engaged arm rather than an assumed one, and it sharpens what the objective
+actually requires -- fewer serial stages or cross-layer overlap, both of which break the two-launch invariant as it
+stands.
