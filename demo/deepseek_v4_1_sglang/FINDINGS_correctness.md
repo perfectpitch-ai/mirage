@@ -16639,3 +16639,68 @@ That closes the placement idea for the MoE: the levers left in the launch are th
 the knob is empty by design in the shared `static_schedule.py`, and shipping it means flipping that one line and
 re-gating on the built-in path (this entry is the measurement, not the rollout). No shared file was edited for the
 arm; it is env only.
+
+### 13.ar.164 -- the objective's utilisation, per layer: 20.3 pct model-wide (24.1 on its own basis), and the two measured facts that put 80 pct outside two launches
+
+Every utilisation figure in this ledger before now divided a byte count by a span that was not that byte count's
+span. 13.ar.156's "30.8 pct" is the clearest case: it took the 50.5 MB of L0/L13 -- the two heaviest of the 40 layers
+-- and divided it by the mean of the eight layer kinds' spans. Thirty of the 40 layers carry 32.34 MB, not 50.5, so
+the number was about 40 pct too high. This entry measures both terms per layer instead.
+
+**Method.** The bytes are each layer's gemm nodes' weight tensors, from the scheduler's own node parameters
+(`[0, K, N, ...]`: fp8 = 1 B, bf16 = 2 B, plus one e8m0 scale byte per 32 columns), summed over the layer's attention
+module on this rank -- the per-GPU shard, which is the shard whose span is being timed. The spans are `--spans` (the
+launch's start stamp to its last SM's end, read after the launches) on a 40-layer run.
+
+**Result: 1418.9 MB of attention weights moved in 873.2 us of attention launch across the 40 layers.**
+
+| | bytes | span | rate | of 8 TB/s |
+| --- | --- | --- | --- | --- |
+| all 40 layers | 1418.9 MB | 873.2 us | 1.62 TB/s | **20.3 pct** |
+| L0 + L13 (the objective's basis) | 103.3 MB | 53.7 us | 1.92 TB/s | **24.1 pct** |
+| the 30 window layers | 970.1 MB | 562.4 us | 1.72 TB/s | 21.6 pct |
+| the 3 indexer layers (2, 8, 14) | 146.6 MB | 95.1 us | 1.54 TB/s | 19.3 pct |
+| L20 | 43.9 MB | 47.2 us | 0.93 TB/s | 11.6 pct |
+
+Per layer: L0 51.7 MB 27.1 us 23.8 pct, L1 32.3 16.4 24.6, L2 48.9 32.7 18.7, L3-L7 32.3 18.2-20.3 19.9-22.2, L8 48.9
+32.8 18.6, L13 51.7 26.6 24.3, L20 43.9 47.2 **11.6**, L24/28/32/36 38.7 28.2-29.8 16.3-17.2, the rest 32.3
+17.4-19.8 20.4-23.2. The table is reproducible with `SPANS=1 LAYERS=40 REPS=1 ./run_e2e40.sh`; the schedule JSONs the
+byte sum reads are in the run's own `rank0/attn*_t1/schedules`.
+
+So the recorded 14 pct (43 us, the 12.62-era slow replay) is now **24.1 pct on the same basis** and **20.3 pct
+model-wide**, and 13.ar.156/152's 30.8 pct is retracted as an artefact of mixing the heaviest layer's bytes with the
+mean span.
+
+**What 80 pct would need, in the same units.** 80 pct of 8 TB/s is 6.4 TB/s, so a window layer's 32.34 MB would have
+to move in **5.05 us** and L0's 51.67 MB in 8.07 us. For scale, one measured term of the chain is already larger than
+that: `sparse_attn`'s own pass is 5.7 us (13.ar.159, 13.ar.160), before either weight stage or the `hc_post_combine`
+tail is counted. That is the arithmetic the objective is against, stated once with both terms measured on the same 40
+layers.
+
+**And it is not a property of the device.** A read-only probe on this GPU (grid-stride 128-bit over a 4 GB buffer)
+plateaus at **6.83 TB/s** and is flat across every shape that can matter here: 256/512/1024 threads per CTA at 1/2/4/8
+CTAs per SM gives 6.77-6.83 TB/s from four CTAs per SM up, and the launch's own MoE launch streams 106 MB at **>=7.0
+TB/s** (13.ar.161). So the memory system does deliver 80 pct of the 8 TB/s spec on a stream that has the bytes. The
+attention launch does not: it has 32 MB spread over a dependency chain whose critical path is 18.8 us.
+
+**The one-CTA-per-SM floor, measured.** The same probe at one CTA per SM, 256 threads and a single dependent load a
+thread gets **1.33 TB/s**; two CTAs 2.60, four 4.78, eight 6.83. The attention launch's 1.62-1.92 TB/s is therefore
+not a fetch inefficiency to be tuned: the launch is at the one-CTA operating point, and it is not fetching for most
+of its span (it is waiting on `sparse_attn`, whose 5.7 us pass and 11.2 us window rounds are the chain, 13.ar.160).
+
+**The two-CTA route -- 13.ai.7's own "~2x" -- is closed by shared memory, not by a knob.** The launch's dynamic
+shared memory is one value for every CTA in it, `STATIC_SMEM_BYTES = max(ring, sparse_attn)` = the 218.3 KB of
+`smem_sparse_attn` at this build's T = 8. Its own layout (`tasks/sparse_attn.cuh:104-134`) is: K buffer 133,120 B (59
+pct -- 128 rows x 520 B of bf16), O 33,280, the compressed staging 36,864, the window staging 18,688, and q/P/S/R/E/F
+33,072. Two CTAs per SM need **<= 113 KB**, so the K buffer alone would have to halve and three more terms would have
+to halve on top of that. `STATIC_RING_STAGES_T16 = 3` -- which drops the GEMM ring from 215 to 106 KB -- does not help
+either way: the launch's max is then `sparse_attn`'s own 218 KB, so occupancy stays one, and the arm does not even
+plan: `RING=3` leaves `wo_a` the sole candidate grid (8, 16, 1) against the (8, 8, 1) the fused path's `wap = 8` asks
+for, and the build refuses with `grid (8, 8, 1) is not one of [(8, 16, 1)]` (two paired runs, rc = 1 each, against
+2070.4 / 2064.5 us baselines).
+
+**Status.** Nothing is shipped by this entry and no default changed; it is the measurement the objective is defined
+against. What it changes is where the remaining work can be: with the peak reachable (the MoE launch proves it), the
+bytes fixed per layer, and the launch's occupancy pinned at one CTA by a 133 KB K buffer, the only term left in the
+ratio is the span -- and the span is the four-stage chain plus the cross-rank exchange, against which every
+per-stage shortening in 13.ar.135-163 has already been measured.
