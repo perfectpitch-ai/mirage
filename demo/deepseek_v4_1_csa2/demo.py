@@ -776,17 +776,29 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
         order = sorted(range(m, sms), key=lambda x: (len(lists[x]), x))
         return order[k % len(order)]
 
+    # (13.ar.157) insert in graph order. A list's order is the SM's execution order, and graph order is a topological
+    # order of the DAG, so appending a node anywhere breaks it: HC_SMS=min appended hc_coef (node 42) behind wo_b (34)
+    # and the checker found 6 of 368 tasks in a circle.
+    def _place(tk, sm):
+        idx = tk[0]
+        j = len(lists[sm])
+        for k, t in enumerate(lists[sm]):
+            if t[0] > idx:
+                j = k
+                break
+        lists[sm].insert(j, tk)
+
     hcmin = hcp_env == "min"
     for i, tk in enumerate(hcp):
         if hcmin:
-            lists[_lightest(i)].append(tk)
+            _place(tk, _lightest(i))
         else:
             lists[(int(hcp_env) + i) % sms].append(tk)
     if hc_light:
         for i, tk in enumerate(mix):
-            lists[_lightest(len(hcp) + i)].append(tk)
+            _place(tk, _lightest(len(hcp) + i))
         for i, tk in enumerate(coef):
-            lists[_lightest(len(hcp) + len(mix) + i)].append(tk)
+            _place(tk, _lightest(len(hcp) + len(mix) + i))
     return {"grids": grids, "lists": [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]}
 
 

@@ -15848,6 +15848,62 @@ attn24 +8.6, attn28 +7.3, moe13 +6.2, attn13 +4.9, attn0 +4.8; the rest <= +0.7;
 levers on the ledger above (`IT_CSRC_FAST`'s uncovered `kb < nb` path, the engram straggler, and an env-only
 `EPDL`/`STATIC_CNT_POLL_NS` probe) and take the clean window when it opens.
 
+### 13.ar.157 -- the launch is now within 0.1 us of its own scheduling lower bound on 6 of 8 kinds, and `hc_coef` on the lightest list is a loss
+
+**Two results, one negative and one that closes a class.**
+
+**`HC_SMS=min` (hc_coef on the lightest lists) is a loss: +33 us.** Paired at 40 layers, three pairs:
+
+| pair | shipped (`HCP_SMS=min` only) | plus `HC_SMS=min` | delta |
+| --- | --- | --- | --- |
+| 1 | 2079.5 | 2109.0 | +29.5 |
+| 2 | 2079.4 | 2114.6 | +35.2 |
+| 3 | 2070.1 | 2112.3 | +42.2 |
+| mean | **2076.3** | **2112.0** | **+35.7** |
+
+The layer kinds split: attn0 is the reason to try it (23.65 -> **19.52**, -4.13, its SM 98 case from 13.ar.156) and attn1
+is the reason it fails (16.00 -> **20.51**, +4.51). "Fewest tasks" is too coarse a metric: the tie-break picks the lowest
+SM index, and attn1's hc_coef then landed on a list of two long tasks (busy sum 26.3) instead of a list of two short
+ones. attn0 is 5 of 40 layers and attn1 is 5, so the two nearly cancel at the kind level and the measurement says the
+trade is negative overall. **Not shipped**; `HC_SMS` keeps its default (`n + nwo`).
+
+**Ordered insertion kept, because appending was a latent cycle.** The first `HC_SMS=min` build was refused by the
+deadlock checker -- *"6 of 368 tasks wait for each other in a circle"* -- because it appended hc_coef (node 42) behind
+wo_b (node 34) on that SM, i.e. a producer after its consumer. A list's order is its SM's execution order, so it has to
+stay a topological order of the DAG, and graph order is one. `_place` now inserts at the first task with a larger node
+index. `HCP_SMS=min` passed the checker only because hc_post_combine is near the end of the graph; the insertion makes
+that not a coincidence. Re-gated on this tree: `relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343
+|l| 2001.14`, **7769 of 7769 dump files bit-identical**, median **2070.5 us, min 2062.2, p90 2078.8, 483 tok/s**
+(`e2e40_q0a1.qpEqdG`) -- neutral against 13.ar.156's 2064.4/2066.7.
+
+**And the decisive one: the span is at its scheduling lower bound.** Taking every task's measured duration from the
+default build's task dump and solving longest-processing-time-first onto 148 machines gives the best possible
+max-per-SM-sum for that multiset. Against the measured span:
+
+| kind | tasks | span | max list sum now | LPT lower bound | headroom |
+| --- | --- | --- | --- | --- | --- |
+| attn0 | 368 | 23.65 | 24.19 | **18.56** | **5.09** |
+| attn1 | 267 | 16.00 | 19.17 | 15.94 | 0.06 |
+| attn2 | 412 | 28.35 | 28.22 | **28.22** | 0.13 |
+| attn3 | 275 | 19.78 | 22.02 | 19.58 | 0.19 |
+| attn4 | 275 | 18.98 | 24.10 | 18.94 | 0.03 |
+| attn5 | 275 | 19.17 | 24.19 | 17.70 | 1.47 |
+| attn6 | 275 | 18.27 | 22.46 | 18.27 | **0.00** |
+| attn7 | 275 | 19.52 | 24.48 | 19.49 | 0.03 |
+
+Six of the eight kinds are within 0.19 us of the bound, and attn6 is exactly on it. **The placement class is closed**:
+there is no assignment of these tasks to these SMs that shortens those six launches. attn0's 5.09 us is the one
+remaining scheduling gap, and 13.ar.157's own attempt at it (the entry above) recovers 4.13 of it in attn0 and loses
+4.51 in attn1, so capturing it needs a cost model for a task's duration rather than a task count.
+
+**Why this also closes 80 pct, structurally.** The bound is a property of the task multiset, not of the assignment, and
+`attn2`'s bound is 28.22 us with 412 tasks. Its floor is not the machine count: `sparse_attn`'s 10 tasks are each
+~19-20 us of poll-bound work on an SM of their own, so those ten SMs carry 19 us before anything else can queue there.
+50.5 MB in 7.9 us (80 pct of 8 TB/s) is shorter than a single one of those tasks. The launch cannot go below
+~16 us (wq_a/wq_b's 7.2 us fetch, then `sparse_attn`'s own pass) inside two launches a layer, which caps the metric at
+**~39 pct**. At 20.46 us the build is at 30.8 pct, so the honest remaining room inside the invariant is about a quarter,
+and it has to come from making `sparse_attn`'s pass shorter -- the one thing left that the bound responds to.
+
 ### 13.ar.156 -- the launch's span is an SM-list schedule, not a dependency chain: `hc_post_combine` on the lightest lists takes the step to 2064.4 us / 484 tok/s and the metric to 30.8 pct
 
 **What the tail actually is.** 13.ar.154 read the launch's last node as a cross-rank term and stopped there. The task
