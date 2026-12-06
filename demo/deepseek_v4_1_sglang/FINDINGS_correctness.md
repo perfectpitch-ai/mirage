@@ -15848,6 +15848,87 @@ attn24 +8.6, attn28 +7.3, moe13 +6.2, attn13 +4.9, attn0 +4.8; the rest <= +0.7;
 levers on the ledger above (`IT_CSRC_FAST`'s uncovered `kb < nb` path, the engram straggler, and an env-only
 `EPDL`/`STATIC_CNT_POLL_NS` probe) and take the clean window when it opens.
 
+### 13.ar.160 -- correcting 13.ar.157: the launch is co-resident, not a serial list sum, and its span is `max(rounds, q) + pass + tail`
+
+**13.ar.157's bound was unsound and this entry retracts it.** It compared each kind's measured span against an
+LPT-minimum over the per-SM *sums* of the measured task durations and reported 6 of 8 kinds "at the bound". That
+comparison assumes the tasks on an SM run one after another. They do not: all of a layer's CTAs are resident from
+t=0 (13.ar.125). The measured sums are larger than the spans in **all eight** kinds, which is impossible under the
+serial model:
+
+| kind | span | max per-SM sum of durations |
+| --- | --- | --- |
+| attn0 | 23.65 | 24.19 |
+| attn1 | **16.00** | **19.17** |
+| attn2 | 28.35 | 28.22 |
+| attn3 | 19.78 | 22.02 |
+| attn4 | 18.98 | 24.10 |
+| attn5 | 19.17 | 24.19 |
+| attn6 | 18.27 | 22.46 |
+| attn7 | 19.52 | 24.48 |
+
+So the LPT number bounds a quantity that is not the span: a co-resident span can be below the LPT minimum of its own
+duration sums, which is exactly what attn1 shows (16.00 measured against a 15.94 "bound" -- the two numbers were
+coincidences, not a mechanism). The durations themselves are also inflated by co-residency, so LPT over them is
+circular. **The placement class is still worth what 13.ar.156 measured (-67.6 us, 3 of 3 pairs) -- that result stands,
+it was measured, not modelled -- but it is not "closed at a bound", and 13.ar.157's conclusion that in-kernel work
+cannot pay is withdrawn.**
+
+**The same model says the placement has nothing left anyway, by a different route.** Simulating "move `hc_coef` to the
+lightest list that has no `sparse_attn` task", using the measured durations:
+
+| kind | span | `hc_coef` sits on | lightest such list | predicted max list sum |
+| --- | --- | --- | --- | --- |
+| attn0 | 23.65 | sm 98 (7.74 us) | sm 132 (5.15) | 24.19 -> 24.19 |
+| attn1 | 16.00 | sm 98 (9.18) | sm 122 (6.27) | 19.17 -> 19.17 |
+| attn2 | 28.35 | sm 106 (12.13) | sm 147 (12.96) | 28.22 -> 28.22 |
+| attn3-7 | 18.98-19.78 | sm 106 | 128-147 | no change |
+
+Moving it cannot lower the maximum in any kind, because the maximum is on a different list. This is why `HC_SMS=min`
+measured +35.7 us in 13.ar.157 rather than the 4 us attn0's own span suggested: the node moved, the binding list did
+not.
+
+**What the span actually is.** Joined marks on a window layer's split task (`sparse_attn`, 10 CTAs, `grid [1,2,5]`):
+
+| segment | marks | us |
+| --- | --- | --- |
+| the task's start -> the window's loop | -- -> 49 | 1.1 |
+| the window's rounds (s == 0 task only) | 49 -> 50 | **10.1** |
+| rounds end -> the pass' entry | 50 -> 0, 0 -> 10 | 1.9 + 0.8 |
+| the pass | 10 -> 5 | 5.7 |
+| the release | 5 -> end | 0.6 |
+| **total** | | **20.2** |
+
+and the launch ends with `sparse_attn` on every kind but attn0 (where it is wo_b). The s == 0 task's rounds end at
+**11.2**, while q lands at **9.76**: so the two overlap and the *later* one starts the pass. That is the mechanism
+behind every window-side negative result so far, including 13.ar.158's ring:
+
+    span = max(rounds_end, q_end) + pass + tail = max(11.2, 9.8) + 5.7 + 1.0 = 18.7  (measured 19.8)
+
+Which means the node has about **1.5 us** of headroom from shortening the rounds alone (11.2 -> 9.8 is what q can
+absorb), and the same from shortening q alone; both together are worth ~3.4 us, and nothing beyond that is reachable
+without shortening the pass. This is the quantitative reason the three attempts of 13.ar.159 (ring, shared prefetch,
+unrolled store loop) all measured ~0: each shortened a segment that the other one covers.
+
+**And why the rounds' fetch (5.8 us for 73 KB) resists.** A fourth attempt, `SA_WST_BULK=1`: stage each window row with
+one 576-B `cp.async.bulk` instead of 36 16-B cp.asyncs (a V4 row is 448 B of fp8 followed by 128 B of RoPE, contiguous
+inside a page, so a row is exactly one bulk copy). Measured on the rounds, staged row for staged row:
+
+| staging | attn0 | attn1 | attn2 | attn3 | attn4 | attn5 | attn6 | attn7 | mean |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 16-B `cp.async` | 6.98 | 7.55 | 12.06 | 10.62 | 10.11 | 7.81 | 7.94 | 7.49 | **8.82** |
+| 576-B `cp.async.bulk` | 9.63 | 10.02 | 11.87 | 10.69 | 11.46 | 10.88 | 11.23 | 10.24 | **10.75** |
+
++1.9 us: the bulk engine moves whole boxes, not 576-B lines, and one bulk op a row costs more than the 36 requests it
+replaces. Not shipped (the tree is at `ea2e2483`). Together with 13.ar.159's ring, shared prefetch and store loop, that
+is four request-shape changes on one segment, all neutral-to-negative -- which is what `max(rounds, q)` predicts once
+the segment is already past what q can absorb.
+
+**The remaining honest number.** 50.5 MB of weights stream across a ~13 us window while the four stages' fetches
+overlap, which is ~3.9 TB/s during the fetch, then the launch runs a tail to 20.46 with no bytes in it. 80 pct would
+need the whole layer in 7.9 us: the weights at 6.4 TB/s *and* no tail. Both launches at 20.46 + 25.15 = 45.6 us a layer
+with ~2.4 us of gaps is 2054 us at 40 layers, and the metric stands at **30.8 pct** against the recorded 14.7.
+
 ### 13.ar.159 -- where the last 20.46 us sits, measured end to end, and why three shortenings of it measure zero
 
 **The step is 45.61 us of launch plus 2.4 us of gaps.** From one run's task dump (`LAYERS=8`, mean over the eight layer
