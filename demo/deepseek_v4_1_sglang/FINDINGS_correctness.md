@@ -16752,3 +16752,53 @@ stand-in pass changes no arithmetic, and the dump proves it.
 13.ar.164, this is the second-largest step change of this thread after the `dbuf_par` alternation fix (13.ar.152,
 -551 us); the attention side's per-stage levers are all closed, so the MoE launch's own overhead is now where the
 measured wins are.
+
+### 13.ar.166 -- the timed step carries ~23 us of pre-graph device work; one pinned H2D window-table copy cuts it to 7 us, -18.4 us paired (2054.0 -> 2035.6), both gates exact
+
+Under `NOSYNC` the host runs ahead, so the event-bracketed step is device time. Before the graph replay, `step()`
+enqueues two host-submitted chains inside that bracket: `STEP_GEN.add_(1)` and `window_tables` (the device-side
+derivation of `window_loc` [T] and `window_rows` [T, W], a dozen tiny pointwise kernels and copies). The probe's
+hp40 run (`e2e40_hp40.aDCRsq`, 40L, REPS=8, `DSV41_E2E_HOSTPROBE=1`, clean pre-NODRY schedule) timed the replay
+alone at **2045.1 us [2044.2, 2047.0]** against an event step of **2068.6 us (min 2064.4, p90 2309.8)**: the
+pre-chain is **23.5 us** of device time. It is size-independent -- the 8-layer point splits 419.9 / 393.2, 26.7 us.
+
+The probe also printed isolated figures -- `gen bump 22.7 us [16.3, 28.4]`, `window_tables dev 113.6 us [107.0,
+140.4]` -- and those are upper bounds, not device costs: each is one host submission bracketed by an event pair
+after a synchronize, so the Python launch gap is charged to it. In the pipelined step the host is ahead; the pair
+below measures the in-step device cost directly as event step minus replay alone: **23.3 us control, 7.0 us armed**.
+(The first hp40 print reported `0.0 us` for the host-side fields -- `perf_counter` returns seconds and the report
+formatted it as microseconds; fixed in the pin before the pair, event numbers unaffected.)
+
+**Serving-valid replacement: one pinned copy.** The positions the window tables encode are host-known in a serving
+loop (its own counter) and the contents are periodic in `p % W` (`W = 128`), so the full integer table is
+precomputed once on the host into one pinned buffer; every step submits ONE 4.1 KB async H2D copy
+(`DSV41_E2E_HP_TABLES_HOST=1` in my pin), and `window_loc` [T] and `window_rows` [T, W] become views of one device
+buffer -- the kernel reads the same addresses with the same strides. The copy stays inside the timed bracket,
+exactly where `window_tables` was; nothing is hoisted. The integers were checked against the demo's derivation
+(`demo.py:175-182`: `t*W + p % W`, `t*W + (p - j) % W`), value for value.
+
+**Paired A/B.** ct40 (default device derivation) against th40 (host fill), 40L, REPS=32, `HOSTPROBE=1`, same pin
+(`e2e_decode_pin162.py`, md5 `32f69e70dcd2fc0dd0b25632f1038983`), same machine state (only the 1002 MiB residual
+before and after both arms), shared `static_schedule.py` md5 `ae459299...` unchanged; both arms carry the shipped
+NODRY=act_quant default.
+
+| | ct40 | th40 |
+|---|---|---|
+| median step | 2054.0 us (min 2045.8, p10 2047.6, p90 2058.5) | **2035.6 us** (min 2027.6, p10 2029.5, p90 2042.0) |
+| mean step | 2059.9 us (485 tok/s) | 2038.0 us (491 tok/s) |
+| replay alone | 2030.7 us | 2028.6 us |
+| event step \(-\) replay | 23.3 us | **7.0 us** |
+| window_tables (host submission) | 94.2 us | 5.4 us |
+| gen bump (isolated) | 16.4 us [15.9, 31.3] | 27.7 us [16.4, 30.0] |
+
+Paired median delta **18.4 us** (0.90 pct); the replay alone is unchanged within noise (2.1 us), so the whole
+delta is the pre-chain. The remaining 7.0 us is the gen bump's own device time plus the copy and the event
+bookkeeping; the host side of the step is now 25.9 us against a 52.0 us loop wall (control: 118.4 / 152.2), so the
+host is no longer the lever. Both gates exact:
+`relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`.
+
+**Status.** Measured and gated in my pin (`run_e2e40_priv162.sh` -> `e2e_decode_pin162.py`); not yet in the shared
+`e2e_decode.py`, which is the other session's file. Shipping needs the same fill block (one pinned `[T + T*W]`
+int32 buffer, `TABLES` as views, one `copy_(..., non_blocking=True)` per step). At 2035.6 us the 40L step is
+below the 13.ar.163 decomposition's 2051.7; what remains is inside the replay (launch spans, boundary gaps,
+prologues, head GEMM, engram straggler).
