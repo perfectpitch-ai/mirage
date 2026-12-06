@@ -525,14 +525,18 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
         bkeys[b] = (uint16_t)(b == (n - 1) / 8 ? IT_KEY_PINF : m);
       }
     }
-    __syncthreads();
+    if (!(IT_CSRC_SKIP & 32)) {
+      __syncthreads();
+    }
     unsigned char *const cb = cand + (size_t)t * (CAP / 8);
     if (!(IT_CSRC_SKIP & 1)) {
       for (int b = tid; b < CAP / 8; b += 256) {
         cb[b] = 0;
       }
     }
-    __syncthreads();
+    if (!(IT_CSRC_SKIP & 64)) {
+      __syncthreads();
+    }
     if (kb >= nb && (IT_CSRC_FAST || (IT_CSRC_SKIP & 2))) {
       // (13.ar.99/100) kb == nb: every block is selected, so the threshold is the minimum and the compaction
       // emits all nb of them. The only thing either computes is `bkeys[b] != IT_KEY_NINF`, and bkeys is only the
@@ -557,7 +561,11 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
         cb[b] = bkeys[b] != IT_KEY_NINF; // a block of -inf: not reachable
       });
     }
-    __syncthreads();
+    // (13.ar.197) bit 16 drops ONLY this barrier, with the block otherwise intact: the sharp test of whether the
+    // residue between IT_CSRC_SKIP=15 and IT_CSRC_NOP is the trailing barrier itself.
+    if (!(IT_CSRC_SKIP & 16)) {
+      __syncthreads();
+    }
   }
   if (IT_SPIN_POST_NS) { // probe: the CTA's exit only (the release is done)
     it_spin_ns(IT_SPIN_POST_NS);
@@ -853,7 +861,7 @@ __device__ __forceinline__ void
             uint16_t raw = *reinterpret_cast<uint16_t const *>(sb + 2 * i);
             m = max(m, it_key(raw));
           }
-          bkeys[b] = (uint16_t)(b == (n - 1) / 8 ? IT_KEY_PINF : m);
+        bkeys[b] = (uint16_t)(b == (n - 1) / 8 ? IT_KEY_PINF : m);
         }
         __syncthreads();
         unsigned char *const cb = cand + (size_t)t * (CAP / 8);
