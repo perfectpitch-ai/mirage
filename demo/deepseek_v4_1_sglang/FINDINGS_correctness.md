@@ -15848,6 +15848,63 @@ attn24 +8.6, attn28 +7.3, moe13 +6.2, attn13 +4.9, attn0 +4.8; the rest <= +0.7;
 levers on the ledger above (`IT_CSRC_FAST`'s uncovered `kb < nb` path, the engram straggler, and an env-only
 `EPDL`/`STATIC_CNT_POLL_NS` probe) and take the clean window when it opens.
 
+### 13.ar.159 -- where the last 20.46 us sits, measured end to end, and why three shortenings of it measure zero
+
+**The step is 45.61 us of launch plus 2.4 us of gaps.** From one run's task dump (`LAYERS=8`, mean over the eight layer
+kinds): attention **20.46** us, MoE **25.15** us, and the two launch boundaries at 1.15-1.47 us each, so 51.6 us with
+the last layer's MoE counted -- 2064 us at 40 layers. The MoE launch is the larger half; the attention launch, which
+this objective is about, is 45 pct of it.
+
+**A window layer's attention launch, decomposed.** New marks 49/51/50 bracket the window's rounds, and joins on task
+identity across four timing builds split the rest:
+
+| phase | where | us |
+| --- | --- | --- |
+| the task's start -> the window's loop | prologue loads, RoPE pairs, sink, the L2 prefetch | 1.1-1.7 |
+| the window's rounds (4 x 32 rows) | `SA_V4_STAGE` staging + dequant | **7.0-10.2** |
+| -- of which the fetch | staged, nothing converted | **5.6-6.7** |
+| -- of which the dequant | staged and dequantized, minus the above | **1.5-2.7** |
+| the rounds' loop itself | body skipped entirely | **0.00** |
+| the compressed pair | start -> 47 -> 48 | 1.7 + 7.0, hidden behind q |
+| q | 0 -> 10 | 1.5-2.4 |
+| the pass | 10 -> 5 | **6.5** |
+| -- S | 10 -> 3 | 2.1-2.7 |
+| -- softmax | 3 -> 4 | 0.6-1.0 |
+| -- P V | 4 -> 8 | 0.9-1.2 |
+| -- the epilogue (O -> o_q) | 8 -> 5 | **2.2-4.7** |
+| the release | 5 -> end | 1.0 |
+
+The window's 4 rounds are the `s == 0` task's own work (the grid is `[1, 2, 5]`: two head groups x five pairs, and
+`win = !SPLIT || WINDOW64 || s == 0`), and that task is the one that ends a compressed layer's launch: 20.16 against
+18.34 for its nine siblings.
+
+**The fetch is a latency chain, not bandwidth.** 73 KB of window rows through 5.8 us on 2 CTAs is 12.6 GB/s a CTA. The
+layer's own L2 prefetch is issued by the same 2 CTAs, at the top of the same task, ~1.1 us before the loop that wants
+it, so it cannot have completed. Three ways to fix that, all measured:
+
+| candidate | expectation | 40 layers, paired, `REPS=24` | verdict |
+| --- | --- | --- | --- |
+| `SA_WST_RING=3`, 3 rounds staged at once in `SA_OFF_W` + the two halves of `SA_OFF_X` | two rounds per wait | **+1.8** (2083.7 -> 2085.5, 3 of 3) | no: the rounds do not pipeline |
+| every task of the layer prefetches a slice (`j % NS == s`), so 10 CTAs issue instead of 2 | more issue parallelism | mean span 20.46 -> **20.89**, attn2 28.35 -> 31.04 | no: the extra requests compete with the pair staging |
+| `SA_WST_STORE_LOOP=1`, the 4-row store loop not unrolled, so `sa_dequant16`'s code is in the kernel once | the dequant's 2.5 us is cold code | **+2.2** (2063.0 -> 2065.2, 2 of 3 pairs), though all **8** kinds' spans fell 19.46 -> 18.22 | no: the span fell and the step did not |
+
+**And that last row is the entry's real content.** Every one of those three shortens the *node* and none shortens the
+*step*, and 13.ar.157 says why: on 6 of the 8 kinds the launch's span is already the longest-processing-time bound over
+its task multiset (0.00-0.19 us of headroom), so shortening a task that is not on that one list changes nothing. The
+`s == 0` window task is not on it in 6 kinds -- `hc_post_combine` or a `gemm_fp8_tile` is. This is the same lesson as
+13.ar.146's (removing 28 SMs did not slow the launch) read the other way round: the launch is insensitive to work that
+is not on its binding list, in both directions.
+
+**So the honest arithmetic stands, now with the interior measured.** The launch is 20.46 us of serial per-SM lists;
+50.5 MB through it is 2.47 TB/s, **30.8 pct** of 8 TB/s, against the 14.7 pct the objective records. 80 pct would be
+7.9 us, and that is shorter than `wq_a` + `wq_b` alone (6.8 us each, ending 6.78 and 6.82) plus any pass. Inside two
+launches a layer the ceiling is ~39 pct; reaching it needs the pass (`6.5`), the epilogue (`2.2-4.7`) and the window
+fetch (`5.8`) to shrink *on whichever list binds*, and none of the three changes above does.
+
+**Gate on the shipped default** (tree at `addae015`, one 40-layer run at `REPS=24`): median **2051.7 / 2056.2 / 2053.7**
+us over three runs, `relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`, **7769 of 7769 dump
+files bit-identical**. The three candidates above were test-only and the kernel is unchanged.
+
 ### 13.ar.158 -- `sparse_attn`'s prologue is hidden behind the q dependency: a 3-deep window ring stages two rounds in one wait and measures +1.8 us
 
 **What the bracket says now.** Joined per task identity (`--task-times` from three builds, one per mark pair, matched on
