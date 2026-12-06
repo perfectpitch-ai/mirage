@@ -15848,6 +15848,44 @@ attn24 +8.6, attn28 +7.3, moe13 +6.2, attn13 +4.9, attn0 +4.8; the rest <= +0.7;
 levers on the ledger above (`IT_CSRC_FAST`'s uncovered `kb < nb` path, the engram straggler, and an env-only
 `EPDL`/`STATIC_CNT_POLL_NS` probe) and take the clean window when it opens.
 
+### 13.ar.161 -- fifth request-shape change on the window fetch: real `evict_last` loads from the tasks that do not own the window, measured neutral
+
+13.ar.159's hint-only version (`prefetch.global.L2`) was *worse* because hints are droppable and only add queue
+pressure. This one issues **real loads**: a compressed layer's grid is `[T][H/16][NS]` and `win` is `s == 0`'s alone, so
+73 KB of window rows are pulled by 2 CTAs; every task of the token can read the same list (`wrows + t * W` is a plain
+global array), so the tasks that own the pairs fetch their slice (`j % NS == s`) into L2 with
+`ld.global.nc.L2::evict_last.v8.b32` (the only width sm_103a accepts for that modifier -- `.b32` and `.v4.b32` are both
+rejected by ptxas, `Instruction 'ld' requires '.v8.b32/.v4.b64' type with '.L2::evict_last' modifier`). The loads'
+results are consumed by an empty asm, so there is no store and no number can change.
+
+Measured on the rounds (staged fetch + dequant, marks 49 -> 50), and on the launch span:
+
+| | attn0 | attn1 | attn2 | attn3 | attn4 | attn5 | attn6 | attn7 | rounds mean | span mean |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| off | 6.11 | 6.94 | 13.12 | 8.93 | 8.35 | 8.38 | 9.44 | 10.50 | **8.97** | **18.96** |
+| on | 6.46 | 7.30 | 11.14 | 10.21 | 7.39 | 8.51 | 6.94 | 8.90 | **8.36** | **18.94** |
+
+The rounds do shorten on average (-0.6 us) and the launch span does not move. At 40 layers, paired, three pairs (`REPS=24`;
+the first control run entered 13.ar.155's external-contention mode at 6268.8 us and is discarded):
+
+| pair | `SA_WST_SPREAD=0` | `=1` |
+| --- | --- | --- |
+| 1 (discarded) | 6268.8 | 2077.6 |
+| 2 | 2079.5 | 2080.3 |
+| 3 | 2078.9 | 2082.8 |
+| mean of the two valid pairs | **2079.2** | **2081.6** |
+
+Neutral to slightly negative. Not shipped; the tree is back at `694560d5`'s kernel.
+
+**That is five request-shape changes on one segment** -- 3-deep ring, shared hint prefetch, unrolled store loop, 576-B
+bulk rows, spread `evict_last` loads -- and the reason is now quantitative rather than a guess. On the task that owns the
+window, `rounds` end at 11.2 us while q lands at 9.76, so the pass starts at `max` of the two; shortening the rounds
+below 11.2 only helps once it falls under q, and even then the whole node's floor is `9.8 + pass 5.7 + tail 0.6 = 16.1`
+against 19.8, because the pass is strictly after both. **The pass, not the fetch, is what the node now waits on** --
+1.7 us of it is S, 0.7 softmax, 1.0 P V and 2.2-4.7 the epilogue, which is 16 heads x 512 columns of
+`__fdiv_rn` + bf16 rounding + inverse RoPE + act_quant over 4 rounds of 64 thread quads, all behind a barrier that waits
+for the slowest warp.
+
 ### 13.ar.160 -- correcting 13.ar.157: the launch is co-resident, not a serial list sum, and its span is `max(rounds, q) + pass + tail`
 
 **13.ar.157's bound was unsound and this entry retracts it.** It compared each kind's measured span against an
