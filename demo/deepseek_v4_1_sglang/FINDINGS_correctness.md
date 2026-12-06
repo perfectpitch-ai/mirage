@@ -17732,3 +17732,57 @@ has not been measured and the one 13.ar.180's numbers never contradicted.
 **No speedup shipped.** The state of the node after this entry: contention is back on the table (13.ar.180 retracted), the
 address and the SM are both excluded, and the specific candidate is to issue each CTA's W2 TMA loads at entry time so they
 overlap the W13 phase instead of landing in a burst after it.
+
+## 13.ar.185.  The expert node's per-CTA breakdown, measured on one line per SM
+
+13.ar.183 left the node's cost attributed only at coarse level. The phase print now carries the CTA's own entry block
+(`e=idx_lo..idx_hi`) and the family of its first entry, filled by two out-params from `run_dynamic`, so the timing and
+the work it measured come out of the same line. That is necessary rather than convenient: the slow CTA is mobile
+between runs (13.ar.183), so a phase dump cannot be joined against a separately captured entry dump.
+
+The first attempt at this put the entry dump's own `printf` inside the measured region and inflated the node from ~24 us
+to 426 us. The print must stay after `ph[4]` is taken; anything inside the region costs an order of magnitude more than
+it measures.
+
+4 layers, `STATIC_SWIGLU_PHASE=2`, 645 rows over 8 ranks:
+
+| family | n | `wait_xq` | `table` | `mma` p50 | `mma` p90 | `mma` max | `total` p50 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| none (no entries) | 174 | 1952 | 768 | 1440 | 2176 | 2304 | 9920 |
+| W13 | 114 | 2624 | 1920 | 9344 | 9920 | 9984 | 17120 |
+| W2x2 | 179 | 1504 | 736 | 8544 | 16832 | 16992 | 12928 |
+| W2x1 | 178 | 1952 | 928 | 2272 | 15072 | 15264 | 11040 |
+
+Three facts, none of which was on the record:
+
+1. **A CTA with no entries still spends 9.9 us in this task.** Nearly 40 pct of the launch's ~24.9 us span is paid by
+   CTAs that do nothing downstream. The `none` family's 1440 ns `mma` region is `run_dynamic` publishing an immediate
+   END, so ~8.5 us of it is `wait_xq` + `phase_switch` + the route table, per CTA, before any work exists to do.
+2. **W13 is the tightest family, not the widest** -- 9344 ns p50 against p90 9920, a 6 pct spread. This is the second
+   independent measurement to say the 15-17 us outliers are not W13's (13.ar.179 said so per-slot, this says so
+   per-family with the entry block on the same line).
+3. **W2x1's own work is 2272 ns at the median and 15072 at p90.** The family that does the least work carries the widest
+   spread, in the ratio 6.6x. The 2.3-to-15.1 us spread 13.ar.179 reported is a property of the whole W2x1 family's
+   *position in the dependency order*, not of any individual job's arithmetic.
+
+W13's 9344 ns moves the layer's W13 weights: 27 experts at ~1.6 MB of fp8 up/gate each, so ~43 MB in 9.3 us is
+**4.6 TB/s, 58 pct of the link's 8 TB/s**. The MoE node is not the bandwidth-poor one -- the attention node's 50.5 MB over
+a 21-29 us span is 1.7-2.4 TB/s. The two nodes are 2.4x apart on the objective's own metric, and the MoE is the one that
+is already efficient.
+
+## 13.ar.186.  `phase_switch` is 2.56 us, and its largest single term is the closing barrier
+
+`phase_switch` read as ~5.8 us in 13.ar.185's table because that column was *derived* as
+`total - wait_xq - table - mma`, and those four stamps do not tile the interval: `ph[1]`..`ph[4]` leaves out the段 that
+`phase_switch`'s own closing barrier covers. The function now stamps its four interior points, so it is measured directly.
+
+p50 over the same 546 rows: `ring_reinit` 896, x_q scale TMA 352, route pairs 160, **closing 1024**; total 2432 against a
+directly measured `switch` of 2560. p90 is 928 / 800 / 672 / 2176, and the closing term's max is 2464.
+
+So the switch is 2.6 us of the node's ~24.9 us span, of which 1.0 us is one barrier plus the TMEM scale copy that follows
+it. The route-pair poll -- the part that looked like the obvious suspect, since it waits on peers -- is 160 ns at p50.
+There is no 5.8 us to recover here and no peer wait to shorten.
+
+**Nothing shipped by 13.ar.185/186.** What they change is where the node's remaining time is understood to be: the W2
+families' spread is their place in the `h_q` dependency order (W13's own 9.3 us, then the per-slot handoff), the W13 fetch
+is already at 58 pct of peak, and the switch is 2.6 us with 1.0 us in a barrier.

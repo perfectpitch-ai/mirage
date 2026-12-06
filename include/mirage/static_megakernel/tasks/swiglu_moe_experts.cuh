@@ -59,6 +59,14 @@
 #define SWIGLU_SKIP_HI 0
 #endif
 
+// (13.ar.186) the marks phase_switch hands back to the phase print. Defined here rather than beside the other
+// timing macros because the call site reads it, and a macro defined below its use is an error in this ebuild.
+#if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
+#define SWIGLU_SWITCH_MARKS swk
+#else
+#define SWIGLU_SWITCH_MARKS nullptr
+#endif
+
 #ifndef SWIGLU_DEBUG_ENTRIES
 // (13.ar.176) DIAGNOSTIC ONLY, never a default: print, once per MoE launch, the expert node's per-CTA entry block
 // (idx_lo, idx_hi, and how many of them are W13 vs W2 entries). The additive probe (13.ar.175) priced this node's
@@ -538,7 +546,10 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                                             int &gl,
                                             int &gi0,
                                             int &gi1,
-                                            int &wt STAGE_STAMP_PARAM) {
+                                            int &wt STAGE_STAMP_PARAM,
+                                            int *out_lo = nullptr,
+                                            int *out_hi = nullptr,
+                                            int *out_f = nullptr) {
   constexpr int KT_LAT = RES::KT_LAT, MT13 = RES::MT13, OT2 = RES::OT2,
                 K = RES::K, LAT = RES::LAT, IRP = RES::IRP, KT2 = RES::KT2;
   int *const eid_s = RES::eid(), *const ntok_s = RES::ntok(),
@@ -604,6 +615,12 @@ __device__ __forceinline__ void run_dynamic(G const &g,
   int const idx_lo = served ? (int)((long long)rank * nentries / ncta_s) : nentries;
   int const idx_hi = served ? (int)((long long)(rank + 1) * nentries / ncta_s) : nentries;
 
+  // (13.ar.185) hand the block and its first entry's family back to the task, which prints them next to the phases.
+  if (threadIdx.x == 0) {
+    if (out_lo) *out_lo = idx_lo;
+    if (out_hi) *out_hi = idx_hi;
+    if (out_f) *out_f = idx_lo >= idx_hi ? -1 : (idx_lo < n13 ? 0 : (idx_lo < n13 + n2e ? 1 : 2));
+  }
 #if SWIGLU_DEBUG_ENTRIES
   if (threadIdx.x == 0) {
     int w13 = 0, w2 = 0;
@@ -969,7 +986,8 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
                                              uint32_t tb,
                                              int &gl,
                                              int &gi0,
-                                             int &gi1) {
+                                             int &gi1,
+                                             unsigned long long *mk = nullptr) {
   constexpr int KT_LAT = RES::KT_LAT, OFF_ZQ_SF = Smem<RES>::OFF_ZQ_SF;
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   // The phase before may still have ring work in flight, and ring_reinit
@@ -980,6 +998,7 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
   }
   gl = gi0 = gi1 = 0;
   __syncthreads();
+  if (threadIdx.x == 0 && mk) mk[0] = gtime();   // ring re-initialised
   if (threadIdx.x == 0) {
     mbar_expect(rt.misc0, KT_LAT * SF_CHUNK);
     tma3(&maps.m[RES::ZQ_SF], rt.misc0, base + OFF_ZQ_SF, 0, 0, 0, EVICT_LAST);
@@ -996,6 +1015,7 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
   }
 #endif
   mbar_wait(rt.misc0, 0);
+  if (threadIdx.x == 0 && mk) mk[1] = gtime();   // x_q scale chunks landed
   fence_after();
   if (warp == 1 && lane == 0) {
     for (int kt = 0; kt < KT_LAT; kt++) {
@@ -1010,9 +1030,11 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
     }
   }
 #endif
+  if (threadIdx.x == 0 && mk) mk[2] = gtime();   // route pairs + TMEM scales done
   mbar_wait(rt.misc0 + 16, 0);
   fence_after();
   __syncthreads();
+  if (threadIdx.x == 0 && mk) mk[3] = gtime();   // closing barrier
 }
 
 } // namespace swiglu_moe
@@ -1081,6 +1103,12 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   unsigned long long ph[6] = {0, 0, 0, 0, 0, 0};
   if (threadIdx.x == 0) ph[0] = gtime(); // entry
 #endif
+  // (13.ar.185) filled by run_dynamic: this CTA's entry block and its first entry's family, for the phase print below.
+  int out_lo = -1, out_hi = -1, out_f = -1;
+  unsigned long long swk[4] = {0, 0, 0, 0}; // (13.ar.185) phase_switch's four interior marks
+#if !(defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE)
+  (void)out_lo; (void)out_hi; (void)out_f;
+#endif
   __syncthreads(); // every warp is done with the placed tiles
   for (int i = threadIdx.x; i < RES::NE; i += 256) {
     RES::cnt_e()[i] = 0;
@@ -1128,7 +1156,8 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   // it: a warp that skipped it kept the previous ring user's stage counter, and
   // the two loaders then armed one ring slot for different stages.
   swiglu_moe::phase_switch<RES>(
-      buf_at<unsigned long long const>(g, PAIRS::buf), maps, L.base, L.tb, L.gl, L.gi0, L.gi1);
+      buf_at<unsigned long long const>(g, PAIRS::buf), maps, L.base, L.tb, L.gl, L.gi0, L.gi1,
+      SWIGLU_SWITCH_MARKS);
   L.ring_relaid = true;
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
   if (threadIdx.x == 0) ph[2] = gtime(); // phase switch done
@@ -1200,6 +1229,11 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
 #else
 #define MOE_RD_STAMPS L.stage_stamps
 #endif
+#if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
+#define MOE_OUT_ARGS , &out_lo, &out_hi, &out_f
+#else
+#define MOE_OUT_ARGS , nullptr, nullptr, nullptr
+#endif
   if (threadIdx.x == 0) {
   }
   __syncthreads();
@@ -1211,8 +1245,10 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
                                L.gl,
                                L.gi0,
                                L.gi1,
-                               L.wt STAGE_STAMP_ARG(MOE_RD_STAMPS));
+                               L.wt STAGE_STAMP_ARG(MOE_RD_STAMPS)
+                                   MOE_OUT_ARGS);
 #undef MOE_RD_STAMPS
+#undef MOE_OUT_ARGS
   if (threadIdx.x == 0) {
     g.stamps[sm_id * NSTAMP + STAMP_TASK1] = gtime();
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
@@ -1221,9 +1257,14 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
     // lower bound (sum(run_dynamic)/NSM) can be told apart from the busy figure that also counts wait_xq.
     // The print happens after ph[] is taken, so the measured values are unaffected.
     if (STATIC_SWIGLU_PHASE >= 2 || sm_id < 8)
-      printf("[swigluph] sm=%d wait_xq=%llu switch=%llu table=%llu mma=%llu "
-             "total=%llu (ns)\n", sm_id, ph[1] - ph[0], ph[2] - ph[1],
-             ph[3] - ph[2], ph[4] - ph[3], ph[4] - ph[0]);
+      // (13.ar.185) the entry block and its family come out on the SAME line as the phases, through the two out-params
+      // run_dynamic fills: joining a phase dump against a separate entry run cannot work, because the slow CTA is
+      // mobile between runs (13.ar.183), and a printf inside the measured region perturbs it badly (426 us for a 24 us
+      // node). This printf runs after ph[] is taken, so the numbers above are untouched.
+      printf("[swigluph] sm=%d e=%d..%d f=%d wait_xq=%llu switch=%llu table=%llu mma=%llu "
+             "total=%llu d=%llu,%llu,%llu,%llu (ns)\n", sm_id, out_lo, out_hi, out_f,
+             ph[1] - ph[0], ph[2] - ph[1], ph[3] - ph[2], ph[4] - ph[3], ph[4] - ph[0],
+             swk[0] - ph[1], swk[1] - swk[0], swk[2] - swk[1], swk[3] - swk[2]);
 #endif
   }
   __syncthreads();
