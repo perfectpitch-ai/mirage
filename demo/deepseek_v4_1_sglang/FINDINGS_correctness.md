@@ -17986,15 +17986,15 @@ Every per-node lever inside the two launches has now been measured (13.ar.135/13
 all. `Harness.timing()` returns the absolute globaltimer interval per launch, so the launch boundaries are
 recoverable on the host with no timing build and no kernel change.
 
-**The step is 89 pct launches, 9.6 pct handoff, 1.5 pct bracket.** 40 layers, position 31906, REPS=8, shipped
-defaults (`--pdl 2`, no diagnostics): 80 launches measure **1734.1 us** of span, the 79 boundaries between them
+**The step is 88.4 pct launches, 9.7 pct handoff, 1.9 pct bracket.** 40 layers, position 31906, REPS=8, shipped
+defaults (`--pdl 2`, no diagnostics): the 80 launches measure **1761.2 us** of span, the 79 boundaries between them
 **193.7 us** of gap (min 1.95, median 2.34, max 3.81, mean 2.45), and the difference against the 1992.9 us median
-step is ~30 us of bracket at the two ends. So there is no hidden block: the step is the sum of the two launch spans
+step is **38.0 us** of bracket at the two ends. So there is no hidden block: the step is the sum of the two launch spans
 plus a per-boundary cost, as 13.ar.143 said, and the boundary cost is now measured rather than inferred.
 
 **PDL is worth 153 us on this baseline and it is already at its compiled optimum.** `EPDL=0` measures median
-2146.1 / mean 2171.7 against 1992.7 / 2020.1 for the shipped `EPDL=2`. The saving splits as **-111.4 us of span**
-and **-44.3 us of handoff** (gap mean 3.01 -> 2.45): the trigger spreads CTA arrival so a launch's own start stamp
+2146.1 / mean 2171.7 against 1992.7 / 2020.1 for the shipped `EPDL=2`. Over the same 80 launches the saving
+splits as **-111.1 us of span** (1872.3 -> 1761.2) and **-44.3 us of handoff** (gap mean 3.01 -> 2.45): the trigger spreads CTA arrival so a launch's own start stamp
 -- the last SM past the barrier -- lands later relative to its end, and the next kernel's prologue overlaps the
 drain. `-DSTATIC_PDL_TRIGGER` takes 0 (at end), 1 (at start) and 2 (at a residual_add task), and `bool(pdl)` feeds
 it directly, so `--pdl 2` is trigger 2 and 13.ar.49 already established 1 is worse and 0 is this arm. All three
