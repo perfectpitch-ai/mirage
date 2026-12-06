@@ -17786,3 +17786,49 @@ There is no 5.8 us to recover here and no peer wait to shorten.
 **Nothing shipped by 13.ar.185/186.** What they change is where the node's remaining time is understood to be: the W2
 families' spread is their place in the `h_q` dependency order (W13's own 9.3 us, then the per-slot handoff), the W13 fetch
 is already at 58 pct of peak, and the switch is 2.6 us with 1.0 us in a barrier.
+
+## 13.ar.187.  RETRACTION of 13.ar.186's W13 bandwidth -- the figure is wrong by 4.6x, and the correction reverses the comparison
+
+13.ar.186 stated that W13 moves "27 experts at ~1.6 MB" for "43 MB in 9.3 us", i.e. 4.6 TB/s, 58 pct of 8 TB/s. **Both the
+expert count and the per-expert size are wrong.** The record as shipped is wrong and this entry replaces it.
+
+The arithmetic from the code, not from memory (`INTER = 2304`, `dim = 5120`, `TP = 4` under `DSV41_MOE_BALANCED_EP`):
+
+- `I_ = INTER / 4 = 576`, `IP = 576`, `MT13 = I_ / 64 = 9`.
+- `n13 = n_live * MT13`, and `n_live = (count + 1 - group) / 2` over two EP groups of four ranks, so **`n_live = 3`**, giving
+  `n13 = 27`. The 27 is *3 experts times 9 row blocks*, not 27 experts. 13.ar.186 read the 27 as an expert count.
+- Per expert: `w13` is `2 * IP * (dim / 2)` uint8 = 2.812 MB, `w13_scales` 0.176 MB.
+- **Per rank the W13 phase reads 8.965 MB**, served entirely by those 27 CTAs.
+
+| | 13.ar.186 (wrong) | measured/derived |
+| --- | --- | --- |
+| bytes | 43 MB | **8.965 MB** |
+| bandwidth at `mma` p50 9344 ns | 4.6 TB/s | **1.01 TB/s** |
+| pct of 8 TB/s | 58 | **12.6** |
+| per-serving-CTA | -- | 37.3 GB/s |
+
+**The comparison 13.ar.186 drew is therefore backwards.** At 1.01 TB/s the MoE's W13 phase is the *least* efficient fetch in
+the model, not the most: the attention node's 50.5 MB over its recorded 21.0/22.8/29.0 us spans is 2.40/2.22/1.74 TB/s, or
+30.1/27.7/21.8 pct. Attention is 2.2x *better* than this stage, not 2.4x worse. The conclusion 13.ar.186 attached to the
+number -- that the MoE is the efficient node and the attention node is the one that is structurally behind -- does not
+follow from the corrected figures and is withdrawn with them. What survives is the part that was measured rather than
+derived: the per-family `mma` times, the `none`-family's 9.9 us, and `phase_switch`'s 2.56 us.
+
+**Why the corrected figure is the more useful one.** Two facts now sit together that did not before:
+
+1. The W13 phase is the node's **head** -- it must land before `h_q` exists, and `h_q` is what every W2 entry waits on. So
+   its 9.3 us is on the node's critical path by construction, not by scheduling accident.
+2. It is spread over **27 of the launch's 148 CTAs**, at 37 GB/s each. The three inputs the partition could have given it
+   are `nentries = 107` over 148 CTAs, so each CTA takes at most one entry; the 27 W13 entries land on 27 CTAs, 80 W2
+   entries on 80, and 41 CTAs take nothing.
+
+That is the shape of a **CTA-starved fetch**, not a bandwidth-bound one: 148 CTAs issuing ~1.0 TB/s against a device that
+13.ar.152 measured the MoE reaching at 3.57 TB/s in its gather phase. The per-CTA figure (37 GB/s) being roughly a third of
+what a single SM sustains is the specific thing to test, and it is testable by splitting one W13 entry across two CTAs.
+
+13.ar.177 already established that no re-split of *entries* can balance this plan (total work 18240 over 148 CTAs is a share
+of 123, below the cost of any single entry), so the only way to give the W13 head more CTAs is a **K-split** of each W13
+entry. That is the next arm, and 13.ar.187's corrected number is what makes it worth writing: the head is ~9.3 us of a
+0.98-critical node, and it is running at 12.6 pct.
+
+**Nothing shipped.** Still bit-exact, still 1990.8 us / 502 tok/s at the default (13.ar.186's gate).
