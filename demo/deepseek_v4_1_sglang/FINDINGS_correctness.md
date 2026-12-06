@@ -15848,6 +15848,38 @@ attn24 +8.6, attn28 +7.3, moe13 +6.2, attn13 +4.9, attn0 +4.8; the rest <= +0.7;
 levers on the ledger above (`IT_CSRC_FAST`'s uncovered `kb < nb` path, the engram straggler, and an env-only
 `EPDL`/`STATIC_CNT_POLL_NS` probe) and take the clean window when it opens.
 
+### 13.ar.155 -- the intermittent multi-millisecond step is external contention: the same binary runs 2122-2144 us flat and 2688-3360 us flat, with the clocks unmoved
+
+The `stall` item (13.ar.152's follow-up) is a step that reads several milliseconds instead of 2.16. The per-step series the
+harness already writes (`e2e_decode.json`'s `step_us_all`) shows its shape: it is not an alternation and not a few
+outliers, it is a **persistent mode the run enters partway through and stays in**.
+
+| run | the 24 steps |
+| --- | --- |
+| `u0a1` (control) | 2128 2130 2132 2134 ... 2144 2150 **2471** |
+| `u1a1` | 2127 2136 2137 **2688 2689 2689 ... 3313 3360** |
+| `u0a2` | 2134 ... 2148 2150 **2707 2710 2714 ... 2916** |
+| `u1a2` | 2126 ... 2134 2141 **2576 2729 2740 ... 3352** |
+| `u1a3` | 2124 ... 2136 2138 2138 **2355** |
+
+Every arm shows it, including the control, and it starts anywhere between step 4 and step 24. That is why the batch's
+means disagreed with its medians (one control-side run read median 2707.4 with min 2126.7).
+
+**It is not the build.** A 40-step run of the same default binary, sampled against the GPU's own counters through the
+whole loop (`nvidia-smi` every 3 s, 33 samples): steps **2122 2124 2124 ... 2142 2144 2144 (2366 at shutdown)**, median
+**2136.1 us**, mean 2141.3, min 2121.9, p10 2127.6, p90 2144.2 (**468 tok/s**), against `clocks.sm` **2032 MHz** on all
+33 samples, `clocks_throttle_reasons.active` **0x0** on all 33, 240 W and 38 C. No clock moves, no throttle bit sets, and
+no step moves more than 12 us from the first to the fortieth. So the slow mode needs nothing from the kernel -- it is
+another tenant's load on the same eight GPUs, and the 2688-3360 band is what a launch whose span is dependency latency
+looks like when the memory service under it is being shared.
+
+**What that means for measurement discipline.** The batch's three `SA_V4_USTAGE` pairs and their control are only usable
+on medians taken inside one mode; 13.ar.154's -11 us is that. Any further comparison should read `step_us_all` first and
+discard a run whose series has changed level, rather than trusting the summary. The clean numbers to compare against are
+**median 2136.1, p90 2144.2, min 2121.9**, and this run's gate is exact: `relRMS 0.03816  scale 0.994483  resid 0.03776
+argmax 343/343  |l| 2001.14`, 80 programmatic nodes, two launches a layer, and **7769 of 7769 dump files bit-identical**
+against `runs/e2e40_c0.h7Yz4v`.
+
 ### 13.ar.154 -- the compressed pair's unpack is a row-at-a-time global read too, and staging it moves the tail to `hc_post_combine`
 
 **The same defect, on the other six layers.** `sa_unpack_k`'s V4 branch is
