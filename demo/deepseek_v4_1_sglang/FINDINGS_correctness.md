@@ -17622,3 +17622,50 @@ to compute rather than preceding it. That is 13.ar.153's `cp.async` shape (`SA_V
 already uses TMA maps (`prefetch_tmap`, `load_job`) -- so the first measurement must be whether the 14.4 us outlier is
 idle time inside a fetch or a fetch that is itself slow, which `STATIC_SWIGLU_PHASE` cannot separate because both land in
 `mma`.
+
+## 13.ar.181.  The expert node's spread is an SM-block structure, not residency and not contention
+
+13.ar.180 excluded bandwidth contention (narrowing the grid worsens the tail). The remaining hypothesis was weight
+residency. It is also wrong, and the data says what the real structure is: grouping the same run's per-SM `mma` by SM
+block of 16 (`SWIGLU_CTA_CAP=0`, 4 layers, 1 step, `STATIC_SWIGLU_PHASE=2`) gives a **staircase in SM index**:
+
+| SM block | samples | `mma` p50 | `mma` max | `total` p50 |
+| --- | --- | --- | --- | --- |
+| 0-15 | 65 | 9408 | 10016 | 17280 |
+| 16-31 | 65 | 8416 | 10016 | 13504 |
+| 32-47 | 63 | 8000 | **17408** | 13280 |
+| 48-63 | 57 | 8896 | **17408** | 13472 |
+| 64-79 | 67 | 4512 | 9024 | 9088 |
+| 80-95 | 65 | 4608 | 14304 | 10304 |
+| **96-111** | 63 | **13824** | 14816 | **23136** |
+| 112-127 | 62 | 2240 | 14816 | 11456 |
+| 128-143 | 57 | 2240 | 2336 | 11040 |
+| 144-159 | 15 | 1728 | 2272 | 10880 |
+
+**SM 96-111 has a `mma` p50 6.2x that of SM 128-143**, and the buckets are internally tight (96-111 spans
+13.8-14.8, 128-143 spans 2.2-2.3). A property that varies smoothly by SM index and is flat within a 16-SM block is a
+**placement** property -- which SM's accesses land on which memory partition -- not a property of the job: the jobs are
+the same 107 entries assigned to CTAs the same way in every run, and 13.ar.180 showed that moving them onto different
+CTAs does not fix the tail.
+
+This closes three hypotheses in one measurement:
+
+1. **Not contention** (13.ar.180: narrowing makes it worse).
+2. **Not weight residency** -- residency would follow the expert (`slot`), and 13.ar.179's per-slot view has slot 0/1/2
+   all carrying both fast and slow CTAs (W2x2/slot0 p50 8736 max 17632, W2x2/slot1 p50 6944 max 15360). A block structure
+   in SM index with the same expert mix inside each block is the opposite pattern.
+3. **Not the entry kind** -- 13.ar.179 already showed the two W2 families both have outliers far above their own median,
+   and this shows the outliers are a contiguous SM range spanning several families.
+
+**What is left, stated honestly.** The mechanism consistent with all three measurements is that some SM blocks are
+further from the memory they read -- a partition/`interleave` effect in how the expert weights are addressed, or
+asymmetry in which L2 slice a block talks to. This is testable without touching the kernel: the weights' base addresses
+are fixed by the checkpoint layout, so **shifting them by a page between runs** would move the slow block if the
+mechanism is address-to-partition; if the slow block stays at 96-111 regardless of address, it is the SMs and not the
+addresses, and the only fix is placement of work onto the fast blocks (which 13.ar.180 says the current schedule does not
+control).
+
+**No claim of a speedup.** Nothing here shortens the node today. What it does is retire the last two plausible fixes
+(prefetch-staging and residency-aware placement) before either is written, and it replaces them with one experiment that
+costs a launch. Given the node is 0.98-0.99 critical (13.ar.175), that experiment is the highest-value thing left in the
+MoE launch, and it is a measurement rather than an implementation.
