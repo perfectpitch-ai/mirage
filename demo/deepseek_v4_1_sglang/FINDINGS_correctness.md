@@ -17508,3 +17508,28 @@ right order** and is what the rest of this section should have done in 13.ar.176
 So the next arm is (1): stage the W13 item's weight fetch with `cp.async` the way 13.ar.153 staged the window rows, and
 measure the node's 15.4 us `mma` phase and the step, with the 0.98 coefficient already established to convert one into
 the other.
+
+**13.ar.178. Gate after the diagnostic day.** All six probes default to 0 (`SA_SLEEP_NS`, `GT_SLEEP_NS`, `HCP_SLEEP_NS`,
+`SA_WROUND_HALF`, `MOE_SLEEP_NS`, `SWIGLU_DEBUG_ENTRIES`); fresh build cache; 40 layers, 24 steps, one warmup, two runs:
+
+| run | median | min | p90 | tok/s | dumps differing vs golden |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 1990.3 | 1982.1 | 1996.6 | 502 | **0 of 7769** |
+| 2 | **1988.9** | **1978.3** | **1994.9** | **503** | **0 of 7769** |
+
+80 nodes, no alternation, bit-identical to `runs/e2e40_c0.h7Yz4v`. The shipped state is unchanged at **~1989 us for 40
+layers (1.99 ms, 503 tok/s)**, -78 us from the pre-NODRY 2066.5 us.
+
+The day's durable output is the criticality table, measured on one basis (additive delay, largest point first):
+
+| node | coefficient | what it means |
+| --- | --- | --- |
+| `swiglu_moe_experts` | **0.98-0.99** | the node's completion is the step's |
+| `hc_post_combine` | 0.87 | its completion signal feeds a consumer in the same launch |
+| `sparse_attn` | 0.87 asymptotic, ~10 us slack | on the path, with slack at the current size |
+| `gemm_tile` | 0.72 | SM-time, not dependency |
+| `sum_store` | ends every MoE launch, `MOE_ROWS_POLL` +17.2 | cannot start earlier for free |
+
+Nothing on this list is ignorable, and the largest one is the expert node, whose remaining defect is a 15.4 us
+weight-fetch per W13 item at 10.6 GB/s per SM -- latency-bound, the same shape `SA_V4_STAGE` fixed for `sparse_attn`.
+That is the next arm.
