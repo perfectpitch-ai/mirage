@@ -15848,6 +15848,83 @@ attn24 +8.6, attn28 +7.3, moe13 +6.2, attn13 +4.9, attn0 +4.8; the rest <= +0.7;
 levers on the ledger above (`IT_CSRC_FAST`'s uncovered `kb < nb` path, the engram straggler, and an env-only
 `EPDL`/`STATIC_CNT_POLL_NS` probe) and take the clean window when it opens.
 
+### 13.ar.153 -- sparse_attn is the launch's tail now, and its prologue is one dependent load a row: cp.async takes the step to 2146.7 us / 468 tok/s
+
+**The tail moved.** With 13.ar.152's alternation gone every replay is the fast branch, so the launch's last node changed:
+a task dump over the eight layer kinds on the pinned build has `sparse_attn` finishing last on **7 of 8** (attn0 is the
+exception, `gemm_fp8_tile#34` at 23.39 against 22.05), where before the alternation the tail was always `wo_b`. That
+matters because every earlier attempt to shorten `sparse_attn` measured "the node moves, the step does not" -- those
+measurements were taken with `wo_b` behind it, and the node was not the binding constraint then. It is now: shortening it
+one microsecond shortens the launch one microsecond.
+
+**Its 21.8 us splits as 13.5 + 0.5 + 6.5 + 0.6**, from two bracket dumps (`SA_STAMP0=0, SA_STAMP1=1` against
+`SA_STAMP0=10, SA_STAMP1=5`, both at LAYERS=8, medians over the node's tasks):
+
+| segment | attn3 | share |
+| --- | --- | --- |
+| task start -> `SA_MARK(0)` (the window's K rows staged) | **13.49** | 62 pct |
+| `SA_MARK(0)` -> `(1)` (the kv counter wait plus its barrier) | 0.51 | 2 pct |
+| `(1)` -> `(10)` -> `(5)` (q from wq_b's parts, the pass, O staged) | 6.45 | 30 pct |
+| `(5)` -> task end (the tail) | 0.61 | 3 pct |
+
+**The 13.5 us is not instruction fetch.** The recorded reading of this prologue was the cold-code window dequant
+(13.ar.70/106). A dump after six untimed replays (`DSV41_TT_PREROLL=6`, prerolls 408-419 us each) has the same prologue
+at 12.78 us against 13.49 cold, i.e. **0.7 us of it is fetch**. What is left is the dequant itself, and its shape is the
+cost: `sa_v4_load16` is one dependent global load per row behind `#pragma unroll 1`, so a warp's four rows in a round are
+four round trips and the window's four rounds are sixteen.
+
+**`SA_V4_PIPE` already proves the ceiling** (13.ar.91): it issues the round's four rows' loads together, and measured here
+at 13.49 -> 9.09 us of prologue and 21.58 -> 17.18 us of node. It was reverted because four rows of `uint4` plus scale
+words is 36 registers, and 13.ar.135/143's step measurements pay 37-95 us for that (register pressure in a kernel that has
+none to spare). The concurrency was right and the price was the registers.
+
+**SA_V4_STAGE takes the same concurrency with no register held.** `cp.async.cg.shared.global` writes the destination, so
+a round's four rows are staged straight into shared memory -- eight warps x four rows x a 576 B V4 row, plus each row's
+eight scale bytes, 18.4 KB in the region 13.ar.152's dead resets freed from the ledger (`SA_SMEM` 199.5 -> 218.0 KB,
+under the node's own 220 KB assertion). The conversion then reads the staged row from SMEM instead of issuing a global
+load. A rope lane's 32 B are two 16 B copies; a row's scale bytes are one more, issued by its lane 0, published to the
+row's other lanes by the `__syncwarp` after the wait.
+
+| arm | attn1 prologue | attn1 span | attn3 prologue | attn3 span |
+| --- | --- | --- | --- | --- |
+| load a row (shipped before) | 14.46 | 21.46 | 13.49 | 21.58 |
+| `SA_V4_PIPE=1` (registers) | 9.94 | 16.72 | 9.09 | 17.18 |
+| **`SA_V4_STAGE=1` (SMEM)** | **8.34** | **15.95** | 12.37 | 19.81 |
+
+The window layer's prologue is 6.1 us shorter than the shipped path and 0.75 us shorter than the register version, with
+nothing held across the stage.
+
+**At 40 layers, paired and alternating** (`LAYERS=40 REPS=24`, three pairs off/on in sequence):
+
+| pair | `SA_V4_STAGE=0` | `SA_V4_STAGE=1` | delta |
+| --- | --- | --- | --- |
+| 1 | 2181.8 | 2150.3 | -31.5 |
+| 2 | 2183.6 | 2146.4 | -37.2 |
+| 3 | 2180.6 | 2147.8 | -32.8 |
+| mean | 2182.0 | **2148.2** | **-33.8** |
+
+3 of 3 pairs, so it is a real -34 us and not the ~30 us outlier floor 13.ar.152's measurement discipline warns about. Made
+the default; two runs at the default measure 2146.6 and 2150.7, and a full 40-layer gate (`e2e40_gate1.qzuxyt`, REPS=24)
+reads **median step 2136.3 us = 2.14 ms, mean 2146.7, min 2125.6, p10 2130.0, p90 2143.9, 468 tok/s**.
+
+**Gate.** `relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`, logits sha256
+`943186ff19f0c16d2ecf97baaebed34e2b535764bffacd794c08cf6b82e031be` (identical to the recorded golden), 80 programmatic
+nodes, two launches a layer, and against `runs/e2e40_c0.h7Yz4v/dump` **7769 files compared, 0 differing** -- the staged
+path copies the same bytes and converts them with the same instructions, so bit-identity is the expected result rather
+than a tolerance.
+
+**The objective's metric.** Launch spans from this build's task dump: attn0 26.66, attn1 16.16, attn2 27.94, attn3 20.45,
+attn4 22.05, attn5 20.13, attn6 21.12, attn7 19.42 us -- **mean 21.74 us against 23.42 before, 2.32 TB/s = 29.0 pct of
+8 TB/s** (the same dump's own before-arm is 27.0 pct, so this entry's own contribution is +2.0 points on top of
+13.ar.152's 14 -> 28). Every window kind moves; attn0 and attn2 do not, which is why 6 of 8 improve and the mean moves
+1.68 us rather than 3.
+
+**What is left in the prologue.** The staging is four serial round trips, one per round of 32 rows: `wait_group 0` after
+each round before the next is issued. It is 8.34 us where the four rows in flight of one round are ~1.3 us, so ~5 us is
+the three waits that a second 18.4 KB buffer would pipeline away. That buffer does not fit in the 2 KB left under the
+assertion, so the next move is either a 16-row round (9.2 KB, two buffers, 18.4 KB total) or borrowing the compressed
+pair's staging area during the window pass.
+
 ### 13.ar.152 The 1080 us alternation is now fixed in the shared checkout: `dbuf_par` pinned to 0 with the dead set's reset skipped measures mean 2175.9 against 2727.0 for the same settings, every step at the fast branch, and 7769 of 7769 dump files bit-identical
 
 13.ar.148 found the carrier and measured the fix at 2162.8 us, but built it in a private mirror (`mirage_priv2`) because it

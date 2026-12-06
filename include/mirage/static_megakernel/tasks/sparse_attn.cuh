@@ -97,6 +97,14 @@ constexpr int SA_OFF_Q = 0, // q [16][512] bf16; after S, o_q's bytes [16][512]
         SA_OFF_F + 32 * 8;       // O [16][SA_OSLD] fp32 for the tail (its own
                                  // place: the dry pass's tail must not touch K)
 constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
+#ifndef SA_V4_STAGE
+// (13.ar.153) the default: 40 layers paired against the load-per-row path measures mean 2148.2 (2150.3/2146.4/2147.8)
+// against 2182.0 (2181.8/2183.6/2180.6) with it off, 3 of 3 pairs, and the window prologue 14.46 -> 8.34 us.
+// SA_V4_STAGE=0 restores the dependent global load a row.
+#define SA_V4_STAGE 1
+#endif
+constexpr int SA_WST_ROW = 576, // a V4 row: 448 B of fp8, then 128 B of bf16 RoPE
+    SA_WST_N = 32;              // 8 warps x 4 rows a round
 constexpr int SA_CPAGE = 128;    // rows of a compressed page table's entry
 constexpr int SA_CROW = 288;     // a compressed cache row: 512 e2m1 (low nibble
                                  // first), then 32 e4m3 scales (one per 16)
@@ -110,7 +118,13 @@ constexpr int SA_OFF_X = SA_OFF_O,
               SA_OFF_Y = SA_OFF_I + 512 * 4,
               SA_OFF_B = SA_OFF_Y + 2 * 512 * 2, // 2 mbarriers: the halves of a
                                                  // pair's bf16 K (sa_bf16k)
-    SA_SMEM = SA_OFF_B + 16;
+    // (13.ar.153) SA_V4_STAGE: the window's rows staged into SMEM with cp.async instead of read one dependent global
+    // load a row. A round's 4 rows a warp x 8 warps x a V4 row's 576 B, then each row's 8 scale bytes: 18 KB, which
+    // the node's 199.5 KB has room for under its own 220 KB assertion. SA_V4_PIPE bought the same concurrency for
+    // four rows of registers (36 of them); this holds none.
+    SA_OFF_W = SA_OFF_B + 16,
+    SA_OFF_WF = SA_OFF_W + (SA_V4_STAGE ? SA_WST_N * SA_WST_ROW : 0),   // the rows 8 scale bytes each
+    SA_SMEM = SA_OFF_WF + (SA_V4_STAGE ? SA_WST_N * 8 : 0);
 static_assert(SA_SMEM % 16 == 0 && SA_SMEM <= 220 * 1024,
               "sparse_attn: its shared memory from the base: the ring area "
               "and past it (no GEMM runs beside it on its SM; a GEMM refills "
@@ -1367,6 +1381,51 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     uint4 pa[4], pb[4];
     uint32_t ps[4];
     int pid[4];
+    (void)pa; (void)pb; (void)ps; (void)pid;
+#if SA_V4_STAGE
+    // (13.ar.153) the round's rows into SMEM first, all four copies in flight: cp.async writes the destination, so no
+    // row is held in a register while the next one loads. A rope lane's 32 B are two copies; a row's 8 scale bytes
+    // are one more, issued by its lane 0, which the __syncwarp after the wait publishes to the row's other lanes.
+    if constexpr (V4) {
+      char *const wst = sm + SA_OFF_W;
+      char *const wsf = sm + SA_OFF_WF;
+      uint32_t const wb = su32(wst), fb = su32(wsf);
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        int const li = w + 8 * (4 * h + i);
+        if (li < W - 1 && li >= lo) {
+          int const id = wr[W - 1 - li];
+          auto const *row = sa_v4_data(cache, id);
+          uint32_t const d = wb + (uint32_t)((w * 4 + i) * SA_WST_ROW);
+          if (l < 28) {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;" ::"r"(d + 16 * l),
+                         "l"(row + 16 * l)
+                         : "memory");
+            if (l == 0) {
+              auto const *sf = row - (id % 128) * 576 + 128 * 576 + (id % 128) * 8;
+              asm volatile("cp.async.ca.shared.global [%0], [%1], 8, 8;" ::"r"(
+                               fb + (uint32_t)((w * 4 + i) * 8)),
+                           "l"(sf)
+                           : "memory");
+            }
+          } else {
+            auto const *rope = row + 448 + (l - 28) * 32;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;" ::"r"(
+                             d + 448 + (l - 28) * 32),
+                         "l"(rope)
+                         : "memory");
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;" ::"r"(
+                             d + 448 + (l - 28) * 32 + 16),
+                         "l"(rope + 16)
+                         : "memory");
+          }
+        }
+      }
+      asm volatile("cp.async.commit_group;" ::: "memory");
+      asm volatile("cp.async.wait_group 0;" ::: "memory");
+      __syncwarp();
+    }
+#endif
 #pragma unroll
     for (int i = 0; i < 4; i++) {
       int const li = w + 8 * (4 * h + i);
@@ -1397,8 +1456,24 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       __nv_bfloat16 *dst = ks + li * SA_QLD + 16 * l;
       if (li < W - 1 && li >= lo) {
         if constexpr (V4) {
+#if SA_V4_STAGE
+          // (13.ar.153) out of the staged row: a shared-memory read instead of the dependent global load.
+          char const *const st = sm + SA_OFF_W + (w * 4 + i) * SA_WST_ROW;
+          if (l < 28) {
+            sa_dequant16(*reinterpret_cast<uint4 const *>(st + 16 * l),
+                         (uint32_t)(unsigned char)
+                             *(sm + SA_OFF_WF + (w * 4 + i) * 8 + l / 4),
+                         dst);
+          } else {
+            reinterpret_cast<uint4 *>(dst)[0] =
+                *reinterpret_cast<uint4 const *>(st + 448 + (l - 28) * 32);
+            reinterpret_cast<uint4 *>(dst)[1] =
+                *reinterpret_cast<uint4 const *>(st + 448 + (l - 28) * 32 + 16);
+          }
+#else
           if (SA_V4_PIPE) sa_v4_place(pa[i], pb[i], ps[i], l, pid[i], dst);
           else sa_v4_load16(cache, pid[i], l, dst);
+#endif
         } else sa_dequant16(v[i], s[i], dst);
       } else if (li < W - 1) {
         reinterpret_cast<uint4 *>(dst)[0] = make_uint4(0, 0, 0, 0);
