@@ -17405,3 +17405,57 @@ does not require breaking the two-launch invariant.
 the 148 tasks differ in work (each takes its own block of the plan order, which is all W13 items then all W2 entries,
 so a late task may be pure W2), in weight residency, or in their x_q wait. `STATIC_SWIGLU_PHASE` already prints
 `wait_xq / switch / table / mma / total` per SM and is the instrument for that, and the split is the next measurement.
+
+## 13.ar.176.  The expert node's imbalance has three stacked causes, and the first two are measured
+
+13.ar.175 priced the expert node's completion tail at 0.98-0.99 of the step, and `STATIC_SWIGLU_PHASE=2` showed the
+imbalance is work, not waiting: the slow SMs spend **15.2-15.4 us in `mma`** against a 6.7 us p50 (2.3x), while their
+`wait_xq` differs from the fast SMs by only 0.2 us (6.0 vs 5.8 median). Per-SM phase table, 213 SMs, one MoE launch:
+
+| phase | p50 | p90 | max |
+| --- | --- | --- | --- |
+| `wait_xq` | 1760 | 5632 | 6048 |
+| `switch` | 2432 | 4384 | 5056 |
+| `table` | 736 | 3392 | 3424 |
+| **`mma`** | **6688** | **15328** | **17632** |
+| `total` | 11424 | 22816 | 24480 |
+
+`mma` is the only phase with a 2.6x p90/p50 spread and it dominates `total`. Three distinct causes, in increasing order
+of how cheap they are to fix.
+
+**1. The CTA graph is wider than the work, and the split is by entry count.**
+`swiglu_moe_experts.cuh:557` is
+
+```cpp
+int const idx_lo = (int)((long long)blockIdx.x * nentries / ncta);
+int const idx_hi = (int)((long long)(blockIdx.x + 1) * nentries / ncta);
+```
+
+so with `nentries = n13 + n2e + t1 = 27 + 40 + 40 = 107` over 148 CTAs, the measured distribution is
+**107 CTAs with 1 entry and 41 CTAs with 0** (27 of the 107 carry a W13 entry, 80 a W2 entry). A 148-CTA launch in which
+28 pct of the CTAs do nothing, and no CTA does more than one entry, is not a schedule -- it is 107 CTAs each running one
+indivisible item, and the node's duration is therefore the duration of its most expensive single item.
+
+**2. The two item kinds are not the same cost, and the mean is what gets averaged.** A W13 entry is one 64-feature item
+(`e.a = idx / MT13`, `MT13 = I / 64` items an expert) and a W2 entry is one ring job of `(KT2 + 1) / 2` stages covering
+two output tiles (`e.b = min(2, OT2 - output_tile)`). With one entry apiece, the CTA that draws a W2 job and the CTA
+that draws a W13 item are doing different amounts of work -- which is exactly the 6.7 vs 15.4 us in the `mma` column,
+since `wait_xq`, `switch` and `table` are all within a factor of two across the same SMs while `mma` is not.
+
+**3. `t1` is capped at `NSM`, so the tail is deliberately unsaturated.** `t1 = (n2 - n4 < NSM) ? n2 - n4 : NSM` gives the
+last W2 entries their own CTAs, one apiece (`e.a = off1 + (idx - n13 - n2e)`), which is the "small-batch W2 claims end at
+expert boundaries" contract -- it protects correctness at expert boundaries but leaves those 40 entries unserialised
+against the 27 W13 items.
+
+**What this makes actionable, and what it does not.** The imbalance is no longer "the expert node is 0.98 critical, go
+balance it"; it is three specific defects with measured sizes: 41 idle CTAs, two item kinds averaged as if equal, and a
+cap that pins the tail. The first is free to fix in principle (a cost-weighted split of the same 107 entries over fewer
+CTAs) but the comment at :528-535 says why it is not free in practice -- "one claim's barrier round trip is expensive;
+same tiles, same per-slot order byte-identical; only the queue's granularity changes" -- so a re-split must move the
+*entry boundaries* rather than add claims, which the current arithmetic already does per CTA and can be made
+cost-weighted without touching the queue's granularity at all.
+
+**Correction to 13.ar.175's closing paragraph.** It said the next step was `STATIC_SWIGLU_PHASE` and that the cause was
+unknown. The phase table and the entry dump together make the cause known: it is the entry-cost mismatch (#2), amplified
+by the idle CTAs (#1). The phase split alone could not have separated them, because `wait_xq`, `switch` and `table` are
+all *inputs* to `mma` and stay flat while it moves.

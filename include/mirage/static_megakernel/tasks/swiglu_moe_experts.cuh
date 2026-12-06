@@ -41,6 +41,14 @@
 // 0..191), x_q's scale chunks move past the h_q scales (TM_ZQ); the epilogues
 // drain T columns.
 #pragma once
+#ifndef SWIGLU_DEBUG_ENTRIES
+// (13.ar.176) DIAGNOSTIC ONLY, never a default: print, once per MoE launch, the expert node's per-CTA entry block
+// (idx_lo, idx_hi, and how many of them are W13 vs W2 entries). The additive probe (13.ar.175) priced this node's
+// completion tail at 0.98-0.99 of the step, and STATIC_SWIGLU_PHASE shows the slow SMs spending 15.2-15.4 us in mma
+// against a 6.7 us p50 -- so the imbalance is work, not waiting. This locates it.
+#define SWIGLU_DEBUG_ENTRIES 0
+#endif
+
 #ifndef MOE_SLEEP_NS
 // (13.ar.175) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every expert task, before its SM counts
 // its rows. 13.ar.173 measured that sum_store ends every MoE launch after waiting on this node's counter, and the task
@@ -556,6 +564,17 @@ __device__ __forceinline__ void run_dynamic(G const &g,
   int const ncta = (int)gridDim.x;
   int const idx_lo = (int)((long long)blockIdx.x * nentries / ncta);
   int const idx_hi = (int)((long long)(blockIdx.x + 1) * nentries / ncta);
+#if SWIGLU_DEBUG_ENTRIES
+  if (threadIdx.x == 0) {
+    int w13 = 0, w2 = 0;
+    for (int i = idx_lo; i < idx_hi; i++) {
+      if (i < n13) w13++; else if (i < nentries) w2++;
+    }
+    printf("[swigluent] sm=%d cta=%d entries %d..%d n=%d w13=%d w2=%d (n13=%d n2e=%d t1=%d nentries=%d)\n",
+           (int)(blockIdx.x % NSM), (int)blockIdx.x, idx_lo, idx_hi, idx_hi - idx_lo,
+           w13, w2, n13, n2e, t1, nentries);
+  }
+#endif
   float *acc_s = reinterpret_cast<float *>(rt_sm() + Smem<RES>::OFF_ACC);
   auto entry_of = [&](int idx, QueueEntry &e) {
     if (idx < n13) {
