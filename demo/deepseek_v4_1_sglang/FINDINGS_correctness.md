@@ -16987,3 +16987,42 @@ waits for its producer, so no task-level overlap exists. That is also why 13.ar.
 `#ifdef STATIC_TP_BARRIER` (`core.cuh:707`). So the boundary cost is launch dispatch plus the serving reset pass, not
 a synchronisation design that could be relaxed. The cheapest idea -- which was to trade the cross-rank rendezvous
 against `STATIC_EXCHANGE_SETS` -- is therefore not available either: there is no such rendezvous in this build.
+
+## 13.ar.168.  HT=2 closed for the second time and for a different reason, and the window-split inference it used to justify is wrong
+
+`SA_HEAD_TASK=2` (`HT=2`: four `sparse_attn` CTAs a layer instead of two) re-measured on the shipped default, because
+the reason 13.ar.150 gave for its 41 pct loss -- "the 163.6 KB path that each CTA pays the 14 us cold fetch" -- is a
+cost 13.ar.153/154 have since halved (window prologue 14.46 -> 8.34 us, pair unpack 10.7 -> 6.2).
+
+`HT=4 / HT=2 / HT=4 / HT=2`, 40 layers, 12 steps, one warmup:
+
+| arm | median step | tok/s |
+| --- | --- | --- |
+| HT=4 | 1988.5 | 503 |
+| **HT=2** | **2848.5** | 351 |
+| HT=4 | 1988.2 | 503 |
+| **HT=2** | **2846.7** | 351 |
+
+So +860 us, +43 pct, and it is not the cold fetch: the loss is exactly what a task whose duration does not depend on
+`HT` predicts. `SA_HL<H>` lowers `HL` from 8 to 2, the grid's head axis goes from 1 to 4, and each of the four tasks
+runs an **M = 16-row MMA** with rows `[HL, 16)` loaded as zero and their outputs dropped -- so a task does the same MMA
+work as before while the launch carries four times as many of them. The node's per-task duration is `max(prologue,
+q-arrival) + pass + tail` with the pass on a fixed 16-row tile, so halving the heads does not shorten it at all; the
+launch then pays the extra CTAs. HT=2 is closed on its mechanism, not on its timing.
+
+**The inference it used to carry is wrong.** 13.ar.150/159 wrote that "the `HT=2` result above says a raised window
+split count would lose", and the schedule carries that as `SPLITS = NC > 0 ? 10 : 2` with only `if constexpr (SPLITS
+== 10)` arms. The two levers are not the same shape: `HT` divides the **heads**, and the 16-row MMA tile makes that
+division free of work savings; a **K split** divides the window's positions, and the QK/PV work over 128 positions is
+linear in the positions. A 4-way window split therefore removes work per CTA rather than duplicating a fixed tile.
+What actually blocks it is narrower than 13.ar.150 assumed: `sparse_attn.cuh:1295` is
+`constexpr bool WINDOW64 = NC == 0 && NS == 2`, and `WINDOW_CLUSTER` needs exactly two ranks (`peer ^= 1u`,
+`static_assert(!WINDOW_CLUSTER || WINDOW64, ...)`), so a window layer can only be 2 today. The generic multi-split path
+does exist and does not have that limit -- compressed layers run `splits = 1 + NC / CK`, up to 5, through the global
+`sparse_attn_part` / `sparse_attn_ml` exchange -- but `static_assert(!SPLIT || WINDOW64 || (NC > 0 && NS == 1 + NC /
+CK && !BF16K))` refuses to compile it for `NC == 0`.
+
+So the open question is not "would it lose" but "how much of a window task's 16.5 us is linear in its 64 positions".
+Its rounds stage 64 positions x 8 heads x 576 B = 295 KB at 33 GB/s, i.e. latency-bound on a row chain, which is the
+one shape a wider split does shorten: four CTAs would each walk half as many rows. That is the measurement to make,
+and it needs the kernel path, not a flag.
