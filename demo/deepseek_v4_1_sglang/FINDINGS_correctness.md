@@ -16094,3 +16094,60 @@ the same 148 SMs doing the same 331 weight-fetch tasks, and 13.ar.146 measured t
 the launch. 80 pct of 8 TB/s is 50.5 MB in 7.9 us, shorter than one stage's weight fetch in a chain that has four of them
 end to end. Nothing in this entry changes that, and 13.ar.150 measured the only in-tree mechanism that could (cross-layer
 PDL) at 3789.0 us.
+
+### 13.ar.156 `EG_NO_DRY` on priv2 saves 2 us, not the predicted 13 (2160.8 against 2162.8, gate exact) -- the engram dry pass does run on every launch, but the real pass pays the same fetches, so the engram straggler pool is closed at <=4 us
+
+**Arm `e2e40_priv2egnd.4a6otO`.** `EXTRA="-DPRIV2_NO_RESET -DEG_NO_DRY=1"`, REPS=12, the
+`run_e2e40_priv2.sh` / `e2e_decode_pin141.py` pair the `e2e40_priv2.wXQBNi` screen used (md5
+247b375e... / 4c32c634..., both verified before launch). Result: median **2160.8 us** (min 2154.5,
+p10 2154.7, p90 2350.3 = rank 0's second ordered step; the other 7 ranks' p90s are the same cold
+second step, every steady rep lands 2148-2168), 463 tok/s, gate EXACT
+`relRMS 0.03816  scale 0.994483  resid 0.03776  argmax 343/343  |l| 2001.14`. Against the baseline
+(2162.8 / 2156.7 / 2158.6) that is **-2.0 median / -2.2 min / -3.9 p10**. Compute apps before and
+after only `797205, 1002 MiB`; clocks sm 2032 / mem 3996 / pwr 241 W on all 12 samples.
+
+**Mechanism, as measured in `privtt`.** The generated dispatcher declares `bool warm_XX = false;` as
+a kernel-local reset at every launch, so each `engram_gate` task runs pass 0 (dry) before pass 1
+(real). For copy `i == 0` pass 0 includes the entire NX block -- all HC copies' R'' read with
+`__ldcg`, the fp32 sum, the norm and the gamma multiply -- with every store, re-arm and `cnt_add`
+under `real`. The `privtt.w9Z0dZ` stamps put the copy-0 task at the end of moe0 (start 16.9,
+stage0 28.3, stage1 29.6, end **34.5**; peers 25.0-25.1) and moe13 (end **31.3**; peers 22.8-25.3),
+5.9-6.8 us a straggler on both layers, ~13 us off the step. The estimate leaned on 13.ar.64, where
+compiling the same dry pass out of sparse_attn took the step 3100.4 -> 2897.8 bit-exact.
+
+**The flag did reach the compiled engram code.** In `_build_so` the cache key is `md5(layer.cu)` +
+the command's flags + `DSV41_STATIC_FLAGS` (which carries `EXTRA`) + `code_tag()` (an md5 over
+`MIRAGE_ROOT`'s `static_megakernel` `.cuh` tree), so the source edit re-keyed every layer and the
+flag is part of the key. The successful run's own log shows one `building the layer: ... nvcc ...
+-DEG_NO_DRY=1 ...` line and 638 cache hits; the other 639 events are hits on the 11 distinct
+`layer.cu` contents the 640 layer pairs (8 ranks x 80 sublayers) resolve to (rank 0 alone: 8 distinct
+attn, 3 moe contents). Those 11 entries were built one kind at a time across the aborted attempts --
+4 created at 00:10, 2 at 00:33, 4 at 00:56, the last by the successful run at 01:19 -- and the
+content of the arm's own rank0/moe0_t1 `.so` (md5 `f9b5b3a9...`, 1,638,376 B) is byte-identical to
+the cache entry created at 00:10:15 (`static_cache_priv2/124e1e41....so`). What the binary shows:
+moe0_t1 and moe13_t1 (one shared `layer.cu` content, `35783cde...`) went 1,642,472 -> **1,638,376 B**
+(**-4,096 B**) against the baseline's `3cc6e869...`, while the controls moe1_t1 and moe2_t1 are
+1,601,512 B in both arms: only the two engram layers moved, and only by the dry pass.
+
+**Why-2-us, three candidates not separated.** (a) The privtt stamps come from a timing build whose
+own step is 2465.8 (the decomposition lands at 2172.5), so the 34.5 us tail may itself be inflated
+by the stamping; (b) the dry pass was doing the real pass's HBM fetches early, so removing it moves
+the same ~1.4 MB of R'' reads into the real pass, where they now sit on the critical path; (c) the
+copy-0 tail was partly overlapped with the peers' tails. Whichever dominates, the engram dry pass
+never was the 13 us its stamps priced: the straggler pool is closed at <=4 us. **Disposition:** the
+guard stays default-off (`#define EG_NO_DRY 0`) in the private mirror only -- the shared
+`engram_gate.cuh` is not mine to edit, and -2 us of ~2136 does not justify a private header in the
+deployment path. Do not revisit this pool.
+
+**Window and repo state.** Three launches (00:33:41, 00:56:40, 01:01:32) were aborted when the
+parallel session's probes started seconds after each launch; per protocol the script killed its own
+run, and attempt 4 (01:17:23-01:19:17) ran alone. While this arm was in flight the parallel session
+landed 13.ar.152 (the alternation fix, shared core), 13.ar.153 (`SA_V4_STAGE`), 13.ar.154
+(`SA_V4_USTAGE`), and its own 13.ar.155 (multi-ms steps are external contention; clean default
+2136.1 us), and it committed my previously untracked runner and pin141 (9e7b4e73). The private
+mirror is now synced to that state -- `core.cuh` `bc1dbea3...` == shared, `sparse_attn.cuh`
+`c34156e6...` == shared, `engram_gate.cuh` `add710aa...` == shared + the default-off guard -- so the
+next private arm drops `-DPRIV2_NO_RESET` (the shared core now pins `dbuf_par` unconditionally at all
+three sites) and measures the current frontier + `-DEG_NO_DRY=1` in the private cache (arm
+`priv2sync`, REPS=40). The measurement in this entry precedes that sync; its numbers belong to the
+13.ar.153/154-less base.
