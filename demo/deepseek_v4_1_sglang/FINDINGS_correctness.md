@@ -17533,3 +17533,49 @@ The day's durable output is the criticality table, measured on one basis (additi
 Nothing on this list is ignorable, and the largest one is the expert node, whose remaining defect is a 15.4 us
 weight-fetch per W13 item at 10.6 GB/s per SM -- latency-bound, the same shape `SA_V4_STAGE` fixed for `sparse_attn`.
 That is the next arm.
+
+## 13.ar.179.  CORRECTION of 13.ar.177: the expert node's tail is W2, not W13, and identical 1-tile W2 jobs differ 6x in `mma`
+
+13.ar.177 attributed the expert node's imbalance to W13 items costing 2x a W2 job in a "all W13 first" order, and derived
+"a W13 item is 163.8 KB taking 15.4 us = 10.6 GB/s per SM". **The 15.4 us belongs to a W2 CTA.** Joining the per-SM phase
+table (`STATIC_SWIGLU_PHASE=2`, 148 SMs) with the per-CTA entry dump (`SWIGLU_DEBUG_ENTRIES=1`) on the same CTA index:
+
+| CTA kind | CTAs | `total` p50 | `total` max | `mma` p50 | `mma` max | `wait_xq` p50 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **W13** (1 item) | 27 | 11808 | **13600** | 6688 | **7648** | 2560 |
+| **W2, 2 tiles** | 40 | 12992 | **24480** | 8704 | **17632** | 1344 |
+| **W2, 1 tile** (`t1`) | 40 | 11424 | **24416** | 2432 | **15392** | 5504 |
+| idle (0 entries) | 41 | 6656 | 11424 | 1248 | 2048 | 1728 |
+
+**W13 is the tightest family in the node** -- 27 CTAs, `mma` 6.7 p50 and 7.6 max, `total` 11.8-13.6. It is not the tail
+and it is not 2.6 shares of anything: every W13 CTA takes the same time within 16 pct. So "the node is max(W13) + max(W2)"
+is wrong, and the per-SM bandwidth figure derived from it (10.6 GB/s) is wrong with it -- a W13 item is 320 KB in ~13.6 us
+of `total`, about 23.5 GB/s, and its `mma` of 6.7 us is a normal number.
+
+**The tail is W2, and the defect there is not work.** W2 splits into two families by tile count, and both contain
+outliers far above their own median:
+
+| family | tiles a CTA runs | `mma` p50 | `mma` max | ratio |
+| --- | --- | --- | --- | --- |
+| `W2x2` | 2 | 8704 | 17632 | 2.0x |
+| `W2x1` | 1 | 2432 | 15392 | **6.3x** |
+
+Two CTAs running **the same one-tile job** differ by 6.3x. No work model explains that, and none of the other phases do
+either: `wait_xq` is 5.5 us p50 in the same family, `switch` and `table` are sub-microsecond across all 148 CTAs. A
+6.3x spread on identical arithmetic with identical inputs is contention or residency -- the SM is stalled on data the
+`mma` phase is waiting for, not computing -- which is the same conclusion 13.ar.164 reached from the other side ("the MoE
+launch has zero available memory bandwidth slack during its execution window", >=7.0 TB/s aggregate).
+
+**What this leaves as the next measurement, and what it removes.** It removes the rebalancing route completely: work is
+already equal inside each W2 family, so there is nothing to equalise, and the earlier 13.ar.176/177 discussion of splits
+and shares was addressing a defect that is not there. It leaves one question with a clean experiment: **whether the 6.3x
+is bandwidth contention or weight residency**. The two predict different things under a changed grid: contention means
+fewer concurrent W2 CTAs make each *faster* (the spread closes as the grid narrows), residency means the fast CTAs are the
+ones whose expert's weights are already in L2 and narrowing the grid does not help. `STATIC_SWIGLU_PHASE=2` plus a
+narrower MoE grid answers it in one run, and 13.ar.147's method (vary the SM count, watch whether the span tracks the
+longest per-SM list) is the template.
+
+**One number worth keeping from the retracted claim.** 13.ar.177's remark that "a W13 item takes 15.4 us at 10.6 GB/s per
+SM, which is latency, not bandwidth" is withdrawn, but its shape is not: `mma` of 6.7 us for 320 KB is 48 GB/s per SM,
+and one SM can stream several times that from L2. So a fetch-latency fix inside a W13 item is still a legitimate idea --
+it is simply no longer aimed at the node's tail, since that item is not what ends the launch.
