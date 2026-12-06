@@ -15848,6 +15848,54 @@ attn24 +8.6, attn28 +7.3, moe13 +6.2, attn13 +4.9, attn0 +4.8; the rest <= +0.7;
 levers on the ledger above (`IT_CSRC_FAST`'s uncovered `kb < nb` path, the engram straggler, and an env-only
 `EPDL`/`STATIC_CNT_POLL_NS` probe) and take the clean window when it opens.
 
+### 13.ar.158 -- `sparse_attn`'s prologue is hidden behind the q dependency: a 3-deep window ring stages two rounds in one wait and measures +1.8 us
+
+**What the bracket says now.** Joined per task identity (`--task-times` from three builds, one per mark pair, matched on
+`pos`), a window layer's split task is:
+
+| phase | marks | us |
+| --- | --- | --- |
+| the pair staged | start -> 47 | 1.66 |
+| the pair unpacked | 47 -> 48 | **7.0** |
+| the window's rounds | 48 -> 0 | ~0 on a split task |
+| q fetched | 0 -> 10 | 1.5-2.4 |
+| S, softmax, P V | 10 -> 5 | **7.0** |
+| output scale, release | 5 -> end | 1.0 |
+
+and the `s == 0` task of the same layer -- the one that takes a 64-row window block and stages no pair -- reaches
+`SA_MARK(0)` at **13.06** and ends at **20.16** against 18.34 for its nine siblings, i.e. it is that layer's tail.
+
+**The ring.** `SA_WST_RING=3` stages three window rounds at once, in `SA_OFF_W` and the two halves of `SA_OFF_X` (which a
+V4 build leaves empty ahead of this loop: `sa_stage_k` is a no-op for V4 and `sa_unpack_k` stages into X itself, both
+of which finish before it; the scale bytes go to `SA_OFF_WF..+768`, exactly three rounds). A WINDOW64 split has two
+rounds, so this turns its two waits into one. Paired at 40 layers, three pairs:
+
+| pair | `SA_WST_RING=1` | `=3` | delta |
+| --- | --- | --- | --- |
+| 1 | 2083.5 | 2084.9 | +1.4 |
+| 2 | 2081.5 | 2082.7 | +1.2 |
+| 3 | 2086.2 | 2089.0 | +2.8 |
+| mean | **2083.7** | **2085.5** | **+1.8** |
+
+Not shipped; the tree is back at `4c1e2ef0`'s kernel. The 3 kind-level spans that did move (attn3 18.88 -> 17.54) are
+inside the run-to-run noise of a single REPS=1 dump, and the step, which is not, says zero.
+
+**Why, and what it redirects.** The prologue is not on the critical path: the window's rounds and the pair's unpack are
+both finished *before* q is fetched, and q is what the pass waits for. 13.ar.154's -4.5 us of unpack bought -11 us of
+step (0.275 a layer) rather than 4.5 a layer for exactly this reason -- only the sliver that overruns the q arrival
+reaches the step. So:
+
+- **Any further pipelining inside the prologue is worth ~0.** The window rounds (2), the pair's unpack (4) and the
+  pre-staging all sit inside the ~7 us between the task's start and q's arrival at 7.2 (wq_b ends there, q_norm at
+  5.66). Deepening them buys nothing; this entry is that measurement.
+- **The pass is the exposed work**: it starts only after q is fetched (mark 10) and runs 7.0 us, then the epilogue 1.0.
+  That 8 us is what a layer's 18.3 us task ends with, and both binding lists of a window launch (`sparse_attn` on 10
+  SMs, `hc_post_combine` on 4) scale with it.
+- **And the 1.5-2.4 us q fetch is serial before it**, while the data is ready at 7.2. Overlapping the q poll with the
+  pair's staging -- issue the copies, poll q while they land, then convert -- is the next change: it moves the pass'
+  start from 10.4 to ~9.5 on the nine split tasks of every window layer, ~-1 us a layer, ~-30 us at 40 layers. That is
+  the only phase boundary in the node that is still strictly serial with exposed work behind it.
+
 ### 13.ar.157 -- the launch is now within 0.1 us of its own scheduling lower bound on 6 of 8 kinds, and `hc_coef` on the lightest list is a loss
 
 **Two results, one negative and one that closes a class.**
