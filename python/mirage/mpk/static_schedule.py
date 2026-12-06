@@ -39,8 +39,11 @@ from typing import Dict, List, Optional
 
 # (13.ar.98) NODRY: comma-separated task names whose per-SM first-task dry pass (the warm flag) is skipped:
 # the generated loop declares `warm_{idx} = true` for them, so no task of that node runs its stand-in pass.
-# At B = 1 most nodes get one task per SM, so a dry pass never amortises. Empty by default (inert).
-NO_DRY_TASKS = frozenset(t for t in os.environ.get('NODRY', '').split(',') if t)
+# At B = 1 most nodes get one task per SM, so a dry pass never amortises.
+# (13.ar.164) act_quant is the default: the MoE launch's only dry pass was an act_quant stand-in, and skipping it
+# measured -14.2 us paired on the 40-layer step (32 of 32 launches improving, every dump bit-identical; 13.ar.161).
+# NODRY= (explicitly empty) restores the pass for every name.
+NO_DRY_TASKS = frozenset(t for t in os.environ.get('NODRY', 'act_quant').split(',') if t)
 
 
 # ---------------- schedule file ----------------

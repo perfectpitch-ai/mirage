@@ -16704,3 +16704,51 @@ against. What it changes is where the remaining work can be: with the peak reach
 bytes fixed per layer, and the launch's occupancy pinned at one CTA by a 133 KB K buffer, the only term left in the
 ratio is the span -- and the span is the four-stage chain plus the cross-rank exchange, against which every
 per-stage shortening in 13.ar.135-163 has already been measured.
+
+### 13.ar.165 -- shipped: NODRY's default is act_quant (the MoE launch's only dry pass), -14.5 us paired, 7769/7769 bit-identical
+
+13.ar.161 measured `NODRY=act_quant` at -14.2 us and left it as an environment knob because shipping it means editing
+the shared `static_schedule.py`. This entry ships it: `NO_DRY_TASKS` now defaults to `act_quant` instead of empty, so
+the generated loop declares `warm = true` for it and no `act_quant` task runs its stand-in pass. `NODRY=` (explicitly
+empty) restores the old behaviour for every name.
+
+**Why the pass exists and why it is wrong here.** The per-SM first-task dry pass is a warm flag: the task runs a
+stand-in pass first so that the code is resident and the caches are warm for the real one. It pays when an SM runs
+many tasks of the same node. At B = 1 most nodes get one task per SM, and `act_quant` is the MoE launch's only node
+for which that is true while it also carries a dry pass -- so the stand-in is pure cost. The measured node total
+shrinks 1.6-5.3 us and the launch end 1.5-2.9 us (13.ar.161).
+
+**Paired, 40 layers, position 31906, REPS=24, WARMUP=1, alternating arm and control:**
+
+| run | median step | min | p90 | tok/s |
+| --- | --- | --- | --- | --- |
+| arm 1 (`act_quant` default) | **2051.9** | 2043.6 | 2057.9 | 487 |
+| base 1 (`NODRY=` empty) | 2066.5 | 2058.1 | 2072.6 | 484 |
+| arm 2 | **2054.2** | 2043.9 | 2064.4 | 487 |
+| base 2 | 2066.5 | 2060.1 | 2070.3 | 484 |
+| arm 3 | **2049.9** | 2043.7 | 2055.9 | 488 |
+| base 3 | not run (an external job took the GPUs) | | | |
+
+Three arms against two controls: every arm beats both controls, arm mean 2052.0 against control mean 2066.5 =
+**-14.5 us** (3 of 3 on medians, 3 of 3 on min, 3 of 3 on p90). The two controls land within 0.0 us of each other on
+the median and 2.0 us on the min, so the effect is seven times the control-to-control spread. The count that matters
+for a one-sided claim is that no arm is anywhere near a control: the worst arm's median (2054.2) is 12.3 us below the
+better control's (2066.5), and the arms' p90 (2055.9-2064.4) is at or below the controls' medians.
+
+**Gate on the shipped default, all from the arm-3 run.**
+
+| | value |
+| --- | --- |
+| dump files | **7769 of 7769 bit-identical** to `runs/e2e40_c0.h7Yz4v` |
+| logits | relRMS **0.03816**, scale 0.994483, resid 0.03776, argmax **343/343** |
+| logits sha256 | `943186ff19f0c16d2ecf97baaebed34e2b535764bffacd794c08cf6b82e031be`, identical to the reference |
+| graph | 80 nodes, 79 of 79 edges programmatic, one graph over segments (0, 39) = 40 sublayer pairs |
+
+Two launches a layer (40 attention + 40 MoE) and the 7769-file dump are unchanged by construction -- skipping a
+stand-in pass changes no arithmetic, and the dump proves it.
+
+**Status.** Shipped. The default is in the shared `python/mirage/mpk/static_schedule.py`, so both entry points
+(`run_e2e40.sh` and `e2e_decode.py`) get it with no environment set, and the run above is that default. Combined with
+13.ar.164, this is the second-largest step change of this thread after the `dbuf_par` alternation fix (13.ar.152,
+-551 us); the attention side's per-stage levers are all closed, so the MoE launch's own overhead is now where the
+measured wins are.
