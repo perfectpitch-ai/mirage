@@ -17669,3 +17669,66 @@ control).
 (prefetch-staging and residency-aware placement) before either is written, and it replaces them with one experiment that
 costs a launch. Given the node is 0.98-0.99 critical (13.ar.175), that experiment is the highest-value thing left in the
 MoE launch, and it is a measurement rather than an implementation.
+
+## 13.ar.182.  The expert node's slow CTAs do not follow the weight addresses
+
+13.ar.181's stair-step by SM block admits two readings: the slow blocks are the SMs, or the weights on those blocks sit at
+addresses that map to a distant memory partition. The second is testable for the price of one launch: padding the
+allocator before the four routed-expert tensors (`weights.py`, `DSV41_MOE_W13_PAD`) moves their base addresses, and the
+per-SM table says whether the slow block moves with them.
+
+Three pads, 4 layers, `STATIC_SWIGLU_PHASE=2`:
+
+| SM block | `mma` p50 @ 0 MiB | @ 32 MiB | @ 64 MiB |
+| --- | --- | --- | --- |
+| 96-111 | 13952 | 13792 | 13792 |
+| 112-127 | 2208 | 2464 | 13280 |
+| 128-143 | 2208 | 2208 | 2208 |
+| 32-47 | 16992 | 8128 | 8224 |
+
+**SM 96-111 is unchanged to within 1.2 pct across a 64 MiB base-address shift.** The address hypothesis is dead: the node
+does not care where the weights start.
+
+The table also shows something the block-level view had hidden. `112-127` goes 2208 -> 2464 -> 13280 across the three
+pads, and `32-47` goes 16992 -> 8128 -> 8224. Those are not address effects either -- the same code, the same plan, the
+same work. So the identity of the slow block is **not stable across runs at all**. 13.ar.181 read a single run's block
+structure as a property of the SMs; two more runs say the slow set is mobile. That is 13.ar.183's subject.
+
+## 13.ar.183.  The slow CTAs are mobile, and they are mobile with the WORK
+
+`SWIGLU_SKIP_LO/HI` serves the plan over a compacted set of CTAs, so block 96-111 can be given no entries while every
+remaining CTA still takes an exact contiguous slice of the same plan order. Four arms, 4 layers each:
+
+| arm | skipped | slowest block | its `total` p50 | `mma` p50 there |
+| --- | --- | --- | --- | --- |
+| 1 | none (shipped) | 96-111 | 23360 | 14176 |
+| 2 | 96-111 | **112-127** | 23232 | 14720 |
+| 3 | 112-127 | 96-111 | 25120 | 14880 |
+| 4 | 96-127 | **32-47** | 22336 | 16864 |
+
+Clearing 96-111 makes that block the *fastest* in the launch (10272 total, 1152 `mma`) and the slow figure moves intact to
+112-127 -- same value, different block. Skipping 112-127 instead leaves 96-111 slow. So the slowness is a property of the
+**job**, and it lands on whichever CTA the plan order assigns that job to.
+
+The head is identical in both cases: the slow block is 9.2 us from entry to table-built and the fast blocks are 9.3 us. The
+whole difference is inside the `mma` region. Nothing is queueing at the top of the task; the stall is in the fetch/compute
+body.
+
+## 13.ar.184.  RETRACTION of 13.ar.180's conclusion -- its arm could not distinguish contention from serialisation
+
+13.ar.180 narrowed the grid to 148/107/74/40 serving CTAs and read the rising `mma` max (14.4 -> 35.9 us) as proof that the
+spread was not bandwidth contention. **That inference is invalid.** The plan holds 107 entries and the partition is
+contiguous over the serving CTAs, so at 40 servers each CTA serves 2.7 entries *serially* and the per-CTA `mma` figure
+naturally multiplies by the number of entries it serves. 35.9 is ~2.5x 14.4, which is what serialisation of 2.7 jobs
+produces on its own. The measurement had no arm that held entries-per-CTA at one while changing concurrency, so it could
+not separate the two hypotheses, and it should not have been recorded as having separated them.
+
+With 13.ar.182 (not the address) and 13.ar.183 (not the SM) both excluded, the remaining mechanism is **time-shared
+memory pressure**: many CTAs issuing their W2 fetches at the same moment. The schedule explains why they are simultaneous.
+A CTA that serves a W2 entry has no W13 work, so it sits through the ~9 us W13 phase and then every W2 CTA starts fetching
+at once. The weights do not depend on `h_q`; only the MMA does. That makes the fetch hoistable, which is the one arm that
+has not been measured and the one 13.ar.180's numbers never contradicted.
+
+**No speedup shipped.** The state of the node after this entry: contention is back on the table (13.ar.180 retracted), the
+address and the SM are both excluded, and the specific candidate is to issue each CTA's W2 TMA loads at entry time so they
+overlap the W13 phase instead of landing in a burst after it.

@@ -51,6 +51,14 @@
 #define SWIGLU_CTA_CAP 0
 #endif
 
+#ifndef SWIGLU_SKIP_LO
+// (13.ar.183) DIAGNOSTIC ONLY, never a default: serve no plan entries on CTAs [SWIGLU_SKIP_LO, SWIGLU_SKIP_HI).
+#define SWIGLU_SKIP_LO 0
+#endif
+#ifndef SWIGLU_SKIP_HI
+#define SWIGLU_SKIP_HI 0
+#endif
+
 #ifndef SWIGLU_DEBUG_ENTRIES
 // (13.ar.176) DIAGNOSTIC ONLY, never a default: print, once per MoE launch, the expert node's per-CTA entry block
 // (idx_lo, idx_hi, and how many of them are W13 vs W2 entries). The additive probe (13.ar.175) priced this node's
@@ -579,9 +587,22 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #endif
   // (13.ar.180) a CTA past SWIGLU_CTA_CAP gets an empty block (idx_lo == idx_hi == nentries), which the issuer's take()
   // already turns into QE_END, so it publishes one END entry and returns without serving anything
-  int const served = (int)blockIdx.x < ncta;
-  int const idx_lo = served ? (int)((long long)blockIdx.x * nentries / ncta) : nentries;
-  int const idx_hi = served ? (int)((long long)(blockIdx.x + 1) * nentries / ncta) : nentries;
+  // (13.ar.183) DIAGNOSTIC-ONLY arm, default off: 13.ar.181/182 measured a stair-step in this task's `mma` by SM block
+  // that is invariant to the weights' base address (SM 96-111 p50 13792 against SM 128-143 p50 2208, with pads of
+  // 0/32/64 MiB all unchanged), so the slow blocks are the SMs rather than the bytes they read. If that holds, giving
+  // the slow blocks NO entries should lower the node's tail while every entry keeps its exact work: the plan order is
+  // unchanged, only which SM serves which entry changes. Ranks are compacted over the serving CTAs, so the partition
+  // stays the contiguous split it was, and SWIGLU_CTA_CAP applies on top of it.
+  int const nskip = SWIGLU_SKIP_HI > SWIGLU_SKIP_LO ? SWIGLU_SKIP_HI - SWIGLU_SKIP_LO : 0;
+  int const skip = (nskip > 0 && blockIdx.x >= SWIGLU_SKIP_LO && blockIdx.x < SWIGLU_SKIP_HI) ? 1 : 0;
+  int const rank = (int)blockIdx.x
+                   - (blockIdx.x <= SWIGLU_SKIP_LO ? 0
+                                                   : (blockIdx.x < SWIGLU_SKIP_HI ? (int)(blockIdx.x - SWIGLU_SKIP_LO) : nskip));
+  int const nsrv = (int)gridDim.x - nskip;
+  int const ncta_s = nsrv < SWIGLU_CTA_CAP || SWIGLU_CTA_CAP == 0 ? nsrv : SWIGLU_CTA_CAP;
+  int const served = !skip && rank < ncta_s;
+  int const idx_lo = served ? (int)((long long)rank * nentries / ncta_s) : nentries;
+  int const idx_hi = served ? (int)((long long)(rank + 1) * nentries / ncta_s) : nentries;
 
 #if SWIGLU_DEBUG_ENTRIES
   if (threadIdx.x == 0) {

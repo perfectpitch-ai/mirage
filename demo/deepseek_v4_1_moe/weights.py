@@ -123,6 +123,13 @@ def routed_tensors(read, layer: int, tp: int, ranks, device="cuda", experts: int
     devs = list(device) if isinstance(device, (list, tuple)) else [device] * len(ranks)
     w13_rows = [mega_w13_logical_rows(d) for d in devs] if mega_w13_pack else [None] * len(ranks)
     w2_rows = [mega_w2_logical_rows(d) for d in devs] if mega_w2_pack else [None] * len(ranks)
+    # (13.ar.182) DIAGNOSTIC ONLY, never a default: pad the allocator by PAD bytes before the four weight tensors, so
+    # their base addresses move to a different memory partition. 13.ar.181 measured a stair-step in `mma` by SM block
+    # (SM 96-111 p50 13824 against SM 128-143 p50 2240) that is neither contention nor residency; if it follows the
+    # ADDRESS, this moves the slow block, and if it stays at 96-111 it is the SMs. Freed nowhere on purpose -- the
+    # tensors are read-only for the run's duration, so the pad must outlive them.
+    _pad_bytes = int(__import__("os").environ.get("DSV41_MOE_W13_PAD", "0"))
+    _pad = [torch.empty(_pad_bytes, dtype=torch.uint8, device=d) for d in devs] if _pad_bytes else None
     out = [{"w13": torch.empty(experts, 2 * IP, dim // 2, dtype=torch.uint8, device=d),
             "w13_scales": torch.empty(experts, 2 * IP, dim // 32, dtype=torch.uint8, device=d),
             "w2": torch.empty(experts, dim, IRP // 2, dtype=torch.uint8, device=d),
