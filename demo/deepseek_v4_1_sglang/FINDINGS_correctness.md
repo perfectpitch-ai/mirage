@@ -15887,9 +15887,16 @@ and the bit-identical dump above says the arithmetic does not need that reset. 1
 question (that the stale interval goes from one step to unbounded): REPS=64, 496 samples of steps 3-64, mean 2170.3, sd 5.6,
 no step above 2200 us, no drift (steps 3-12 mean 2169.7 against steps 55-64 mean 2169.8), gate exact at step 64.
 
-**What it does and does not do for the objective.** It does not raise attention's bandwidth utilization: the launches move
-the same 50.5 MB through the same serial chain (13.ar.147). What it removes is a device-wide, in-launch memory-service
-degradation that the slow replay paid on top of that chain (13.ar.137-13.ar.141 measured it as a per-launch latency
-elevation, not a bandwidth cut, at a constant 2032 MHz and 246 W). So the honest reading is that the TPOT number the
-objective targets moved by the one item that was never a bandwidth term, and the utilization ceiling 13.ar.147 proved still
-stands.
+**What it does for the objective's own utilization metric.** The objective records attention at 14 pct of B300's 8 TB/s,
+i.e. its 50.5 MB of weights per layer in 43 us. On the pinned build the launch's span is measured per layer from a task
+dump (`tt6`, 8 layers, `DSV41_STATIC_TIMING=1`): attn0 23.39, attn1 19.71, attn2 28.74, attn3 21.92, attn4 22.14, attn5
+22.46, attn6 21.98, attn7 21.82 us -- **mean 22.77 us, 2.24 TB/s, 28.0 pct of 8 TB/s**, on every step rather than on the
+fast branch only. The metric doubles, and it doubles for exactly the reason the alternation was: 43 us was a slow-replay
+span carrying a device-wide memory-service latency elevation, not the chain's own length. Layer shapes differ (attn2 is the
+index layer at 28.74, attn1 the shortest at 19.71), so the 22.77 is the mean over one model's eight layer kinds.
+
+**And what it does not do.** The remaining gap to 80 pct is the serial chain, not a launch-quality term: 13.ar.147 measured
+the same 148 SMs doing the same 331 weight-fetch tasks, and 13.ar.146 measured that removing 28 of those SMs does not slow
+the launch. 80 pct of 8 TB/s is 50.5 MB in 7.9 us, shorter than one stage's weight fetch in a chain that has four of them
+end to end. Nothing in this entry changes that, and 13.ar.150 measured the only in-tree mechanism that could (cross-layer
+PDL) at 3789.0 us.
