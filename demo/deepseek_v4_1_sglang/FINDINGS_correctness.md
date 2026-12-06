@@ -17868,3 +17868,42 @@ shown to be the thing the loader waits for.
 **No speedup, and nothing shipped to the default.** The value of this entry is that it retires three candidate fixes
 (K-split, wider serving, deeper ring) with one 70-second measurement instead of three builds, and it identifies the padded
 M-tile as the only remaining term. 13.ar.187's headline number stands and its comparison stays withdrawn.
+
+## 13.ar.189.  RETRACTION of 13.ar.188's last paragraph -- there is no padded M tile here; M is the weight rows and the GEMM is N=8
+
+13.ar.188 closed with "the W13 MMA runs a 16-row tile at half occupancy by construction" and named that padded tile as the
+only remaining term. **That is wrong.** It transplants 13.ar.168's finding -- which is about `sparse_attn`, where the MMA's
+M axis is heads and the tile really is 16 rows with `[HL, 16)` dropped -- onto a kernel with the opposite geometry.
+
+The MoE's GEMM has its axes the other way round, from the code:
+
+- `idesc_bf16(uint32_t m)` builds `(m / 16) << 24`, and `mma_bf16<ROWS>` is documented as "the tile's weight rows = the
+  MMA's M (128 or 64)". So **M is the weight rows**, and here it is 128, fully used.
+- `IDESC_MX`'s comment is explicit: "kind::mxf8f6f4 ... M128, N = TW (bits 17..22: N / 8)".
+- `TW = T < 8 ? 8 : T`, documented as "the GEMM ring's width = the MMA N (the tensor core takes N in 8s)". With this
+  layer's `T = 8`, **N = 8**.
+
+So the W13 MMA is `M128 x N8 x K128`, and N is already the tensor core's minimum granularity. Nothing is padded and nothing
+is wasted by the tile shape; the tile is simply skinny in the only dimension a B=1 decode can fill.
+
+**What the 6.8 us actually is.** `issue_job_warp` runs `nst = 20` stages of `na = 2` atoms, and each atom issues four
+`mma_mx` calls into the same accumulator with `en = 1`. That is 160 accumulating MMAs, split over the two issuers' separate
+accumulator regions (`acc = tb + TW*a + ACC_STAGES*TW*iss`), so 80 dependent MMAs per chain. 6784 ns / 80 = 85 ns per
+MMA, against 160 x 2 x 128 x 8 x 128 = 41.9 MFLOP per entry, or 6.2 TFLOPS on one SM.
+
+That rate is what an `N = 8` MMA produces: N is 1/16 of the 128-wide instruction the tensor core is built for. **The chain
+is throughput-bound on a skinny N, not latency-bound on a dependency, and not padded.** The bit-exactness constraint is
+incidental here -- it rules out a K-split, but a K-split would not have helped anyway, because the MMAs are not waiting on
+each other's latency, they are limited by N.
+
+**Nothing can be fixed inside the kernel.** N is the token count. Raising it means more tokens per step, which is
+speculative decoding and is explicitly out of scope. So the W13 head is closed as structurally bound: ~9.3 us of a
+0.98-critical node, set by B=1, not by tiling, staging, placement or fetch.
+
+**What this says about the objective, which is why it is worth recording.** Every fp8 GEMM in this model runs at N=8 for the
+same reason. Compute is therefore not where the step's time goes at B=1 -- the accumulated evidence is that it goes to
+memory latency along a serial chain (13.ar.147, 13.ar.152, 13.ar.187). The two retractions in a row (13.ar.186's
+bandwidth, 13.ar.188's padding) both came from attributing a measured number to a mechanism without reading the geometry
+that decides it; the geometry is now on the record for the MoE node.
+
+**No code change, nothing shipped, default untouched** (1990.7 us / 502 tok/s, 7769/7769 bit-identical, 13.ar.188's gate).
