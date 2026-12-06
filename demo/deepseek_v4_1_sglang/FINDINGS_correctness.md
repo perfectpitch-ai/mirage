@@ -17579,3 +17579,46 @@ longest per-SM list) is the template.
 SM, which is latency, not bandwidth" is withdrawn, but its shape is not: `mma` of 6.7 us for 320 KB is 48 GB/s per SM,
 and one SM can stream several times that from L2. So a fetch-latency fix inside a W13 item is still a legitimate idea --
 it is simply no longer aimed at the node's tail, since that item is not what ends the launch.
+
+## 13.ar.180.  The expert node's 6.3x `mma` spread is not bandwidth contention: narrowing the grid makes the tail worse
+
+13.ar.179 left one question: are identical one-tile W2 jobs 6.3x apart in `mma` because of bandwidth contention or weight
+residency? `SWIGLU_CTA_CAP` (diagnostic, default 0) caps how many CTAs serve the plan -- the same contiguous blocks of the
+plan order, redistributed over fewer servers, which the issuer's `take()` already handles by publishing `QE_END`.
+
+4 layers, 1 step, `STATIC_SWIGLU_PHASE=2`:
+
+| serving CTAs | `mma` p50 | `mma` max | `total` max | step |
+| --- | --- | --- | --- | --- |
+| 148 (shipped) | 6560 | **14368** | **24512** | 1774.2 |
+| 107 | 6656 | 17216 | 22272 | 1847.0 |
+| 74 | 1856 | 23552 | 32000 | 1842.5 |
+| 40 | 896 | **35872** | **44928** | 1805.4 |
+
+**Contention is excluded.** Under bandwidth contention, removing CTAs raises each remaining CTA's share of the bus and
+they get *faster*; the spread would close. It does the opposite: `mma` max rises 14.4 -> 17.2 -> 23.6 -> 35.9 us and
+`total` max 24.5 -> 22.3 -> 32.0 -> 44.9 as the grid narrows from 148 to 40. So the slow CTAs are not slow because their
+peers are consuming bandwidth.
+
+**What the numbers do say.** The p50 collapses (6560 -> 896) while the max grows, so the grid at 148 is *already* the
+configuration with the best tail, and the per-CTA spread is a property of which CTA gets which job, not of the
+concurrency. Two readings fit, and this entry does not distinguish them:
+
+1. **Serialisation per CTA.** At CAP=40 each serving CTA walks ~2.7x more entries than at 148 and its `total` is
+   correspondingly longer (44.9 us), which is the trivial part. What is not trivial is that `mma` p50 falls to 896 ns --
+   the median entry is short when a CTA has many of them, so the 14.4 us single-entry outliers at 148 are *not* a steady
+   per-entry cost.
+2. **Weight residency.** The slow CTAs at 148 may be the ones whose expert's weights are not in L2, in which case
+   narrowing the grid is irrelevant to them and the tail is set by a cold fetch that no placement change addresses.
+
+`13.ar.164`'s >=7.0 TB/s aggregate figure stands -- it was measured on the whole node and this entry does not contradict
+it: a node can stream at 7 TB/s in aggregate and still have individual CTAs waiting on cold weight fetches, because the
+aggregate is dominated by the CTAs that are already warm.
+
+**So the residue is a fetch problem, not a contention or placement problem.** The cheapest thing left to try on this
+node is the one 13.ar.177 proposed for the wrong reason: stage a CTA's weight fetch so it overlaps the entry it is about
+to compute rather than preceding it. That is 13.ar.153's `cp.async` shape (`SA_V4_STAGE`, 14.46 -> 8.34 us on
+`sparse_attn`). It is not guaranteed to pay here -- `sparse_attn`'s win came from a per-row dependent load, and this node
+already uses TMA maps (`prefetch_tmap`, `load_job`) -- so the first measurement must be whether the 14.4 us outlier is
+idle time inside a fetch or a fetch that is itself slow, which `STATIC_SWIGLU_PHASE` cannot separate because both land in
+`mma`.

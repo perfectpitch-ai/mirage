@@ -41,6 +41,16 @@
 // 0..191), x_q's scale chunks move past the h_q scales (TM_ZQ); the epilogues
 // drain T columns.
 #pragma once
+#ifndef SWIGLU_CTA_CAP
+// (13.ar.180) DIAGNOSTIC ONLY, never a default: cap the number of CTAs that serve the plan. The expert node's CTAs
+// differ 6.3x in `mma` on identical one-tile W2 jobs (13.ar.179), which is either bandwidth contention or weight
+// residency. The two predict opposite things as the grid narrows: under contention each remaining CTA gets FASTER and
+// the spread closes; under residency the fast ones stay fast and the slow ones stay slow. Every CTA still runs a
+// contiguous block of the plan order, so the work assignment is unchanged -- only how many CTAs share it.
+// 0 = no cap (every CTA serves its block, the shipped behaviour).
+#define SWIGLU_CTA_CAP 0
+#endif
+
 #ifndef SWIGLU_DEBUG_ENTRIES
 // (13.ar.176) DIAGNOSTIC ONLY, never a default: print, once per MoE launch, the expert node's per-CTA entry block
 // (idx_lo, idx_hi, and how many of them are W13 vs W2 entries). The additive probe (13.ar.175) priced this node's
@@ -561,9 +571,17 @@ __device__ __forceinline__ void run_dynamic(G const &g,
   // block [k * E / N, (k + 1) * E / N). Disjoint and complete over the grid, the same in every launch, and read off the
   // CTA's own index -- nothing is claimed, so two runs of the layer dispatch identically and no CTA can take another's
   // tile. The h_q handshake between W13 and W2 does not depend on who runs which tile, so the result is unchanged.
+#if SWIGLU_CTA_CAP > 0
+  // (13.ar.180) the CTAs past the cap serve nothing -- the same blocks, redistributed over fewer servers
+  int const ncta = (int)gridDim.x < SWIGLU_CTA_CAP ? (int)gridDim.x : SWIGLU_CTA_CAP;
+#else
   int const ncta = (int)gridDim.x;
-  int const idx_lo = (int)((long long)blockIdx.x * nentries / ncta);
-  int const idx_hi = (int)((long long)(blockIdx.x + 1) * nentries / ncta);
+#endif
+  // (13.ar.180) a CTA past SWIGLU_CTA_CAP gets an empty block (idx_lo == idx_hi == nentries), which the issuer's take()
+  // already turns into QE_END, so it publishes one END entry and returns without serving anything
+  int const served = (int)blockIdx.x < ncta;
+  int const idx_lo = served ? (int)((long long)blockIdx.x * nentries / ncta) : nentries;
+  int const idx_hi = served ? (int)((long long)(blockIdx.x + 1) * nentries / ncta) : nentries;
 
 #if SWIGLU_DEBUG_ENTRIES
   if (threadIdx.x == 0) {
