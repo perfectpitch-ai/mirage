@@ -18366,3 +18366,13 @@ Against b201_def (1980.4 us / 29.7 pct), `EXTRA=-DSA_NO_PF_CK=1` (`e2e40_b208_no
 Compressed L2 prefetches in `load_ids` are not the span. Together with 13.ar.206: under `V4_TILE`, prologue `sa_stage_k` is a no-op and post-mark20 unpack is compiled out, so the timing-build mark20→mark1 gap is not USTAGE work (likely stamp/warp effects and/or wait skew). The production excess that remains is the **compressed pass** (mark1→end ~13-16 us on index layers vs ~10 on attn5).
 
 **Floor under two launches.** Even if every prologue wait went to zero and q were free at t=0, eight index layers at a ~13 us compressed pass plus 32 window layers at ~10 us give mean attn ≥ (8×13 + 32×10) / 40 = **10.6 us ≈ 59 pct** of 8 TB/s. Reaching 80 pct (7.9 us) needs the pass itself below ~8 us on every layer kind, or a restructure that overlaps those passes across the two-launch boundary.
+
+
+### 13.ar.209 SWAPAB_PV-alone is a no-op under the shipped PROJ=0 defaults (already tile PV)
+
+`e2e_decode.py` sets `DSV41_MEGA_PV_MODE` default to `"tile"` when `MEGA_PROJECTION_SLOTS` is off (the two-launch plan). In tile mode `_mega_defines` already contains `DSV41_SA_V4_SWAPAB_TILE`, `DSV41_SA_V4_SWAPAB_PV`, and `DSV41_SA_V4_TILE_SOFTMAX`. Adding `EXTRA=-DDSV41_SA_V4_SWAPAB_PV=1` therefore does not change the flag set: b209 and b209b both hit `static_cache_hop_a` with zero `SWAPAB_PV` mentions in `run.log` (cache key unchanged) and measured median 1980.3 / 1982.4 us against b201's 1980.4, util 29.6 pct, dump 7769/7769.
+
+`run_e2e40.sh` also hard-assigns `MIRAGE_STATIC_BUILD_CACHE=$ROOT/static_cache_hop_a`, so a caller-exported fresh cache directory is overwritten unless the runner is patched.
+
+**Pass arithmetic on the post-SPLIT timing build (b207_st, mark10/mark1).** Fast SWA `attn1`: wq ends ~8.1 us, mark10 (q in sa) at 10.05, mark1 at 10.27, sparse end 16.61, pass after inputs 6.34 us. Even with q free at wq's end, span floor is ~8.1+6.3 ≈ 14.4 us (~44 pct). 80 pct (7.9 us) needs the wq→pass chain itself to overlap or shrink below that floor. Under `V4_TILE`, the shipped `SA_V4_STAGE` window prologue is compiled out (`!V4_TILE && win`); K traffic sits inside `sa_v4_swapab_tile`'s `sa_v4_load16` loop instead. Next: `SA_TIME_NOLOAD` to price that load against the rest of the pass.
+
