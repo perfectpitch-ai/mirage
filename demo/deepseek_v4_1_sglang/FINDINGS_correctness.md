@@ -18270,3 +18270,31 @@ needed once the default builds again.
 
 Matches b199_split (1980.7 / attn20 34.2) within noise. Default SPLIT is now actually on without EXTRA.
 
+
+### 13.ar.202 Post-SPLIT L20 wall is indexer_topk y=0 at 35.1 us; y=1 mask is off-path at 24.3; index-layer sparse_attn sits at 32-34
+
+Timing build `e2e40_b202_tt` (`DSV41_STATIC_TIMING=1`, `--task-times`), same shipped SPLIT default as 13.ar.201:
+
+| launch | span | wall node | notes |
+|---|---|---|---|
+| attn20 (CSRC) | 35.07 | `indexer_topk[0,0,0]` | y=1 mask CTA ends 24.29; sparse_attn 33.95; score 17.82 |
+| attn2 / attn14 | 31.7 / 33.5 | `sparse_attn` | topk ends 25.5 / 24.2 (no SPLIT grid) |
+| attn5 (window) | 20.06 | `gemm_fp8_tile` | sparse_attn 19.78 |
+
+So SPLIT did what it claimed for the mask (second SM, off the wall). The remaining L20 excess is the topk CTA itself: mark5 at 34.4, end 35.1, against non-CSRC index topk end ~24. The y=0 path was still instantiated with `CSRC=true` (post-release body compiled out via `!IT_CSRC_SPLIT`, but the template specialization stayed). Next arm forces `CSRC=false` / `cand=nullptr` on y=0 so select/compact match the NOP shape 13.ar.199 named.
+
+Index-layer mean util is still set by compressed `sparse_attn` at 32-34 us (SA_STAMP0=1 inputs-ready at ~19-20 against window ~9). Cutting only L20's topk moves one of eight heavy attention launches.
+
+### 13.ar.203 SPLIT y=0 with CSRC=false is bit-exact and rate-neutral (select specialization is not L20's 11 us)
+
+Forces `indexer_topk_task<..., false, TOPB>` and `cand=nullptr` on SPLIT y=0 (13.ar.202). Against b201_def (CSRC=true y=0, post-release compiled out):
+
+| | b201 (CSRC=true y=0) | b203 (CSRC=false y=0) |
+|---|---|---|
+| step median | 1980.4 | 1980.4 |
+| attn20 | 33.89 | 33.82 |
+| attn mean / util | 21.25 / 29.7 pct | 21.10 / 29.9 pct |
+| dump | 7769/7769 | **7769/7769** |
+
+The non-CSRC index topk end of ~24 us in the timing dump is not recovered by turning the template bool off, so that gap is not `if constexpr (CSRC)` codegen. Shipped as the documented NOP shape (hygiene); L20's wall stays the topk CTA's wait+select, and the mean util wall stays compressed `sparse_attn` at 32-34 us on the index layers.
+

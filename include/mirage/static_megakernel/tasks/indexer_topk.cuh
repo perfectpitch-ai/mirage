@@ -1266,12 +1266,13 @@ __device__ __forceinline__ void run_indexer_topk(Maps const &,
   }
   if constexpr (IT_CSRC_SPLIT && CSRC) {
     if (tk.y == 0) {
-      // topk only; post-release CSRC compiled out via !IT_CSRC_SPLIT in the task body
-      indexer_topk_task<CAP, KTOP, R, CSRC, TOPB>(
+      // topk only: instantiate CSRC=false so select/compact match the non-CSRC
+      // NOP shape (13.ar.199 claim). Mask CTA (y=1) owns the candidate path.
+      indexer_topk_task<CAP, KTOP, R, /*CSRC=*/false, TOPB>(
           buf_at<__nv_bfloat16 const>(g, SC::buf),
           buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
           buf_at<int>(g, slot_at<BUF_SLOTS, 1>()),
-          cand,
+          /*cand=*/nullptr,
           g.cnt + SC::counter,
           SC::y,
           g.cnt + SELF::counter,
