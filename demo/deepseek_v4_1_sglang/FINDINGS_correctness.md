@@ -18425,3 +18425,18 @@ Against recorded b201_def (median 1980.4 us), `EXTRA=-DSA_TIME_NOPV=1` skips the
 Dump intentionally non-bit-exact. Skipping PV moves the step by ~4 us (inside the same noise band as 13.ar.210 NOLOAD 1978.5). Together with NOLOAD: neither the tile K fill nor the PV MMA owns the end-to-end step; the attention-launch wall that remains for util/TPOT is outside those two pass halves (index-layer compressed multi-pair / topk structure, and the MoE half of the step).
 
 `SA_TIME_NOPV` stays in-tree default 0 as a diagnostic switch only; not a shipped default change.
+
+### 13.ar.213 Speculative MoE expert L2 prefetch is step-neutral (hit-rate 67.9% does not buy TPOT)
+
+`DSV41_MOE_LOOKAHEAD=1` (moe_lookahead.py): for MoE layer L>=1, PrefetchList at kernel_begin covers the fixture prediction top-6 of gate_L @ u_{L-1} (13.ar.211), six w13[e] views plus two w2[e] (~20 MB / 8 ranges). Log line confirms engagement. Arithmetic is untouched (cache hint only).
+
+Against recorded b201_def (median 1980.4 us):
+
+| | b201 | b213e LOOKAHEAD |
+| --- | --- | --- |
+| step median | 1980.4 | **1978.3** |
+| min / p90 | 1974.3 / 1984.5 | 1970.3 / 1984.4 |
+| tok/s | 505 | 505 |
+| dump vs e2e40_c0.h7Yz4v | — | **7769/7769** |
+
+The ~2 us move is inside the noise band of 13.ar.210/212. Warming about two thirds of the next routed-expert bytes into L2 before the expert node does not shorten the 40-layer step: consistent with 13.ar.188 (W13 paced by MMA at N=8) and with same-layer L2 residency not moving attention spans (13.ar.191). Flag stays off by default; not shipped.

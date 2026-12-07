@@ -1094,6 +1094,14 @@ class StaticMoE(MhcMixin):
             w.update({k: hw[k] for k in ("head_w", "logits", "head_ids", "head_w_q", "head_w_scales") if k in hw})
         if step_gen is not None:   # (FINDINGS 12.59.6) the Engram kv's generation for the gate in this kernel
             w["step_gen"] = step_gen
+        # (13.ar.213) speculative expert L2 prefetch for this layer from u_{L-1} prediction
+        try:
+            from moe_lookahead import stash_views, install_compile_hook
+            stash_views(w, layer)
+            install_compile_hook()
+        except Exception:
+            if os.environ.get("DSV41_MOE_LOOKAHEAD", "0") != "0":
+                raise
         out = os.path.join(out_root, f"rank{rank}", f"moe{layer}" + (f"_t{T}" if T != 8 else ""))
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the

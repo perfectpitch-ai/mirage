@@ -419,6 +419,7 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
     if mpk.moe_stage_slot and (x_flag or "-DSTATIC_RESET_IN_KERNEL" not in (extra_flags or [])):
         raise ValueError("a dedicated MoE stage requires in-kernel resets and XFLAG off")
     build_graph(mpk, w, valid_rows=valid_rows, mega_w2_pack=mega_w2_pack_enabled(extra_flags or []))
+    mpk._la_w = w  # (13.ar.213) lookahead prefetch sees _la_experts
     if split:
         # The Lamport mailbox is read by mHC (or by an explicit graph
         # collector, when registered). Codegen follows its downstream edges.
