@@ -18335,3 +18335,34 @@ The spin lengthens the topk CTA and its release; mark19 and the sparse span do n
 L20 selects over twice the keys. That is the remaining L20 topk wall after SPLIT moved the mask off-path.
 
 **Util reading.** Mean attention span is still set by compressed `sparse_attn` ending 31-34 us on the index layers (mark19→mark1 ≈ 11 us of stage_k/unpack after the early wait, then ≈ 13 us of pass). Shortening L20 topk alone cannot reach 80 pct; the compressed prologue and pass on all index layers are the span term that remains.
+
+
+### 13.ar.206 Index-layer sparse: q is early on compressed pairs (~6 us), then ~14 us to inputs-ready; window pairs on the same layers see q at ~17 us
+
+`SA_STAMP0=10` / `SA_STAMP1=1` (`e2e40_b207_st`), with b204/b206 for mark19/mark20:
+
+| layer | mark10 (q) compressed / window | mark1 | mark10→mark1 | mark1→end |
+|---|---|---|---|---|
+| attn5 (window-only) | ~10 / ~10 | ~10 | ~0 | ~9.8 |
+| attn14 | ~6.1 / ~16.5 | ~20.1 / ~16.9 | ~14.3 / ~0.4 | ~12.4 / ~15.9 |
+| attn20 | ~5.9 / ~17.3 | ~19.5 / ~17.7 | ~13.7 / ~0.4 | ~13.6 / ~15.5 |
+
+So the index-layer excess over attn5 is two effects: (1) compressed pairs spend ~14 us after q on the topk/ckv/load_ids/stage path before the pass; (2) the pass itself is ~13-16 us against attn5's ~10. Window pairs on index layers are q-late (~17), consistent with heavier SM contention from indexer_score/topk.
+
+`sa_stage_k` is a no-op under V4; `sa_unpack_k` after mark20 is compiled out when `V4_TILE` (shipped `DSV41_SA_V4_SWAPAB_TILE=1`). mark20 sits ~1 us after mark19, so the measured mark20→mark1 ~12 us is not the USTAGE unpack. Next: `SA_NO_PF_CK=1` (skip compressed L2 prefetches in `load_ids`) as a production-span B arm against b201.
+
+
+### 13.ar.208 SA_NO_PF_CK=1 is bit-exact and rate-neutral; index-layer floor arithmetic
+
+Against b201_def (1980.4 us / 29.7 pct), `EXTRA=-DSA_NO_PF_CK=1` (`e2e40_b208_nopf`):
+
+| | b201 | b208 |
+|---|---|---|
+| step median | 1980.4 | 1978.5 |
+| attn mean / util | 21.25 / 29.7 pct | 20.99 / 30.1 pct |
+| attn14 / attn20 | 30.1 / 33.9 | 29.6 / 33.5 |
+| dump | 7769/7769 | **7769/7769** |
+
+Compressed L2 prefetches in `load_ids` are not the span. Together with 13.ar.206: under `V4_TILE`, prologue `sa_stage_k` is a no-op and post-mark20 unpack is compiled out, so the timing-build mark20→mark1 gap is not USTAGE work (likely stamp/warp effects and/or wait skew). The production excess that remains is the **compressed pass** (mark1→end ~13-16 us on index layers vs ~10 on attn5).
+
+**Floor under two launches.** Even if every prologue wait went to zero and q were free at t=0, eight index layers at a ~13 us compressed pass plus 32 window layers at ~10 us give mean attn ≥ (8×13 + 32×10) / 40 = **10.6 us ≈ 59 pct** of 8 TB/s. Reaching 80 pct (7.9 us) needs the pass itself below ~8 us on every layer kind, or a restructure that overlaps those passes across the two-launch boundary.
