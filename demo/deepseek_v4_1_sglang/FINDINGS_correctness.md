@@ -18298,3 +18298,40 @@ Forces `indexer_topk_task<..., false, TOPB>` and `cand=nullptr` on SPLIT y=0 (13
 
 The non-CSRC index topk end of ~24 us in the timing dump is not recovered by turning the template bool off, so that gap is not `if constexpr (CSRC)` codegen. Shipped as the documented NOP shape (hygiene); L20's wall stays the topk CTA's wait+select, and the mean util wall stays compressed `sparse_attn` at 32-34 us on the index layers.
 
+
+### 13.ar.204 Compressed sparse prologue split: mark19 (topk+ckv wait) at ~6.6 us, mark1 at ~18 us; topk CTA still ends at 34 us
+
+Retimed with `SA_STAMP0=19` / `SA_STAMP1=1` (`e2e40_b204_st`):
+
+| layer | sparse end | mark19 (after topk+ckv waits) | mark1 (inputs) | topk end |
+|---|---|---|---|---|
+| attn5 (window, no mark19) | 19.9 | — | 9.8 | — |
+| attn14 | 30.9 | 6.5 | 18.6 | 25.1 |
+| attn20 | 31.0 | 6.6 | 18.0 | 34.5 |
+
+On compressed pairs (`s>0`), mark19 sits on `ckv_post`'s end (~5.3) plus ~1 us, while the topk CTA's own end is 25-35 us. Either the topk `cnt_wait` returns before that CTA finishes (counter already satisfied / wrong wiring), or the topk stage stamps and the wall-clock end are measuring different things. Next: `IT_SPIN_PRE_NS=20000` before topk's release — if mark19 moves by ~20 us the wait is real; if it stays at 6.6 the wait is not bound to that release.
+
+
+### 13.ar.205 Sparse's topk wait is not bound to indexer_topk's release; L20 topk is 2x keys (R=1 CAP=32000 vs R=2 CAP=16128)
+
+**Release delay probe.** `IT_SPIN_PRE_NS=20000` before topk's `cnt_add` (`e2e40_b205_spin`):
+
+| | b204 (no spin) | b205 (+20 us pre-release spin) |
+|---|---|---|
+| attn20 topk y=0 end | 34.5 | **53.6** (+19) |
+| attn20 sparse mark19 | 6.6 | **6.7** |
+| attn20 sparse end | 31.0 | 31.0 |
+| dump | — | **7769/7769** |
+
+The spin lengthens the topk CTA and its release; mark19 and the sparse span do not move. So the `cnt_wait(ci_cnt)` on the compressed pair is not waiting for this launch's topk release. List store is before the spin, so a wait that ignored release would still need another order to see a fresh list; the bit-identical dump says this fixture's gold shares whatever ordering the kernel actually has.
+
+**Why L20's topk CTA is longer than attn14's.** Params, not CSRC specialization (13.ar.203):
+
+| layer | CAP | R | n = min((p+1)/R, CAP) | score CTAs | topk end |
+|---|---|---|---|---|---|
+| attn14 / attn2 | 16128 | 2 | 15953 | 63 | ~25 |
+| attn20 | 32000 | 1 | 31907 | 125 | ~35 |
+
+L20 selects over twice the keys. That is the remaining L20 topk wall after SPLIT moved the mask off-path.
+
+**Util reading.** Mean attention span is still set by compressed `sparse_attn` ending 31-34 us on the index layers (mark19→mark1 ≈ 11 us of stage_k/unpack after the early wait, then ≈ 13 us of pass). Shortening L20 topk alone cannot reach 80 pct; the compressed prologue and pass on all index layers are the span term that remains.
