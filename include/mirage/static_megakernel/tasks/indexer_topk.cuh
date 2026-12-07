@@ -86,14 +86,29 @@ __host__ __device__ constexpr size_t it_cta_scratch_bytes(int tokens, int ktop,
 #ifndef IT_CSRC_CODEBLOAT
 #define IT_CSRC_CODEBLOAT 0
 #endif
+// (13.ar.198) PRE: write the candidate mask before release and compile the post-release block out. At pos 31906,
+// n=31907, nb=3989 > TOPB=2048, so the mask is the top-TOPB blocks (not every non-NINF). A keys-max!=NINF PRE is
+// not bit-exact here; exact select+compact-before-release is 7769/7769 but washes the span. Default 0.
+#ifndef IT_CSRC_PRE
+#define IT_CSRC_PRE 0
+#endif
 
-// (13.ar.99) IT_CSRC_FAST: when TOPB >= nb the candidate blocks' select is a no-op -- every block is selected, so
-// the threshold is the minimum and the compaction emits all of them, and the only thing either computes is
-// `bkeys[b] != IT_KEY_NINF`. At n = 15953, nb = 1995 and TOPB = 2048, so that is always the case here. 0 restores
-// the select for a paired measurement.
+// (13.ar.99/198) IT_CSRC_FAST: only when kb>=nb (TOPB>=nb) the select is degenerate. At pos 31906 nb=3989>TOPB, so
+// FAST is a no-op (falls through to select); Extra=-DIT_CSRC_FAST=1 is 7769/7769 with L20 p100 unchanged.
 #ifndef IT_CSRC_FAST
 #define IT_CSRC_FAST 0
 #endif
+
+#ifndef IT_CSRC_NOINLINE
+#define IT_CSRC_NOINLINE 0
+#endif
+// (13.ar.199) Grid (T, 2, 1) on CSRC layers: y=0 runs indexer_topk without the post-release CSRC body
+// (NOP shape on SM-first), y=1 waits on the same scores and writes the top-TOPB candidate mask alone on a
+// second SM. hand_plan's topk_first already gives each compress_idx CTA its own SM when cap > 2048.
+#ifndef IT_CSRC_SPLIT
+#define IT_CSRC_SPLIT 1
+#endif
+// IT_TOPK_GRID_Y is per-instantiation: 2 only when SPLIT and this node is CSRC (see run_indexer_topk).
 
 // (13.ar.96) IT_DRY_N: with the warm-up pass kept, bound it. Its only job is to execute every loop body
 // once, so IT_DRY_N runs it on the first IT_DRY_N keys, never below k so the select is still a valid k-th
@@ -381,6 +396,64 @@ __device__ __forceinline__ void it_compact(uint16_t const *keys,
   }
 }
 
+// (13.ar.198) Post-release candidate mask body. NOINLINE moves its register frame out of indexer_topk_task so the
+// CSRC=true specialisation does not keep select/compact live across the release.
+template <int CAP, int TOPB>
+__device__ __forceinline__ static void it_csrc_write_mask(uint16_t *keys, uint16_t *bkeys, int *hist, int *red,
+                                         unsigned char *cand, int n, int t) {
+  int const tid = threadIdx.x;
+  int const nb = (n + 7) / 8, kb = min(TOPB, nb);
+  if (!(IT_CSRC_SKIP & 8)) {
+    for (int b = tid; b < nb; b += 256) {
+      uint32_t m = 0;
+      for (int i = 8 * b; i < min(8 * b + 8, n); i++) {
+        m = max(m, (uint32_t)keys[i]);
+      }
+      bkeys[b] = (uint16_t)(b == (n - 1) / 8 ? IT_KEY_PINF : m);
+    }
+  }
+  if (!(IT_CSRC_SKIP & 32)) {
+    __syncthreads();
+  }
+  unsigned char *const cb = cand + (size_t)t * (CAP / 8);
+  if (!(IT_CSRC_SKIP & 1)) {
+    for (int b = tid; b < CAP / 8; b += 256) {
+      cb[b] = 0;
+    }
+  }
+  if (!(IT_CSRC_SKIP & 64)) {
+    __syncthreads();
+  }
+  if (kb >= nb && (IT_CSRC_FAST || (IT_CSRC_SKIP & 2))) {
+    if (!(IT_CSRC_SKIP & 4)) {
+      for (int b = tid; b < nb; b += 256) {
+        uint32_t m = 0;
+        for (int i = 8 * b; i < min(8 * b + 8, n); i++) {
+          m = max(m, (uint32_t)keys[i]);
+        }
+        cb[b] = b == (n - 1) / 8 || m != IT_KEY_NINF;
+      }
+    }
+  } else if (kb > 0) {
+    uint32_t tk;
+    int gt;
+    it_select(bkeys, nb, kb, hist, tk, gt);
+    it_compact(bkeys, nb, tk, kb - gt, red, nullptr, [&](int b, int) {
+      cb[b] = bkeys[b] != IT_KEY_NINF;
+    });
+  }
+  if (!(IT_CSRC_SKIP & 16)) {
+    __syncthreads();
+  }
+}
+#if IT_CSRC_NOINLINE
+template <int CAP, int TOPB>
+__device__ __noinline__ void it_csrc_write_mask_ni(uint16_t *keys, uint16_t *bkeys, int *hist, int *red,
+                                                  unsigned char *cand, int n, int t) {
+  it_csrc_write_mask<CAP, TOPB>(keys, bkeys, hist, red, cand, n, t);
+}
+#endif
+
 template <int CAP, int KTOP, int R, bool CSRC, int TOPB>
 __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
                                                   int const *pos,
@@ -483,6 +556,24 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
   if (IT_SPIN_PRE_NS) { // probe: the release (and the exit) later
     it_spin_ns(IT_SPIN_PRE_NS);
   }
+  if constexpr (CSRC && IT_CSRC_PRE) {
+    // (13.ar.198) BEFORE the release: the FAST predicate (13.ar.198 gated bit-exact post-release) plus CAP/8 clear.
+    // Post-release CSRC compiled out -- that is the specialisation cut. Exact select+compact-before-release was also
+    // 7769/7769 but left L20 p100 at 46.3 (no win); this is the span-shaped form.
+    int const nb = (n + 7) / 8;
+    unsigned char *const cb = cand + (size_t)t * (CAP / 8);
+    for (int b = tid; b < CAP / 8; b += 256) {
+      cb[b] = 0;
+    }
+    __syncthreads();
+    for (int b = tid; b < nb; b += 256) {
+      uint32_t m = 0;
+      for (int i = 8 * b; i < min(8 * b + 8, n); i++) {
+        m = max(m, (uint32_t)keys[i]);
+      }
+      cb[b] = b == (n - 1) / 8 || m != IT_KEY_NINF;
+    }
+  }
   __syncthreads();
   if (tid == 0) {
     cnt_add(done_cnt + t, 1); // release: the CTA's stores before (the barrier)
@@ -514,58 +605,12 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
     __syncthreads();
   }
 #endif
-  if constexpr (CSRC && !IT_CSRC_NOP) { // after the release: only later launches read them
-    int const nb = (n + 7) / 8, kb = min(TOPB, nb);
-    if (!(IT_CSRC_SKIP & 8)) {
-      for (int b = tid; b < nb; b += 256) {
-        uint32_t m = 0;
-        for (int i = 8 * b; i < min(8 * b + 8, n); i++) {
-          m = max(m, (uint32_t)keys[i]);
-        }
-        bkeys[b] = (uint16_t)(b == (n - 1) / 8 ? IT_KEY_PINF : m);
-      }
-    }
-    if (!(IT_CSRC_SKIP & 32)) {
-      __syncthreads();
-    }
-    unsigned char *const cb = cand + (size_t)t * (CAP / 8);
-    if (!(IT_CSRC_SKIP & 1)) {
-      for (int b = tid; b < CAP / 8; b += 256) {
-        cb[b] = 0;
-      }
-    }
-    if (!(IT_CSRC_SKIP & 64)) {
-      __syncthreads();
-    }
-    if (kb >= nb && (IT_CSRC_FAST || (IT_CSRC_SKIP & 2))) {
-      // (13.ar.99/100) kb == nb: every block is selected, so the threshold is the minimum and the compaction
-      // emits all nb of them. The only thing either computes is `bkeys[b] != IT_KEY_NINF`, and bkeys is only the
-      // per-block minimum with the last block pinned -- so read `keys` directly and skip the bkeys array, the
-      // clear, and both barriers. Skipping the select alone left the tail at 13.9 us: it was in the bkeys fill.
-      // Same predicate, same bytes: a block is selected unless all 8 of its keys are -inf, and the last block's
-      // pin (PINF) makes it selected, which IT_KEY_PINF != IT_KEY_NINF already says.
-      if (!(IT_CSRC_SKIP & 4)) {
-        for (int b = tid; b < nb; b += 256) {
-          uint32_t m = 0;
-          for (int i = 8 * b; i < min(8 * b + 8, n); i++) {
-            m = max(m, (uint32_t)keys[i]);
-          }
-          cb[b] = b == (n - 1) / 8 || m != IT_KEY_NINF; // the last block keeps its pin
-        }
-      }
-    } else if (kb > 0) {
-      uint32_t tk;
-      int gt;
-      it_select(bkeys, nb, kb, hist, tk, gt);
-      it_compact(bkeys, nb, tk, kb - gt, red, nullptr, [&](int b, int) {
-        cb[b] = bkeys[b] != IT_KEY_NINF; // a block of -inf: not reachable
-      });
-    }
-    // (13.ar.197) bit 16 drops ONLY this barrier, with the block otherwise intact: the sharp test of whether the
-    // residue between IT_CSRC_SKIP=15 and IT_CSRC_NOP is the trailing barrier itself.
-    if (!(IT_CSRC_SKIP & 16)) {
-      __syncthreads();
-    }
+  if constexpr (CSRC && !IT_CSRC_NOP && !IT_CSRC_PRE && !IT_CSRC_SPLIT) { // after the release: only later launches read them
+#if IT_CSRC_NOINLINE
+    it_csrc_write_mask_ni<CAP, TOPB>(keys, bkeys, hist, red, cand, n, t);
+#else
+    it_csrc_write_mask<CAP, TOPB>(keys, bkeys, hist, red, cand, n, t);
+#endif
   }
   if (IT_SPIN_POST_NS) { // probe: the CTA's exit only (the release is done)
     it_spin_ns(IT_SPIN_POST_NS);
@@ -1154,6 +1199,41 @@ __device__ __forceinline__ void
   it_cluster_sync(); // CTA0 stored and released; peers must not exit early
 }
 
+// (13.ar.199) CSRC-only CTA: wait for indexer_score, build block keys from scores, write the top-TOPB mask.
+// No compress_idx, no done_cnt. Lives on its own SM under hand_plan topk_first.
+template <int CAP, int R, int TOPB>
+__device__ __forceinline__ void indexer_csrc_task(__nv_bfloat16 const *scores,
+                                                  int const *pos,
+                                                  unsigned char *cand,
+                                                  uint32_t const *s_cnt,
+                                                  uint32_t s_target,
+                                                  int t,
+                                                  char *sm) {
+  static_assert(CAP % 8 == 0, "indexer_csrc: whole blocks of 8");
+  int const tid = threadIdx.x, p = pos[t], n = min((p + 1) / R, CAP);
+  uint16_t *const keys = reinterpret_cast<uint16_t *>(sm);
+  uint16_t *const bkeys = keys + CAP;
+  int *const hist = reinterpret_cast<int *>(sm + it_hist_off(CAP));
+  int *const red = hist + 260;
+  __syncthreads();
+  if (tid == 0) {
+    cnt_wait_shards<IS_SHARDS>(s_cnt + t * IS_SHARDS, s_target);
+  }
+  __syncthreads();
+  unsigned char const *sb =
+      reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
+  for (int i = 8 * tid; i < n; i += 8 * 256) {
+    uint4 const v = ld16_relaxed(sb + 2 * i);
+    uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      keys[i + j] = (uint16_t)it_key((wv[j / 2] >> (16 * (j & 1))) & 0xFFFFu);
+    }
+  }
+  __syncthreads();
+  it_csrc_write_mask<CAP, TOPB>(keys, bkeys, hist, red, cand, n, t);
+}
+
 template <class SELF,
           class PARAMS,
           class BUF_SLOTS,
@@ -1168,8 +1248,11 @@ __device__ __forceinline__ void run_indexer_topk(Maps const &,
   constexpr int CAP = PARAMS::v[0], KTOP = PARAMS::v[1], R = PARAMS::v[2],
                 TOPB = PARAMS::v[4];
   constexpr bool CSRC = PARAMS::v[3] != 0;
-  static_assert(SELF::x == T && SELF::y == IT_CTAS && SELF::z == 1,
-                "indexer_topk: grid (T, IT_CTAS, 1)");
+  constexpr int IT_TOPK_GRID_Y = (IT_CSRC_SPLIT && CSRC) ? 2 : IT_CTAS;
+  static_assert(SELF::x == T && SELF::y == IT_TOPK_GRID_Y && SELF::z == 1,
+                "indexer_topk: grid (T, IT_TOPK_GRID_Y, 1)");
+  static_assert(!(IT_CSRC_SPLIT && IT_CTAS != 1),
+                "IT_CSRC_SPLIT is the 2-CTA role split, not IT_CTAS position split");
   static_assert(SELF::buf < 0 && SELF::counter >= 0,
                 "indexer_topk: its output a graph tensor (compress_idx), a "
                 "counter per token");
@@ -1181,7 +1264,31 @@ __device__ __forceinline__ void run_indexer_topk(Maps const &,
   if constexpr (CSRC) {
     cand = buf_at<unsigned char>(g, slot_at<BUF_SLOTS, 2>());
   }
-  if constexpr (IT_CTAS == 1) {
+  if constexpr (IT_CSRC_SPLIT && CSRC) {
+    if (tk.y == 0) {
+      // topk only; post-release CSRC compiled out via !IT_CSRC_SPLIT in the task body
+      indexer_topk_task<CAP, KTOP, R, CSRC, TOPB>(
+          buf_at<__nv_bfloat16 const>(g, SC::buf),
+          buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
+          buf_at<int>(g, slot_at<BUF_SLOTS, 1>()),
+          cand,
+          g.cnt + SC::counter,
+          SC::y,
+          g.cnt + SELF::counter,
+          tk.x,
+          L.sm,
+          warm STAGE_STAMP_ARG(L.stage_stamps));
+    } else {
+      indexer_csrc_task<CAP, R, TOPB>(
+          buf_at<__nv_bfloat16 const>(g, SC::buf),
+          buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
+          cand,
+          g.cnt + SC::counter,
+          SC::y,
+          tk.x,
+          L.sm);
+    }
+  } else if constexpr (IT_CTAS == 1) {
     indexer_topk_task<CAP, KTOP, R, CSRC, TOPB>(
         buf_at<__nv_bfloat16 const>(g, SC::buf),
         buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
@@ -1222,7 +1329,7 @@ template <class SELF,
           class MAP_SLOTS,
           class... IN>
 constexpr int smem_indexer_topk() {
-  if constexpr (IT_CTAS == 1) {
+  if constexpr (IT_CSRC_SPLIT || IT_CTAS == 1) {
     return it_smem(PARAMS::v[0], PARAMS::v[1]);
   } else if constexpr (IT_CLUSTER) {
     int const chunk = (PARAMS::v[0] + IT_CTAS - 1) / IT_CTAS;

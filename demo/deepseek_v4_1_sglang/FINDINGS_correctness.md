@@ -18180,3 +18180,43 @@ keeping the CSRC block's shape -- fuse the block-max into the real pass's key fi
 mask without a second select -- and be measured with EXTRA and a dump gate.
 
 **Nothing shipped.** Defaults untouched: ~1988-1995 us / ~503 tok/s.
+
+### 13.ar.198 At pos 31906 the candidate mask is top-2048 of 3989 blocks, so IT_CSRC_FAST is a no-op, keys-max PRE is not bit-exact, exact PRE-before-release is bit-exact but washes the span, and NOINLINE recovers ~1.8 us
+
+The CSRC comments assumed n=15953 / nb=1995 ≤ TOPB=2048. At the gate position, `n = min(pos+1, CAP) = 31907`, so `nb = 3989` and `kb = min(2048, 3989) = 2048`. The mask is a real top-k over blocks, not "every non-NINF".
+
+Recorded A: golden `e2e40_c0.h7Yz4v` dump + 13.ar.197 baseline L20 p100 46.24 / step ~1988. All B arms below used EXTRA with the flag visible in nvcc, dump-gated, clean session after killing 11-day stuck nvlink processes that had held the board in a ~4718 us contention mode.
+
+| arm | what | L20 p100 | median step | dump |
+|---|---|---|---|---|
+| `IT_CSRC_FAST=1` | post-release; `kb>=nb` false so select path unchanged | 47.81 | 1995.6 | **7769/7769** |
+| `IT_CSRC_PRE=1` exact select+compact before release | post-release compiled out | 46.27 | 1995.0 | **7769/7769** |
+| `IT_CSRC_PRE=1` keys-max!=NINF before release | marks all non-NINF blocks | **39.20** | 1986.7 | 4790/7769 (2979 from attn24_scores) |
+| `IT_CSRC_NOINLINE=1` | post-release body in a `__noinline__` frame | 44.45 | 1994.3 | **7769/7769** |
+
+**FAST closed as a lever at this position.** It only fires when `TOPB >= nb`; here it does not, so the earlier degenerate-predicate plan does not apply.
+
+**PRE placement is fine; the cheap predicate is wrong.** Exact select+compact before release matches the golden dump, so writing candidates before `cnt_add` is allowed. Moving that full work before release delays the compress_idx release by the same cost SM10 used to spend after it, so sparse_attn's wait grows and L20 p100 stays ~46.
+
+**keys-max PRE is the wrong mask.** It sets every block whose max key is finite. The golden path keeps only the top TOPB=2048 blocks. Diffs start at `attn24_buf_scores` (first consumer of the L20 candidate mask); attn20 itself stays identical (compress_idx path untouched). The earlier 13.ar.197 note that a degenerate `kb == nb` write would recover the residue does not hold at pos 31906.
+
+**NOINLINE is not the 7.5 us specialisation.** Bit-exact, p100 46.24 → 44.45 (~1.8 us), step flat. The skip=127 → NOP gap stays a compile-out effect on the CSRC region, not a register-frame boundary a `__noinline__` call removes.
+
+**Bit-exact routes that still can cut L20.** (1) Compile the CSRC block out of `indexer_topk` (NOP shape) and emit the top-2048 mask from a separate same-launch task that can sit on an SM with slack after sparse_attn, or from indexer_score's 125 chunk CTAs writing per-block maxima for a cheap follow-up select. (2) Keep the block but shrink its wall below the sparse tail — only pays if the remaining work is much less than 12 us and specialisation is also removed. Exact PRE showed (2) with full work before release does not move the span.
+
+**Nothing shipped.** Defaults untouched. Diagnostic flags `IT_CSRC_PRE` / `IT_CSRC_NOINLINE` default 0; post-release body factored through `it_csrc_write_mask` (forceinline unless NOINLINE).
+
+### 13.ar.199 SHIPPED IT_CSRC_SPLIT: L20's candidate mask runs on a second SM, topk keeps the NOP shape -- L20 p100 46.2 -> 34.2, dump 7769/7769, median step 1980.7
+
+At pos 31906 the mask is top-2048 of 3989 blocks (13.ar.198). Keeping that work inside `indexer_topk` after release held SM10 to ~46 us; compiling it out (NOP) reached ~33.7 but zeroed the mask. `IT_CSRC_SPLIT=1` gives CSRC layers grid `(T, 2, 1)` without the IT_CTAS co-residency path: y=0 runs topk with the post-release CSRC body compiled out, y=1 waits on the same scores and writes the mask via `indexer_csrc_task`. `hand_plan`'s `topk_first` (cap > 2048) already places each `compress_idx` CTA on its own SM.
+
+Recorded A: 13.ar.197 baseline L20 p100 46.24 / step ~1988, golden dump `e2e40_c0.h7Yz4v`. B only (`EXTRA=-DIT_CSRC_SPLIT=1`, flag in nvcc):
+
+| metric | A (recorded) | B SPLIT |
+|---|---|---|
+| L20 p100 | 46.24 | **34.18** |
+| median step | ~1988 | **1980.7** |
+| mean step | — | 1997.6 |
+| dump | — | **7769/7769** |
+
+Default is now `IT_CSRC_SPLIT 1` in `indexer_topk.cuh`. Python `_flag_int("IT_CSRC_SPLIT")` widens only CSRC layers' grids; non-CSRC layers stay `(T, 1, 1)`.

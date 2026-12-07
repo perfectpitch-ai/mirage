@@ -1369,8 +1369,11 @@ class StaticMegakernel(PersistentKernel):
             self._dtypes("indexer_topk_layer", candidates_out=(candidates_out, uint8))
             assert candidates_out.num_dims == 2 and (candidates_out.dim(0), candidates_out.dim(1)) == (T, CAP // 8)
             slots.append(self._tensor_slot(candidates_out))
-        CTAS = _flag_int("IT_CTAS", 1)
-        if CTAS > 1 and not _flag_int("IT_CLUSTER", 0):
+        # (13.ar.199) IT_CSRC_SPLIT: CSRC layers get grid (T, 2, 1) -- y=0 topk, y=1 mask -- without the
+        # IT_CTAS position-split scratch/co-residency path. hand_plan topk_first places each on its own SM.
+        SPLIT = _flag_int("IT_CSRC_SPLIT", 0) and candidates_out is not None
+        CTAS = 2 if SPLIT else _flag_int("IT_CTAS", 1)
+        if CTAS > 1 and not SPLIT and not _flag_int("IT_CLUSTER", 0):
             # scratch: per-token hist + cta counts + sel (tasks/indexer_topk.cuh it_cta_scratch_bytes)
             # host.cuh resets are uint4 stores: bytes must be a multiple of 16
             nbytes = T * (258 + 3 * CTAS + KTOP + 4) * 4
@@ -1383,7 +1386,7 @@ class StaticMegakernel(PersistentKernel):
         self._add_node("indexer_topk", (T, CTAS, 1), block_dim, [scores, positions, output],
                        [(0, -1, -1), (0, -1, -1), (0, -1, -1)],
                        [CAP, KTOP, ratio, int(candidates_out is not None), top_blocks], counters=T, buf_slots=slots,
-                       concurrent_along_axis=(1 if CTAS > 1 else None),
+                       concurrent_along_axis=(1 if CTAS > 1 and not SPLIT else None),
                        dry=True)   # IT_CTAS>1: hand_plan topk_first co-locates CTAs so dry barrier joins
 
     def compressor_layer(
