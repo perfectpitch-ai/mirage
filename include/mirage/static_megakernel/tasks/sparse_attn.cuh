@@ -230,6 +230,12 @@ __device__ __forceinline__ void sa_v4_swapab_tile(
 #ifndef SA_TIME_NOPV
 #define SA_TIME_NOPV 0
 #endif
+#ifndef SA_TIME_NOMERGE
+#define SA_TIME_NOMERGE 0
+#endif
+#ifndef SA_TIME_NOQK
+#define SA_TIME_NOQK 0
+#endif
   for (int i = tid; i < 128 * 32; i += 256) {
     int const row = i / 32, c = (i % 32) * 16;
     int const id = row >= lo && row < hi ? rows[window ? 127 - row : row] : -1;
@@ -1774,6 +1780,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       }
       if (!(V4 && HL == 8 && !BF16K && real))
 #endif
+#if !SA_TIME_NOQK
       {
         // keys per warp: 32 (warps 0..3, q's fragments read 4 times, not 8)
         // without an indexer list or a compressed row written this launch;
@@ -1833,6 +1840,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           }
         }
       }
+#endif
       __syncthreads();
       if (real && pr == 0) {
         SA_MARK(3)
@@ -2342,6 +2350,21 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         cluster_sync();
       }
     } else {
+#if SA_TIME_NOMERGE
+      // (13.ar.216) diagnostic: skip NS partial exchange; emit this split's local O only.
+      if (real) { SA_MARK(16) }
+#pragma unroll 1
+      for (int it = 0; it < 4; it++) {
+        int const gq = (tid >> 2) + 64 * it, r = gq >> 4, gi = gq & 15;
+        int const c = 32 * gi + 8 * q4;
+        float4 const v0 = *reinterpret_cast<float4 const *>(os + r * SA_OSLD + c),
+                     v1 = *reinterpret_cast<float4 const *>(os + r * SA_OSLD + c + 4);
+        float x[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        quant8(r, gi, x, rs[4 * r + 2], true);
+      }
+      lb0 = 0;
+      lnb = NB;
+#else
       // split: this task's partial (O from os; the block sums of each head:
       // its softmax threads') -> the group's partials po [NS][16][D] but its
       // own share's blocks (they stay in os), then (after the barrier: issued
@@ -2604,6 +2627,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #endif
       lb0 = b0;
       lnb = nb;
+#endif
     }
     if (real) {
       SA_MARK(9)

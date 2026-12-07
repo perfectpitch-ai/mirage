@@ -18475,3 +18475,34 @@ Empty CTAs finish first. The counter's last arrival is a busy W13 (or late W2) C
 | logits relRMS / argmax | — | **0.0416 / 343=343** |
 
 relRMS is above the recorded 0.0397 band. The ~6 us median move is inside the noise band of recent arms and does not pay for leaving the dump gate. **Reverted**; flag stays effectively inert at HT=4. Pass-floor arithmetic of 13.ar.208 still caps util at ~59 pct under two launches unless the pass itself drops below ~8 us on every layer kind.
+
+## 13.ar.216.  Skipping the compressed NS merge is nearly span-neutral: the index wall is inside each pair
+
+`SA_TIME_NOMERGE=1` (default 0, diagnostic): on the SPLIT non-cluster path, skip the partial store / poll / rescale-combine and emit each split's local O only. Dump intentionally non-exact; `DSV41_E2E_ALLOW_NONFINITE=1`.
+
+Against recorded b201 (median 1980.4, attn mean 21.25 / 29.7 pct), `e2e40_b216_nomerge`:
+
+| | b201 | b216 NOMERGE |
+| --- | --- | --- |
+| step median | 1980.4 | **1962.1** (p90 2182.8 outlier) |
+| attn total / mean | — / 21.25 | **822.4 / 20.56** |
+| util | 29.7 pct | **30.7 pct** |
+| attn14 / attn20 | 30.1 / 33.9 | **28.1 / 34.0** |
+| attn1 (SWA) | 16.5 | 15.6 |
+
+Index-layer attn20 does not move. The NS merge (mark16→end) is not what sets those 28-34 us spans; the per-pair QK / softmax / PV work before the exchange is. Flag stays off by default. Left in-tree as a compile-time diagnostic only.
+
+## 13.ar.217.  Skipping the legacy keys-per-warp QK is step-neutral on the live HT=4 path
+
+`SA_TIME_NOQK=1` (default 0, diagnostic): wrap the post-`#endif` keys-per-warp QK block in `sparse_attn.cuh` (the path that runs when `V4 && HL==8` SwapAB QK/tile is not taken). At shipped `HT=4` / `HL=4`, that is the live QK. Dump intentionally non-exact (`ALLOW_NONFINITE`; scores leave S unwritten). Sites: define ~236-237, `#if !SA_TIME_NOQK` ~1783.
+
+Against recorded b201 (median 1980.4, attn20 33.9):
+
+| | b201 | b217 NOQK |
+| --- | --- | --- |
+| step median | 1980.4 | **1984.5** |
+| sum spans | 1755.0 | **1745.7** |
+| attn14 / attn20 | 30.1 / 33.9 | **29.6 / 33.0** |
+| attn1 (SWA) | 16.5 | 15.9 |
+
+Move is inside the noise band. Skipping the live QK MMA does not shorten the 28-34 us index spans: together with NOMERGE (13.ar.216), NOPV (13.ar.212), and NOLOAD (13.ar.210), the span is not set by merge, QK, PV, or tile K loads alone. Flag stays off by default; left as a compile-time diagnostic only.
