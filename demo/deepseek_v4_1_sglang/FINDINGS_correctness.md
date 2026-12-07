@@ -18440,3 +18440,38 @@ Against recorded b201_def (median 1980.4 us):
 | dump vs e2e40_c0.h7Yz4v | — | **7769/7769** |
 
 The ~2 us move is inside the noise band of 13.ar.210/212. Warming about two thirds of the next routed-expert bytes into L2 before the expert node does not shorten the 40-layer step: consistent with 13.ar.188 (W13 paced by MMA at N=8) and with same-layer L2 residency not moving attention spans (13.ar.191). Flag stays off by default; not shipped.
+
+## 13.ar.214.  Empty expert CTAs are not on the MoE critical path
+
+13.ar.185 measured that a CTA with no entries still spends **9.9 us** in `swiglu_moe_experts` (wait_xq + phase_switch + route table, then an immediate END). That is about 40 pct of the MoE launch's 24.9 us span in wall time on those SMs, which suggested a compact-grid or early-exit arm.
+
+**Counter wait.** `sum_store` acquires the expert node's counter for all of its tasks (148 under one_task_per_sm). Every CTA, empty or not, does `cnt_add(SELF::counter)` at the end. The launch ends when the **last** CTA releases, not when the average one does (13.ar.175 coefficient 0.98).
+
+**Ordering.** Family totals from 13.ar.185:
+
+| family | total p50 |
+| --- | --- |
+| none (empty) | **9.9 us** |
+| W2x1 | 11.0 us |
+| W2x2 | 12.9 us |
+| W13 | **17.1 us** |
+
+Empty CTAs finish first. The counter's last arrival is a busy W13 (or late W2) CTA. Removing the 41 empty tasks, or having them `cnt_add` after wait_xq alone, does not move the max and therefore does not move `sum_store` or the step. The same geometry already put one real entry on each of 107 CTAs and nothing on the other 41 (13.ar.177); the empties are spare SMs, not stragglers.
+
+**Relation to LOOKAHEAD / W13.** Closed for the same reason the L2 prefetch was: the MoE span is set by the W13 head's N=8 MMA throughput (13.ar.188/189), not by setup work on idle SMs or by weight residency. No compact-grid B arm; no code change; default untouched.
+
+## 13.ar.215.  LOCAL_SOFTMAX at HT=4 engages but fails the numerics gate; V4_TILE remains inert
+
+`DSV41_SA_LOCAL_SOFTMAX=1` is already set by `e2e_decode.py`, but the builder required `H == HL == 8`. At the shipped `SA_HEAD_TASK=4`, `HL=4`, so SPLIT_MODE stayed 0 and the earlier-pair max poll stayed on. The same gate keeps `V4_TILE` (`SA_HL<H> == 8`) and `WINDOW64` inert. 13.ar.210's `SA_TIME_NOLOAD` therefore skipped a function that is not instantiated on the default path.
+
+**B215** relaxed the builder to `T==1 && H==8`, sized `NB`/`PART_ROWS` by `HL` under LOCAL_SOFTMAX (the 13.ai sibling-group bug), and rebuilt. Generated `StaticParams<..., 1, 2>` confirms SPLIT_MODE=2 on index layers. Against recorded b201 (median 1980.4 us, attn mean 21.25 / 29.7 pct):
+
+| | b201 | b215 LOCAL_SOFTMAX@HT=4 |
+| --- | --- | --- |
+| step median | 1980.4 | **1974.6** |
+| attn mean / util | 21.25 / 29.7 pct | **20.92 / 30.2 pct** |
+| attn20 | 33.9 | 36.2 |
+| dump vs e2e40_c0.h7Yz4v | — | **7190/7769 differ** |
+| logits relRMS / argmax | — | **0.0416 / 343=343** |
+
+relRMS is above the recorded 0.0397 band. The ~6 us median move is inside the noise band of recent arms and does not pay for leaving the dump gate. **Reverted**; flag stays effectively inert at HT=4. Pass-floor arithmetic of 13.ar.208 still caps util at ~59 pct under two launches unless the pass itself drops below ~8 us on every layer kind.
