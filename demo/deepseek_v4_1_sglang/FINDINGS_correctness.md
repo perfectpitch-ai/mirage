@@ -18376,3 +18376,17 @@ Compressed L2 prefetches in `load_ids` are not the span. Together with 13.ar.206
 
 **Pass arithmetic on the post-SPLIT timing build (b207_st, mark10/mark1).** Fast SWA `attn1`: wq ends ~8.1 us, mark10 (q in sa) at 10.05, mark1 at 10.27, sparse end 16.61, pass after inputs 6.34 us. Even with q free at wq's end, span floor is ~8.1+6.3 ≈ 14.4 us (~44 pct). 80 pct (7.9 us) needs the wq→pass chain itself to overlap or shrink below that floor. Under `V4_TILE`, the shipped `SA_V4_STAGE` window prologue is compiled out (`!V4_TILE && win`); K traffic sits inside `sa_v4_swapab_tile`'s `sa_v4_load16` loop instead. Next: `SA_TIME_NOLOAD` to price that load against the rest of the pass.
 
+
+### 13.ar.210 SA_TIME_NOLOAD is span-neutral: swapab_tile K loads are not the attention-launch wall
+
+Against b201_def (attn mean 21.25 us / 29.7 pct), `EXTRA=-DSA_TIME_NOLOAD` skips the entire `sa_v4_swapab_tile` K fill (`e2e40_b210b_noload`, 11 rebuilds):
+
+| | b201 | b210b (NOLOAD) |
+|---|---|---|
+| step median | 1980.4 | 1978.5 |
+| attn mean / util | 21.25 / 29.7 pct | 21.10 / 29.9 pct |
+| attn1 (SWA) | 16.48 | 15.33 (-1.15) |
+| attn20 | 33.89 | 33.44 |
+
+Dump intentionally non-bit-exact. Skipping every tile K load moves mean span by 0.15 us. So the 6 us pass after mark1 on SWA (13.ar.209) is not dominated by those loads; QK/softmax/PV/sync (and on index layers the compressed multi-pair / merge path) set the wall. A `[lo,hi)` row trim was drafted and reverted without shipping.
+
