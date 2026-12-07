@@ -18220,3 +18220,53 @@ Recorded A: 13.ar.197 baseline L20 p100 46.24 / step ~1988, golden dump `e2e40_c
 | dump | — | **7769/7769** |
 
 Default is now `IT_CSRC_SPLIT 1` in `indexer_topk.cuh`. Python `_flag_int("IT_CSRC_SPLIT")` widens only CSRC layers' grids; non-CSRC layers stay `(T, 1, 1)`.
+
+### 13.ar.200 Post-SPLIT util is 29.6 pct (attn mean span 21.32 us); moe39 is now the heaviest launch; 80 pct still needs a 7.9 us attention span
+
+Measured on the shipped `IT_CSRC_SPLIT` default (`41248444`), run `e2e40_b199_split.nb1q55`, `spans.json`:
+
+| | value |
+|---|---|
+| step median | 1980.67 us |
+| span sum (80 launches) | 1757.82 us |
+| attn mean / median / max | 21.32 / 19.10 / 34.18 us |
+| moe mean / median / max | 22.62 / 21.84 / 44.06 us |
+| util (50.5 MB / attn mean / 8 TB/s) | **2.37 TB/s = 29.6 pct** |
+| 80 pct target span | 7.89 us |
+
+Excess over kind median (largest first): moe39 +22.2, attn20 +15.1, attn2 +13.1, attn14 +12.7, attn8 +11.4, then the other index/reindex layers +8..10, attn0/13 +7.8/8.0. Attn20's excess dropped from +28 (13.ar.192) to +15 after SPLIT; the candidate block is no longer the sole L20 story, but the layer is still well above the window-layer median.
+
+**80 pct is unchanged as a dependency bound.** 13.ar.191 already put 99.4 pct of a layer's weights in L2 before the GEMMs and the span did not move. Shortening mean attn from 21.3 to 7.9 us needs the serial stage chain itself to shrink or overlap, not a faster fetch of the same bytes.
+
+
+### 13.ar.201 Shipped IT_CSRC_SPLIT C++ default 1 with Python `_flag_int` default 0: clean builds fail the grid assert; Python default now 1
+
+13.ar.199 shipped `#define IT_CSRC_SPLIT 1` in `indexer_topk.cuh` and the Python grid mirror as
+`_flag_int("IT_CSRC_SPLIT", 0)`. Successful arms (b199_split) had `-DIT_CSRC_SPLIT=1` in `EXTRA`, so
+`DSV41_STATIC_FLAGS` carried the define into `_flag_int` and the grid was `(T, 2, 1)`. A clean default
+(no EXTRA), and any EXTRA that does not mention SPLIT (e.g. `-DIS_SHARDS=8`), leaves Python at grid
+`(T, 1, 1)` while the kernel still compiles with `IT_TOPK_GRID_Y = 2`, and nvcc fails:
+
+`indexer_topk: grid (T, IT_TOPK_GRID_Y, 1)` at `run_indexer_topk`.
+
+b200_prof and b200_shards both hit that assert; they are not rate results.
+
+**Fix.** `static_megakernel.py` now uses `_flag_int("IT_CSRC_SPLIT", 1)`, matching the C++ default.
+Gate numbers for the fixed default are recorded below once the clean run finishes.
+
+`IS_SHARDS=8` stays closed (13.ar.114 / 13.ar.195): producer work, not release queuing; no new measurement
+needed once the default builds again.
+
+**Gate (clean default, no EXTRA).** Run `e2e40_b201_def.kFO7NA`:
+
+| | value |
+|---|---|
+| step median | 1980.4 us |
+| span sum | 1755.0 us |
+| attn mean / med / max | 21.25 / 18.85 / 33.89 us |
+| util | 29.7 pct |
+| attn20 | 33.89 us |
+| dump | **7769/7769** |
+
+Matches b199_split (1980.7 / attn20 34.2) within noise. Default SPLIT is now actually on without EXTRA.
+

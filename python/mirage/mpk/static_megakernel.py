@@ -1371,7 +1371,7 @@ class StaticMegakernel(PersistentKernel):
             slots.append(self._tensor_slot(candidates_out))
         # (13.ar.199) IT_CSRC_SPLIT: CSRC layers get grid (T, 2, 1) -- y=0 topk, y=1 mask -- without the
         # IT_CTAS position-split scratch/co-residency path. hand_plan topk_first places each on its own SM.
-        SPLIT = _flag_int("IT_CSRC_SPLIT", 0) and candidates_out is not None
+        SPLIT = _flag_int("IT_CSRC_SPLIT", 1) and candidates_out is not None
         CTAS = 2 if SPLIT else _flag_int("IT_CTAS", 1)
         if CTAS > 1 and not SPLIT and not _flag_int("IT_CLUSTER", 0):
             # scratch: per-token hist + cta counts + sel (tasks/indexer_topk.cuh it_cta_scratch_bytes)
