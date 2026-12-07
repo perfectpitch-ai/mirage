@@ -226,6 +226,10 @@ __device__ __forceinline__ void sa_v4_swapab_tile(
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
 #ifndef SA_TIME_NOLOAD
+// (13.ar.211+) SA_TIME_NOPV: skip swapab_pv MMA (diagnostic; dump non-exact)
+#ifndef SA_TIME_NOPV
+#define SA_TIME_NOPV 0
+#endif
   for (int i = tid; i < 128 * 32; i += 256) {
     int const row = i / 32, c = (i % 32) * 16;
     int const id = row >= lo && row < hi ? rows[window ? 127 - row : row] : -1;
@@ -2003,6 +2007,8 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       // pair a k-step of only unwritten positions (P and V 0) adds nothing
 #ifdef DSV41_SA_V4_SWAPAB_PV
       if constexpr (V4_TILE) {
+#if !SA_TIME_NOPV
+
         sa_v4_swapab_pv<TILE_SOFTMAX>(sm, tb);
         if constexpr (TILE_SOFTMAX) {
           if (tid < 128) {
@@ -2046,6 +2052,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         }
         __syncthreads();
         }
+#endif
       } else
 #endif
       {

@@ -18390,3 +18390,38 @@ Against b201_def (attn mean 21.25 us / 29.7 pct), `EXTRA=-DSA_TIME_NOLOAD` skips
 
 Dump intentionally non-bit-exact. Skipping every tile K load moves mean span by 0.15 us. So the 6 us pass after mark1 on SWA (13.ar.209) is not dominated by those loads; QK/softmax/PV/sync (and on index layers the compressed multi-pair / merge path) set the wall. A `[lo,hi)` row trim was drafted and reverted without shipping.
 
+
+
+### 13.ar.211 Expert-lookahead hit rate on DS-V4.1 decode fixture (pred = top-6 of gate_{L+1} @ u_L)
+
+Offline probe on `runs/e2e40_c0.h7Yz4v` token-0 `attn{L}_x_out` (MoE input) against checkpoint `layers.{L}.ffn.gate.{weight,bias}`. Router matches the dump: `logit_part` 8-way sum vs `x @ W^T` relRMS 3.3e-7; scores = `sqrt(softplus(logit, threshold=20)) + bias`, K=6.
+
+| metric | value |
+| --- | --- |
+| layers armed | L1..L39 (L0 never predicted) |
+| slot hit-rate | **159/234 = 67.9%** (mean overlap **4.08/6**) |
+| exact top-6 set | 4/39 |
+| zero-overlap layers | 0/39 |
+| mean Jaccard | 0.551 |
+| reuse-prev-expert-IDs baseline | **4/234 = 1.7%** |
+| overlap histogram | 2:5, 3:9, 4:7, 5:14, 6:4 |
+| rank of real experts under pred scores | mean 9.56, p50 3, **75/234 outside top-6** |
+| relative u drift mean | 0.589 |
+
+**Implication for TPOT.** Speculative expert-weight prefetch (hit keep, miss refetch) can at best hide about two thirds of the next layer's routed-expert bytes. It does not unlock a large MoE win by itself: 13.ar.188 showed the W13 head is paced by its MMA pipeline at N=8, not by weight issue, and W2 maps are already descriptor-prefetched at expert-node entry. The probe rules out reusing previous expert IDs as a predictor. No kernel change shipped from this entry.
+
+**Next.** Price the sparse pass's PV half with `SA_TIME_NOPV` (diagnostic, non-exact dump) against b201's recorded 1980.4 us median / 21.25 us attn mean: if NOPV moves the span, PV is the remaining pass wall after 13.ar.210's NOLOAD.
+
+### 13.ar.212 SA_TIME_NOPV is step-neutral: swapab_pv is not the 40-layer wall after NOLOAD
+
+Against recorded b201_def (median 1980.4 us), `EXTRA=-DSA_TIME_NOPV=1` skips the entire V4_TILE `sa_v4_swapab_pv` body including TMEM writeback (`e2e40_b211_nopv.PXWLM7`, rebuilt cache keys differ from hop_a default):
+
+| | b201 (recorded) | b211 NOPV |
+| --- | --- | --- |
+| step median | 1980.4 | **1976.5** |
+| min / p90 | 1974.3 / 1984.5 | 1968.1 / 1982.3 |
+| tok/s | 505 | 506 |
+
+Dump intentionally non-bit-exact. Skipping PV moves the step by ~4 us (inside the same noise band as 13.ar.210 NOLOAD 1978.5). Together with NOLOAD: neither the tile K fill nor the PV MMA owns the end-to-end step; the attention-launch wall that remains for util/TPOT is outside those two pass halves (index-layer compressed multi-pair / topk structure, and the MoE half of the step).
+
+`SA_TIME_NOPV` stays in-tree default 0 as a diagnostic switch only; not a shipped default change.
