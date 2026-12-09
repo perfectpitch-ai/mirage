@@ -17,6 +17,10 @@
 // shared memory); R and gamma are loaded before the waits. Then the node's
 // counter += 1.
 #pragma once
+#ifndef HCP_BATCH
+#define HCP_BATCH 1 // 13.ar.219: the Q part sums polled with every load in flight
+#endif
+
 #ifndef HCP_SLEEP_NS
 // (13.ar.172) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every hc_post_combine task. The node owns
 // the launch tail on 4 of the 8 layer kinds (13.ar.154) and its sibling probe (13.ar.171) showed the window layer's
@@ -461,6 +465,27 @@ __device__ HC_TASK_INLINE void
           all += __uint_as_float(u4[p].y);
           all += __uint_as_float(u4[p].z);
           all += __uint_as_float(u4[p].w);
+        }
+#elif HCP_BATCH
+        // Q acquire loads issued together (the same ld.acquire per part), then the
+        // same fp32 order: the serial loop retires one round trip per part because
+        // each result feeds `all` before the next address is issued.
+        uint32_t ub[Q];
+        bool okb;
+        do {
+#pragma unroll
+          for (int p = 0; p < Q; p++) {
+            ub[p] = cnt_ld(reinterpret_cast<uint32_t const *>(ssq + (size_t)t * Q + p));
+          }
+          okb = true;
+#pragma unroll
+          for (int p = 0; p < Q; p++) {
+            okb = okb && ub[p] != 0xFFFFFFFFu;
+          }
+        } while (!okb);
+#pragma unroll
+        for (int p = 0; p < Q; p++) { // in part order: the same on every GPU
+          all += __uint_as_float(ub[p]);
         }
 #else
         for (int p = 0; p < Q; p++) { // in part order: the same on every GPU

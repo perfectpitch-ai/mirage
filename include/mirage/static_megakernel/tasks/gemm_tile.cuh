@@ -10,6 +10,10 @@
 #include "../core.cuh"
 #include "act_quant.cuh"
 
+#ifndef GT_BATCH_SPLIT
+#define GT_BATCH_SPLIT 1 // 13.ar.219: the split-K parts in one round trip
+#endif
+
 #ifndef GT_SLEEP_NS
 #define GT_SLEEP_NS 0
 #endif
@@ -115,12 +119,34 @@ __device__ __forceinline__ void woa_quant_tile(
   asm volatile("bar.sync 1, 128;" ::: "memory");
   if (last) {
     float sum = 0.f;
-    for (int p = 0; p < splits; ++p) {
-      uint32_t bits;
-      asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];"
-                   : "=r"(bits) : "l"(parts + (size_t)p * N + col) : "memory");
-      float const v = __uint_as_float(bits);
-      sum = p == 0 ? v : sum + v;
+#if GT_BATCH_SPLIT
+    // The parts are independent addresses; only the accumulation order matters
+    // (fp32 adds are order-sensitive, so the order below is kept exactly). Issue
+    // every load back to back -- one round trip instead of `splits` -- then add.
+    if (splits <= 8) {
+      uint32_t bits[8];
+      int const n = splits;
+#pragma unroll
+      for (int p = 0; p < 8; ++p) {
+        int const q = p < n ? p : n - 1; // a valid, ignored address for p >= n
+        asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];"
+                     : "=r"(bits[p]) : "l"(parts + (size_t)q * N + col) : "memory");
+      }
+      sum = __uint_as_float(bits[0]);
+#pragma unroll
+      for (int p = 1; p < 8; ++p) {
+        if (p < n) sum = sum + __uint_as_float(bits[p]);
+      }
+    } else
+#endif
+    {
+      for (int p = 0; p < splits; ++p) {
+        uint32_t bits;
+        asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];"
+                     : "=r"(bits) : "l"(parts + (size_t)p * N + col) : "memory");
+        float const v = __uint_as_float(bits);
+        sum = p == 0 ? v : sum + v;
+      }
     }
     woa_store_quant(out, N, row0, row, sum);
     asm volatile("bar.sync 1, 128;" ::: "memory");

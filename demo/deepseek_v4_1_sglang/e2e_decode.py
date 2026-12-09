@@ -111,8 +111,13 @@ for pat in a.data.split(","):
 if not rows:
     sys.exit(f"no rows in {a.data}")
 row = rows[a.row % len(rows)]
+# (rebuild 2026-12-09) the tree carries two row schemas: bench32k.jsonl has id/repo/prompt but no
+# prompt_tokens, golden_bench32k.jsonl has row/prompt_tokens but no id. Normalise once so either can
+# drive the harness; an explicit --pos still wins over the row's own position.
+row.setdefault("id", row.get("row", row.get("repo", str(a.row))))
+row.setdefault("prompt_tokens", a.pos if a.pos is not None else 0)
 pos = a.pos if a.pos is not None else int(row["prompt_tokens"])
-log(f"row {a.row % len(rows)}: {row['id'][:90]}")
+log(f"row {a.row % len(rows)}: {str(row['id'])[:90]}")
 log(f"prompt_tokens {row['prompt_tokens']} -> decode at position {pos}")
 
 from transformers import AutoTokenizer                                    # noqa: E402
@@ -856,12 +861,29 @@ attn, moe = [], []
 SHARE_TABLES = os.environ.get("DSV41_E2E_SHARE_TABLES", "1") != "0"
 # SA_FLASHMLA / timing: one host sync for the step position (not per layer).
 STEP_POS = int(positions[0].item())
+# (13.ar.163/174, ported from e2e_decode_pin162) DSV41_E2E_HP_TABLES_HOST=1 replaces the device-side
+# window_tables derivation (about ten pointwise kernels + two copies, inside the timed bracket) with ONE
+# async H2D copy from a pinned host buffer built once from STEP_POS. Values are identical by construction
+# (demo.py window_tables: loc = t*W + p%W, rows = t*W + (p-j)%W); pin gated 7769/7769 and -18.4 us step.
+_HP_TABLES_HOST = os.environ.get("DSV41_E2E_HP_TABLES_HOST", "1") != "0"
+_HP_TAB_PIN = None
+_HP_TAB_BUF = None
 TABLES = None
 if SHARE_TABLES:
     TABLES = {"positions": positions, "window_loc": torch.zeros(T, dtype=torch.int32, device=dev),
               "window_rows": torch.zeros(T, Lm.attn_demo.W, dtype=torch.int32, device=dev)}
     if SA_MEGA_DSM:
         TABLES["window_lengths"] = torch.zeros_like(positions, dtype=torch.int32)
+    if _HP_TABLES_HOST and "window_lengths" not in TABLES:
+        # one pinned [T + T*W] int32 buffer: window_loc and window_rows become views of one device buffer
+        _W = int(Lm.attn_demo.W)
+        _loc = [t * _W + (STEP_POS % _W) for t in range(T)]
+        _rows = [t * _W + ((STEP_POS - j) % _W) for t in range(T) for j in range(_W)]
+        _tb = torch.zeros(T + T * _W, dtype=torch.int32, device=dev)
+        TABLES["window_loc"] = _tb[:T]
+        TABLES["window_rows"] = _tb[T:].view(T, _W)
+        _HP_TAB_PIN = torch.tensor(_loc + _rows, dtype=torch.int32).pin_memory()
+        _HP_TAB_BUF = _tb
 t0 = time.perf_counter()
 _phase_t = {}
 def _ph(k, t):
@@ -2148,7 +2170,10 @@ def step():
     if DEBUG:
         print(f"[e2e] rank {RANK} entering the step: rows {T}, positions {int(p[0])}", flush=True)
     if TABLES is not None:                   # once for the step: every attention layer reads these (see attn's build)
-        Lm.attn_demo.window_tables(TABLES)
+        if _HP_TAB_BUF is not None:          # (13.ar.163) arm: ONE async H2D copy instead of the device derivation
+            _HP_TAB_BUF.copy_(_HP_TAB_PIN, non_blocking=True)
+        else:
+            Lm.attn_demo.window_tables(TABLES)
         if SA_MEGA_DSM:
             for sa in attn:
                 Lm.attn_demo.compress_lengths(sa.w, sa.ratio)

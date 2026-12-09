@@ -145,11 +145,17 @@ if [ "${SIGOFF:-1}" = "0" ]; then export DSV41_E2E_SIG=1; else export DSV41_E2E_
 # The graph tensors by name: the only handles that keep a buffer's own dtype, and the only ones that are still
 # valid at the end of the run (a module slot is reused by the next writer). NODES=<dir> turns it on.
 if [ -n "${NODES:-}" ]; then export DSV41_E2E_DUMP_NODES="$NODES"; fi
+# INPUTS: the prefill dump to run on (default /tmp/dec_ref2). Missing -> no --inputs-dir at all, and the
+# chain runs on the demos own random fill: a compile/run smoke test, NOT the correctness gate.
+_IND=${INPUTS:-/tmp/dec_ref2}
+_IND_ARG=()
+[ -d "$_IND" ] && _IND_ARG=(--inputs-dir "$_IND")
+[ -d "$_IND" ] || echo "run_e2e40: no fixture at $_IND (INPUTS=/tmp/dec_ref2 default); running on random inputs" >&2
 OUT=$(mktemp -d "$ROOT/runs/e2e40_${TAG:-a}.XXXXXX")
 printf 'e2e40%s: %s\n' "${TAG:-a}" "$OUT"
 timeout -k 30s 3000s "$VENV/torchrun" --nnodes=1 --nproc_per_node=8 --rdzv-backend=c10d --rdzv-endpoint=localhost:0 \
   e2e_decode.py ${SPANS:+--spans} ${E2E_ARGS:-} --checkpoint "$ROOT/models/DeepSeek-V4.1-Flash-1017" --row 0 --pos 31906 --layers ${LAYERS:-40} \
-  --inputs-dir /tmp/dec_ref2 --reps ${REPS:-1} --warmup ${WARMUP:-0} --pdl ${EPDL:-$EPDL_DEFAULT} --flush-l2-mb ${FLUSH:-0} --out "$OUT" --dump "$OUT/dump" \
+  ${_IND_ARG[@]+"${_IND_ARG[@]}"} --reps ${REPS:-1} --warmup ${WARMUP:-0} --pdl ${EPDL:-$EPDL_DEFAULT} --flush-l2-mb ${FLUSH:-0} --out "$OUT" --dump "$OUT/dump" \
   > "$OUT/run.log" 2>&1
 rc=$?
 printf 'rc=%d\n' "$rc"

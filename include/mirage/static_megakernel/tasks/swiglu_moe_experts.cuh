@@ -98,6 +98,15 @@
 #ifndef SWIGLU_SWITCH_POLL_EARLY
 #define SWIGLU_SWITCH_POLL_EARLY 0
 #endif
+
+// SWIGLU_FRONT_HOIST: run the front matter that does not depend on x_q (ring reinit, the routing-pair poll,
+// the route record) inside the CTA's x_q wait, and issue the x_q-scale TMA one barrier earlier so the
+// record build hides it. The additive probe showed the slow SMs spending wait_xq 6.0 then switch 2.4 then
+// table 1.0-2.0 us strictly in sequence; the front is x_q-independent, so it can live in the wait.
+// 0 = the original serial front (bit-identical path).
+#ifndef SWIGLU_FRONT_HOIST
+#define SWIGLU_FRONT_HOIST 2 // 13.ar.220: the front inside the x_q wait, -32.1 us
+#endif
 #include "../core.cuh"
 #include "act_quant.cuh"   // x_q's layout, xq_exponent, bf16r
 #include "moe_experts.cuh" // ExpertSlots, QueueEntry, table_poll, build_table
@@ -311,9 +320,9 @@ __device__ __forceinline__ void poll_route_pair(const unsigned long long *pairs,
 // CTA-local projection of Mega's record. One entry per expert/tile and one
 // row per (expert, token), in ascending token order. Padding has no consumers;
 // the row limit is start + count. The original k is the inverse scatter key.
-template <class RES>
+template <class RES, int THR_BASE = -1, bool SYNC = true>
 __device__ __forceinline__ void build_route_record(int group) {
-  int const thr = threadIdx.x;
+  int const thr = THR_BASE < 0 ? (int)threadIdx.x : (int)threadIdx.x - THR_BASE;
   if (thr < RES::NPAIR) {
     int const raw = RES::sel()[thr];
     int const expert = raw < 0 || raw >= RES::NE ? 0 : raw, token = thr / RES::K;
@@ -352,7 +361,11 @@ __device__ __forceinline__ void build_route_record(int group) {
       RES::kk()[row] = thr % RES::K;
     }
   }
-  __syncthreads();
+  if constexpr (SYNC) {
+    __syncthreads();
+  } else {
+    __syncwarp();
+  }
 }
 
 // Legacy W2 loaders split by stage parity. The Mega pipe instead assigns
@@ -1125,6 +1138,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   int out_lo = -1, out_hi = -1, out_f = -1;
   unsigned long long swk[4] = {0, 0, 0, 0}; // (13.ar.185) phase_switch's four interior marks
   unsigned long long w13mk[3] = {0, 0, 0}; // (13.ar.188) W13_PROBE: this CTA's W13 entry issue bracket
+#if SWIGLU_FRONT_HOIST
+  unsigned long long hmk[3] = {0, 0, 0}; // FRONT_HOIST marks: record built, scales landed, close
+#endif
 #if !(defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE)
   (void)out_lo; (void)out_hi; (void)out_f;
 #endif
@@ -1135,6 +1151,7 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   if constexpr (RES::MEGA_ROUTE) {
     if (threadIdx.x < RES::NE / 32) RES::present()[threadIdx.x] = 0u;
   }
+#if !SWIGLU_FRONT_HOIST
   if (threadIdx.x == 0) { // x_q: all act_quant tasks (acquire)
     cnt_wait(g.cnt + XQ::counter, XQ::x * XQ::y * XQ::z);
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
@@ -1157,7 +1174,11 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   }
   __syncthreads();
   asm volatile("fence.proxy.async.global;" ::: "memory"); // TMA reads x_q
+#endif // !SWIGLU_FRONT_HOIST (the hoisted front below does wait + prefetch itself)
 #if defined(STATIC_SWIGLU_NOP) && STATIC_SWIGLU_NOP
+#if SWIGLU_FRONT_HOIST
+#error "STATIC_SWIGLU_NOP + SWIGLU_FRONT_HOIST: the hoisted path skips the x_q wait this ceiling is measured against"
+#endif
   // B27 ceiling: skip expert MMA; still count the SM done so consumers unblock.
   if (threadIdx.x == 0) {
     g.stamps[sm_id * NSTAMP + STAMP_TASK0] = gtime();
@@ -1169,6 +1190,7 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   if (threadIdx.x == 0) {
     g.stamps[sm_id * NSTAMP + STAMP_TASK0] = gtime();
   }
+#if !SWIGLU_FRONT_HOIST
   // Always: this establishes the ring, the stage counters (gl / gi0 / gi1) and
   // loads the routing pairs and x_q's scales. It is a CTA-wide step (it
   // contains a barrier), so a per-thread "already re-laid" flag must not guard
@@ -1240,6 +1262,144 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
   if (threadIdx.x == 0) ph[3] = gtime(); // table built
 #endif
+#else // SWIGLU_FRONT_HOIST
+#if defined(DSV41_MOE_BALANCED_EP) && DSV41_MOE_BALANCED_EP
+  static_assert(GPUS == 8 && RES::NPAIR == 6 && RES::K == 6 && RES::I == 576,
+                "balanced EP expects B=1, TP8 world, TP4 expert weights and top-6 routing");
+#endif
+  // (front hoist) thread 0 waits for x_q, then issues the x_q-scale TMA so it is in flight while warps
+  // 2..5 still poll their route pairs; the record is built under that TMA, leaving only the scale copy and
+  // the closing barrier after it. The barrier before the reinit is the one the zeroing above needs: warps
+  // 2..5 OR into present[]/route_rows[] and must not overtake the zeros.
+  {
+    constexpr int KT_LAT = RES::KT_LAT, OFF_ZQ_SF = swiglu_moe::Smem<RES>::OFF_ZQ_SF;
+    int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#if defined(DSV41_MOE_BALANCED_EP) && DSV41_MOE_BALANCED_EP
+    int const group = g.rank / 4; // Deal ascending expert IDs to alternating groups
+    __shared__ int pair_of_id_rank[RES::K];
+#else
+    int const group = -1; // the whole plan
+#endif
+    __syncthreads();
+    if (threadIdx.x == 0) ring_reinit(false, RES::MEGA_GEMM2_PIPE ? 2 : 1);
+    L.gl = L.gi0 = L.gi1 = 0;
+    if (threadIdx.x == 0) {
+      cnt_wait(g.cnt + XQ::counter, XQ::x * XQ::y * XQ::z);
+#if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
+      ph[1] = gtime(); // x_q ready
+#endif
+      prefetch_tmap(&maps.m[RES::W13]);
+      prefetch_tmap(&maps.m[RES::W13X2]);
+      prefetch_tmap(&maps.m[RES::W13SF]);
+      prefetch_tmap(&maps.m[RES::W13SFX2]);
+      prefetch_tmap(&maps.m[RES::ZQ]);
+      prefetch_tmap(&maps.m[RES::ZQ_KT]);
+      prefetch_tmap(&maps.m[RES::W2]);
+      prefetch_tmap(&maps.m[RES::W2X2]);
+      prefetch_tmap(&maps.m[RES::W2SF]);
+      prefetch_tmap(&maps.m[RES::W2SFX2]);
+      prefetch_tmap(&maps.m[RES::HQ_KT]);
+      prefetch_tmap(&maps.m[RES::HQ_SF2]);
+      asm volatile("fence.proxy.async.global;" ::: "memory");
+      mbar_expect(rt.misc0, KT_LAT * SF_CHUNK);
+      tma3(&maps.m[RES::ZQ_SF], rt.misc0, L.base + OFF_ZQ_SF, 0, 0, 0, EVICT_LAST);
+    } else if (warp >= 2 && warp <= 5) { // one pair per epilogue thread, polled during the wait
+      unsigned long long const *pairs = buf_at<unsigned long long const>(g, PAIRS::buf);
+      for (int i = threadIdx.x - 64; i < RES::NPAIR; i += 128) {
+        swiglu_moe::poll_route_pair<RES>(pairs, i);
+      }
+#if SWIGLU_FRONT_HOIST >= 2
+      // NPAIR <= 32 puts every pair and the record's six threads in warp 2, so the
+      // record is built here, inside the wait, under a warp barrier instead of the
+      // CTA's; the CTA barrier below publishes it.
+      if constexpr (RES::MEGA_ROUTE && RES::NPAIR <= 32) {
+        __syncwarp();
+        swiglu_moe::build_route_record<RES, 64, false>(group);
+#if defined(DSV41_MOE_BALANCED_EP) && DSV41_MOE_BALANCED_EP
+        if (lane < RES::K) { // the same six lanes; their sel() is already visible
+          int const k = lane;
+          int ordinal = 0;
+#pragma unroll
+          for (int j = 0; j < RES::K; ++j) ordinal += RES::sel()[j] < RES::sel()[k];
+          pair_of_id_rank[ordinal] = k;
+        }
+        __syncwarp();
+#endif
+      }
+#endif
+    }
+    __syncthreads();
+    asm volatile("fence.proxy.async.global;" ::: "memory");
+#if SWIGLU_FRONT_HOIST >= 2
+    if constexpr (RES::MEGA_ROUTE && RES::NPAIR <= 32) {
+      if (threadIdx.x == 0) hmk[0] = gtime(); // record built inside the wait
+#if defined(STATIC_TIMING_BUILD) && defined(MOE_FRONT_STAMPS)
+      if (threadIdx.x == 0 && L.stage_stamps) L.stage_stamps[0] = hmk[0];
+#endif
+    } else
+#endif
+    {
+      if constexpr (RES::MEGA_ROUTE) {
+        swiglu_moe::build_route_record<RES>(group);
+      } else {
+        build_table<RES>();
+      }
+#if defined(DSV41_MOE_BALANCED_EP) && DSV41_MOE_BALANCED_EP
+      if constexpr (RES::MEGA_ROUTE) {
+        if (threadIdx.x < RES::K) {
+          int const k = threadIdx.x;
+          int ordinal = 0;
+#pragma unroll
+          for (int j = 0; j < RES::K; ++j) ordinal += RES::sel()[j] < RES::sel()[k];
+          pair_of_id_rank[ordinal] = k;
+        }
+        __syncthreads();
+      }
+#endif
+      if (threadIdx.x == 0) hmk[0] = gtime(); // record built (under the scale TMA)
+#if defined(STATIC_TIMING_BUILD) && defined(MOE_FRONT_STAMPS)
+    if (threadIdx.x == 0 && L.stage_stamps) L.stage_stamps[0] = hmk[0];
+#endif
+    }
+#if defined(DSV41_MOE_BALANCED_EP) && DSV41_MOE_BALANCED_EP
+    // Publish zeros for the three remote rows on every replay, as the serial
+    // path does: after the record, by every thread, with its own barrier.
+    auto *const rows = reinterpret_cast<float4 *>(buf_at<float>(g, SELF::buf));
+    constexpr int VEC = RES::LAT / 4;
+    for (int i = tk.x * blockDim.x + threadIdx.x; i < 3 * VEC;
+         i += (int)gridDim.x * blockDim.x) {
+      int const ordinal = 2 * (i / VEC) + (group ^ 1);
+      int const k = RES::MEGA_ROUTE ? pair_of_id_rank[ordinal] : ordinal;
+      rows[k * VEC + i % VEC] = make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    __syncthreads();
+#endif
+    mbar_wait(rt.misc0, 0);
+    if (threadIdx.x == 0) hmk[1] = gtime(); // x_q scale chunks landed
+    fence_after();
+    if (warp == 1 && lane == 0) {
+      for (int kt = 0; kt < KT_LAT; kt++) {
+        cp_sf(L.tb + swiglu_moe::TM_ZQ + 4 * kt, L.base + OFF_ZQ_SF + kt * SF_CHUNK);
+      }
+      tc_commit(rt.misc0 + 16);
+    }
+    mbar_wait(rt.misc0 + 16, 0);
+    fence_after();
+    __syncthreads();
+    L.ring_relaid = true;
+    if (threadIdx.x == 0) {
+      hmk[2] = gtime(); // closing barrier
+#if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
+      ph[2] = hmk[2]; // the switch tail: record + scale TMA + closing barrier
+      ph[3] = hmk[2];
+      swk[0] = hmk[0]; // record built
+      swk[1] = hmk[1]; // scale TMA landed
+      swk[2] = hmk[2]; // close
+      swk[3] = hmk[2];
+#endif
+    }
+  }
+#endif // SWIGLU_FRONT_HOIST
 #if defined(STATIC_TIMING_BUILD) && defined(MOE_FRONT_STAMPS)
   if (threadIdx.x == 0 && L.stage_stamps) {
     L.stage_stamps[1] = gtime();
