@@ -152,3 +152,27 @@ the intra-launch order of `kv_post` s self-slot write vs `sparse_attn` s read of
 self-slot-stale case is 20.9 pct of the attention output, which would show up multiplied by `ct_post`), and the
 o -> act_quant -> wo_a -> wo_b chain s own waits. That is the attention task s dependency list in the generated
 plan (nodes 19/23/27/31/33/37), not the post s.
+
+## Update 5 (final): the attention behaves as if it reads a CAPTURE-TIME snapshot of the ring
+
+Measured, same config, same trajectory:
+
+* wiping the whole `window_cache` BEFORE the capture (`DSV41_E2E_ZERO_PRE`, the harness applies it just before the
+  eager step) moves step 0 by **0.629** -- the attention does read that tensor;
+* wiping any row (the step s own, the previous step s, an absolute row 50) or the whole cache INSIDE the generation
+  loop (after the capture) is **invisible**: the streams are bit-identical to a run with no wipe (0.0247 / 0.4495 /
+  0.5281 in both);
+* the same loop s host writes to `x` and `streams` ARE visible (the whole GEN mode rests on that), and `kv_post` s
+  writes land in `w["window_cache"]` (the per-step dumps show one row moving per step, bit-exact against the
+  oracle).
+
+So the graph replay s attention sees the ring as it was at capture and never the post-capture writes, while the same
+address is what `kv_post` writes and what the harness dumps. That is the multi-step defect: a decode step attends
+the prefill ring (plus, per the dumps, nothing of its own), which is why step 0 (whose ring IS the prefill) is exact
+and every later step is not, and why every harness-side "fix the ring" attempt (FFILL included) had no effect on the
+output even when it made the dumped tensor exactly right.
+
+The next step for the owner: `sparse_attn` s window read path vs the `window_cache` tensor the harness and
+`kv_post` use -- the same address, but the replay s reads do not observe post-capture stores. Compare the address
+the kernel s map/buf slot holds at capture vs at replay, and whether the window task reads through a staged/prefetched
+copy (`SA_V4_STAGE`, `cp.async`) whose contents are not refreshed per launch.
