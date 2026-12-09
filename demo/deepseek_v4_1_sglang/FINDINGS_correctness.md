@@ -19007,3 +19007,32 @@ get the values left by the previous launch -- deterministic because the plan's t
 compiler/plan dependency or mailbox-generation question, not something the harness can reorder from outside; the
 harness-side levers that would fix it (feed the post after the producers, or reset/re-arm its inputs per launch)
 have now been tried and are listed above.
+
+### 13.ar.240 direct: the coefficient buffer is current at the end of the launch, so the post reads it before its producer writes
+
+The `hc_coef` node buffer dumped right after each step (128 bytes, 32 fp32: pre[4] then post[4] then comb[16]):
+
+    step 1: pre = [2.80954e-05 9.77797e-06 1.06057e-06 9.34489e-01]
+            post= [5.20730e-04 6.39648e-05 1.73209e-09 8.73985e-02]
+            comb[0..3] = [8.71391e-01 9.29149e-04 5.35058e-04 9.42173e-02]
+    fixture step 2 (the step our step 1 is): pre[3] = 9.35194e-01, post[3] = 8.70147e-02,
+            comb[0..3] = [8.71737e-01 8.61452e-04 5.30545e-04 9.39215e-02]
+    fixture step 1 (the previous step):       pre[3] = 9.58067e-01, post[3] = 7.46165e-02,
+            comb[0..3] = [8.54243e-01 3.01986e-03 7.23667e-04 1.08026e-01]
+
+The buffer holds **this step's** coefficients at the end of the launch, while the post consumed the previous step's
+(the arithmetic of 13.ar.239: corr 0.99978 with the previous step's `attn` and `coef`). So the producer is right and
+the consumer is early: inside one launch the post's tasks read `coef` -- and `sent`, the sum_store mailbox of the
+attention output -- before the producer has written them, despite `cnt_wait(coef_cnt, coef_need)` in
+`hc_post_combine.cuh`. The same thing happens between the wkv GEMM and `kv_post` (the ring rows of 13.ar.234), where
+a host 0xFF refill of `wkv_part` before each replay *does* correct it -- a poll can be forced to wait, a counter
+wait cannot.
+
+That is the whole of the multi-step defect: every consumer that reads a same-launch node output sees the previous
+launch's value, so a decode step mixes step i-1's attention output and coefficients with step i's residual. Step 0 is
+right only because its "previous launch" is the uncaptured eager step at the same token and position.
+
+Nothing in the harness can fix an intra-launch ordering: the levers that exist (preload, sentinel refills, extra
+replays, eager, PDL off, REARM, the serving plan, host reset lists, XFLAG) are all listed in 13.ar.239 and none
+moves step 1. The fix belongs where the plan's waits are emitted (the `cnt_wait` target/ordering for the hc_post /
+kv_post consumers), or in the reset/arming protocol they rely on.
