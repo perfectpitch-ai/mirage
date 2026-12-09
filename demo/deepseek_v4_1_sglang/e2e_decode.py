@@ -868,12 +868,18 @@ STEP_POS = int(positions[0].item())
 _HP_TABLES_HOST = os.environ.get("DSV41_E2E_HP_TABLES_HOST", "1") != "0"
 _HP_TAB_PIN = None
 _HP_TAB_BUF = None
+# (rebuild 2026-12-09) DSV41_E2E_POS_ADVANCE=1: every step() call advances the position by one, i.e.
+# the harness generates consecutive tokens instead of replaying one steady-state step. See _pos_advance.
+_POS_ADV = os.environ.get("DSV41_E2E_POS_ADVANCE", "0") != "0"
+_POS_CUR = [STEP_POS]                            # the position the next step will run at
+_W_TAB = 0                                       # the window ring's width, filled where TABLES is built
 TABLES = None
 if SHARE_TABLES:
     TABLES = {"positions": positions, "window_loc": torch.zeros(T, dtype=torch.int32, device=dev),
               "window_rows": torch.zeros(T, Lm.attn_demo.W, dtype=torch.int32, device=dev)}
     if SA_MEGA_DSM:
         TABLES["window_lengths"] = torch.zeros_like(positions, dtype=torch.int32)
+    _W_TAB = int(Lm.attn_demo.W)                 # POS_ADVANCE rebuilds the tables with the same width
     if _HP_TABLES_HOST and "window_lengths" not in TABLES:
         # one pinned [T + T*W] int32 buffer: window_loc and window_rows become views of one device buffer
         _W = int(Lm.attn_demo.W)
@@ -2169,6 +2175,18 @@ def step():
                 t.fill_(-1)
     if DEBUG:
         print(f"[e2e] rank {RANK} entering the step: rows {T}, positions {int(p[0])}", flush=True)
+    if _POS_ADV and TABLES is not None:
+        # (rebuild 2026-12-09) one token further: the device positions the kernels read, and the window
+        # table they address the ring with. The HP path copies _HP_TAB_PIN every step anyway, so the new
+        # rows ride that copy; without the HP path window_tables(TABLES) below recomputes from positions.
+        _POS_CUR[0] += 1
+        positions.add_(1)
+        if _HP_TAB_PIN is not None:
+            _w = _W_TAB
+            _p0 = _POS_CUR[0]
+            _loc = [t * _w + (_p0 % _w) for t in range(T)]
+            _rows = [t * _w + ((_p0 - j) % _w) for t in range(T) for j in range(_w)]
+            _HP_TAB_PIN.copy_(torch.tensor(_loc + _rows, dtype=torch.int32))
     if TABLES is not None:                   # once for the step: every attention layer reads these (see attn's build)
         if _HP_TAB_BUF is not None:          # (13.ar.163) arm: ONE async H2D copy instead of the device derivation
             _HP_TAB_BUF.copy_(_HP_TAB_PIN, non_blocking=True)
@@ -3477,6 +3495,9 @@ if _prof is not None:
         st.sort_stats("cumulative")
         st.print_stats(25)
 _mean = sum(evs) / len(evs)
+if _POS_ADV:
+    log(f"[pos] POS_ADVANCE: {a.reps} steps from position {STEP_POS} to {_POS_CUR[0]} "
+        f"(consecutive tokens, not one steady-state step)")
 log(f"{a.layers} layers at position {pos}: median step {med:.1f} us = {med / 1000:.2f} ms "
     f"(min {evs[0]:.1f}, p10 {evs[len(evs) // 10]:.1f}, p90 {evs[9 * len(evs) // 10]:.1f}); {1e6 / med:.0f} tok/s")
 log(f"  mean step {_mean:.1f} us = {_mean / 1000:.2f} ms ({1e6 / _mean:.0f} tok/s): the throughput number when the steps "

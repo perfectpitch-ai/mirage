@@ -18506,3 +18506,35 @@ Against recorded b201 (median 1980.4, attn20 33.9):
 | attn1 (SWA) | 16.5 | 15.9 |
 
 Move is inside the noise band. Skipping the live QK MMA does not shorten the 28-34 us index spans: together with NOMERGE (13.ar.216), NOPV (13.ar.212), and NOLOAD (13.ar.210), the span is not set by merge, QK, PV, or tile K loads alone. Flag stays off by default; left as a compile-time diagnostic only.
+
+### 13.ar.226 (rebuild) POS_ADVANCE: consecutive tokens cost the same as the steady-state replay -- 1923.3 vs 1922.9 us
+
+The harness measures a steady-state step: the same position, the same input, the same graph, replayed
+`--reps` times. That answers "what does one decode step cost" but not "what does the next token cost",
+because the KV cache and the window ring never move.
+
+`DSV41_E2E_POS_ADVANCE=1` (default off) makes every `step()` call do what a serving loop does between
+tokens: `positions += 1` and the pinned window table rebuilt for the new position
+(`window_loc = t*W + p%W`, `window_rows = t*W + (p-j)%W`, the same formulas `demo.py window_tables`
+uses). Everything else is untouched.
+
+40 layers, position 31906, REPS=12, WARMUP=1, no fixture (random inputs):
+
+| mode | per-step (us) | median |
+| --- | --- | --- |
+| steady state | 1912.7 1917.0 1917.1 1918.0 1918.9 1920.9 1922.9 1923.2 1925.1 1927.2 1929.1 **2008.6** | 1922.9 |
+| POS_ADVANCE (12 consecutive tokens, 31906 -> 31918) | 1919.0 1919.1 1919.1 1921.2 1922.0 1923.3 1923.3 1925.5 1926.9 1927.0 1931.2 **2046.8** | 1923.3 |
+
+**+0.4 us (0.02 pct), inside the noise band.** At a 32k context, twelve more KV rows and twelve ring
+advances are not measurable: the cache is already 31906 rows deep and the window ring is fixed width.
+
+Two exclusions worth recording:
+- A 1-layer run showed a monotone rise (68.5 -> 160.2 us over six steps). It did NOT reproduce at 40
+  layers and is a single-layer settling artefact, not a position effect.
+- Both runs end with an outlier (+85 / +124 us on the last step) and a slow +12 us drift across the
+  middle steps. Same in both regimes, so both are end-of-loop / machine drift, not the position.
+
+Scope limit: this advances the *position* (the KV write row and the ring), not the token content -- `x`
+stays the fixture's row, because feeding the sampled token back needs the sampler and an embedding
+lookup on the host. The arithmetic shapes are identical, so the cost statement holds; the semantic
+statement (a real generating loop) does not and needs the serving-side TPOT.
