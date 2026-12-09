@@ -3599,6 +3599,10 @@ if _GEN_N > 0:
         if RANK == 0:
             import numpy as _npl
             for _L in (0, 1, 5, 20, 39):
+                _st = attn[_L].w.get("streams_out")
+                if _st is not None:
+                    _npl.save(os.path.join(a.out, f"sens_s{_L:02d}_{_i}.npy"),
+                              _st.float().cpu().numpy())
                 for _tag, _lst in (("a", attn), ("m", moe)):
                     _t = _lst[_L].w.get("x_out") if _L < len(_lst) else None
                     if _t is not None:

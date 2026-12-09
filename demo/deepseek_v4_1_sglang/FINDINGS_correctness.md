@@ -18749,3 +18749,40 @@ trajectory, the diagnosis is confirmed), or
 (b) find what the first replay does differently -- the leading candidate is that the harness performs a
 host-side pass before the first replay (`_seg_entry`/`_refresh_entry`) that rebinds the segment's
 inputs, which a later replay never repeats.
+
+### 13.ar.233 (rebuild) multi-step decode on e2e_decode: the Engram rows were the first real gap; what is left
+
+Feeding the golden trajectory (201, 361, 38783, 33251) through `DSV41_E2E_GEN` on the r0v5 fixture, step 0
+is exact and every later step returns step 0's distribution. The measurements below split that into one
+defect that is now fixed and one that is not.
+
+**Fixed: the Engram rows never advanced.** `full_decode.py` (the repo's multi-step decoder) reloads them
+per step -- `rows = _eg_step_rows(step_no, L)` then `w["eg_emb"].copy_(rows)` -- because layers 1 and 14
+REPLACE their residual with the gathered rows. `e2e_decode` loaded them once, at startup, for the verify
+step's candidates; a sequential decode therefore repeated step 0's Engram residual no matter what the KV,
+the position or the input token did. The generation loop now copies `layers/step{i+1}/L01|L14_eg_emb.f32`
+into the bound `EG_EMB` **in place** (a replay uses the address captured at capture, so replacing the
+tensor object would not reach the graph). Effect, measured: the steps' logits stopped being bit-identical
+(`step0 != step1`, relRMS 0.15 pct from the kernel's own head; 0.5 then 8 pct from the host head).
+
+**Still wrong: the output barely moves.** With the token and position advancing, layer 0's x_out changes by
+0.455 (max abs), and that delta decays monotonically down the chain (m01 0.027, a05 0.032, a20 0.018,
+m39 0.008). The head sees essentially step 0's distribution: margin 13.125 at every step, while the
+reference's step 1 (predicting 38783) has a **flat** distribution (golden logprob -0.316 for the top
+token). So the model is not merely noisy: the state the head sees is still step 0's.
+
+**Ruled out along the way, each with a measurement:**
+- the harness's per-step writes reach the device: `positions`, `window_loc`, `window_rows`, `x` all bind to
+  the tensors the harness updates (`StaticKernel.get_binding`, added this session);
+- the KV write row is correct (data row 88 then 89; mega layout is [128x576][128x8]);
+- `moe[-1].w["x_out"]` -- what the host head consumed -- is NOT written by a decode step (bit-identical
+  before step 0 and after steps 0 and 1), so every step's logits were the initial eager step's; the kernel's
+  own head shows the same freeze;
+- wiping the KV row a step wrote, or rebinding `window_cache` to a fresh tensor, changes a later step's
+  logits by exactly 0; `NKV=1` and `NKV=0`, eager and graph, per-step re-capture, and a stream sync before
+  the replay all leave the freeze in place.
+
+**Next measurement (armed in the code):** per-step `streams_out` dumps for layers 0/1/5/20/39, compared
+against the fixture's own per-step rows (`layers/step{N}/L{LL}_st.f32`), to find the first layer at which
+our step-1 residual leaves the reference's step-2 residual. That localizes the remaining state that does not
+advance, layer by layer, instead of by inference.
