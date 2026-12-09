@@ -2205,7 +2205,7 @@ def step():
             _loc = [t * _w + (_p0 % _w) for t in range(T)]
             _rows = [t * _w + ((_p0 - j) % _w) for t in range(T) for j in range(_w)]
             _HP_TAB_PIN.copy_(torch.tensor(_loc + _rows, dtype=torch.int32))
-    if TABLES is not None and not _GEN_PENDING[0]:   # once for the step: every attention layer reads these
+    if TABLES is not None:                   # once for the step: every attention layer reads these
         if _HP_TAB_BUF is not None:          # (13.ar.163) arm: ONE async H2D copy instead of the device derivation
             _HP_TAB_BUF.copy_(_HP_TAB_PIN, non_blocking=True)
         else:
@@ -3358,22 +3358,48 @@ if _GEN_N > 0:
         _wall0 = time.perf_counter()
         _e0, _e1 = torch.cuda.Event(True), torch.cuda.Event(True)
         _e0.record()
-        _GEN_PENDING[0] = True
-        step()                      # advances the position, runs the 40 layers, writes logits
+        _GEN_PENDING[0] = _i > 0    # step 0 runs at the fixture's position; later steps advance
+        step()                      # runs the 40 layers at the current position, writes logits
         _GEN_PENDING[0] = False
         _e1.record()
+        # the head runs on the host (see _head_logits): recompute it from the last layer's x, which
+        # the replay just wrote, instead of reading the capture-time copy in w["logits"].
+        _GEN_LOGITS.copy_(_head_logits(len(moe) - 1, moe[-1].w["x_out"].view(T, HID)))
+        torch.cuda.synchronize(dev)
         _tok = int(torch.argmax(_GEN_LOGITS[0]).item())          # greedy sample (drains the step)
+        _force = os.environ.get("DSV41_E2E_GEN_FORCE")
+        if _force and _i == 0:
+            # diagnostic: feed a FIXED token into step 1, so two runs that differed at step 0 are
+            # directly comparable at step 1 (identical step-1 logits == step 0's KV was invisible).
+            _tok = int(_force)
+            if RANK == 0:
+                log(f"[gen] step0 sample overridden: feeding {_tok} into step 1")
         _ev = _emb_dev[_tok].float()                     # [HID]
         x[0].copy_((_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0_dev).to(dtype=torch.bfloat16))
         zeros_R[0].copy_(_emb_dev[_tok].expand(HC, HID))
         torch.cuda.synchronize(dev)
         _wall = (time.perf_counter() - _wall0) * 1e6
+        if RANK == 0:   # this step's first layers, for the fixture's per-step reference rows
+            import numpy as _np
+            for _L in (0, 1, 2):
+                if _L < len(attn):
+                    _v = attn[_L].w.get("x_out")
+                    if _v is not None:
+                        _np.save(os.path.join(a.out, f"gen_L{_L:02d}_{_i}.npy"),
+                                 _v.float().cpu().numpy())
+        if RANK == 0:   # the full distribution per step, for the golden top-k comparison
+            import numpy as _np
+            _np.save(os.path.join(a.out, f"gen_logits_{_i}.npy"),
+                     _GEN_LOGITS[0].float().cpu().numpy())
         _lh = int(_GEN_LOGITS[0].view(torch.int32).to(torch.int64).sum().item())
         _lm = float(_GEN_LOGITS[0].max().item())
         _toks.append(_tok); _wall_us.append(_wall); _dev_us.append(_e0.elapsed_time(_e1) * 1e3)
         _lhs.append(_lh)
         if RANK == 0 and (_i < 8 or _i == _GEN_N - 1):
-            log(f"[gen] {_i:3d} pos {_POS_CUR[0] - 1} tok {_tok:6d} step {_dev_us[-1]:8.1f} us  "
+            _wl = int(TABLES["window_loc"][0].item()) if TABLES is not None else -1
+            _wr = int(TABLES["window_rows"][0, 0].item()) if TABLES is not None else -1
+            log(f"[win] i={_i} W={_W_TAB} loc={_wl} rows[0][0]={_wr} pos={int(positions[0].item())}")
+            log(f"[gen] {_i:3d} pos {int(positions[0].item())} tok {_tok:6d} step {_dev_us[-1]:8.1f} us  "
                 f"wall {_wall:8.1f} us  logits_sum {_lh}  max {_lm:.4f}  "
                 f"{'SAME' if _i and _lh == _lhs[-2] else 'CHANGED'}")
     if RANK == 0:

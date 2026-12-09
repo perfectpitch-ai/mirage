@@ -18576,3 +18576,45 @@ Cost structure worth keeping: a serving loop's TPOT for this megakernel is **ste
 sampler over the 129280-wide head plus the embedding lookup and the sync are 9.7 pct of the token time.
 That is the number to attack next if TPOT is the objective, and it is invisible to every steady-state
 step measurement on record.
+
+### 13.ar.228 (rebuild) the decode loop cannot yet generate: the new tokens' KV never reaches attention
+
+`DSV41_E2E_GEN` runs a real autoregressive loop (13.ar.227) and its **first step is exact** -- on the
+r0v5 fixture at position 27992 with token 201 it predicts 361, which is `golden ids[1]`, with our top-3
+(361, 528, 5) at golden ranks 1/2/3. Everything after that is frozen.
+
+Measured, in this order:
+
+| observation | value | what it rules out |
+| --- | --- | --- |
+| top-3 at steps 0-7 | always `[361, 528, 5]` | -- |
+| step 0 vs step 1 logits | **bit-identical** (`max abs diff 0.0`) | "noise moved the ranking" |
+| head node in any launch plan | **0 nodes** | -- |
+| layer x_out across steps | changes (L0: 0.456 max) | "the graph is not replaying" |
+| `HP_TABLES_HOST=0` (device-side tables) | same freeze | "our pinned-table update is wrong" |
+| W / window_loc / window_rows / positions | 128 / 88,89,90,91 / == loc / 27992.. | "the ring indices are wrong" |
+| `kv_post` in the T=1 plan | present, grid [1,1,1] | "nothing writes KV" |
+
+**Two defects found and fixed, one open problem:**
+
+1. **The head is not in the graph, and the loop read a capture-time copy.** At T=1 the static head kernel
+   is T=8-only (`e2e_decode.py:1040`), so the harness computes logits on the host with `_head_logits()`
+   during the eager pass and copies them into `moe[-1].w["logits"]`. A replay never refreshes that
+   buffer, so every step read the same distribution -- which is exactly why the step-0 result was right
+   and every later step repeated it. The loop now recomputes the head from the last layer's live x after
+   each replay (`moe[-1].w["x_out"]`, the same tensor the eager path feeds it).
+2. **The window-table publish was skipped in GEN mode** (an `and not _GEN_PENDING` I added), so the ring
+   rows never advanced; and the position was advanced before the first step, running it one position
+   late. Both fixed.
+3. **Still open: the tokens the loop writes into the KV are not consumed by attention.** With the head
+   live, the logits move a little every step (max 31.9 -> 29.6) but the ranking is frozen, i.e. the
+   output is a function of the fixture's prompt only. The KV write is in the plan and the window rows
+   are right, so what is missing is the **per-step state that tells attention which rows are valid**:
+   `compress_lengths` (DSA compressed attention), the indexer's key cache (`index_k`), and the window's
+   validity, none of which this branch ever advances -- it was built for single-step replay.
+
+**Scope, stated plainly: this branch never supported multi-token decode.** Every number on record
+(1922.9 us step, TPOT 2183 us) is a single-step measurement; replaying one step does not need KV to
+advance. The code that handled multiple tokens was the verify line (13.ar.224-247), which was lost with
+the old board. Making the loop generate needs that work rebuilt: per-step `compress_lengths`, the
+DSA index_k writes, and the window validity, all driven by the advancing position.
