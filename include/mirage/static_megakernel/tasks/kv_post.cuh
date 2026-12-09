@@ -58,6 +58,12 @@ __device__ __forceinline__ void mega_kv_store(unsigned char *cache, int physical
 }
 
 template <int D, int W, int RD, int P, int EPS_BITS, bool MEGA = false>
+#ifndef KVP_LOC_FROM_POS
+// 1 = the row is computed here from the position (t * W + p % W); 0 = read window_loc[t], the
+// harness's table, whose pointer is fixed when the kernel is built.
+#define KVP_LOC_FROM_POS 1
+#endif
+
 __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
                                              __nv_bfloat16 const *gamma,
                                              int const *pos,
@@ -70,6 +76,12 @@ __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
                 "kv_post: 8 columns per thread (threads 0..63); RoPE on the "
                 "last 64 (threads 56..63)");
   int const l = threadIdx.x & 31, c = 8 * threadIdx.x, p = pos[t];
+#if KVP_LOC_FROM_POS
+  // (rebuild 2026-12-09) same formula as demo.py's window_tables: the row this token's K/V lives in.
+  int const loc_t = t * W + (p % W);
+#else
+  int const loc_t = loc[t];
+#endif
   bool const rope = c >= D - RD && c < D;
   // the thread's 4 RoPE pairs first: the load overlaps the wait for wkv
 #ifdef I1B_FQ
@@ -152,7 +164,7 @@ __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
     }
 #endif
     if constexpr (MEGA) {
-      mega_kv_store(cache, loc[t], c, y);
+      mega_kv_store(cache, loc_t, c, y);
     } else {
     float amax = 0.f;
 #pragma unroll
@@ -163,7 +175,7 @@ __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
       amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
     }
     int const ex = xq_exponent(amax);
-    unsigned char *row = cache + (size_t)loc[t] * (D + D / 32);
+    unsigned char *row = cache + (size_t)loc_t * (D + D / 32);
     *reinterpret_cast<uint2 *>(row + c) =
         make_uint2(xq_pack4(y, ex), xq_pack4(y + 4, ex));
     uint32_t const s4 = xq_scale_word<16>(ex); // 16 threads = 4 groups

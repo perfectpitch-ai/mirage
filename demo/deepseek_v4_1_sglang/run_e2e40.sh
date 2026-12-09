@@ -14,7 +14,7 @@ if [[ ${DSV41_SA_FLASHMLA_PDL:-0} == 1 ]]; then
   export PYTHONPATH="$PYTHONPATH:$PWD/../../third_party/sgl_nvidia_mega"
 fi
 export MIRAGE_STATIC_BUILD_CACHE=$ROOT/static_cache_hop_a MIRAGE_STATIC_JOBS=${JOBS:-4}
-export DSV41_E2E_FUSE=${FUSE:-0} DSV41_E2E_GRAPH=1 DSV41_E2E_HOP=0
+export DSV41_E2E_FUSE=${FUSE:-0} DSV41_E2E_GRAPH=${GRAPH:-1} DSV41_E2E_HOP=0
 # The baseline plan: two launches a layer, one attention launch carrying the projections and one MoE launch.
 # PROJ=0 folds wo_a/wo_b/mhc into the attention launch instead of giving them slots of their own, so the 400
 # projection tiles cover sparse_attn inside a single span; XL must then be 0 (cross-layer PDL needs slots).

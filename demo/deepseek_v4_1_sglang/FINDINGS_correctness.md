@@ -18618,3 +18618,41 @@ Measured, in this order:
 advance. The code that handled multiple tokens was the verify line (13.ar.224-247), which was lost with
 the old board. Making the loop generate needs that work rebuilt: per-step `compress_lengths`, the
 DSA index_k writes, and the window validity, all driven by the advancing position.
+
+### 13.ar.229 (rebuild) the decode loop's KV writes do not follow the harness's position: the replay's buffer bindings are not the tensors the harness updates
+
+Chasing "why does the generated token freeze" past 13.ar.228 produced a set of measurements that rule
+out the harness side and localise the problem to how the compiled graph reads its inputs.
+
+Measured on the r0v5 fixture, 40 layers, position 27992, greedy:
+
+| probe | observation |
+| --- | --- |
+| `window_cache` between two steps | ONE row of 584 bytes changes; everything else identical |
+| which row | **row 0**, on both step 0->1 and 1->2 |
+| `window_loc[0]` the harness maintains | 88 (= 27992 % 128), and `window_rows[0][0]` == 88 |
+| forcing `window_loc` to 42 | the write **stays at row 0** |
+| forcing `positions` to 42 | **no row changes at all** between the two steps |
+| `w["positions"]`, `w["window_loc"]`, `w["window_rows"]` pointers | identical to the harness's tensors (data_ptr probe) |
+| "window tables not shared" warnings at build | 0 (all 40 layers took the shared tables) |
+| `kv_post` in the T=1 plan | present, grid [1,1,1] |
+
+The kernel fix attempted next (and kept, `KVP_LOC_FROM_POS=1` in `kv_post.cuh`): compute the row as
+`t*W + p%W`, the same formula `demo.py window_tables` uses, instead of reading `window_loc[t]`. It
+still wrote row 0, which means `p` -- the position the kernel reads -- is 0 rather than 27992. The
+`positions` tensor the harness owns is demonstrably correct (it advances, the layer holds the same
+pointer), so what the compiled kernel reads is a different address: **the graph's kernel arguments were
+fixed at build/record time and the harness's later rebinding of the same names does not move them.**
+Forcing `positions` to 42 producing *no* change at all is consistent with that: the kernels keep
+reading their own (zero) tensor, and 42 never reaches them.
+
+**Consequence.** A correct multi-token decode cannot be assembled from the outside by updating tensors;
+the replay path has to address the tensors the harness sets. That is the same substrate the lost
+13.ar.224-247 verify line had to solve (its per-candidate rows, the causal waits, the shared compress
+pages are all forms of "make the kernel see this step's state"), and it was never committed here.
+
+**What is proven and reusable, independent of that blocker:** the single-step chain is exact (361 =
+golden ids[1], top-3 at golden ranks 1/2/3); the head is not in the graph and must be recomputed on the
+host per step (done); `compress_lengths`, the window tables and the position advance are all plumbed
+correctly on the harness side (done, and each verified individually). The remaining work is entirely in
+the compiled path's buffer binding.

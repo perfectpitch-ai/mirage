@@ -2205,12 +2205,39 @@ def step():
             _loc = [t * _w + (_p0 % _w) for t in range(T)]
             _rows = [t * _w + ((_p0 - j) % _w) for t in range(T) for j in range(_w)]
             _HP_TAB_PIN.copy_(torch.tensor(_loc + _rows, dtype=torch.int32))
+    if RANK == 0 and os.environ.get("DSV41_E2E_BUF_PROBE"):
+        for _L in (0, 2):
+            _b = attn[_L].bufs[0] if attn[_L].bufs else {}
+            _wl = _b.get("window_loc") if hasattr(_b, "get") else None
+            _wr = _b.get("window_rows") if hasattr(_b, "get") else None
+            log("[bufkeys] attn%d: %s" % (_L, sorted(_b.keys())))
+            log("[buf] attn%d keys=%d wl_ptr=%s tables_wl_ptr=%s same=%s wrows_same=%s"
+                % (_L, len(_b), int(_wl.data_ptr()) if _wl is not None else -1,
+                   int(TABLES["window_loc"].data_ptr()) if TABLES else -1,
+                   (_wl is not None and TABLES is not None
+                    and int(_wl.data_ptr()) == int(TABLES["window_loc"].data_ptr())),
+                   (_wr is not None and TABLES is not None
+                    and int(_wr.data_ptr()) == int(TABLES["window_rows"].data_ptr()))))
+    _fpos = os.environ.get("DSV41_E2E_FORCE_POS")
+    if _fpos:
+        # diagnostic: if the kernel reads our positions tensor, the KV row becomes this value % W.
+        positions.fill_(int(_fpos))
+    _floc = os.environ.get("DSV41_E2E_FORCE_LOC")
+    if _floc and TABLES is not None:
+        # diagnostic: pin window_loc to a distinctive row. If the KV write follows it, the kernels
+        # read our tensor; if the write stays at row 0, they do not.
+        TABLES["window_loc"].fill_(int(_floc))
     if TABLES is not None:                   # once for the step: every attention layer reads these
         if _HP_TAB_BUF is not None:          # (13.ar.163) arm: ONE async H2D copy instead of the device derivation
             _HP_TAB_BUF.copy_(_HP_TAB_PIN, non_blocking=True)
         else:
             Lm.attn_demo.window_tables(TABLES)
-        if SA_MEGA_DSM:
+        # The DSA layers bound their compressed attention by compress_lengths = (positions+1)//ratio, a
+        # pure function of the position. The harness computed it once at load (and per step only under
+        # DSM), which is correct for a replayed single step but stale the moment the position moves:
+        # a decode loop then attends to the same block count forever. Recompute it whenever the step
+        # advances (DSM, POS_ADVANCE, or the generation loop).
+        if SA_MEGA_DSM or _POS_ADV or _GEN_PENDING[0]:
             for sa in attn:
                 Lm.attn_demo.compress_lengths(sa.w, sa.ratio)
     Lm.set_launch_stream()                   # (all 80 launches are on this step's stream: cached, see _launch)
@@ -3349,6 +3376,22 @@ if _GEN_N > 0:
     _emb_dev = None
     with safe_open(os.path.join(a.checkpoint, idx["embed.weight"]), "pt") as _h:
         _emb_dev = _h.get_slice("embed.weight")[:].to(dev, dtype=torch.bfloat16)  # [V, HID]
+    if RANK == 0:   # aliasing check: does the layer hold the SAME buffer the loop advances?
+        _p0 = int(positions.data_ptr())
+        for _nm, _t in (("positions", positions),
+                        ("tables.loc", TABLES["window_loc"] if TABLES else None),
+                        ("tables.rows", TABLES["window_rows"] if TABLES else None)):
+            if _t is not None:
+                log(f"[ptr] {_nm:12s} ptr={int(_t.data_ptr())} ==global:{int(_t.data_ptr())==_p0}")
+        for _L in (0, 2, 39):
+            if _L < len(attn):
+                _w = attn[_L].w
+                for _nm in ("positions", "window_loc", "window_rows", "compress_lengths", "index_k"):
+                    _t = _w.get(_nm)
+                    if _t is not None:
+                        log(f"[ptr] attn{_L}.{_nm:16s} ptr={int(_t.data_ptr())} "
+                            f"same_as_global={int(_t.data_ptr())==_p0} "
+                            f"same_as_table={TABLES is not None and _nm.startswith('window') and int(_t.data_ptr())==int(TABLES[_nm].data_ptr())}")
     log(f"[gen] {_GEN_N} tokens from position {_POS_CUR[0]}, greedy; embedding table on {dev} "
         f"({_emb_dev.numel() * 2 / 2**30:.1f} GiB)")
     _GEN_LOGITS = moe[-1].w["logits"]
@@ -3364,6 +3407,10 @@ if _GEN_N > 0:
         _e1.record()
         # the head runs on the host (see _head_logits): recompute it from the last layer's x, which
         # the replay just wrote, instead of reading the capture-time copy in w["logits"].
+        # the step is enqueued on its own launch stream; the host head below runs on the caller stream,
+        # so without this the read races the replay and returns the PREVIOUS step s buffers (measured:
+        # step k s output equalled step k-1 s sample, bit for bit).
+        torch.cuda.synchronize(dev)
         _GEN_LOGITS.copy_(_head_logits(len(moe) - 1, moe[-1].w["x_out"].view(T, HID)))
         torch.cuda.synchronize(dev)
         _tok = int(torch.argmax(_GEN_LOGITS[0]).item())          # greedy sample (drains the step)
@@ -3396,6 +3443,27 @@ if _GEN_N > 0:
         _toks.append(_tok); _wall_us.append(_wall); _dev_us.append(_e0.elapsed_time(_e1) * 1e3)
         _lhs.append(_lh)
         if RANK == 0 and (_i < 8 or _i == _GEN_N - 1):
+            if RANK == 0:   # did the step's KV write land, and does it survive to the next step?
+                import numpy as _np
+                _wc = attn[0].w.get("window_cache")
+                if _wc is not None:
+                    _flat = _wc.view(torch.uint8)
+                    _np.save(os.path.join(a.out, f"kv_full_{_i}.npy"),
+                             _flat.cpu().numpy())
+                    if _i == 0:
+                        _loc0 = int(TABLES["window_loc"][0].item())
+                        _row0 = int(TABLES["window_rows"][0][0].item())
+                        log("[kvcache] shape=%s loc=%d rows00=%d bytes=%d"
+                            % (tuple(_wc.shape), _loc0, _row0, _flat.numel()))
+            if RANK == 0:   # which candidate tensor actually moves between steps?
+                _parts = []
+                for _nm, _t in (("moe39.x_out", moe[-1].w.get("x_out")),
+                                ("moe39.streams", moe[-1].w.get("streams_out")),
+                                ("attn39.x_out", attn[-1].w.get("x_out")),
+                                ("attn39.streams", attn[-1].w.get("streams_out"))):
+                    if _t is not None:
+                        _parts.append(f"{_nm}={float(_t.float().abs().sum()):.1f}")
+                log("[cand] " + "  ".join(_parts))
             _wl = int(TABLES["window_loc"][0].item()) if TABLES is not None else -1
             _wr = int(TABLES["window_rows"][0, 0].item()) if TABLES is not None else -1
             log(f"[win] i={_i} W={_W_TAB} loc={_wl} rows[0][0]={_wr} pos={int(positions[0].item())}")
