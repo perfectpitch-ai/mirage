@@ -52,3 +52,25 @@ bit-correct, because a poll sentinel can be forced to wait; a counter wait canno
   coefficient buffer).
 * `e2e_decode`: `DSV41_E2E_{PRELOAD,FFILL,XFILL,BUFD,INP_PROBE,ZERO_X_STEP1,EXTRA_REPLAYS}`.
 * `run_e2e40.sh`: `MIRAGE_STATIC_BUILD_CACHE` override (the build cache does not hash the kernel headers).
+
+## Update (2026-12-10): the reset is not it -- `sent` has no wait at all
+
+Two more experiments, both run to completion on the 3-step golden decode:
+
+* Re-enabling the NBAR build's only per-launch reset (`reset_next_set`, live set) with an SM-arrival barrier in front of
+  the tasks: no change (step 1 stays 0.4739), and the direct print confirmed the coefficient counter is now
+  satisfied only after the producer. So the coefficient path is not what dominates.
+* `hc_post_combine` has exactly ONE `cnt_wait` -- on `coef` (`tasks/hc_post_combine.cuh` 206). There is **no wait for
+  `SEND`**, the `[GPUS][T][H]` sum_store mailbox it reads through `g.rv + SOFF + rg_set()`: the same-launch delivery
+  is expected to come from the plan's task order, and the cross-GPU one from the generation. That is where the stale
+  attention output comes from, and it is a plan/compiler dependency or mailbox-generation question -- not something
+  the reset protocol, the harness, or any buffer refill can supply (the mailbox is not 0xFF-polled: no sentinel to
+  wait on).
+
+Both kernel edits were reverted; the tree carries only the harness probes, the docs and the inert
+`-DDSV41_HCP_DEBUG` print. `NBAR=0` (the branch whose reset is ordered) does not compile in this checkout: the
+generated kernels take `g.gen_sm`, which the non-NBAR `G` does not define.
+
+Concretely, the next step is to make the post's mailbox read gated on the sum_store's completion of the same launch
+(a counter wait like the coefficient's, or the plan placing the post's tasks after the sum_store's on every SM), and
+to verify the peer generation the reader accepts.
