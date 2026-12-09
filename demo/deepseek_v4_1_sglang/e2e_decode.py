@@ -3721,6 +3721,12 @@ if _GEN_N > 0:
             _b0 = attn[0].bufs[0] if getattr(attn[0], "bufs", None) else {}
             for _nm in ("x_q", "wkv_part", "wq_a_part", "hc_coef", "hc_mix"):
                 pass
+            for _L2 in (2, 20):
+                for _nm in ("compress_cache", "compress_idx", "compress_lengths", "index_k"):
+                    _t = attn[_L2].w.get(_nm)
+                    if _t is not None:
+                        _npb.save(os.path.join(_bd, "L%d_%s_%d.npy" % (_L2, _nm, _i)),
+                                  _t.detach().float().cpu().numpy())
             for _nm in ("y", "x_out", "streams_out"):
                 _t = attn[0].w.get(_nm)
                 if _t is not None:
