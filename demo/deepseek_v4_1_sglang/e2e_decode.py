@@ -871,8 +871,24 @@ _HP_TAB_BUF = None
 # (rebuild 2026-12-09) DSV41_E2E_POS_ADVANCE=1: every step() call advances the position by one, i.e.
 # the harness generates consecutive tokens instead of replaying one steady-state step. See _pos_advance.
 _POS_ADV = os.environ.get("DSV41_E2E_POS_ADVANCE", "0") != "0"
+# (rebuild 2026-12-09) DSV41_E2E_GEN=<n>: n real autoregressive steps -- the sampled token becomes the
+# next step's input, so this measures TPOT (including the sampler, which a serving loop pays too).
+_GEN_N = int(os.environ.get("DSV41_E2E_GEN", "0"))
 _POS_CUR = [STEP_POS]                            # the position the next step will run at
 _W_TAB = 0                                       # the window ring's width, filled where TABLES is built
+_GEN_PENDING = [False]                           # the generation loop advances the position itself
+
+
+def _advance_pos():
+    """One token further: the device positions, and the window table's rows for the new position."""
+    _POS_CUR[0] += 1
+    positions.add_(1)
+    if _HP_TAB_PIN is not None:
+        _w = _W_TAB
+        _p0 = _POS_CUR[0]
+        _loc = [t * _w + (_p0 % _w) for t in range(T)]
+        _rows = [t * _w + ((_p0 - j) % _w) for t in range(T) for j in range(_w)]
+        _HP_TAB_PIN.copy_(torch.tensor(_loc + _rows, dtype=torch.int32))
 TABLES = None
 if SHARE_TABLES:
     TABLES = {"positions": positions, "window_loc": torch.zeros(T, dtype=torch.int32, device=dev),
@@ -2175,7 +2191,9 @@ def step():
                 t.fill_(-1)
     if DEBUG:
         print(f"[e2e] rank {RANK} entering the step: rows {T}, positions {int(p[0])}", flush=True)
-    if _POS_ADV and TABLES is not None:
+    if _GEN_PENDING[0]:
+        _advance_pos()
+    elif _POS_ADV and TABLES is not None:
         # (rebuild 2026-12-09) one token further: the device positions the kernels read, and the window
         # table they address the ring with. The HP path copies _HP_TAB_PIN every step anyway, so the new
         # rows ride that copy; without the HP path window_tables(TABLES) below recomputes from positions.
@@ -2187,7 +2205,7 @@ def step():
             _loc = [t * _w + (_p0 % _w) for t in range(T)]
             _rows = [t * _w + ((_p0 - j) % _w) for t in range(T) for j in range(_w)]
             _HP_TAB_PIN.copy_(torch.tensor(_loc + _rows, dtype=torch.int32))
-    if TABLES is not None:                   # once for the step: every attention layer reads these (see attn's build)
+    if TABLES is not None and not _GEN_PENDING[0]:   # once for the step: every attention layer reads these
         if _HP_TAB_BUF is not None:          # (13.ar.163) arm: ONE async H2D copy instead of the device derivation
             _HP_TAB_BUF.copy_(_HP_TAB_PIN, non_blocking=True)
         else:
@@ -3326,6 +3344,68 @@ if _NCU_RANGE:
 # after (13.ar.22: a replay that follows another replay costs 2873-2934, one that follows a drain costs 3750-3798).
 # The events give the same per-step numbers; the device is simply never idle inside the loop.
 _NO_STEP_SYNC = os.environ.get("DSV41_E2E_NO_STEP_SYNC", "0") != "0"
+if _GEN_N > 0:
+    # (rebuild 2026-12-09) the real generation loop: token -> embedding -> 40 layers -> token.
+    _emb_dev = None
+    with safe_open(os.path.join(a.checkpoint, idx["embed.weight"]), "pt") as _h:
+        _emb_dev = _h.get_slice("embed.weight")[:].to(dev, dtype=torch.bfloat16)  # [V, HID]
+    log(f"[gen] {_GEN_N} tokens from position {_POS_CUR[0]}, greedy; embedding table on {dev} "
+        f"({_emb_dev.numel() * 2 / 2**30:.1f} GiB)")
+    _GEN_LOGITS = moe[-1].w["logits"]
+    _g0_dev = g0.float().to(dev)                      # the layer-0 norm gamma, on the device (g0 is host)
+    _toks, _dev_us, _wall_us, _lhs = [], [], [], []
+    for _i in range(_GEN_N):
+        _wall0 = time.perf_counter()
+        _e0, _e1 = torch.cuda.Event(True), torch.cuda.Event(True)
+        _e0.record()
+        _GEN_PENDING[0] = True
+        step()                      # advances the position, runs the 40 layers, writes logits
+        _GEN_PENDING[0] = False
+        _e1.record()
+        _tok = int(torch.argmax(_GEN_LOGITS[0]).item())          # greedy sample (drains the step)
+        _ev = _emb_dev[_tok].float()                     # [HID]
+        x[0].copy_((_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0_dev).to(dtype=torch.bfloat16))
+        zeros_R[0].copy_(_emb_dev[_tok].expand(HC, HID))
+        torch.cuda.synchronize(dev)
+        _wall = (time.perf_counter() - _wall0) * 1e6
+        _lh = int(_GEN_LOGITS[0].view(torch.int32).to(torch.int64).sum().item())
+        _lm = float(_GEN_LOGITS[0].max().item())
+        _toks.append(_tok); _wall_us.append(_wall); _dev_us.append(_e0.elapsed_time(_e1) * 1e3)
+        _lhs.append(_lh)
+        if RANK == 0 and (_i < 8 or _i == _GEN_N - 1):
+            log(f"[gen] {_i:3d} pos {_POS_CUR[0] - 1} tok {_tok:6d} step {_dev_us[-1]:8.1f} us  "
+                f"wall {_wall:8.1f} us  logits_sum {_lh}  max {_lm:.4f}  "
+                f"{'SAME' if _i and _lh == _lhs[-2] else 'CHANGED'}")
+    if RANK == 0:
+        import statistics as _st
+        # token 0 pays the embedding table's first touch (144-179 ms) and is not a steady-state
+        # token: the TPOT statistics start at token 1, and say so rather than averaging it in.
+        _w = sorted(_wall_us[1:] if len(_wall_us) > 1 else _wall_us)
+        _d = sorted(_dev_us[1:] if len(_dev_us) > 1 else _dev_us)
+        _res = {"tokens": _toks, "us_wall": [round(v, 1) for v in _wall_us],
+                "us_step": [round(v, 1) for v in _dev_us],
+                "tpot_median_us": round(_st.median(_w), 1), "tpot_mean_us": round(_st.mean(_w), 1),
+                "tpot_min_us": round(_w[0], 1), "tpot_p90_us": round(_w[int(0.9 * (len(_w) - 1))], 1),
+                "step_median_us": round(_st.median(_d), 1),
+                "tokens_per_s": round(1e6 / _st.median(_w), 1),
+                "tokens_per_s_mean": round(1e6 / _st.mean(_w), 1),
+                "n_tokens_counted": len(_w)}
+        with open(os.path.join(a.out, "gen_tokens.json"), "w") as _f:
+            json.dump(_res, _f, indent=1)
+        log(f"[gen] TPOT median {_res['tpot_median_us']} us  mean {_res['tpot_mean_us']}  "
+            f"min {_res['tpot_min_us']}  p90 {_res['tpot_p90_us']}  = {_res['tokens_per_s']} tok/s "
+            f"(median; {_res['tokens_per_s_mean']} on the mean; token 0 excluded, n={_res['n_tokens_counted']})")
+        log(f"[gen] first token (embedding table first touch): {_wall_us[0]:.0f} us -- excluded")
+        log(f"[gen] device step median {_res['step_median_us']} us (sampler excluded)")
+        log(f"[gen] tokens: {_toks}")
+    dist.barrier()
+    if RANK == 0:
+        for _l in fused + attn + moe:
+            _l.sk.finalize()
+    dist.barrier()
+    dist.destroy_process_group()
+    os._exit(0)
+
 for _ in range(a.reps):
     if a.flush_l2_mb > 0:
         torch.empty(a.flush_l2_mb << 20, dtype=torch.uint8, device=dev).zero_()

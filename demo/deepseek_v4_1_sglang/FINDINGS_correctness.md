@@ -18538,3 +18538,41 @@ Scope limit: this advances the *position* (the KV write row and the ring), not t
 stays the fixture's row, because feeding the sampled token back needs the sampler and an embedding
 lookup on the host. The arithmetic shapes are identical, so the cost statement holds; the semantic
 statement (a real generating loop) does not and needs the serving-side TPOT.
+
+### 13.ar.227 (rebuild) DSV41_E2E_GEN: a real autoregressive loop in the harness -- TPOT 2183.1 us (458 tok/s)
+
+The steady-state timing loop replays one step; POS_ADVANCE moves the position but still feeds the
+fixture's token. Neither is a generation. `DSV41_E2E_GEN=<n>` closes the loop **inside the harness, with
+no serving stack**:
+
+    step()                       -> logits (the last MoE launch runs the head)
+    tok = argmax(logits[0])      -> greedy sample (drains the step)
+    x[0]       <- normed embed[tok]
+    zeros_R[0] <- embed[tok] x HC
+    position   += 1              -> KV row and window ring advance
+
+40 layers, position 31906, greedy, 32 tokens, no fixture (random KV -- see the scope note):
+
+| | us |
+| --- | --- |
+| **TPOT median** (wall: sample + embed + 40 layers) | **2183.1** |
+| TPOT mean / min / p90 | 2311.3 / 2159.7 / 2335.0 |
+| **tokens/s** (median) | **458.1** (432.7 on the mean) |
+| device step median (sampler excluded) | 1971.5 |
+| **sampler + embedding + sync** | **~212** |
+| first token (embedding table first touch) | 143408 -- excluded |
+
+**The loop is connected**, verified by a per-step logits fingerprint: `logits[0]`'s int32 sum changes on
+every step (3742.8e9 -> 3284.8e9 -> 3277.5e9 -> ...), so the sampled token really does enter the next
+step's arithmetic and the head really does produce a new distribution.
+
+**The generated tokens are degenerate: all 32 are 124305.** That is the state, not the loop: without a
+prefill dump the KV caches are the demos' random fill, so the chain runs on garbage context and the
+argmax saturates on one token. A meaningful token sequence needs the same prefill fixture the dump gate
+needs (13.ar.225's open item), so this entry's contribution is the *instrument* and its cost numbers,
+not a sample of the model's text.
+
+Cost structure worth keeping: a serving loop's TPOT for this megakernel is **step + ~0.21 ms**, i.e. the
+sampler over the 129280-wide head plus the embedding lookup and the sync are 9.7 pct of the token time.
+That is the number to attack next if TPOT is the objective, and it is invisible to every steady-state
+step measurement on record.
