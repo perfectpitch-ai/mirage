@@ -3560,6 +3560,22 @@ if _GEN_N > 0:
             torch.cuda.synchronize(dev)
             if RANK == 0 and _i == 0:
                 log("[xfill] refilled every layer's exchange region with 0xFF before each replay")
+        if os.environ.get("DSV41_E2E_ZERO_SELF_SLOT"):
+            # (rebuild 2026-12-10) does the attention read the KV row its own kv_post writes in this launch?
+            # Zero exactly that row before the replay. If the read is ordered after the write the zero is
+            # overwritten and the step is bit-identical; if the attention reads first, the zero reaches the
+            # output -- and at step >= 1 that is the "self slot stale" case the oracle prices at 20.9 pct.
+            _p = int(positions[0].item())
+            _r = _p % int(Lm.attn_demo.W)
+            for _la in attn:
+                _wc = _la.w.get("window_cache")
+                if _wc is not None:
+                    _u = _wc.view(torch.uint8)
+                    _rs = _u.numel() // _u.shape[1]
+                    _u.reshape(-1)[_r * _rs:(_r + 1) * _rs].zero_()
+            torch.cuda.synchronize(dev)
+            if RANK == 0:
+                log("[zself] i=%d wiped the self KV row %d (position %d) in every layer" % (_i, _r, _p))
         _ff = os.environ.get("DSV41_E2E_FFILL")
         if _ff:
             # (rebuild 2026-12-09) candidate fix, harness side only: the kv_post path consumes the PREVIOUS launch's
