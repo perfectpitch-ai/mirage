@@ -3526,6 +3526,46 @@ if _GEN_N > 0:
         _npz.save(os.path.join(a.out, "headin_pre.npy"),
                   moe[-1].w["x_out"].view(T, HID).float().cpu().numpy())
     for _i in range(_GEN_N):
+        if os.environ.get("DSV41_E2E_PRELOAD"):
+            # (rebuild 2026-12-09) THE STEP INPUT IS A ONE-LAUNCH-LATE SNAPSHOT (measured: the ring rows hold
+            # K(token i-1) at position i, while the kernel's x slot points at the global x and that tensor holds
+            # the right token). Write step i+1's input BEFORE step i: step i reads the snapshot taken at the
+            # START of the previous launch, so it is unaffected, and step i+1 then finds this step's token.
+            _pl = [int(t) for t in os.environ["DSV41_E2E_GEN_FORCE"].split(",") if t.strip()]                 if os.environ.get("DSV41_E2E_GEN_FORCE") else []
+            if _i < len(_pl):
+                _pt = _pl[_i]
+                _pe = _emb_dev[_pt].float()
+                _px = (_pe * torch.rsqrt(_pe.square().mean() + cfg["norm_eps"]) * _g0_dev).to(dtype=torch.bfloat16)
+                x[0].copy_(_px)
+                zeros_R[0].copy_(_emb_dev[_pt].expand(HC, HID))
+                if "x" in attn[0].w:
+                    attn[0].w["x"].view(T, HID)[0].copy_(_px)
+                for _nm in ("streams", "R"):
+                    if _nm in attn[0].w:
+                        _t = attn[0].w[_nm]
+                        if _t.numel() == T * HC * HID:
+                            _t.view(T, HC, HID)[0].copy_(_emb_dev[_pt].expand(HC, HID))
+                torch.cuda.synchronize(dev)
+                if RANK == 0:
+                    log("[preload] i=%d wrote token %d for step %d" % (_i, _pt, _i + 1))
+        _ff = os.environ.get("DSV41_E2E_FFILL")
+        if _ff:
+            # (rebuild 2026-12-09) candidate fix, harness side only: the kv_post path consumes the PREVIOUS launch's
+            # parts (measured: the ring row is K(token i-1) while the position is i), i.e. its 0xFF poll passes on a
+            # buffer the previous launch left behind. Refill the named node buffers with the 0xFF sentinel before the
+            # replay so the poll has to wait for THIS launch's producer. Names: comma-separated (e.g. wkv_part).
+            for _nm in _ff.split(","):
+                _nm = _nm.strip()
+                if not _nm:
+                    continue
+                for _la in attn:
+                    _b = _la.bufs[0] if getattr(_la, "bufs", None) else None
+                    _t = _b.get(_nm) if hasattr(_b, "get") else None
+                    if _t is not None:
+                        _t.view(torch.uint8).fill_(0xFF)
+            torch.cuda.synchronize(dev)
+            if RANK == 0 and _i == 0:
+                log("[ffill] refilled %s in every layer before each replay" % _ff)
         if RANK == 0 and os.environ.get("DSV41_E2E_INP_PROBE"):
             # (rebuild 2026-12-09) WHICH buffer does the step actually read? The KV rows say the token lags one
             # step while the position advances: print the kernel's slots and the content of every candidate.
@@ -3615,6 +3655,18 @@ if _GEN_N > 0:
         # so without this the read races the replay and returns the PREVIOUS step s buffers (measured:
         # step k s output equalled step k-1 s sample, bit for bit).
         torch.cuda.synchronize(dev)
+        if RANK == 0 and os.environ.get("DSV41_E2E_BUFD"):
+            # (rebuild 2026-12-09) WHICH buffer lags: x_q (act_quant of x) and the wkv GEMM's K parts, right after
+            # the step. Compare with the quantized x of this token vs the previous one, computed on the host.
+            import numpy as _npb
+            _bd = os.path.join(a.out, "bufd")
+            os.makedirs(_bd, exist_ok=True)
+            _b0 = attn[0].bufs[0] if getattr(attn[0], "bufs", None) else {}
+            for _nm in ("x_q", "wkv_part", "wq_a_part"):
+                _t = _b0.get(_nm) if hasattr(_b0, "get") else None
+                if _t is not None:
+                    _npb.save(os.path.join(_bd, "%s_%d.npy" % (_nm, _i)),
+                              _t.detach().float().cpu().numpy())
         if RANK == 0:
             import numpy as _npl
             for _L in (0, 1, 5, 20, 39):

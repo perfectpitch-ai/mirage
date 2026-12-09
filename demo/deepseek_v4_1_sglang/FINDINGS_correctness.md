@@ -18838,3 +18838,39 @@ position bug. It also explains why step 0 is right: before the loop the input is
 **Next measurement (armed in the code):** `DSV41_E2E_INP_PROBE=1` prints, per step, the kernel's `x`/`streams`
 slots and the norm/sum of every candidate buffer (`x`, `w["x"]`, `zeros_R`, `w["streams"]`), so the buffer the
 one-step-old value actually lives in is identified rather than inferred.
+
+### 13.ar.235 the step's KV write consumes the PREVIOUS launch's wkv parts -- fixed in the harness; a second lag remains upstream of the streams
+
+13.ar.234 established that every ring row holds `K(token i-1) @ position i` while the position advances. This entry
+separates *where* that old value enters, with three independent measurements.
+
+**1. It is the input to the wkv GEMM, and only that path.** `DSV41_E2E_PRELOAD=1` writes step i+1's embedding into `x`
+(and `zeros_R`, `w["x"]`, `w["streams"]`) at the top of iteration i, before step i's replay. The ring then holds the
+right token at every position -- `cos(row 88, K(201)@27992)=1.0000`, `row 89 = K(361)@27993`, `row 90 = K(38783)@27994`
+-- while step 0's layer-0 output jumps to 93 pct wrong. So the wkv/kv_post path reads the value as of the previous
+launch, and the attention (q) path reads the current one: one write cannot serve both.
+
+**2. The old value is a leftover the 0xFF poll accepts.** `DSV41_E2E_FFILL=wkv_part` refills that node buffer with the
+0xFF sentinel from the host before every replay (`attn[L].bufs[0]["wkv_part"]`, ~4 KB a layer). The ring rows become
+correct exactly as under PRELOAD (`row 89 = K(361)@27993`, `row 90 = K(38783)@27994`, cos 1.0000) **and step 0 stays
+at 2.47 pct**, because the q path is untouched. That isolates the defect to the wkv_part handoff: `kv_post`'s poll
+passes on what the previous launch left in the buffer instead of waiting for this launch's producer. The same refill
+of `wq_a_part`, `qr_q`, `wq_b_part`, `wo_a_part` changes nothing (identical 0.0247 / 0.4495), so the q chain is not
+affected; refilling `qr_q` (a buffer without the sentinel protocol) produces a NaN by step 2 -- do not blanket-fill.
+
+**3. With the KV correct, step 1 is still wrong.** ff1 (FFILL=wkv_part), step 1's layer-0 streams: 44.95 pct against
+the fixture, while an oracle fed the very ring ff1 wrote (rows 88-90 verified above) reproduces the fixture's
+`L00_apost_x` at 3.54 pct. So a second, independent one-launch lag remains on the way to the streams.
+
+The forward formula is now pinned down: with the fixture's own coefficients and layer-0 input,
+`streams = ct_post * attn_out + ct_comb.T @ in` reproduces the fixture's `L00_st` at **2.16 pct** (and
+`L00_apost == L00_st` bit-for-bit). Inverting our streams through it is ill-conditioned (the four copies disagree by
+56-64 pct even at step 0, where the streams match at 2.5 pct), so the remaining term is not separable by algebra from
+the streams alone.
+
+**Prime suspect for the second lag (test in flight):** every one-launch lag seen so far is a consumer reading what
+the previous launch published. `kernel_begin` reads `gen = *g.gen_ptr + 1` in the prologue, but
+`griddepcontrol.launch_dependents` is the FIRST instruction of that prologue and `*g.gen_ptr = gen` is published
+later in it, after the SM-arrival barrier -- so under PDL the next launch can read the previous launch's generation
+number, and every structure indexed by `gen % 2` / `gen % EXCHANGE_SETS` (the double-buffered state, the exchange
+sets) is then one generation behind. `GPDL=0 EPDL=0` (no programmatic dependent launch) is the direct test.
