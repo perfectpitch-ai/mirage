@@ -3560,6 +3560,19 @@ if _GEN_N > 0:
             torch.cuda.synchronize(dev)
             if RANK == 0 and _i == 0:
                 log("[xfill] refilled every layer's exchange region with 0xFF before each replay")
+        _abs = int(os.environ.get("DSV41_E2E_ZERO_SLOT_ABS", "-1"))
+        if _abs >= 0:
+            # (rebuild 2026-12-10) wipe one ABSOLUTE ring row (never written by this step) before the replay.
+            # If a step's output does not move, that step's attention is not reading this cache tensor.
+            for _la in attn:
+                _wc = _la.w.get("window_cache")
+                if _wc is not None:
+                    _u = _wc.view(torch.uint8)
+                    _rs = _u.numel() // _u.shape[1]
+                    _u.reshape(-1)[_abs * _rs:(_abs + 1) * _rs].zero_()
+            torch.cuda.synchronize(dev)
+            if RANK == 0:
+                log("[zabs] i=%d wiped absolute KV row %d in every layer" % (_i, _abs))
         if os.environ.get("DSV41_E2E_ZERO_SELF_SLOT"):
             # (rebuild 2026-12-10) does the attention read the KV row its own kv_post writes in this launch?
             # Zero exactly that row before the replay. If the read is ordered after the write the zero is
