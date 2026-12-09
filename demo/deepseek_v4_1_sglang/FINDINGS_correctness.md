@@ -18942,3 +18942,29 @@ token and position) looks perfect and every later step is stale by one step's wo
 
 This also explains why single-step verify has always been clean, why eager and graph agree exactly, and why fixing
 one buffer by hand (`wkv_part`) only fixes its own path.
+
+### 13.ar.237 the serving plan is more accurate single-step (L00 0.39 pct); the multi-step lag is config-independent
+
+The decode runs so far used the debug plan `GSLOTS=0 NKV=0`. With the run script's serving defaults
+(`GSLOTS=1 NKV=1`, everything else the same), the same golden trajectory gives
+
+| | debug plan (GSLOTS=0 NKV=0) | serving plan (GSLOTS=1 NKV=1) |
+|---|---|---|
+| step 0 L00 | 0.0247 | **0.0039** |
+| step 0 L01 | 0.0321 | **0.0110** |
+| step 0 L05 | 0.0465 | **0.0354** |
+| step 1 L00 | 0.4495 | 0.4492 |
+| step 2 L00 | 0.5281 | 0.5296 |
+| step time | 2590-2789 us | **2341-2533 us** |
+
+So the serving plan is both faster and materially closer to the fixture on the step it gets right, and the multi-step
+lag is the same in both: it is not a property of the plan, the graph, eager, PDL, REARM, or the exchange-set count.
+The single-step gate was validated on the debug plan; a gate run on the serving plan is owed (it should pass more
+easily, but it has to be measured, not assumed).
+
+**Host-reset build under test.** The serving build (`-DSTATIC_RESET_IN_KERNEL`) resets only the buffers in `g.resets`
+(kernel_begin) and fills every `by_reader` buffer **once** at init (`host.cuh` 610-625: `cudaMemset` then `continue`,
+so it never enters `g.resets`). The non-serving build (`DSV41_STATIC_SERVING=0`, which requires `NBAR=0`) instead
+calls `static_host_reset` before each launch, and that loop fills **every** entry of `s.resets`, `by_reader` ones
+included (`host.cuh` 992-1005). That is the one existing code path where no launch can consume a previous launch's
+sentinel buffer, so it is the clean test of "the protocol's reader-side re-arm is what is missing here".
