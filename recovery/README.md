@@ -50,10 +50,11 @@ the board as well and is **not** in this directory.
 
 ## After the snapshot
 
-- Recover the board (new public IP?) and push its history:
-  `cd mirage_old && git fetch origin && git push origin HEAD:mega_dspark`
-  (`mega_dspark` is at `639642a`, the `ds41_mega` tip, so this is a fast-forward if the board's
-  line descends from it).
+- Recover the board (new public IP?) and push its history. `mega_dspark` is now **this recovery
+  commit on top of `639642a`**, so the board's line (based on `639642a`) is one commit behind the
+  branch: rebase it over the recovery commit and then push, so the history stays linear:
+  `cd mirage_old && git fetch origin && git rebase origin/mega_dspark && git push origin HEAD:mega_dspark`
+  (the recovery commit only adds files under `recovery/`, so the rebase is conflict-free).
 - Then re-run the gate (recipe in `FINDINGS_2026-12-08.md`) and continue the perf line: the
   derive-cost measurement (6 tokens with `DSV41_ENGRAM=0` vs on), then the fused derive
   (`drafts/eg_fuse.py`, which replaces ~2*T*13 torch graph nodes per site with one launch).
