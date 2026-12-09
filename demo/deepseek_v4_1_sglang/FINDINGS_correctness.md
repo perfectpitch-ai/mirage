@@ -18786,3 +18786,55 @@ token). So the model is not merely noisy: the state the head sees is still step 
 against the fixture's own per-step rows (`layers/step{N}/L{LL}_st.f32`), to find the first layer at which
 our step-1 residual leaves the reference's step-2 residual. That localizes the remaining state that does not
 advance, layer by layer, instead of by inference.
+
+### 13.ar.234 multi-step decode: the token input to every step lags one launch (measured against the reference)
+
+The chain's layer 0 is now verified against the official implementation with an **independent oracle** instead of
+probes: `/tmp/oracle` imports the reference's own `inference/model.py` (real `ModelArgs` from
+`inference/config.json`, layer-0 attention weights straight from the checkpoint) and stands in plain torch for the
+tilelang kernels (`act_quant` with the ue8m0 power-of-two scale, block-scaled `fp8_gemm`, sink-softmax
+`sparse_attn`). Fed our own KV ring (`kv_full_0.npy`) it reproduces the fixture's layer-0 attention output for
+**both steps**: step 0 (`201`@27992) relRMS 3.99 pct, step 1 (`361`@27993) **3.54 pct**, corr 0.9992/0.9994.
+So the fixture, the ring bytes, the weights and the token/position alignment are all right; the 42 pct the
+megakernel produces at step 1 is the kernel's.
+
+Alignment is now hard evidence, not an assumption: reading the checkpoint's `embed.weight` rows shows the
+fixture's `L00_in` (layer 0's input streams, the raw embedding replicated over the 4 mHC copies) is **bit-identical**
+to token `201` in step1, `361` in step2, `38783` in step3, `33251` in step4, `1698` in step5 (rel 0.00000).
+
+The Engram rows are per step and are now fed per step. Control measurement: shifting them by one step leaves
+layer 0 **exactly** unchanged (2.47 -> 2.47 pct) and moves layer 1 from **3.2 to 27.0 pct** (L20/L39 unchanged).
+That both proves the per-step row mapping is right and settles that the step-1 layer-0 error cannot be Engram
+(the reference applies Engram before layer 1's attention, never to layer 0).
+
+**The KV write is not the problem; the input to it is.** Comparing the ring our kernel writes against the oracle:
+`cos(our row 88, K(201)@27992) = 1.0000` -- bit-exact. But then:
+
+| ring row (step) | our row equals | should be |
+|---|---|---|
+| 88 (0) | K(201)@27992 | K(201)@27992 |
+| 89 (1) | **K(201)@27993** | K(361)@27993 |
+| 90 (2) | **K(361)@27994** | K(38783)@27994 |
+| 91 (3) | **K(38783)@27995** | K(33251)@27995 |
+
+The **position advances every step and the token does not**: at step i the projection ran on step i-1's input.
+That is a one-launch lag in what the kernel reads as `x` (or its activation buffer), not a KV bug and not a
+position bug. It also explains why step 0 is right: before the loop the input is step 0's token by construction.
+
+**Ruled out along the way (with numbers):**
+- KV visibility: wiping row 88 before step 0 leaves step 0 **bit-identical** (0.00000) -- the step reads its own
+  in-launch write, and the capture-time eager step is not what makes it right; wiping row 88 before step 1 moves
+  step 1 by 0.19 relRMS -- cross-launch ring reads work.
+- The old `ZERO_WIN_ROW` probe was invalid: rows of this layout are **528 B** (`D + D/32`), so its 576-B stride
+  wiped row 96, not the row it named. Fixed to `numel / shape[1]`.
+- Engram (above), binding addresses (`get_binding`: attn.x == global x, streams == `zeros_R`,
+  window_cache == `w["window_cache"]`), positions/window tables (logged 88->89->90 every step), and the
+  "window excludes self" hypothesis: in decode every sliding window covers the whole 128-slot ring, so the row
+  table cannot change the attended set -- the set is always all slots (oracle: identical to baseline).
+- Oracle hypothesis sweep at step 1: correct input 3.5 pct, stale self KV row 20.9 pct, stale input (token 201)
+  67.8 pct. The kernel's 42 pct sits between "one stale KV row" and "wholly stale input", consistent with the
+  measured one-step input lag.
+
+**Next measurement (armed in the code):** `DSV41_E2E_INP_PROBE=1` prints, per step, the kernel's `x`/`streams`
+slots and the norm/sum of every candidate buffer (`x`, `w["x"]`, `zeros_R`, `w["streams"]`), so the buffer the
+one-step-old value actually lives in is identified rather than inferred.

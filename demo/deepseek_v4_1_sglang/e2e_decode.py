@@ -3526,6 +3526,21 @@ if _GEN_N > 0:
         _npz.save(os.path.join(a.out, "headin_pre.npy"),
                   moe[-1].w["x_out"].view(T, HID).float().cpu().numpy())
     for _i in range(_GEN_N):
+        if RANK == 0 and os.environ.get("DSV41_E2E_INP_PROBE"):
+            # (rebuild 2026-12-09) WHICH buffer does the step actually read? The KV rows say the token lags one
+            # step while the position advances: print the kernel's slots and the content of every candidate.
+            try:
+                _kx = int(attn[0].sk.get_binding("x"))
+                _ks = int(attn[0].sk.get_binding("streams"))
+            except Exception:
+                _kx, _ks = -1, -1
+            _parts = []
+            for _nm, _t in (("x", x), ("w.x", attn[0].w.get("x")), ("zeros_R", zeros_R),
+                            ("w.streams", attn[0].w.get("streams"))):
+                if _t is not None:
+                    _v = _t.reshape(-1)[:HID].float()
+                    _parts.append("%s=%d(n=%.4f,s=%.4f)" % (_nm, int(_t.data_ptr()), float(_v.norm()), float(_v.sum())))
+            log("[inp] i=%d kernel.x=%d kernel.streams=%d " % (_i, _kx, _ks) + " ".join(_parts))
         _wall0 = time.perf_counter()
         _e0, _e1 = torch.cuda.Event(True), torch.cuda.Event(True)
         _e0.record()
@@ -3540,19 +3555,22 @@ if _GEN_N > 0:
                    (_xw is not None and int(_xw.data_ptr()) == int(x.data_ptr())),
                    int(zeros_R.data_ptr()),
                    int(attn[0].w["streams"].data_ptr()) if "streams" in attn[0].w else -1))
-        if os.environ.get("DSV41_E2E_ZERO_WIN_ROW") and _i == 0:
+        if os.environ.get("DSV41_E2E_ZERO_WIN_ROW") and _i <= 2:
             # did step 1 read the KV row step 0 just wrote? wipe exactly that row (the position step 0 ran
             # at) and compare step 1 against a normal run.
+            # (rebuild 2026-12-09) the row stride is the LAST dim of the cache (528 = D + D/32 for this
+            # layout); the earlier 576/separate-scale offsets addressed row 96 instead and proved nothing.
             _r = _POS_CUR[0] % _W_TAB
             for _la in attn:
                 _wc = _la.w.get("window_cache")
                 if _wc is not None:
-                    _fl = _wc.view(torch.uint8).reshape(-1)
-                    _fl[_r * 576:(_r + 1) * 576].zero_()
-                    _fl[128 * 576 + _r * 8: 128 * 576 + (_r + 1) * 8].zero_()
+                    _u = _wc.view(torch.uint8)
+                    _rs = _u.numel() // _u.shape[1]
+                    _fl = _u.reshape(-1)
+                    _fl[_r * _rs:(_r + 1) * _rs].zero_()
             torch.cuda.synchronize(dev)
             if RANK == 0:
-                log("[zerowin] wiped KV row %d (step 0 s position) in every layer" % _r)
+                log("[zerowin] i=%d wiped KV row %d (%d B/row) in every layer" % (_i, _r, _rs))
         if os.environ.get("DSV41_E2E_ZERO_X_STEP1") and _i == 1:
             # is a LATER replay still reading x? wipe it and compare this step's logits with the normal run.
             x.zero_()
@@ -3576,7 +3594,8 @@ if _GEN_N > 0:
             for _L in sorted(EG_HOST):
                 if _L >= a.layers:
                     continue
-                _f = os.path.join(PRE, "layers", f"step{_i + 1}", f"L{EG_HOST[_L]:02d}_eg_emb.f32")
+                _shift = int(os.environ.get("DSV41_E2E_EG_SHIFT", "0"))
+                _f = os.path.join(PRE, "layers", f"step{_i + 1 + _shift}", f"L{EG_HOST[_L]:02d}_eg_emb.f32")
                 if os.path.exists(_f):
                     _row = torch.from_numpy(__import__("numpy").fromfile(_f, dtype=np.float32)).to(dev).bfloat16()
                     # copy INTO the bound tensor: a replay uses the address captured at capture, so
