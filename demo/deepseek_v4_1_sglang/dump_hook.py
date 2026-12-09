@@ -501,10 +501,23 @@ def _install() -> None:
             # nor, fed back through wkv, anything correlated with y - x). Patching the method that produces them is
             # the only way to be sure the recorded rows are the ones the GEMM saw.
             _orows, _EG_EMB = _Engram.embed_rows, {}
+            _EG_PENDING = {}     # this forward's hoisted rows, attached once the step number is known
             def _egrows(self, hash_ids, fb, cp, *ba, **bk):
                 out = _orows(self, hash_ids, fb, cp, *ba, **bk)
                 if _egn_in_forward[0]:
                     _EG_EMB["e"] = out
+                else:
+                    # A decode/verify step: the KV hoist calls this directly, Engram.forward never runs, so
+                    # this is the only place the step's rows exist. One row per candidate -> the last one is
+                    # the position the chain replays (a plain decode step has exactly one).
+                    try:
+                        if not _capturing():
+                            lid = int(getattr(self, "layer_hash_index", -1))
+                            lid = _EG_LID.get(lid, lid)
+                            _EG_PENDING[lid] = out[-1].detach().float().cpu().reshape(-1).clone()
+                            print(f"[dump] engram parked: L{lid:02d} emb {tuple(out.shape)}", flush=True)
+                    except Exception as e:
+                        print(f"[dump] engram step record failed {type(e).__name__}: {e}", flush=True)
                 return out
             _Engram.embed_rows = _egrows
             _egn_in_forward = [False]
@@ -545,7 +558,7 @@ def _install() -> None:
                         # 10 decode steps + 434 prefill rows, zero eg files). The LAST chunk wins, which is the
                         # position the chain replays.
                         _reg = (not _capturing()) and x.dim() >= 2 and x.shape[0] > 1 and not _rec.get("done", False)
-                        if _egn[0] <= 4:
+                        if _egn[0] <= 40:
                             print("[dump] engram gate pref=%s step=%s done=%s reg=%s rows=%s"
                                   % (_gate["pref"], _gate["step"], _rec.get("done", False), _reg,
                                      tuple(x.shape)), flush=True)
@@ -555,6 +568,7 @@ def _install() -> None:
                         elif _gate["step"]:
                             for k, v in rec.items():
                                 _step_rec["rows"][f"{lid}_eg_{k}"] = v
+                            print("[dump] engram -> step %d: %s" % (_gate["step"], sorted(rec)), flush=True)
                     except Exception as e:
                         print(f"[dump] engram record failed: {type(e).__name__}: {e}", flush=True)
                 return y
@@ -609,6 +623,12 @@ def _install() -> None:
                 if _n != _step[0]:
                     _step[0] = _n
                     print(f"[dump] decode step {_n} (position {last0})", flush=True)
+                if _EG_PENDING and 0 < _step[0] <= _STEPS:
+                    for _l, _t in _EG_PENDING.items():
+                        _step_rec["rows"][f"{_l}_eg_emb"] = _t
+                    print("[dump] engram -> step %d: %s" % (_step[0], [f"L{_l:02d}" for _l in _EG_PENDING]),
+                          flush=True)
+                    _EG_PENDING.clear()
             _gate.update(lid=lid0,
                          pref=(not dec0) and last0 is not None and (_AT <= 0 or last0 == _AT)
                               and not _rec.get("done", False),
@@ -682,7 +702,7 @@ def _install() -> None:
                         r = _step_rec["rows"]
                         for suf, v in pair.items():
                             if v is not None:
-                                r[f"{lid}{suf}"] = v.detach().float().cpu().reshape(v.shape[0], -1)[-1]
+                                r[f"{lid}{suf}"] = v[-1].detach().float().cpu().reshape(-1)   # last row only: a 16k-token chunk is 1.3 GB a row otherwise
                         if len({_key(k) for k in r}) >= 40:  # (the last layer of the group: this step is complete)
                             _write_step_rows(_step[0], r)
                             r.clear()
