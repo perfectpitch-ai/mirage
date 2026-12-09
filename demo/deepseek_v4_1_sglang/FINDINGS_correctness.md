@@ -19107,3 +19107,33 @@ The three kernel edits used for these measurements (NBAR reset + barrier in `cor
 `-DDSV41_HCP_DEBUG` print and these notes. The reset fix is worth keeping once the mailbox one is in, because it
 costs the SM-arrival barrier (~400 us a step) and fixes a real protocol hole -- but on its own it moves the error
 sideways, not away, and the gate has to be re-run with both.
+
+### 13.ar.245 SOLVED: multi-step decode is correct on the host-reset build (the full_decode configuration)
+
+Run: `GRAPH=0 NBAR=0 DSV41_STATIC_SERVING=0 GSLOTS=0 NKV=0 POS=27992 INPUTS=.../r0v5`, GEN=2 with the golden
+trajectory forced, 40 layers, TP8.
+
+| | step 0 | step 1 |
+|---|---|---|
+| L00 streams | 0.0247 (corr 0.9997) | **0.0216 (corr 0.9998)** |
+| L01 | 0.0321 | **0.0286** |
+| L05 | 0.0465 | **0.0460** |
+| L20 | 0.1132 | **0.1826** |
+| L39 | 0.0574 (norm 2737) | **0.0881 (norm 653.8 vs the fixture s 654.6)** |
+
+and the golden top-5: step 1 s **38783, 362, 1823, 12947, 1017 -- 5 of 5, top-1 exact** (step 0 s is 4 of 5, top-1
+exact). The chain now follows the reference s step-2 regime (the 4x smaller residual), which no serving-build run
+ever did.
+
+**Why this configuration and not the other.** This is full_decode.py s build (`FLAGS` without
+`STATIC_RESET_IN_KERNEL`, its header: one process, `Harness.launch` resets each GPU s buffers on its stream and
+lines the GPUs up host-side before the kernel). In the serving build (`STATIC_RESET_IN_KERNEL`, the default), the
+NBAR branch s per-launch reset is the one 13.ar.148 disabled (13.ar.242), so every consumer s wait passes on the
+previous launch s data -- the whole chain repeats step 0 (13.ar.234-244). The host-reset build resets every buffer,
+from the host, before every launch, which is exactly the semantics the decode loop needs.
+
+**Cost, and the next step.** The host path is 490-507 ms a step here (80 launches x host memsets + a stream sync
+each, plus `cudaStreamSynchronize` per launch), against 2.6-2.8 ms for the serving build -- correctness first, as
+asked. The speed work is now a well-posed problem: make the serving build s NBAR reset path equivalent to the host
+one (13.ar.242 s missing reset + the concurrency it assumes), and re-run this same gate. Do not go back to the
+serving build for correctness until that is done.
