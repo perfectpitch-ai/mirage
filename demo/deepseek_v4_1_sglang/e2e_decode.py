@@ -3698,6 +3698,16 @@ if _GEN_N > 0:
                 log("[egbind] L%d kernel=%d w=%d EG_EMB=%d ok=%s" % (
                     _L, _b, int(_w.data_ptr()) if _w is not None else -1, int(EG_EMB[_L].data_ptr()),
                     _b == int(EG_EMB[_L].data_ptr())))
+        if os.environ.get("DSV41_E2E_RECAP_AFTER_INPUTS") and _i > 0:
+            # (rebuild 2026-12-10) RECAPTURE WITH THIS STEP'S INPUTS: the input tensors (x, streams, the Engram
+            # rows for this step, the tables) are all written by now, one line above. If a graph replay bakes the
+            # values its kernels read at capture (the evidence for window_cache and the earlier RECAPTURE_EACH
+            # order is consistent with that), capturing here makes every step's replay run on this step's data.
+            globals()["_G"] = []
+            capture_graph()
+            torch.cuda.synchronize(dev)
+            if RANK == 0:
+                log("[recap] re-captured graphs AFTER this step's inputs, before step %d" % _i)
         _GEN_PENDING[0] = _i > 0    # step 0 runs at the fixture's position; later steps advance
         step()                      # runs the 40 layers at the current position, writes logits
         _GEN_PENDING[0] = False

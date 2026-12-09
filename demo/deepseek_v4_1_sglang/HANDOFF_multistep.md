@@ -250,3 +250,17 @@ step 2. L20 is where the two still agree (138.6 vs 143.3), and the divergence is
 `compress_ratio = 1` layers, whose compressed KV cache and indexer top-k are themselves per-step state. That is the
 next place to instrument: the compressed cache contents / indexer output at step 2 against the fixture, the same way
 the window ring was checked.
+
+## Update 10 (last hypothesis closed): recapturing AFTER the step s inputs changes nothing
+
+The earlier `RECAPTURE_EACH` run captured before the step s inputs were written, which left the "a graph bakes the
+values it reads at capture" explanation open. `DSV41_E2E_RECAP_AFTER_INPUTS` re-captures **after** x, streams, the
+step s Engram rows and the tables are all written (the recap log fires, step 1-2 pay the capture). Step 1 is still
+**0.4739**, step 2 0.6437. So the graph reads live memory; the capture-baking explanation is dead too.
+
+Everything measurable has now been closed: every per-step tensor advances and matches the reference where a
+reference exists (x_q byte-exact, ring rows bit-exact against the oracle, Engram rows effective, coefficients and
+mailbox fresh, compressed state advancing, layer outputs changing 0.75 per step), the layer recomputes, the step
+responds to its token, and yet layer 0 s attention output equals the previous step s and the chain converges to its
+first-step fixed point (L39 relRMS 0.00186). The one thing that cannot be measured from outside is what
+`sparse_attn` s window task actually loads at step >= 1; that is the handoff.
