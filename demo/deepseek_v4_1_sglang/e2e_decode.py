@@ -2321,6 +2321,13 @@ def step():
     # can read the previous step's positions and window rows, which is exactly a frozen decode loop.
     if _POS_ADV or _GEN_PENDING[0] or _GEN_N > 0:
         torch.cuda.synchronize(dev)
+    if os.environ.get("DSV41_E2E_STEP_BARRIER") and WORLD > 1:
+        # (rebuild 2026-12-10) the ranks must enter the step together. full_decode.py's header says it plainly:
+        # with one process a rank and launch_stream, "nothing on the host lines the ranks up, so a rank can be at
+        # launch n+1 while a peer is still at n. sum_store then writes exchange set ..." -- and the exchange
+        # protocol is what carries the attention output / residual between ranks. The device sync below orders one
+        # rank's own streams only; this orders the ranks.
+        dist.barrier()
     Lm.set_launch_stream()                   # (all 80 launches are on this step's stream: cached, see _launch)
     if DRIFT_US is not None and RANK == DRIFT_US[0]:   # (12.59.10) this rank starts its step late: the drift injection
         torch.cuda._sleep(int(DRIFT_US[1] * 1e-6 * _DRIFT_CLK))

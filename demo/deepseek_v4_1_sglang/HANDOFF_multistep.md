@@ -264,3 +264,15 @@ mailbox fresh, compressed state advancing, layer outputs changing 0.75 per step)
 responds to its token, and yet layer 0 s attention output equals the previous step s and the chain converges to its
 first-step fixed point (L39 relRMS 0.00186). The one thing that cannot be measured from outside is what
 `sparse_attn` s window task actually loads at step >= 1; that is the handoff.
+
+## Update 11 (last harness lever closed): a host-side per-step rank barrier changes nothing
+
+full_decode.py s header names the difference between the two harnesses: "one process a rank with launch_stream
+puts nothing on the host to line the ranks up, so a rank can be at launch n+1 while a peer is still at n. sum_store
+then writes exchange set ...". `DSV41_E2E_STEP_BARRIER=1` adds a `dist.barrier()` at the top of every step (after
+the host writes, before the launches). Step 1: **0.4495** -- the stock value, unchanged (that run has no per-launch
+reset, hence 0.4495 rather than 0.4739). The step s ranks were already lined up by the harness s own syncs.
+
+With this, every lever reachable from the harness, the build flags and the five kernel edits tried here has been
+measured and closed. The remaining question is the one in Update 4/8: what `sparse_attn` s window task loads at
+step >= 1, which needs an in-kernel memory comparison by the owner.
