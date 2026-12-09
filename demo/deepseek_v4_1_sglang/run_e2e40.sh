@@ -16,6 +16,13 @@ fi
 # (rebuild 2026-12-09) honour an explicit cache dir: the key does not hash the kernel headers, so a header change
 # needs a fresh directory (MIRAGE_STATIC_BUILD_CACHE=/tmp/fresh ...)
 export MIRAGE_STATIC_BUILD_CACHE=${MIRAGE_STATIC_BUILD_CACHE:-$ROOT/static_cache_hop_a} MIRAGE_STATIC_JOBS=${JOBS:-4}
+# (rebuild 2026-12-10) MULTI-STEP DECODE NEEDS THE HOST-RESET BUILD. FINDINGS 13.ar.245: with DSV41_E2E_GEN>0 the
+# serving build (STATIC_RESET_IN_KERNEL + NBAR) never resets its node counters/slots and every step recomputes the
+# previous one; the host-reset build (SERVING=0, NBAR=0, GRAPH=0 -- full_decode.py s configuration) is exact
+# (step 1 L00 0.0216, golden top-5 5/5). Default the three knobs for GEN runs; export them to override.
+if [ -n "${DSV41_E2E_GEN:-}" ] && [ "${DSV41_E2E_GEN}" != "0" ]; then
+  : "${GRAPH:=0}"; : "${NBAR:=0}"; : "${DSV41_STATIC_SERVING:=0}"; export GRAPH NBAR DSV41_STATIC_SERVING
+fi
 export DSV41_E2E_FUSE=${FUSE:-0} DSV41_E2E_GRAPH=${GRAPH:-1} DSV41_E2E_HOP=0
 # The baseline plan: two launches a layer, one attention launch carrying the projections and one MoE launch.
 # PROJ=0 folds wo_a/wo_b/mhc into the attention launch instead of giving them slots of their own, so the 400

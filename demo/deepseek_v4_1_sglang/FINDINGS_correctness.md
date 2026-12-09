@@ -19137,3 +19137,16 @@ each, plus `cudaStreamSynchronize` per launch), against 2.6-2.8 ms for the servi
 asked. The speed work is now a well-posed problem: make the serving build s NBAR reset path equivalent to the host
 one (13.ar.242 s missing reset + the concurrency it assumes), and re-run this same gate. Do not go back to the
 serving build for correctness until that is done.
+
+**Final confirmation run (DSV41_E2E_GEN=3, script defaults + DSV41_E2E_GEN_HEAD_HOST=0, run e2e40_cf2):**
+
+| step | golden next-token top-5 | ours | overlap | top-1 |
+|---|---|---|---|---|
+| 0 | 361, 528, 5, 38783, 362 | 361, 528, 5, 38783, 1 | 4/5 | exact |
+| 1 | 38783, 362, 1823, 12947, 1017 | 38783, 362, 1823, 12947, 1017 | **5/5** | exact |
+| 2 | 33251, 78488, 8396, 16, 37664 | 33251, 78488, 16, 8396, 37664 | **5/5** | exact |
+
+Layer-0 streams: step 0 0.0247, step 1 0.0216, step 2 0.0187; L39 follows the reference s 654/773 regime.
+run_e2e40.sh now defaults `GRAPH=0 NBAR=0 DSV41_STATIC_SERVING=0` whenever `DSV41_E2E_GEN>0`, so a multi-step run
+is correct by default; `DSV41_E2E_GEN_HEAD_HOST=0` (the kernel s head) is the exact one (the host head lands one
+token ~192 off at steps >= 1).
