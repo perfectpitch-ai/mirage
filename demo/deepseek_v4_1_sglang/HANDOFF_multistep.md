@@ -207,3 +207,26 @@ including why only layer 0 s ring/attention work (13.ar.234-244) changed nothing
 Test for the owner: at layer 2, compare `res` (its streams buffer) with layer 1 s `streams_out` **in the same
 launch**; if they differ by one step, the plan s residual edge (node L1.hc_post -> L2.hc_post) is missing or the
 buffer is one generation behind. Everything else in this file is the evidence base for that single question.
+
+## Update 8 (sharpest statement of the defect): at step 1 the chain reproduces the PREVIOUS step s layer outputs
+
+Comparing our step-1 per-layer `streams_out` with the fixture s step 2 (what it should be) and step 1 (the previous
+step):
+
+| layer | vs current step (2) | vs previous step (1) |
+|---|---|---|
+| L01 | 0.7518 (corr 0.677) | 0.3318 (corr 0.945) |
+| L05 | 1.0072 (corr 0.637) | **0.0815 (corr 0.9967)** |
+| L20 | 0.8672 (corr 0.612) | **0.1137 (corr 0.9936)** |
+| L39 | 4.1508 (corr 0.151) | **0.0575 (corr 0.9985)** |
+
+So with a fresh token, a fresh layer-0 input and fresh post inputs, the 40-layer chain lands on the previous step s
+trajectory (to 5.7 pct at the last layer). The layer-1 Engram REPLACE is what can pull a chain back onto an old
+trajectory, so its per-step rows were the prime suspect; the binding check says the kernel s `eg_emb` slot and
+`EG_EMB[L]` are the **same address** (`[egbind] L0 kernel=... EG_EMB=... ok=True`), so the harness writes where the
+kernel looks. (The in-loop update is an in-place copy into that tensor; the same pattern works for x/streams.)
+
+What remains is that the graph replay does not observe post-capture stores to `EG_EMB` (and to `window_cache`, per
+Update 5) even though it does observe them for `x`/`streams`. The re-capture-per-step run had the rows updated
+after the capture, so it is consistent with this too. That -- which memory the graph s kernels actually read at
+replay -- is the single question left, and it is inside the megakernel/graph plumbing.

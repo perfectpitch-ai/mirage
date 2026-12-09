@@ -3682,6 +3682,22 @@ if _GEN_N > 0:
                     # copy INTO the bound tensor: a replay uses the address captured at capture, so
                     # replacing the object would not reach the graph
                     EG_EMB[_L].copy_(_row.view(1, -1).expand(T, -1))
+        if RANK == 0 and os.environ.get("DSV41_E2E_EGBIND") and _i == 0:
+            # (rebuild 2026-12-10) does the per-step Engram row tensor reach the graph? The whole chain repeating
+            # the previous step s trajectory points at layer 1 s Engram REPLACE: if the graph holds a different
+            # address than EG_EMB, every step re-feeds the capture-time rows whatever the host writes.
+            for _L in sorted(EG_HOST):
+                if _L >= a.layers:
+                    continue
+                _w = attn[_L].w.get("eg_emb")
+                _b = -1
+                try:
+                    _b = int(attn[_L].sk.get_binding("eg_emb"))
+                except Exception:
+                    pass
+                log("[egbind] L%d kernel=%d w=%d EG_EMB=%d ok=%s" % (
+                    _L, _b, int(_w.data_ptr()) if _w is not None else -1, int(EG_EMB[_L].data_ptr()),
+                    _b == int(EG_EMB[_L].data_ptr())))
         _GEN_PENDING[0] = _i > 0    # step 0 runs at the fixture's position; later steps advance
         step()                      # runs the 40 layers at the current position, writes logits
         _GEN_PENDING[0] = False
