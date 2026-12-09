@@ -91,7 +91,10 @@ def main():
                  log_level="warning",
                  engram_config=json.loads(a.engram_config))
     try:
-        out = eng.generate(input_ids=ids, sampling_params={"max_new_tokens": a.max_new, "temperature": 0.0})
+        out = eng.generate(input_ids=ids, sampling_params={"max_new_tokens": a.max_new, "temperature": 0.0,
+                              # a golden of N decode steps must RUN N steps: without this a real EOS at step 1
+                              # ends the request and steps 2..N are never recorded (measured on bench32k row 0).
+                              "ignore_eos": True})
         log(f"raw output: {str(out)[:400]}")
         got = out[0]["output_ids"] if isinstance(out, list) and "output_ids" in out[0] else None
         g = [json.loads(l) for l in open(os.path.join(HERE, "golden_bench32k.jsonl"))][a.row]

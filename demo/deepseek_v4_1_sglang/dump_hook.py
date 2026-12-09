@@ -539,7 +539,17 @@ def _install() -> None:
                         if _egn[0] <= 2:
                             print(f"[dump] engram ids (first 8): {hash_ids[-1].detach().cpu().reshape(-1)[:8].tolist()}",
                                   flush=True)
-                        if _gate["pref"]:
+                        # A prefill chunk bigger than one row IS the chain's input even when the gate says
+                        # otherwise: the gate is per layer-forward and the Engram runs inside the layer, so a
+                        # chunk that never reached _gate["pref"] left L01/L14_eg_emb out of the dump (measured:
+                        # 10 decode steps + 434 prefill rows, zero eg files). The LAST chunk wins, which is the
+                        # position the chain replays.
+                        _reg = (not _capturing()) and x.dim() >= 2 and x.shape[0] > 1 and not _rec.get("done", False)
+                        if _egn[0] <= 4:
+                            print("[dump] engram gate pref=%s step=%s done=%s reg=%s rows=%s"
+                                  % (_gate["pref"], _gate["step"], _rec.get("done", False), _reg,
+                                     tuple(x.shape)), flush=True)
+                        if _gate["pref"] or _reg:
                             for k, v in rec.items():
                                 _rec["layers"][f"{lid}_eg_{k}"] = v
                         elif _gate["step"]:
@@ -678,15 +688,18 @@ def _install() -> None:
                             r.clear()
                     except Exception as e:
                         print(f"[dump] step record failed {type(e).__name__}: {e}", flush=True)
-                elif not dec and last is not None and (_AT <= 0 or last == _AT) and not _rec.get("done", False) \
-                        and not _capturing():
+                # Every multi-row prefill chunk records; a later chunk overwrites an earlier one's rows, so what
+                # survives is the LAST chunk's -- the position the chain replays. `last` is chunk-relative here
+                # (measured: 1), so `last == _AT` never fired and layers/ was never written; the write is done by
+                # the ModelRunner hook, which knows the absolute length.
+                elif not dec and not _rec.get("done", False) and not _capturing() \
+                        and torch.is_tensor(t) and t.dim() >= 2 and t.shape[0] > 1:
                     try:                             # the prefill chunk holding the chain's position: the last row
                         for suf, v in pair.items():
                             if v is not None:
                                 _rec["layers"][f"{lid}{suf}"] = v[-1].detach().float().cpu().reshape(-1)
-                        if len({_key(k) for k in _rec["layers"]}) >= 40:   # (the last layer of the group: write, once)
-                            _rec["done"] = True
-                            _write_layers(_rec)
+                        # (the write is not here any more: an early chunk would set `done` at its own 40th
+                        # layer and freeze the record at that chunk's rows. See the ModelRunner hook.)
                     except Exception as e:
                         print(f"[dump] layer record failed {type(e).__name__}: {e}", flush=True)
             _gate["lid"] = -1
@@ -716,6 +729,17 @@ def _install() -> None:
                       f"max seq_len {n} (waiting for {_AT})", flush=True)
             if n > 1 and n >= _AT:          # the last prefill chunk: the pools hold the prompt's [0, pos]
                 self._dsv41_dumped = True
+                # The layer rows are accumulated per chunk (each chunk overwrites the previous one's rows, so
+                # what is left is the LAST chunk's -- the position the chain replays). _layer_forward's own
+                # `last == _AT` gate cannot fire: _last_pos is chunk-relative (1), not absolute. Write here,
+                # where the absolute length is known.
+                if _LAYERS and _rec["layers"] and not _rec.get("done", False):
+                    try:
+                        _rec["done"] = True
+                        _write_layers(_rec)
+                        print("[dump] prefill layers written: %d rows" % len(_rec["layers"]), flush=True)
+                    except Exception as e:
+                        print(f"[dump] prefill layer write failed {type(e).__name__}: {e}", flush=True)
                 try:
                     _dump(self)
                 except Exception as e:

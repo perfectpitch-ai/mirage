@@ -84,3 +84,53 @@ NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=GRAPH torchrun --nproc_per_node=8 nccl_nvls2.p
   **必须重启进程**；若 fabric 本身坏了，只有上面的 reset 序列能恢复。
 - 这是**节点级**属性：实例 stop/start 之后 fabric 可能再次处于这种状态，重启 FM 不够，需要 reset GPU。
 - 操作前确认 GPU 空闲；reset 期间 `nvidia-dcgm`/`nvidia-persistenced` 会短暂下线，完成后必须拉起。
+
+## 2026-12-09 golden dump（bench32k 32K 代码样本）bring-up
+
+目标：用 SGLang 自己的 prefill+decode 跑一条 32K 代码样本，把每层残差、Engram 行、KV 池 dump 成
+金标准（格式与旧 `/tmp/dec_ref10` 一致：`layers/L{LL}*.f32`、`layers/step{N}/L{LL}*.f32`、`r{rank}_L{LL}_*.bin`）。
+
+产物：`/opt/dlami/nvme/saboxu/golden/row0`，**5543 文件 / 12 GB**，run 约 8 分钟（JIT 已缓存时）。
+
+### 四个环境坑（按遇到顺序）
+
+| 现象 | 原因 | 修法 |
+| --- | --- | --- |
+| `ImportError: cannot import name 'PreTrainedConfig'` | sglang main pin `transformers==5.19.0`，实际装了 4.57.1 | `uv pip install transformers==5.19.0`（连带 hf-hub 2.6.0 / tokenizers 0.23.3） |
+| `OSError: libz3.so.4.15: cannot open shared object file`（tilelang→tvm） | venv 里 z3 只带 `libz3.so.4.16` | 兼容软链 `/opt/dlami/nvme/saboxu/lib/libz3.so.4.15 -> .../z3/lib/libz3.so.4.16`，加进 `LD_LIBRARY_PATH` |
+| pyo3 `Python stdout len didn't return expected number of lines: 5` | 把 cargo 放进 PATH 后，V4.1 的 **Rust 图像处理器在启动时现场编译**并失败 | **PATH 里不要放 cargo**；没有 cargo 时自动回退 PIL，正常 |
+| 首次运行"卡住"十几分钟、GPU 0% | flashinfer trtllm MoE 的 JIT 编译 + CuTe-DSL autotune（一次性） | 等；产物落 `~/.cache/sglang/.cache/flashinfer`（已迁到 nvme），后续运行不再花 |
+
+### `max_new_tokens` 与实际步数
+
+`Engine.generate(..., temperature=0)` 在真实 EOS 处就停（bench32k 第 0 行第 1 个 token 就是 EOS），
+`DSV41_DUMP_STEPS=10` 也只会录到 1 步。`dump_prefill.py` 的 sampling params 现在带 **`ignore_eos: True`**，
+N 步金标准就真的跑满 N 步。
+
+### `dump_hook.py` 的两个 gate bug（这轮修的）
+
+1. **Engram 行从不落盘**：`_rec["layers"][f"{lid}_eg_*"]` 只在 `_gate["pref"]` 为真时写，而 chunk 1 的
+   `pref` 是 False，后面的 chunk 也不会补。修法：**任何多行 prefill（`x.shape[0] > 1`）都记录**，
+   后面的 chunk 覆盖前面的，最后留下的是链条复现位置的那一块；同时打印一次 gate 状态便于诊断。
+2. **prefill 整层记录从不落盘**：`_layer_forward` 里记录条件是 `last == _AT`（绝对位置 28496），但
+   `_last_pos` 返回的是 **chunk 内相对位置**（实测为 1），条件永不成立 → `_rec` 一直是空的，`layers/`
+   下只有 decode step 目录。修法：
+   - 记录条件改为 `not dec and t.shape[0] > 1`（每块覆盖，最后一块保留）；
+   - 写入时机移到 ModelRunner 层检测到 `seq_lens.max() >= _AT` 的地方（那里本来就在调 `_dump`），
+     写一次并置 `done`；删掉"集满 40 层就写"（它会在第一块就置 done、把记录锁死在第一块）。
+
+### 最终目录结构（row 0）
+
+```
+golden/row0/
+  embed1.f32 broadcast1.f32 embed2.f32 broadcast2.f32   # hc_broadcast 的输入/输出，每 forward 一对
+  r{00..07}_L{00..39}_{window_cache,compress_cache,index_k,cmp_state}.bin   # KV 四类池，952 个
+  meta_rank{00..07}.json, meta_addr_rank{00..07}.json   # buffer 形状/寻址表
+  layers/                                              # prefill 最后一个位置（220 行 + meta）
+    L{00..39}.f32            # x_out, [5120]
+    L{..}_st.f32             # 4 条 mHC streams, [4,5120]
+    L{..}_in.f32             # HC 输入, [4,5120]
+    L{..}_inpost/_incomb     # post/comb 系数
+    L{01,14}_eg_{emb,x,y}.f32# Engram 三层记录（6 个文件）
+  layers/step{1..10}/      # 10 个 decode step，每步 435 文件 + meta.json
+```
