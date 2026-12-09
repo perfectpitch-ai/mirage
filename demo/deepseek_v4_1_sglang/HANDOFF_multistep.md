@@ -186,3 +186,24 @@ attention task s own state: the ring rows it reads (pre-capture wipes visible, p
 though kv_post s writes to the same address land and match the oracle), and the o -> act_quant -> wo_a -> wo_b chain s
 waits. The re-capture-per-step path (`DSV41_E2E_RECAPTURE_EACH`) does not change step 1 (0.4739), so it is not the
 graph s capture-time snapshot either.
+
+## Update 7 (most probable root cause): the whole 40-layer chain behaves as ONE step behind, not just layer 0
+
+Quantitative, from the fixture and from our own dumps:
+
+| | reference step 1 (= our step 0) | reference step 2 (= our step 1) |
+|---|---|---|
+| L01 streams norm | 5.04 | 6.05 |
+| L39 streams norm | 2692 | **654** (the chain settles into a 4x smaller regime) |
+| ours at L39 | 2737 | **2421** (it never leaves the step-0 regime) |
+| logits vs step 0 | -- | 0.16 pct (step 1), 0.86 pct (step 2); top-1 stays 361, margin 13.125 |
+
+Our layer-0 output is not frozen (it moves 42-95 pct between steps), the post s three inputs are verified fresh, and the step responds to its token (0.79 between two tokens) -- yet the chain end barely moves and the head stays on step 0 s saturated
+distribution. That is the signature of each layer s mHC post reading the **previous launch s residual streams** (its `res`
+input) instead of the one the previous layer produced in this launch: layer 0 is fresh because the harness writes its
+streams by pointer, every other layer would then carry the previous step s state. It matches every earlier fact --
+including why only layer 0 s ring/attention work (13.ar.234-244) changed nothing downstream.
+
+Test for the owner: at layer 2, compare `res` (its streams buffer) with layer 1 s `streams_out` **in the same
+launch**; if they differ by one step, the plan s residual edge (node L1.hc_post -> L2.hc_post) is missing or the
+buffer is one generation behind. Everything else in this file is the evidence base for that single question.
