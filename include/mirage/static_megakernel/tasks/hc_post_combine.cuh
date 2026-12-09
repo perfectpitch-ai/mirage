@@ -194,7 +194,22 @@ __device__ HC_TASK_INLINE void
   for (int pass = warm ? 1 : -HCP_EXTRA_DRY; pass < 2; pass++) {
   bool const real = pass == 1;
   if (v == 0 && real) {
+#ifdef DSV41_HCP_DEBUG
+    // (rebuild 2026-12-10) DIAGNOSTIC (inert unless -DDSV41_HCP_DEBUG): what the post sees at its wait.
+    // Eager only -- device printf inside a graph replay is swallowed.
+    {
+      unsigned const before = (unsigned)cnt_ld(coef_cnt);
+      printf("[hcp] t=%d gen=%u cnt_before=%u need=%u coef0=%.7f\n", (int)t, (unsigned)egen, before,
+             (unsigned)coef_need, (double)coef[(size_t)t * HC_COEF]);
+    }
+#endif
     cnt_wait(coef_cnt, coef_need); // acquire: the coefficients of every token
+#ifdef DSV41_HCP_DEBUG
+    if (threadIdx.x == 0) {
+      printf("[hcp] t=%d after wait cnt=%u coef0=%.7f\n", (int)t, (unsigned)cnt_ld(coef_cnt),
+             (double)coef[(size_t)t * HC_COEF]);
+    }
+#endif
   }
   __syncthreads();
   if (v < 2 * HC + CB) {

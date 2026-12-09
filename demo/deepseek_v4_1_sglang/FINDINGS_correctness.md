@@ -19036,3 +19036,29 @@ Nothing in the harness can fix an intra-launch ordering: the levers that exist (
 replays, eager, PDL off, REARM, the serving plan, host reset lists, XFLAG) are all listed in 13.ar.239 and none
 moves step 1. The fix belongs where the plan's waits are emitted (the `cnt_wait` target/ordering for the hc_post /
 kv_post consumers), or in the reset/arming protocol they rely on.
+
+### 13.ar.242 the NBAR build's only per-launch reset was disabled, and re-enabling it needs a barrier -- the two facts, measured
+
+`kernel_begin`'s `STATIC_NO_START_BARRIER` branch has no `g.resets` loop; its only reset is `reset_next_set`, which
+13.ar.148 turned into a no-op (`if (1) { ... return; }`) together with pinning `dbuf_par = 0`, on the reasoning that
+the reset then targeted a set no task reads. So **the NBAR build resets nothing per launch** -- not the counters, not
+the 0xFF-prefilled slots. The non-NBAR branch (`STATIC_RESET_IN_KERNEL` without NBAR) does reset `g.resets` every
+launch, behind an SM-arrival barrier, which is why it was never seen there.
+
+Direct measurement, from a `#ifdef DSV41_HCP_DEBUG` print at `hc_post_combine`'s coefficient wait (eager, so the
+print is not swallowed): the first launch (the capture warm-up, gen 1) reads `cnt_before=0 need=1` and blocks until
+the producer's `cnt=1`, with the coefficient still 0 before and a real value (`0.0000230`) after; from gen >= 2 the
+same print shows `cnt_before=1` -- the counter was **already satisfied**, so the wait returns at once and the post
+reads whatever the buffer holds, i.e. the previous launch's coefficients. That is the mechanism behind 13.ar.239's
+arithmetic.
+
+Re-enabling the reset alone does not fix it: `reset_next_set` is called with no CTA-wide or cross-SM barrier after
+it (the design did not need one, because it wrote the set the *next* launch uses), so a task can reach its wait
+before the reset of a shared counter has landed -- measured: the same `cnt_before=1` and step 1 still 0.4739.
+
+**What that leaves.** The non-NBAR branch already has both pieces -- the `g.resets` loop *and* the SM-arrival
+barrier -- so `NBAR=0` is the existing configuration whose per-launch reset is actually ordered; it costs the start
+barrier (~400 us a step by the run script's own measurement) and is the correctness-first control. Note that
+`by_reader` buffers are still excluded from `g.resets` in both branches (`host.cuh` fills them once and `continue`s),
+so the 0xFF-prefilled slots -- `wkv_part` among them -- stay un-re-armed even there; the harness's
+`DSV41_E2E_FFILL=wkv_part` covers that one, which is why a combined NBAR=0 + FFILL run is the one to read.
