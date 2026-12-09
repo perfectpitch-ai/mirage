@@ -79,6 +79,13 @@ __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
 #if KVP_LOC_FROM_POS
   // (rebuild 2026-12-09) same formula as demo.py's window_tables: the row this token's K/V lives in.
   int const loc_t = t * W + (p % W);
+#ifdef KVP_WRITE_LOC
+  // graph-visible probe: printf is swallowed by a CUDA graph, a store is not. Thread 0 of the token's
+  // CTA writes back the row it is about to use, so the harness can dump the kernel's own p and loc_t.
+  if (threadIdx.x == 0) {
+    loc[t] = loc_t;
+  }
+#endif
 #else
   int const loc_t = loc[t];
 #endif

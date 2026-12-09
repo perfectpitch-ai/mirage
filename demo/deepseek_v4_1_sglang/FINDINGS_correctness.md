@@ -18656,3 +18656,47 @@ golden ids[1], top-3 at golden ranks 1/2/3); the head is not in the graph and mu
 host per step (done); `compress_lengths`, the window tables and the position advance are all plumbed
 correctly on the harness side (done, and each verified individually). The remaining work is entirely in
 the compiled path's buffer binding.
+
+### 13.ar.230 (rebuild) the frozen decode loop is a STALE HEAD INPUT: the replay never writes the tensor the head reads
+
+Successive probes on the r0v5 fixture (40 layers, position 27992, greedy) end at one measurement:
+
+    headin_0.npy (step 0) norm 15.7591
+    headin_1.npy (step 1) norm 15.7591
+    identical = True, max |diff| = 0.000e+00
+
+`moe[-1].w["x_out"]` -- what the host head consumes -- is **bit-identical across steps even when the
+input token changes**. The replay does not write that tensor, so every step's logits come from the
+capture-time contents, and the generated token cannot move. Everything else on the chain was
+verified correct along the way:
+
+| check | result |
+| --- | --- |
+| first (eager) step vs golden | exact: 361 = `golden ids[1]`, top-3 at golden ranks 1/2/3 |
+| `kv_post` write row | **correct**: data row 89 + scale row 89 for step 1 (mega layout is [128x576][128x8], not 584-byte rows -- an earlier "row 0" reading was a row-arithmetic error on my side) |
+| `window_loc` / `window_rows` / `positions` | W=128, loc=88 then 89, rows[0][0]==loc, positions shared with the layers (data_ptr probe) |
+| `compress_lengths` | was frozen; now recomputed per step (needed for DSA layers, not the blocker) |
+| window cache contents vs a replay | wiping the whole cache after capture leaves the next replay's logits **bit-identical** |
+| window cache rebound to a fresh zero tensor after capture | same logits again |
+
+That last pair looked like "attention does not read the cache", but with the stale head input in hand
+the simpler reading holds: the replay's outputs are stale *at the head*, so no experiment downstream of
+the layers can move the logits. It is the head input that must be fixed first; only then do the
+KV-visibility probes mean anything.
+
+**Why the head is host-side at all** (13.ar.105): at T=1 the static head kernel is T=8-only, so the
+harness computes logits with `_head_logits()` from `xx` during the eager pass and copies them into
+`w["logits"]`. A replay never refreshes either buffer. The generation loop was changed to recompute the
+head per step from `moe[-1].w["x_out"]` -- which is exactly the buffer that is stale, so the fix moved
+the problem one level down instead of solving it.
+
+**Next, precisely:** find the tensor the last layer's kernel actually writes at replay time (the
+candidates are `AllReduceMHC._obuf` / the sum_store output / the segment entry pair `_SEG_ENTRY`), and
+feed the head from it. `_seg_entry(lo)` documents that a replay reads "whatever the previous segment's
+kernels wrote -- no host value is involved", so the live final x is in one of those fixed buffers, not
+in the per-layer `w` dict the eager path fills.
+
+**Method note for the next session:** the per-step probes used here (`[cand]`, `[win]`, `[ptr]`,
+`[kvcache]`, `[kvck]`, `headin_*`, `DSV41_E2E_ZERO_PRE/ZERO_POSTCAP/REBIND_WC_AFTER_CAP`,
+`DSV41_E2E_FORCE_POS/LOC`, `DSV41_E2E_GEN_FORCE`) all run behind env switches and are committed, so the
+next probe starts from here instead of re-deriving the fixture, the tables and the head wiring.

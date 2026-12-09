@@ -935,6 +935,9 @@ for L in range(a.layers):
                        mhc=MHC, stats=False, engram_kv=_egattn, weights_from=None,
                        step_gen=(STEP_GEN if (_egattn is not None or L in EG_HOST) else None))
     _ph("StaticAttn", _t_ph)
+    if RANK == 0 and L in (0, 2) and os.environ.get("DSV41_E2E_PTR_TL"):
+        _wc = sa.w.get("window_cache")
+        log("[tl] built L%d wc_ptr=%s" % (L, int(_wc.data_ptr()) if _wc is not None else -1))
     _t_ph = time.perf_counter()
     if TABLES is not None:
         shared = {k: v for k, v in TABLES.items() if k in sa.w}
@@ -1098,6 +1101,18 @@ if a.build_only:
 # that once. Done AFTER a fill, it wipes the bytes just loaded and the first launch reads a NaN window; L3 is the
 # first Reuse layer, its caches are the ones re-armed by its own reader, and it was the first layer to show it.
 # So: prime EVERY layer first (the post-build sentinel state, as the host reset path leaves it), then fill.
+if os.environ.get("DSV41_E2E_REBIND_POS"):
+    # diagnostic: rebind every attention layer's positions/graph tensors to a constant BEFORE capture.
+    # If the kernel then writes its KV at (value % W), rebind reaches it; if it stays at row 0, the
+    # graph is reading addresses that none of these calls can move.
+    _v = int(os.environ["DSV41_E2E_REBIND_POS"])
+    _tp = torch.full((T,), _v, dtype=torch.int32, device=dev)
+    for sa in attn:
+        try:
+            sa.sk.rebind("positions", _tp.data_ptr())
+        except Exception as e:
+            log(f"[rebind] positions failed: {type(e).__name__}: {e}")
+    log(f"[rebind] positions -> {_v} (expect KV row {_v % int(Lm.attn_demo.W)})")
 for sa in attn + fused:
     try:
         sa.sk.rebind("@prime", 0)
@@ -1136,6 +1151,10 @@ if MASK_FF:                                   # legacy import diagnostic
             if t is not None:
                 t.view(torch.uint8)[..., :nv].bitwise_and_(0xFE)
 torch.cuda.synchronize()
+if RANK == 0 and os.environ.get("DSV41_E2E_PTR_TL"):
+    for _L in (0, 2):
+        _wc = attn[_L].w.get("window_cache")
+        log("[tl] after-fill L%d wc_ptr=%s" % (_L, int(_wc.data_ptr()) if _wc is not None else -1))
 # Every rank builds its own copy, and the build times differ (nvcc per rank). A static layer's sum_store collects
 # all ranks' parts, so a rank that launches first spins inside the kernel until the last rank launches: barrier here.
 dist.barrier()
@@ -2034,6 +2053,38 @@ def capture_graph() -> None:
     finally:
         _CAP = False
     if RANK == 0:
+        if RANK == 0:
+            for _L in (0, 2):
+                _w0 = attn[_L].w.get("window_cache")
+                log("[cap] post-capture L%d wc_ptr=%s" % (_L, int(_w0.data_ptr()) if _w0 is not None else -1))
+                try:
+                    _sk0 = attn[_L].sk
+                    _b = getattr(_sk0, "bufs", None)
+                    log("[cap] L%d sk attrs=%s" % (_L, [a for a in dir(_sk0) if not a.startswith("__")][:14]))
+                except Exception as _e:
+                    log("[cap] L%d sk introspection failed: %s" % (_L, _e))
+        if os.environ.get("DSV41_E2E_REBIND_WC_AFTER_CAP"):
+            # is the compiled window_cache binding the one the harness holds? point every layer at a fresh
+            # zero tensor of the same size; a replay whose logits move proves the binding is live (and the
+            # in-place edits we tried should have been visible), one that does not proves it is not.
+            for _la in attn:
+                _wc = _la.w.get("window_cache")
+                if _wc is not None:
+                    _fresh = torch.zeros_like(_wc)
+                    _wc.copy_(_fresh)          # keep both paths on the same content
+                    _la.sk.rebind("window_cache", _fresh.data_ptr())
+                    _la.w["window_cache"] = _fresh
+            torch.cuda.synchronize(dev)
+            log("[rebindcap] window_cache rebound to fresh zero tensors after capture")
+        if os.environ.get("DSV41_E2E_ZERO_POSTCAP"):
+            # is the window cache read by a REPLAY? wipe it after capture and before any replay; if the
+            # replay's logits are unchanged, the graph's attention is not reading this buffer.
+            for _la in attn:
+                _wc = _la.w.get("window_cache")
+                if _wc is not None:
+                    _wc.view(torch.uint8).reshape(-1).zero_()
+            torch.cuda.synchronize(dev)
+            log("[zeropostcap] wiped every layer's window cache after capture")
         log(f"captured {len(_G)} graphs over segments {_SEGS} ({a.layers} layers, "
             f"{sum(h - l + 1 for l, h in _SEGS)} sublayer pairs)")
 
@@ -2211,6 +2262,14 @@ def step():
             _wl = _b.get("window_loc") if hasattr(_b, "get") else None
             _wr = _b.get("window_rows") if hasattr(_b, "get") else None
             log("[bufkeys] attn%d: %s" % (_L, sorted(_b.keys())))
+            _inf = attn[_L].info
+            if isinstance(_inf, dict):
+                log("[info] attn%d keys=%s" % (_L, sorted(_inf.keys())))
+                _a = _inf.get("args")
+                if _a:
+                    _win = {k: v for k, v in _a.items() if "window" in str(v) or "pos" in str(v)}
+                    log("[info] attn%d slot args (window/pos): %s" % (_L, _win))
+                    log("[info] attn%d n args=%d" % (_L, len(_a)))
             log("[buf] attn%d keys=%d wl_ptr=%s tables_wl_ptr=%s same=%s wrows_same=%s"
                 % (_L, len(_b), int(_wl.data_ptr()) if _wl is not None else -1,
                    int(TABLES["window_loc"].data_ptr()) if TABLES else -1,
@@ -2681,9 +2740,38 @@ if HOP_ON and HOP is not None:
     # orders the allocation, not this fill. Nothing per step: after this the ring advances itself.
     torch.cuda.synchronize(dev)
     dist.barrier()
+if os.environ.get("DSV41_E2E_ZERO_PRE"):
+    # does attention read w["window_cache"] at all? wipe it before the first step; if the first step's
+    # logits are unchanged, the kernel reads some other address for its window.
+    for _la in attn:
+        _wc = _la.w.get("window_cache")
+        if _wc is not None:
+            _wc.view(torch.uint8).reshape(-1).zero_()
+    torch.cuda.synchronize(dev)
+    log("[zeropre] wiped every layer's window cache before the first step")
+if os.environ.get("DSV41_E2E_KV_DUMP_BA"):
+    # baseline probe, part 1: the cache as the fixture left it, before this eager step runs.
+    import numpy as _np0
+    for _L0 in (0, 2):
+        _wc0 = attn[_L0].w.get("window_cache")
+        if _wc0 is not None:
+            _np0.save(os.path.join(a.out, f"kv_before_L{_L0}.npy"),
+                      _wc0.view(torch.uint8).cpu().numpy())
 step()
 torch.cuda.synchronize()
+if os.environ.get("DSV41_E2E_KV_DUMP_BA"):
+    # baseline probe: the window cache as loaded, and again after this one eager step. Which row moves
+    # is the row kv_post actually uses -- with no generation loop, no position advance, no extra steps.
+    import numpy as _np
+    def _dump_kv(tag):
+        for _L in (0, 2):
+            _wc = attn[_L].w.get("window_cache")
+            if _wc is not None:
+                _np.save(os.path.join(a.out, f"kv_{tag}_L{_L}.npy"), _wc.view(torch.uint8).cpu().numpy())
+    _dump_kv("before")
 log("one step done" + (f"; logits {tuple(moe[-1].w['logits'].shape)}" if moe[-1].head else ""))
+if os.environ.get("DSV41_E2E_KV_DUMP_BA"):
+    _dump_kv("after")
 if os.environ.get("DSV41_E2E_HOP_PROBE"):
     # (hop prototype, sgl-nvidia-mega 3-gen mailbox) The L3 sublayer's partials and mHC triplet, as the plugin's
     # AllReduceMHC takes them: print every tensor of the static layer and the 32 fp32 coefficients.
@@ -3401,24 +3489,64 @@ if _GEN_N > 0:
         _wall0 = time.perf_counter()
         _e0, _e1 = torch.cuda.Event(True), torch.cuda.Event(True)
         _e0.record()
+        if RANK == 0 and _i == 0:
+            _p = [int(attn[_L].w["window_cache"].data_ptr()) for _L in (0, 2)]
+            _n = sum(1 for _la in attn if _la.w.get("window_cache") is not None)
+            log("[loop] layers with window_cache=%d  L0=%d L2=%d" % (_n, _p[0], _p[1]))
         _GEN_PENDING[0] = _i > 0    # step 0 runs at the fixture's position; later steps advance
         step()                      # runs the 40 layers at the current position, writes logits
         _GEN_PENDING[0] = False
         _e1.record()
+        if RANK == 0 and int(os.environ.get("DSV41_E2E_ZERO_ROW", "0")) == -2 and _i == 1:
+            torch.cuda.synchronize(dev)
+            log("[kvck] after step1, L0 cache byte-sum = %.1f"
+                % float(attn[0].w["window_cache"].view(torch.uint8).float().sum()))
         # the head runs on the host (see _head_logits): recompute it from the last layer's x, which
         # the replay just wrote, instead of reading the capture-time copy in w["logits"].
         # the step is enqueued on its own launch stream; the host head below runs on the caller stream,
         # so without this the read races the replay and returns the PREVIOUS step s buffers (measured:
         # step k s output equalled step k-1 s sample, bit for bit).
         torch.cuda.synchronize(dev)
+        if RANK == 0:
+            import numpy as _nph
+            _hin = moe[-1].w["x_out"].view(T, HID)
+            _nph.save(os.path.join(a.out, f"headin_{_i}.npy"), _hin.float().cpu().numpy())
         _GEN_LOGITS.copy_(_head_logits(len(moe) - 1, moe[-1].w["x_out"].view(T, HID)))
         torch.cuda.synchronize(dev)
+        if os.environ.get("DSV41_E2E_ZERO_ROW") and _i == 0:
+            # destructive probe: wipe the row this step just wrote. If the next step's logits change, the
+            # attention really reads that row; if they do not, the KV it writes is never consumed.
+            _L = int(os.environ["DSV41_E2E_ZERO_ROW"])
+            if _L == -2:   # every layer's cache, wiped
+                for _la in attn:
+                    _wc2 = _la.w.get("window_cache")
+                    if _wc2 is not None:
+                        _wc2.view(torch.uint8).reshape(-1).zero_()
+                torch.cuda.synchronize(dev)
+                if RANK == 0:
+                    log("[zerorow] wiped every layer's window cache")
+                _L = -1
+            _wc = attn[_L].w.get("window_cache")
+            if _wc is not None:
+                _r = (_POS_CUR[0] % _W_TAB) if _L >= 0 else -1
+                _flat = _wc.view(torch.uint8).ravel()
+                if _r < 0:   # -1: wipe the whole cache of this layer (does attention read it at all?)
+                    _flat.zero_()
+                else:
+                    _flat[_r * 576:(_r + 1) * 576].zero_()
+                    _flat[128 * 576 + _r * 8: 128 * 576 + (_r + 1) * 8].zero_()
+                torch.cuda.synchronize(dev)
+                if RANK == 0:
+                    log(f"[zerorow] wiped L{_L} row {_r} (position {_POS_CUR[0]})")
+                if RANK == 0 and int(os.environ.get("DSV41_E2E_ZERO_ROW", "0")) == -2:
+                    _ck = float(attn[0].w["window_cache"].view(torch.uint8).float().sum())
+                    log("[kvck] after wipe, L0 cache byte-sum = %.1f" % _ck)
         _tok = int(torch.argmax(_GEN_LOGITS[0]).item())          # greedy sample (drains the step)
         _force = os.environ.get("DSV41_E2E_GEN_FORCE")
-        if _force and _i == 0:
+        if _force and (_i == 0 or _i + 1 < _GEN_N):
             # diagnostic: feed a FIXED token into step 1, so two runs that differed at step 0 are
             # directly comparable at step 1 (identical step-1 logits == step 0's KV was invisible).
-            _tok = int(_force)
+            _tok = int(_force) + (_i & 1)
             if RANK == 0:
                 log(f"[gen] step0 sample overridden: feeding {_tok} into step 1")
         _ev = _emb_dev[_tok].float()                     # [HID]
@@ -3447,6 +3575,10 @@ if _GEN_N > 0:
                 import numpy as _np
                 _wc = attn[0].w.get("window_cache")
                 if _wc is not None:
+                    if os.environ.get("DSV41_E2E_KV_LOC_PROBE"):
+                        _lw = attn[0].w.get("window_loc")
+                        if _lw is not None:
+                            log("[kvloc] step%d kernel window_loc=%s" % (_i, _lw.tolist()))
                     _flat = _wc.view(torch.uint8)
                     _np.save(os.path.join(a.out, f"kv_full_{_i}.npy"),
                              _flat.cpu().numpy())
