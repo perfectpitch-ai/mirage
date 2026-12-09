@@ -18700,3 +18700,52 @@ in the per-layer `w` dict the eager path fills.
 `[kvcache]`, `[kvck]`, `headin_*`, `DSV41_E2E_ZERO_PRE/ZERO_POSTCAP/REBIND_WC_AFTER_CAP`,
 `DSV41_E2E_FORCE_POS/LOC`, `DSV41_E2E_GEN_FORCE`) all run behind env switches and are committed, so the
 next probe starts from here instead of re-deriving the fixture, the tables and the head wiring.
+
+### 13.ar.231 (rebuild) only the FIRST replay reads the harness's updates -- the decode loop cannot advance
+
+The r0v5 fixture, 40 layers, position 27992, fed the golden trajectory (201, 361, 38783, 33251, 1698):
+
+| step | consumed | ours top-3 | golden top-1 |
+| --- | --- | --- | --- |
+| 0 | 201 | 361, 528, 5 (ranks 1/2/3) | 361 -- exact |
+| 1 | 361 | 361, 528, 5 (ranks -1) | 38783 |
+| 2 | 38783 | 361, 528, 5 | 33251 |
+| 3 | 33251 | 361, 528, 5 | 1698 |
+| 4 | 1698 | 361, 528, 5 | 7709 |
+
+Step 0 is exact; every later step returns **step 0's distribution** whatever token is fed.
+
+Two destructive probes pin down when the graph stops listening:
+
+| probe | effect on the next replay's logits |
+| --- | --- |
+| zero `x` and `zeros_R` after capture, before replay #1 | **changed** |
+| zero `x` and `zeros_R` after replay #1, before replay #2 | **bit-identical** (max abs diff 0.0) |
+
+So replay #1 reads the tensors the harness writes; replay #2 and later do not. The same holds for the
+KV cache: `kv_post`'s row write stays visible (one 564-byte row per step), but wiping the whole cache
+before a later replay changes nothing.
+
+**What is already excluded, with measurements** (so the next session does not repeat them):
+- the binding is not wrong: `get_binding` (added this session, `StaticKernel.get_binding(name)`) reads
+  the address the compiled slot holds -- `x` == the global tensor, `positions`/`window_cache`/
+  `window_loc` == the layer's `w` entries;
+- the KV write row is correct: data row 88 then 89 (mega layout is [128x576][128x8]; an earlier "row 0"
+  reading was my row arithmetic, not the kernel);
+- the window tables are correct: W=128, `window_loc` == `window_rows[0][0]`, positions shared;
+- `compress_lengths` now advances with the position (was frozen);
+- the head is not in the graph and must be recomputed host-side per step (done, from
+  `moe[-1].w["x_out"]`).
+
+**Conclusion.** The harness's per-step state writes reach the device, and the first replay consumes
+them, but every subsequent `cudaGraphLaunch` executes against the state the graph was instantiated
+with. That is the whole remaining gap: a serving loop is many replays, so the graph must be
+re-instantiated (or its kernel parameters updated) per step -- or the step must be driven by the
+launches rather than by one captured graph.
+
+**Next step, concrete:** either
+(a) re-capture per step (expensive but a clean proof: if generation then follows the golden
+trajectory, the diagnosis is confirmed), or
+(b) find what the first replay does differently -- the leading candidate is that the harness performs a
+host-side pass before the first replay (`_seg_entry`/`_refresh_entry`) that rebinds the segment's
+inputs, which a later replay never repeats.

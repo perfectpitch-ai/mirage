@@ -1340,6 +1340,13 @@ static PyObject *py_set_device(PyObject *self, PyObject *args) {
   g_dev0 = d;
   Py_RETURN_NONE;
 }
+static PyObject *py_get_binding(PyObject *self, PyObject *args) {
+  const char *name;
+  if (!PyArg_ParseTuple(args, "s", &name)) return NULL;
+  if (g_st.size() != 1) { PyErr_SetString(PyExc_RuntimeError, "get_binding: a layer built for one GPU"); return NULL; }
+  unsigned long long p = static_host_get_binding(0, name);
+  return PyLong_FromUnsignedLongLong(p);
+}
 static PyObject *py_rebind(PyObject *self, PyObject *args) {
   const char *name;
   unsigned long long ptr;
@@ -1452,6 +1459,7 @@ static PyMethodDef StaticMethods[] = {
   {"read_gen_func", py_read_gen, METH_NOARGS,
    "the launch number GPU 0's layer has reached: after a replay, how many launches that replay advanced it by"},
   {"rebind_func", py_rebind, METH_VARARGS, "(name, pointer): graph tensor name read at that address from the next launch on (one GPU)"},
+  {"get_binding_func", py_get_binding, METH_VARARGS, "(name) -> the address the kernel's slot holds"},
   {"wait_func", py_wait, METH_NOARGS, "wait for every GPU"},
   {"done_func", py_done, METH_NOARGS, "whether every GPU has finished the last launch (no wait)"},
   {"read_func", py_read, METH_VARARGS, "(gpu, name): an instrumentation buffer's bytes (also while a launch has not finished)"},
@@ -1484,6 +1492,12 @@ class StaticKernel:
         """Per GPU the microseconds between the events right before and after the last launch's kernel (after wait). In serving
         mode with flush_bytes > 0 the launch is queued while the flush runs, so this is the kernel as a server sees it."""
         return self.module.elapsed_func()
+
+    def get_binding(self, name: str) -> int:
+        """The address this layer's compiled kernel holds for graph tensor `name` right now (~0 if none).
+        A CUDA graph replays the binding its capture saw, so this is how to tell which tensor the
+        device actually reads."""
+        return int(self.module.get_binding_func(name))
 
     def rebind(self, name: str, ptr: int):
         """Graph tensor `name` (read by pointer or through a tensor map) at device address ptr from the next launch on (one GPU):

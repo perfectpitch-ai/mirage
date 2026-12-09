@@ -925,6 +925,21 @@ static void
 // launch (or a CUDA graph capturing it) takes the addresses of that moment.
 // Returns false for a name nothing reads that way (a node's output keeps the
 // address it was built with).
+// read-only companion to static_host_rebind: the address the compiled kernel's buffer slot holds
+// for `name` right now. A replay uses whatever the capture saw, so this is the only direct way to
+// tell which tensor the device actually reads (returns ~0ull when nothing binds the name).
+static unsigned long long static_host_get_binding(int r, std::string const &name) {
+  using namespace static_host;
+  GpuState &s = g_gpus[r];
+  auto const bufs = slot_args(s.args, "buf.", MAX_BUFS);
+  for (int i = 0; i < MAX_BUFS; i++) {
+    if (!bufs[i].empty() && bufs[i][0] == "tensor" && bufs[i][1] == name) {
+      return (unsigned long long)(uintptr_t)s.g.buf[i];
+    }
+  }
+  return ~0ull;
+}
+
 static bool static_host_rebind(int r, std::string const &name, void *p) {
   using namespace static_host;
   GpuState &s = g_gpus[r];

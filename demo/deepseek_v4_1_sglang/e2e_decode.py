@@ -2076,6 +2076,14 @@ def capture_graph() -> None:
                     _la.w["window_cache"] = _fresh
             torch.cuda.synchronize(dev)
             log("[rebindcap] window_cache rebound to fresh zero tensors after capture")
+        if os.environ.get("DSV41_E2E_ZERO_X_POSTCAP"):
+            # the graph's x binding is the global x (get_binding says so). Zero it after capture and before
+            # any replay: if the first replay's logits are unchanged, the graph's kernels are not reading x
+            # even though the slot holds it.
+            x.zero_()
+            zeros_R.zero_()
+            torch.cuda.synchronize(dev)
+            log("[zerox] x and zeros_R zeroed after capture")
         if os.environ.get("DSV41_E2E_ZERO_POSTCAP"):
             # is the window cache read by a REPLAY? wipe it after capture and before any replay; if the
             # replay's logits are unchanged, the graph's attention is not reading this buffer.
@@ -3480,6 +3488,20 @@ if _GEN_N > 0:
                         log(f"[ptr] attn{_L}.{_nm:16s} ptr={int(_t.data_ptr())} "
                             f"same_as_global={int(_t.data_ptr())==_p0} "
                             f"same_as_table={TABLES is not None and _nm.startswith('window') and int(_t.data_ptr())==int(TABLES[_nm].data_ptr())}")
+    if RANK == 0:   # which address does the compiled kernel actually hold for this step's inputs?
+        for _L in (0,):
+            for _nm in ("x", "positions", "window_cache", "window_loc", "streams"):
+                try:
+                    _b = int(attn[_L].sk.get_binding(_nm))
+                except Exception as _e:
+                    _b = -int(1)
+                _w = attn[_L].w.get(_nm)
+                _g = {"x": x, "positions": positions}.get(_nm)
+                log("[bind] attn%d.%-12s kernel=%s  w=%s  global=%s  eg_ok=%s"
+                    % (_L, _nm, _b,
+                       int(_w.data_ptr()) if _w is not None else -1,
+                       int(_g.data_ptr()) if _g is not None else -1,
+                       (_b == (int(_w.data_ptr()) if _w is not None else -1))))
     log(f"[gen] {_GEN_N} tokens from position {_POS_CUR[0]}, greedy; embedding table on {dev} "
         f"({_emb_dev.numel() * 2 / 2**30:.1f} GiB)")
     _GEN_LOGITS = moe[-1].w["logits"]
@@ -3493,6 +3515,19 @@ if _GEN_N > 0:
             _p = [int(attn[_L].w["window_cache"].data_ptr()) for _L in (0, 2)]
             _n = sum(1 for _la in attn if _la.w.get("window_cache") is not None)
             log("[loop] layers with window_cache=%d  L0=%d L2=%d" % (_n, _p[0], _p[1]))
+            _xw = attn[0].w.get("x")
+            log("[xptr] global x=%d  attn0.w[x]=%s  same=%s  zeros_R=%d  attn0.w[R]=%s"
+                % (int(x.data_ptr()),
+                   int(_xw.data_ptr()) if _xw is not None else -1,
+                   (_xw is not None and int(_xw.data_ptr()) == int(x.data_ptr())),
+                   int(zeros_R.data_ptr()),
+                   int(attn[0].w["streams"].data_ptr()) if "streams" in attn[0].w else -1))
+        if os.environ.get("DSV41_E2E_ZERO_X_STEP1") and _i == 1:
+            # is a LATER replay still reading x? wipe it and compare this step's logits with the normal run.
+            x.zero_()
+            zeros_R.zero_()
+            torch.cuda.synchronize(dev)
+            log("[zerox1] x zeroed before step 1")
         _GEN_PENDING[0] = _i > 0    # step 0 runs at the fixture's position; later steps advance
         step()                      # runs the 40 layers at the current position, writes logits
         _GEN_PENDING[0] = False
@@ -3543,16 +3578,42 @@ if _GEN_N > 0:
                     log("[kvck] after wipe, L0 cache byte-sum = %.1f" % _ck)
         _tok = int(torch.argmax(_GEN_LOGITS[0]).item())          # greedy sample (drains the step)
         _force = os.environ.get("DSV41_E2E_GEN_FORCE")
-        if _force and (_i == 0 or _i + 1 < _GEN_N):
+        # GEN_FORCE may be a comma list: the token fed into step _i+1 is entry _i. That lets a run follow
+        # the golden trajectory exactly (201, 361, 38783, ...) and compare each step's logits with the
+        # reference's, which separates "the context is wrong" from "the sampler is wrong".
+        _fl = [int(t) for t in _force.split(",") if t.strip()] if _force else []
+        if _fl and _i < len(_fl):
+            _tok = _fl[_i]
+            if RANK == 0:
+                log(f"[gen] step{_i} sample overridden: feeding {_tok} into step {_i + 1}")
+        elif _force and (_i == 0 or _i + 1 < _GEN_N):
             # diagnostic: feed a FIXED token into step 1, so two runs that differed at step 0 are
             # directly comparable at step 1 (identical step-1 logits == step 0's KV was invisible).
-            _tok = int(_force) + (_i & 1)
+            _tok = int(_force) + (_i & 1) * 1000   # two far-apart tokens, so the chain cannot hide the change
             if RANK == 0:
                 log(f"[gen] step0 sample overridden: feeding {_tok} into step 1")
         _ev = _emb_dev[_tok].float()                     # [HID]
-        x[0].copy_((_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0_dev).to(dtype=torch.bfloat16))
+        _xn = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0_dev).to(dtype=torch.bfloat16)
+        x[0].copy_(_xn)
         zeros_R[0].copy_(_emb_dev[_tok].expand(HC, HID))
+        # The layer's kernels read the tensors THEY were bound to, and a replay uses the binding captured
+        # at capture time: attn[0].w["x"] / ["streams"] are different buffers from the globals above
+        # (measured: x=...2720 vs w[x]=...7136). Write the step's input into the layer's own buffers too,
+        # otherwise every step replays the capture-time input and the whole chain ignores the token.
+        if "x" in attn[0].w:
+            attn[0].w["x"].view(T, HID)[0].copy_(_xn)
+        for _nm in ("streams", "R"):
+            if _nm in attn[0].w:
+                _t = attn[0].w[_nm]
+                if _t.numel() == T * HC * HID:
+                    _t.view(T, HC, HID)[0].copy_(_emb_dev[_tok].expand(HC, HID))
         torch.cuda.synchronize(dev)
+        if RANK == 0:
+            import numpy as _npx
+            _npx.save(os.path.join(a.out, f"xin_{_i}.npy"),
+                      x[0].float().cpu().numpy())
+            log("[xin] step%d tok=%d x_norm=%.4f x_sum=%.4f"
+                % (_i, _tok, float(x[0].float().norm()), float(x[0].float().sum())))
         _wall = (time.perf_counter() - _wall0) * 1e6
         if RANK == 0:   # this step's first layers, for the fixture's per-step reference rows
             import numpy as _np
