@@ -276,3 +276,19 @@ reset, hence 0.4495 rather than 0.4739). The step s ranks were already lined up 
 With this, every lever reachable from the harness, the build flags and the five kernel edits tried here has been
 measured and closed. The remaining question is the one in Update 4/8: what `sparse_attn` s window task loads at
 step >= 1, which needs an in-kernel memory comparison by the owner.
+
+## Update 12: the one configuration that is KNOWN to advance per step is full_decode s, and it is the host-reset build
+
+Both full_decode runs on the board walk a trajectory that changes every step (`step 5: token 1823 -> step 6 at
+27997`, `step 6: 9502`, `step 7: 270`, `step 8: 1017`), while e2e_decode s head stays on step 0. full_decode s own
+header says why its launches work: `Harness.launch` -> `launch_func` resets **each GPU s buffers on its stream and
+lines the GPUs up host-side before the kernel**, and `FLAGS` are built *without* `STATIC_RESET_IN_KERNEL` -- the
+host-reset path. e2e_decode s build is the serving one (`STATIC_RESET_IN_KERNEL`), whose per-launch resets nothing
+in the NBAR branch (13.ar.242).
+
+So the two paths differ in the reset: full_decode resets everything from the host before every launch and advances;
+e2e_decode s serving build does not. Running e2e_decode in that configuration is the concrete next step:
+`DSV41_STATIC_SERVING=0 NBAR=0 GRAPH=0` -- tried once (sv3) and it aborted with "operation not permitted when stream
+is capturing" from `static_launch` s `cudaStreamSynchronize`, i.e. some part of e2e_decode still captures even with
+`GRAPH=0`. Finding and disabling that capture (or adding a \"launch_func\" mode like full_decode s) is the harness-side
+route to a correct multi-step run; it is a larger change than the probes in this file and is the recommended one.
