@@ -105,3 +105,30 @@ Everything else in this file stands: step 0 exact, the coefficient term fixed by
 0.4723 against the predictions, measured 0.4739), the KV ring fixed by the harness-side `FFILL=wkv_part`, and the
 remaining error is the attention output the post reads. The tree is clean; every kernel edit used for these
 measurements was reverted.
+
+## Update 3 (2026-12-10): the per-launch reset list has only 2-3 entries, and the mailbox is outside it by design
+
+`-DDSV41_KB_DEBUG` at `kernel_begin` (NBAR branch, SM 0, the first launches) prints the reset list the kernel
+actually has:
+
+    [kb] gen=1 arrive_before=0 target=148 resets=2 n0=16  v0=255
+    [kb] gen=1 arrive_before=0 target=148 resets=3 n0=48  v0=255
+
+`target = gen * gridDim` (148 SMs) and the arrival accounting is consistent, so the barrier added for the reset fix
+is sound -- but the list itself is **2-3 small 0xFF buffers** (16 and 48 bytes). The node counters and, above all,
+the exchange region are not in it: the counters are one 2048-byte entry that the print does not show in n0/v0, and
+the mailbox the mHC post reads lives in the exchange region, which is generation-indexed and never reset by
+`g.resets` by design. So none of the three kernel-side attempts could reach the mailbox:
+
+* re-enabling the reset (13.ar.242) + the SM barrier: zeroes 2-3 slots, not the mailbox -- step 1 unchanged (0.4739);
+* `cnt_wait(SEND::counter, 40)` with that reset: the counter may be zeroed (the print showed `cnt_before=0` at gen 2),
+  but the post still reads a valid **previous-launch** mailbox value (`send_cnt=0`, `v0=3d82bd49`, not 0xFF), so the
+  count is not what gates the data;
+* `fence.acq_rel.gpu` before the sum_store's counter release (multimem visibility): unchanged.
+
+The remaining defect is therefore inside the exchange region's generation protocol for this mailbox: the consumer
+reads generation `egen = gen % EXCHANGE_SETS` and the producer writes the same index in the same launch, yet the
+consumer's value is one launch old. The next instrumentation is the one already written in section 4: print
+`rg_set()`, `SOFF`/`XOFF`, `g.rank`, `q`/`c`, `t` and `egen` from the **same layer, same launch, same token**, on
+both sides, plus the peer generation the reader accepts (the non-NBAR build gates that with
+`EXCHANGE_HELLO >= gen`, and the NBAR build dropped it).
