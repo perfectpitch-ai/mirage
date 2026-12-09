@@ -3720,7 +3720,9 @@ if _GEN_N > 0:
             os.makedirs(_bd, exist_ok=True)
             _b0 = attn[0].bufs[0] if getattr(attn[0], "bufs", None) else {}
             for _nm in ("x_q", "wkv_part", "wq_a_part", "hc_coef", "hc_mix"):
-                _t = _b0.get(_nm) if hasattr(_b0, "get") else None
+                pass
+            for _nm in ("y", "x_out", "streams_out"):
+                _t = attn[0].w.get(_nm)
                 if _t is not None:
                     _npb.save(os.path.join(_bd, "%s_%d.npy" % (_nm, _i)),
                               _t.detach().float().cpu().numpy())
