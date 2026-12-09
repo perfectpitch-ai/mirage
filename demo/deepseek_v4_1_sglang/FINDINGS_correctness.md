@@ -19085,3 +19085,25 @@ The reset alone changes nothing (measured, step 1 stays 0.4739); the mailbox wai
 read. Cost: the barrier is the ~400 us a step the NBAR build was built to avoid, and the resets are the stores
 13.ar.148 measured at 13-23 us -- correctness first, and both are recoverable once the wait that actually matters is
 known (the reset is only needed because the counter is absolute).
+
+### 13.ar.244 the coefficient path is fixed by the per-launch reset (0.4491 -> 0.4723); the mailbox is stale as a WHOLE generation
+
+With the NBAR reset re-enabled (live set, SM-arrival barrier) the layer-0 step-1 streams move from the prediction
+"previous attention output AND previous coefficients" (0.4491) to **"previous attention output, current
+coefficients" (0.4723)**; the run measures 0.4739. So the per-launch reset is a real fix for the coefficient term:
+`hc_coef`'s counter is now zero when the post waits (`[hcp] cnt_before=0 need=1`, and `coef[3]` is the current step's
+value), and only the mailbox term is left.
+
+For the mailbox, the debug print at the new wait shows the local `sum_store` has *already* finished
+(`SEND cnt_before=40 need=40`), i.e. the local slot must be current. But the measured streams are not the "1 of 8
+fresh" mixture (0.4133 at k=1) -- they sit on the **all-stale** end (0.4723 at k=0, measured 0.4739). So the reader
+is not reading the generation the producer wrote at all: either `rg_set()` differs between the two (both are
+`egen * EXCHANGE_SET`, and `egen = gen % EXCHANGE_SETS` with the *per-SM* `gen` from `g.gen_sm[sm_id]`), or the two
+nodes use different `SOFF` slots. That is the concrete question for the kernel owner: print `rg_set()` and `SOFF` at
+the sum_store's publish and at the post's read for the same token of the same launch.
+
+The three kernel edits used for these measurements (NBAR reset + barrier in `core.cuh`, the coefficient debug and the
+`SEND` wait in `hc_post_combine.cuh`) were reverted; the committed tree keeps only the harness probes, the inert
+`-DDSV41_HCP_DEBUG` print and these notes. The reset fix is worth keeping once the mailbox one is in, because it
+costs the SM-arrival barrier (~400 us a step) and fixes a real protocol hole -- but on its own it moves the error
+sideways, not away, and the gate has to be re-run with both.
