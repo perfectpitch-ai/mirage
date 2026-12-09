@@ -1495,6 +1495,15 @@ def _sublayer(i: int) -> None:
         _SX, _SR = xx, R
         return
     ai, aR, aX, mi, mR, mX = SUB[i]
+    if RANK == 0 and i == 0 and os.environ.get("DSV41_E2E_XFLOW"):
+        try:
+            print("[xflow] gen before L0 launch: %d" % int(ai.sk.read_gen()), flush=True)
+        except Exception as _e:
+            print("[xflow] read_gen failed: %s" % _e, flush=True)
+        # what layer 0 actually starts from, per step: the sum identifies which tensor the chain consumed
+        print("[xflow] step %d L0 xx_sum=%.6f R_sum=%.6f ptr=%d"
+              % (_STEP_NO[0], float(xx.float().sum()), float(R.float().sum()), int(xx.data_ptr())),
+              flush=True)
     if not _CAP:
         if DEBUG:                            # every rank, so a rank that never reaches the launch is visible
             print(f"[e2e] rank {RANK} launch attn L{i} ({variants[i]})", flush=True)
@@ -2307,6 +2316,11 @@ def step():
         if SA_MEGA_DSM or _POS_ADV or _GEN_PENDING[0]:
             for sa in attn:
                 Lm.attn_demo.compress_lengths(sa.w, sa.ratio)
+    # The generation loop writes the step's state on the caller's stream (positions, the window table's
+    # pinned copy, x) and then replays the graph on the LAUNCH stream: without an ordering the replay
+    # can read the previous step's positions and window rows, which is exactly a frozen decode loop.
+    if _POS_ADV or _GEN_PENDING[0] or _GEN_N > 0:
+        torch.cuda.synchronize(dev)
     Lm.set_launch_stream()                   # (all 80 launches are on this step's stream: cached, see _launch)
     if DRIFT_US is not None and RANK == DRIFT_US[0]:   # (12.59.10) this rank starts its step late: the drift injection
         torch.cuda._sleep(int(DRIFT_US[1] * 1e-6 * _DRIFT_CLK))
@@ -3507,6 +3521,10 @@ if _GEN_N > 0:
     _GEN_LOGITS = moe[-1].w["logits"]
     _g0_dev = g0.float().to(dev)                      # the layer-0 norm gamma, on the device (g0 is host)
     _toks, _dev_us, _wall_us, _lhs = [], [], [], []
+    if RANK == 0:   # the head input as the fixture left it, before any decode step runs
+        import numpy as _npz
+        _npz.save(os.path.join(a.out, "headin_pre.npy"),
+                  moe[-1].w["x_out"].view(T, HID).float().cpu().numpy())
     for _i in range(_GEN_N):
         _wall0 = time.perf_counter()
         _e0, _e1 = torch.cuda.Event(True), torch.cuda.Event(True)
@@ -3522,12 +3540,48 @@ if _GEN_N > 0:
                    (_xw is not None and int(_xw.data_ptr()) == int(x.data_ptr())),
                    int(zeros_R.data_ptr()),
                    int(attn[0].w["streams"].data_ptr()) if "streams" in attn[0].w else -1))
+        if os.environ.get("DSV41_E2E_ZERO_WIN_ROW") and _i == 0:
+            # did step 1 read the KV row step 0 just wrote? wipe exactly that row (the position step 0 ran
+            # at) and compare step 1 against a normal run.
+            _r = _POS_CUR[0] % _W_TAB
+            for _la in attn:
+                _wc = _la.w.get("window_cache")
+                if _wc is not None:
+                    _fl = _wc.view(torch.uint8).reshape(-1)
+                    _fl[_r * 576:(_r + 1) * 576].zero_()
+                    _fl[128 * 576 + _r * 8: 128 * 576 + (_r + 1) * 8].zero_()
+            torch.cuda.synchronize(dev)
+            if RANK == 0:
+                log("[zerowin] wiped KV row %d (step 0 s position) in every layer" % _r)
         if os.environ.get("DSV41_E2E_ZERO_X_STEP1") and _i == 1:
             # is a LATER replay still reading x? wipe it and compare this step's logits with the normal run.
             x.zero_()
             zeros_R.zero_()
             torch.cuda.synchronize(dev)
             log("[zerox1] x zeroed before step 1")
+        if os.environ.get("DSV41_E2E_RECAPTURE_EACH") and _i > 0:
+            # 13.ar.231: only the first replay reads the harness's updates. Re-capture the step's graphs so
+            # every step's graph is instantiated against the state written just above; a run that follows
+            # the golden trajectory with this on proves the diagnosis (and is the slow reference path).
+            globals()["_G"] = []
+            capture_graph()
+            torch.cuda.synchronize(dev)
+            if RANK == 0:
+                log(f"[recap] re-captured graphs before step {_i}")
+        # (rebuild 2026-12-09) THE STEP'S ENGRAM ROWS. The Engram layers (1, 14) REPLACE the residual, so a decode
+        # step must feed that step's gathered rows -- full_decode does exactly this (``_eg_step_rows(step_no, L)``).
+        # The harness loaded them once, for the verify step's T candidates: a sequential decode then repeats the
+        # first step's residual for ever, which is a frozen model whatever the KV or the position does.
+        if EG_ON:
+            for _L in sorted(EG_HOST):
+                if _L >= a.layers:
+                    continue
+                _f = os.path.join(PRE, "layers", f"step{_i + 1}", f"L{EG_HOST[_L]:02d}_eg_emb.f32")
+                if os.path.exists(_f):
+                    _row = torch.from_numpy(__import__("numpy").fromfile(_f, dtype=np.float32)).to(dev).bfloat16()
+                    # copy INTO the bound tensor: a replay uses the address captured at capture, so
+                    # replacing the object would not reach the graph
+                    EG_EMB[_L].copy_(_row.view(1, -1).expand(T, -1))
         _GEN_PENDING[0] = _i > 0    # step 0 runs at the fixture's position; later steps advance
         step()                      # runs the 40 layers at the current position, writes logits
         _GEN_PENDING[0] = False
@@ -3543,10 +3597,29 @@ if _GEN_N > 0:
         # step k s output equalled step k-1 s sample, bit for bit).
         torch.cuda.synchronize(dev)
         if RANK == 0:
+            import numpy as _npl
+            for _L in (0, 1, 5, 20, 39):
+                for _tag, _lst in (("a", attn), ("m", moe)):
+                    _t = _lst[_L].w.get("x_out") if _L < len(_lst) else None
+                    if _t is not None:
+                        _npl.save(os.path.join(a.out, f"sens_{_tag}{_L:02d}_{_i}.npy"),
+                                  _t.float().cpu().numpy())
+        if RANK == 0:
             import numpy as _nph
             _hin = moe[-1].w["x_out"].view(T, HID)
             _nph.save(os.path.join(a.out, f"headin_{_i}.npy"), _hin.float().cpu().numpy())
-        _GEN_LOGITS.copy_(_head_logits(len(moe) - 1, moe[-1].w["x_out"].view(T, HID)))
+        # The head's input is the LAST ATTENTION POST's x, the tensor the eager path hands its own head
+        # call -- not moe[-1].w["x_out"], which the decode step never rewrites (measured: identical before
+        # and after a step, which is why every step's logits were the initial eager step's).
+        # DSV41_E2E_GEN_HEAD_HOST=1 (default): recompute the head on the host from the attention post's
+        # x_out. 0: trust the kernel -- if the last MoE carries the head nodes it writes w["logits"] itself.
+        if os.environ.get("DSV41_E2E_GEN_HEAD_HOST", "1") != "0":
+            _hsrc = None
+            if attn_post and "x_out" in attn_post[-1].w:
+                _hsrc = attn_post[-1].w["x_out"].view(T, HID)
+            elif "x_out" in moe[-1].w:
+                _hsrc = moe[-1].w["x_out"].view(T, HID)
+            _GEN_LOGITS.copy_(_head_logits(len(moe) - 1, _hsrc))
         torch.cuda.synchronize(dev)
         if os.environ.get("DSV41_E2E_ZERO_ROW") and _i == 0:
             # destructive probe: wipe the row this step just wrote. If the next step's logits change, the
