@@ -132,3 +132,23 @@ consumer's value is one launch old. The next instrumentation is the one already 
 `rg_set()`, `SOFF`/`XOFF`, `g.rank`, `q`/`c`, `t` and `egen` from the **same layer, same launch, same token**, on
 both sides, plus the peer generation the reader accepts (the non-NBAR build gates that with
 `EXCHANGE_HELLO >= gen`, and the NBAR build dropped it).
+
+## Update 4 (2026-12-10, final): the mailbox wait works -- and the post s three inputs are all fresh
+
+The before/after probe at the post s real pass (`[mbz]`, reset + `cnt_wait(SEND::counter,40)`) settles the mailbox:
+`cnt_in=0 -> cnt_out=40`, `before=ffffffff -> after=3d82bd49`, and at later launches `before=3eb5beb1 ->
+after=3ea1beb2`. The wait blocks and the value it leaves is this launch s. With the coefficient fix (reset) and the
+harness `FFILL=wkv_part` for the ring, all three of the post s inputs are now verified fresh:
+
+* `in` -- the residual streams, host-written (probed: `zeros_R` = the step s embedding);
+* `coef` -- reset + barrier, probed (`cnt_before=0`, the current coefficient);
+* `a` -- the mailbox, probed before/after the wait (the values above).
+
+The layer-0 streams nevertheless stay exactly at 0.4739, while the same formula with the fixture s own fresh numbers
+lands at 0.0013-0.0216. So the post is no longer the suspect: the **attention output our kernel computes at step 1
+is not the reference s**, even though its own inputs check out (x_q byte-exact for the step s token, the ring rows
+bit-exact against the oracle with FFILL, positions/tables logged). The next place to look is inside the attention:
+the intra-launch order of `kv_post` s self-slot write vs `sparse_attn` s read of the ring (the oracle s
+self-slot-stale case is 20.9 pct of the attention output, which would show up multiplied by `ct_post`), and the
+o -> act_quant -> wo_a -> wo_b chain s own waits. That is the attention task s dependency list in the generated
+plan (nodes 19/23/27/31/33/37), not the post s.
