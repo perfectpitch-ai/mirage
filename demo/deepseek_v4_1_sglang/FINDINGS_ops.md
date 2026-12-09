@@ -134,3 +134,50 @@ golden/row0/
     L{01,14}_eg_{emb,x,y}.f32# Engram 三层记录（6 个文件）
   layers/step{1..10}/      # 10 个 decode step，每步 435 文件 + meta.json
 ```
+
+### Engram 行：decode 不走 `Engram.forward`（第三处 gate bug）
+
+现象：prefill 根目录有 `L01/L14_eg_*.f32`，但 `layers/step{N}/` 里一个都没有；harness 按
+`layers/step{t+1}/L{src}_eg_emb.f32` 取，于是 T=8 门禁在 "the dump has no Engram rows" 处停住。
+
+根因：`DeepseekV4Model._hoist_engram_kv` 只在 **decode / target_verify** 阶段生效，它直接
+
+```python
+embs = [engram.embed_rows(hash_ids[:, ...], forward_batch, False) for i in layer_ids]
+kv   = engram.project(emb)            # side stream
+hidden = engram.gate(state.residual, kv, input_ids=...)   # 不是 engram(...)
+```
+
+所以 `Engram.forward`（dump_hook 挂的就是它）在 decode 里一次都没被调用；日志里 32 条 gate 全部来自
+prefill 的两个 chunk（`pref=False` ×16 / `pref=True` ×16，`step` 恒 0）。
+
+修法（两处）：
+
+1. `embed_rows` 的包装器（本来就有，用于抓 forward 的 rows）增加"非 forward 调用"分支：hoist 路径
+   调用的就是它，在那里把该行暂存。
+2. **暂存而不是立即写**：hoist 在每一 forward 的第一层之前执行，此时 `_gate["step"]` 还是上一步的
+   编号（第一步是 0）——直接写会丢掉 step 1 并把其余错位一格（实测：step2..step10 有、step1 没有）。
+   改为在该步 layer 0、`_step[0]` 确定后再把暂存行挂进 `_step_rec`。
+
+结果：`layers/step1..step10/` 每步 437 个文件（435 + `L01_eg_emb.f32` + `L14_eg_emb.f32`），
+`eg_emb` 每个 24576 B = 6144 float（[24, 256]），与旧 fixture 一致。
+
+### bench32k prompt 必须结束在代码中间
+
+第一版 prompt 是"完整文件 + `### Task: Continue the file above.`"，模型 greedy 直接吐
+**EOS**（token 1 = `<｜end▁of▁sentence｜>`），8 步轨迹是 `[1,1,1,1,2731,...]`——4 个 EOS 当候选 token，
+门禁等于没测。构造改成**文件中间按行截断**（二分到 TARGET≈28k token）后，续写变为真实代码：
+
+```
+prompt 尾部：    # Update hitcount of all functions reached by the function
+greedy 轨迹：\n    logger.info("Updating hit   ->  ids 201,361,38783,33251,1698,7709,81118,8180
+```
+
+### 当前 golden（`golden/r0v5`）
+
+```
+5563 文件 / 8.3 GB，KV 池 952 个（v41_new 布局），SGLANG_DSV4_KV_LAYOUT=v41_new 导出后 dump
+layers/           221（220 行 + meta，含 L01/L14_eg_*）
+layers/step1..10  每步 437（含每步的 L01/L14_eg_emb）
+golden_row0_new.jsonl   8 步 greedy ids + 每步 top-32（topk[i] 是预测 ids[i] 的分布）
+```
