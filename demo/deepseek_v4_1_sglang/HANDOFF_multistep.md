@@ -74,3 +74,14 @@ generated kernels take `g.gen_sm`, which the non-NBAR `G` does not define.
 Concretely, the next step is to make the post's mailbox read gated on the sum_store's completion of the same launch
 (a counter wait like the coefficient's, or the plan placing the post's tasks after the sum_store's on every SM), and
 to verify the peer generation the reader accepts.
+
+## Update 2 (2026-12-10): the mailbox wait and the reset+barrier were built and run -- step 1 is unchanged
+
+`cnt_wait(cnt_now(g) + SEND::counter, SEND::x*SEND::y*SEND::z)` threaded into the post beside the coefficient wait,
+on top of the re-enabled per-launch reset with an SM-arrival barrier: step 1 stays **0.4739**, the same number the
+2-replay run, the reset-only run and the stock build give. That invariance is the open question for the kernel owner:
+either the reset/barrier is not actually ordering the counters (its `gen_s * gridDim.x` arrival accounting is a
+guess -- the NBAR branch never used `g.arrive`), or the tensor the harness dumps as `streams_out` is not the one the
+post writes. The print (`-DDSV41_HCP_DEBUG`, eager, so printf is not swallowed) is the tool for both: it showed
+`cnt_before=1` before the reset fix; re-running it with the reset+barrier in place says which of the two it is.
+All kernel edits are reverted; the tree carries only the harness probes and these notes.

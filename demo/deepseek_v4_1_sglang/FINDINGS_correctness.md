@@ -19062,3 +19062,26 @@ barrier (~400 us a step by the run script's own measurement) and is the correctn
 `by_reader` buffers are still excluded from `g.resets` in both branches (`host.cuh` fills them once and `continue`s),
 so the 0xFF-prefilled slots -- `wkv_part` among them -- stay un-re-armed even there; the harness's
 `DSV41_E2E_FFILL=wkv_part` covers that one, which is why a combined NBAR=0 + FFILL run is the one to read.
+
+### 13.ar.243 the mHC post never waited for its mailbox: `hc_post_combine` had exactly one `cnt_wait` (the coefficients)
+
+`hc_post_combine_task` reads `sent` -- the `sum_store` node's `[GPUS][T][H]` attention output -- through
+`g.rv + SOFF + rg_set()`, and its only `cnt_wait` was `coef_cnt` (13.ar.242). Nothing ordered that read against the
+`sum_store` of its own launch, so the post took the previous launch's mailbox, i.e. the previous step's attention
+output; the arithmetic of 13.ar.239 (corr 0.99978 with exactly that combination) is that read. The producer's counter
+is `SEND::counter`, one increment per task (`sum_store.cuh` 285), grid `SEND::x * SEND::y * SEND::z`.
+
+Adding the wait alone is not enough in this build: with the `STATIC_NO_START_BARRIER` branch's only per-launch reset
+disabled (13.ar.148, 13.ar.242), the counter still carries the previous launch's 40 and the new wait passes
+immediately. So the pair is required:
+
+1. `reset_next_set` re-enabled and writing the *live* set (`dbuf_par`, pinned to 0 -- the generated kernels take no
+   `g_par1`), plus an SM-arrival barrier in `kernel_begin` before any task, so the counters are genuinely zero at the
+   start of every launch. (The two-set design did not need the barrier because it reset the set the next launch uses.)
+2. `cnt_wait(cnt_now(g) + SEND::counter, SEND::x * SEND::y * SEND::z)` beside the coefficient wait, so the mailbox
+   read is ordered behind this launch's `sum_store`, with the same release/acquire pair.
+
+The reset alone changes nothing (measured, step 1 stays 0.4739); the mailbox wait on top of it is the measurement to
+read. Cost: the barrier is the ~400 us a step the NBAR build was built to avoid, and the resets are the stores
+13.ar.148 measured at 13-23 us -- correctness first, and both are recoverable once the wait that actually matters is
+known (the reset is only needed because the counter is absolute).
