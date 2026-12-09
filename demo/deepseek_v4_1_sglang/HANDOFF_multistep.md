@@ -176,3 +176,13 @@ The next step for the owner: `sparse_attn` s window read path vs the `window_cac
 `kv_post` use -- the same address, but the replay s reads do not observe post-capture stores. Compare the address
 the kernel s map/buf slot holds at capture vs at replay, and whether the window task reads through a staged/prefetched
 copy (`SA_V4_STAGE`, `cp.async`) whose contents are not refreshed per launch.
+
+## Update 6: the step is not frozen -- it responds to its token
+
+Feeding a different token into step 1 (201 instead of 361, same position) moves step 1 s streams by **0.79** while
+step 0 (same token in both runs) is bit-identical. So the layer recomputes with the step s input; the defect is a
+stale piece of state, not a frozen step. Combined with everything above, the surviving suspects are all inside the
+attention task s own state: the ring rows it reads (pre-capture wipes visible, post-capture wipes invisible, even
+though kv_post s writes to the same address land and match the oracle), and the o -> act_quant -> wo_a -> wo_b chain s
+waits. The re-capture-per-step path (`DSV41_E2E_RECAPTURE_EACH`) does not change step 1 (0.4739), so it is not the
+graph s capture-time snapshot either.
