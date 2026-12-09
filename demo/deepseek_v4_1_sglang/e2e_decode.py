@@ -3548,6 +3548,18 @@ if _GEN_N > 0:
                 torch.cuda.synchronize(dev)
                 if RANK == 0:
                     log("[preload] i=%d wrote token %d for step %d" % (_i, _pt, _i + 1))
+        if os.environ.get("DSV41_E2E_XFILL"):
+            # (rebuild 2026-12-09) the mHC post's `sent` arrives through the sum_store mailbox in the exchange
+            # region, documented as 0xFF-filled and re-armed by its reader. With REARM off nothing re-arms it,
+            # so the post consumes the previous launch's attention output (measured: corr 0.99978 with exactly
+            # that combination). Refill the region with the sentinel before the replay so its poll must wait.
+            for _la in attn:
+                _xv = getattr(_la, "exchange_view", None)
+                if _xv is not None and _xv.numel():
+                    _xv.view(torch.uint8).fill_(0xFF)
+            torch.cuda.synchronize(dev)
+            if RANK == 0 and _i == 0:
+                log("[xfill] refilled every layer's exchange region with 0xFF before each replay")
         _ff = os.environ.get("DSV41_E2E_FFILL")
         if _ff:
             # (rebuild 2026-12-09) candidate fix, harness side only: the kv_post path consumes the PREVIOUS launch's
