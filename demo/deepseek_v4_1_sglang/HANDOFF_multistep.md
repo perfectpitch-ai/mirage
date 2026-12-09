@@ -230,3 +230,23 @@ What remains is that the graph replay does not observe post-capture stores to `E
 Update 5) even though it does observe them for `x`/`streams`. The re-capture-per-step run had the rows updated
 after the capture, so it is consistent with this too. That -- which memory the graph s kernels actually read at
 replay -- is the single question left, and it is inside the megakernel/graph plumbing.
+
+## Update 9 (sharpest dynamics): our chain converges to its FIRST-step fixed point by layer 39
+
+Our own step 1 against our own step 0, per layer (streams_out):
+
+| layer | corr | relRMS |
+|---|---|---|
+| L00 | 0.6455 | 0.7897 |
+| L01 | 0.9459 | 0.3299 |
+| L05 | 0.9978 | 0.0667 |
+| L20 | 0.99992 | 0.0124 |
+| L39 | **1.00000** | **0.00186** |
+
+Whatever the step s inputs (all verified fresh), the last layer s streams land within 0.19 pct of the first step s --
+the chain has a strong attractor. The reference s chain does not: its L39 streams are 2692 at step 1 and **654** at
+step 2 (a 4x smaller regime), while ours grow 19.7x from L20 to L39 at every step against the reference s 4.6x at
+step 2. L20 is where the two still agree (138.6 vs 143.3), and the divergence is in layers 21-39 -- exactly the
+`compress_ratio = 1` layers, whose compressed KV cache and indexer top-k are themselves per-step state. That is the
+next place to instrument: the compressed cache contents / indexer output at step 2 against the fixture, the same way
+the window ring was checked.
