@@ -18874,3 +18874,71 @@ the previous launch published. `kernel_begin` reads `gen = *g.gen_ptr + 1` in th
 later in it, after the SM-arrival barrier -- so under PDL the next launch can read the previous launch's generation
 number, and every structure indexed by `gen % 2` / `gen % EXCHANGE_SETS` (the double-buffered state, the exchange
 sets) is then one generation behind. `GPDL=0 EPDL=0` (no programmatic dependent launch) is the direct test.
+
+### 13.ar.236 the mHC post combines the PREVIOUS step's attention output and coefficients with this step's residual -- identified by arithmetic, not by inference
+
+The remaining step-1 error is now a solved equation. With the fixture's own layer-0 numbers, the forward formula
+`streams = ct_post * attn_out + ct_comb.T @ in` gives, against the fixture's step-2 `L00_st`:
+
+| what the post is fed | relRMS |
+|---|---|
+| this step's attention output + this step's coefficients | **0.0013** |
+| the previous step's attention output + this step's coefficients | 0.4723 |
+| the previous step's attention output + the previous step's coefficients | **0.4491** |
+| the megakernel, measured | **0.4495** |
+
+Four decimals. So at step 1 the post mixes the **previous launch's `sent`** (the attention output, delivered through the
+exchange mailbox) and the **previous launch's `coef`** (`hc_coef`) with the **current** residual streams (the one input
+the host writes by pointer, which is fresh). This also explains step 0 being right at every layer: its "previous
+launch" is the uncaptured eager step, i.e. the same token and position, so the stale inputs are the correct ones.
+
+**Ruled out in the same pass, each with a measurement:**
+- the CUDA graph: `GRAPH=0` (eager, per-layer rebinds, no capture) gives **identical** numbers
+  (0.0247 / 0.4495 / ...) -- the defect is in the kernel's per-launch protocol, not in the replay.
+- PDL: `GPDL=0 EPDL=0` changes nothing (the ring rows still lag); the launch-number/PDL hypothesis of 13.ar.235 is
+  **retracted**.
+- the input path: `x_q` (act_quant's output buffer) matches the quantization of the step's token **byte for byte**
+  (100 pct of 5120 bytes; 361 after step 1, 38783 after step 2), so act_quant/wkv/wq_a all read the current x.
+- x is live: `DSV41_E2E_ZERO_X_STEP1` (zero x and `zeros_R` before step 1) moves step 1's streams by **0.9471**, so
+  the chain reads it (13.ar.231's "a later replay does not read x" no longer holds after the Engram fix).
+- the q-path slots: refilling `wq_a_part`, `qr_q`, `wq_b_part`, `wo_a_part` with the poll sentinel does not move
+  step 1 (and `qr_q` is not a sentinel buffer -- filling it NaNs at step 2). `wkv_part` does (13.ar.235).
+- `hc_coef`/`hc_mix` filled with 0xFF NaNs the step from step 0 on: their consumers do not wait for this launch's
+  producer either, which is the same defect as the post's, seen from the other side.
+
+**Mechanism.** In a serving build (`STATIC_RESET_IN_KERNEL`) with `STATIC_REARM` unset (`REARM = false`,
+config.cuh), every buffer a launch or its reader would reset gets its 0xFF sentinel from `host.cuh` **once** and is
+then skipped: `if (b.by_reader) { cudaMemset(...); continue; }` never enters `g.resets`, so `kernel_begin` does not
+refill it each launch either. A consumer whose poll or counter wait is already satisfied then reads the previous
+launch's values. Single-step verify never sees it (the first launch finds the host's fill); a decode loop reads one
+launch behind at every node input, which is exactly the layer-0 ring lag of 13.ar.234 and the post lag here.
+
+**Prediction under test:** replaying each step's graph twice makes the second pass consume the first pass's outputs,
+i.e. the current step's values, so the post should see this step's `sent` and `coef`. `DSV41_E2E_EXTRA_REPLAYS=1`
+measures that (2x step cost; a correctness probe and a temporary harness fix, not the kernel fix).
+
+**Double replay does not fix it.** `EXTRA_REPLAYS=1` (each step's graph replayed twice, so a "one launch behind"
+consumer would see this step's values) moves step 1 from 0.4495 to **0.4739** -- no improvement. So the post is not
+reading "the previous launch"; it is reading a value whose protocol was satisfied long before.
+
+**Why the protocol is satisfied early (the mechanism the numbers fit).** The exchange region and the per-node
+wait counters are indexed by the launch generation, `egen = gen % EXCHANGE_SETS` with `EXCHANGE_SETS = 3`
+(core.cuh 657), and each layer's kernel advances `gen` once per launch (`gen = *gen_ptr + 1`, core.cuh 702, and
+`*gen_ptr = gen` at the end of the prologue). Before the decode loop the harness runs the same layers three more
+times: the capture warm-up pass, the captured pass itself and the uncaptured eager step. Those consume generations
+1, 2 and 3, so
+
+| step | launch number | generation reused from | what the consumer reads |
+|---|---|---|---|
+| 0 | 4 | the warm-up (same token 201 @ 27992) | correct by coincidence |
+| 1 | 5 | the capture pass (201 @ 27992) | exactly step 0's values |
+| 2 | 6 | the eager step (201 @ 27992) | again step 0's values |
+
+With `REARM` off (`config.cuh` 166-172, only `-DSTATIC_REARM` enables it) nothing re-arms those slots or counters:
+`host.cuh` 610 fills every `by_reader` buffer once and `continue`s, so it never reaches `g.resets`, and a monotonic
+per-generation counter that has been satisfied once stays satisfied. A consumer therefore never waits, and the
+generation it reads is the one three launches old -- which is why step 0 (whose three-launch-old writer used the same
+token and position) looks perfect and every later step is stale by one step's worth of values.
+
+This also explains why single-step verify has always been clean, why eager and graph agree exactly, and why fixing
+one buffer by hand (`wkv_part`) only fixes its own path.
