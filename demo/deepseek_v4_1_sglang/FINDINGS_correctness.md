@@ -18968,3 +18968,42 @@ so it never enters `g.resets`). The non-serving build (`DSV41_STATIC_SERVING=0`,
 calls `static_host_reset` before each launch, and that loop fills **every** entry of `s.resets`, `by_reader` ones
 included (`host.cuh` 992-1005). That is the one existing code path where no launch can consume a previous launch's
 sentinel buffer, so it is the clean test of "the protocol's reader-side re-arm is what is missing here".
+
+### 13.ar.239 what the stale terms are, exactly, and what has been tried against them
+
+The layer-0 step-1 streams in kernel order are, with the fixture's own numbers,
+
+    streams = ct_post(step 1) * attn(step 1) + ct_comb(step 1).T @ in(step 2)
+
+to **corr 0.99978 / relRMS 0.0209** (the correct combination, `a(step2)`, is 0.4496 away; `in(step1)` is
+0.7587-0.8277 away). So `attn` and `coef` are one *step* old, the residual is current, and the KV ring is one step
+old in its token but not its position (row 89 == K(201)@27993 while the position is 27993).
+
+Attempts against that, in order, each measured on the same 3-step golden trajectory:
+
+| attempt | step 1 L00 |
+|---|---|
+| baseline | 0.4495 |
+| `EXTRA_REPLAYS=1` (each step replayed twice) | 0.4739 |
+| `EXTRA_REPLAYS=2` (three times) | 0.4067 |
+| `DSV41_E2E_PRELOAD=1` (step i+1's embedding written before step i) | KV rows become correct, q breaks |
+| `DSV41_E2E_FFILL=wkv_part` (0xFF refill of that node buffer) | **KV rows correct**, streams unchanged |
+| `DSV41_E2E_ZERO_X_STEP1` (control) | x is live: 0.95 change |
+| `GPDL=0 EPDL=0` | 0.4495 (PDL is not involved; it stays on) |
+| `-DSTATIC_REARM` (via `EXTRA=`) | 0.4495 |
+| `GRAPH=0` (eager, per-layer rebinds) | 0.4495, bit-identical |
+| serving plan `GSLOTS=1 NKV=1` | 0.4492 (step 0 improves to 0.0039) |
+| host.cuh: `by_reader` buffers into the per-launch reset list (fresh build cache) | 0.4495, KV still stale |
+| `DSV41_X_FLAG=1 DSV41_X_FLAG_ATTN=1` (device flag protocol) | in flight |
+
+The reset-list fix is reverted; `e2e_decode` keeps the probes (PRELOAD, FFILL, XFILL, BUFD, INP) and `run_e2e40.sh`
+now honours an explicit `MIRAGE_STATIC_BUILD_CACHE` (the cache does not hash the kernel headers: a header change
+otherwise silently reuses old .so files, which is how the first reset-list test measured "no change" on a stale
+build).
+
+The remaining explanation that fits every observation is a scheduling/protocol one *inside the launch*: the
+post's tasks read `sent` (the sum_store mailbox) and `coef` before this launch's producers have written them, and
+get the values left by the previous launch -- deterministic because the plan's task order is fixed. That is a
+compiler/plan dependency or mailbox-generation question, not something the harness can reorder from outside; the
+harness-side levers that would fix it (feed the post after the producers, or reset/re-arm its inputs per launch)
+have now been tried and are listed above.
