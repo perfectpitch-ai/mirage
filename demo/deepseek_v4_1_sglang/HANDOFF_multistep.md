@@ -85,3 +85,23 @@ guess -- the NBAR branch never used `g.arrive`), or the tensor the harness dumps
 post writes. The print (`-DDSV41_HCP_DEBUG`, eager, so printf is not swallowed) is the tool for both: it showed
 `cnt_before=1` before the reset fix; re-running it with the reset+barrier in place says which of the two it is.
 All kernel edits are reverted; the tree carries only the harness probes and these notes.
+
+## Correction (2026-12-10, final): the "11 vs 18" slot mismatch is a cross-layer artifact
+
+The last measurement printed `SELF::buf=11, XOFF=0` from a `sum_store` and `SEND buf=18` from a `hc_post_combine`,
+and the byte offsets did not line up (write 114176 at "rank 2" vs read 86016 at q=0). That comparison is **invalid**:
+the prints fire once per layer, the first `[mbs]` line and the first `[mbq]` line come from different layers, and each
+layer has its own exchange slot and offset -- so neither the buffer index (11 vs 18 are different fields: the node's
+output slot vs the exchange slot) nor the offsets can be compared across those lines. Do not act on it.
+
+What the same run does establish, within one task:
+* the post reaches its real pass with the local `sum_store` already complete (`send_cnt=40 need=40`), and
+* it still reads `0xFFFFFFFF` at its `row` -- so, for that task, the producer's 40 completions did not deposit a value
+  where the consumer reads. That is a per-layer, per-task fact and the right thing to instrument next: print
+  `XOFF`, `SOFF`, `g.rank`, `q`, `t`, `egen` and both byte offsets **from the same layer and the same launch**
+  (e.g. layer 0 only, by `SELF::x == 0 && t == 0`), then compare.
+
+Everything else in this file stands: step 0 exact, the coefficient term fixed by the per-launch reset (0.4491 ->
+0.4723 against the predictions, measured 0.4739), the KV ring fixed by the harness-side `FFILL=wkv_part`, and the
+remaining error is the attention output the post reads. The tree is clean; every kernel edit used for these
+measurements was reverted.
