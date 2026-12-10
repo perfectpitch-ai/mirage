@@ -2362,13 +2362,20 @@ def step():
                 else:
                     _la.sk.reset_state(_st_rst)
         _t1r = time.perf_counter()
-        # (rebuild 2026-12-10) the launch stream only: the reset is queued on it and nothing else has to drain
-        # (a device-wide synchronize also waits for every copy stream of the input writes).
-        torch.cuda.current_stream().synchronize()
-        _t2r = time.perf_counter()
+        # (rebuild 2026-12-10, 13.ar.255) DEVICE-ORDERED RENDEZVOUS instead of sync + host barrier: the all-reduce is
+        # queued on the launch stream behind the reset kernel, so this rank s part of it can only complete after its
+        # reset has, and the collective completes only when every rank contributed -- i.e. when every rank s reset is
+        # done. The host barrier this replaces showed multi-millisecond spikes from rank skew (13.ar.252-254).
+        _rdt = globals().get("_RST_RDV")
+        if _rdt is None:
+            _rdt = torch.zeros(1, dtype=torch.int32, device=dev)
+            globals()["_RST_RDV"] = _rdt
         if WORLD > 1:
-            dist.barrier()
-        _t3r = time.perf_counter()
+            dist.all_reduce(_rdt, op=dist.ReduceOp.SUM)
+        else:
+            torch.cuda.current_stream().synchronize()
+        _t2r = time.perf_counter()
+        _t3r = _t2r
         if RANK == 0 and os.environ.get("DSV41_E2E_STEP_RESET_TIME"):
             log("[srst] step %d: queue %.0f us, drain %.0f us, barrier %.0f us (%d modules)"
                 % (_STEP_NO[0], (_t1r - _t0r) * 1e6, (_t2r - _t1r) * 1e6, (_t3r - _t2r) * 1e6, len(_mods)))

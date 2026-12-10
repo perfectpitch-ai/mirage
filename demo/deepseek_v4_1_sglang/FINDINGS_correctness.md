@@ -19323,3 +19323,34 @@ Golden top-k, step i against the golden prediction for that step: **top-1 exact 
 top-5 **5/5 at steps 1-6** (step 0 is 4/5: rank 5 is a tie the golden file lists differently, top-1 exact).
 
 This is the state of the performance line before MTP: one token a step, 40 layers, TP8, correct end to end.
+
+### 13.ar.255 the cross-rank spikes are gone: a device-ordered rendezvous; and the 1930 us answer
+
+The per-step \`sync + dist.barrier()\` is replaced by a 1-element NCCL all-reduce **queued on the launch stream
+behind the reset kernel**: this rank's contribution can only complete after its reset has, and the collective
+completes only when every rank contributed -- exactly the rendezvous, with no host barrier and no skew spikes.
+Measured (8-step golden run):
+
+| | sync + host barrier (13.ar.254) | device-ordered rendezvous |
+|---|---|---|
+| reset phases | 12-18 us enqueue + 30-45 us fill + 96-225 us barrier (one 5.5 ms spike) | 10-11 us enqueue + 108-132 us fill+rendezvous |
+| step | 4.51-4.79 ms, one 9.05 ms outlier | **4.48-4.53 ms, min 4.49 / p90 4.52** |
+| TPOT (wall) | 6.92 ms (144.5 tok/s) | **6.87 ms (145.6 tok/s)** |
+
+Correctness: top-1 exact on **7 of 7** comparable golden steps, top-5 5/5 on steps 1-6.
+
+**Why this is 4.5 ms and not 1.93 ms.** The 1922.9 us / 1930 us figure was measured on a step whose consumers never
+waited for their producers -- it is the defect this session fixed (13.ar.234-245), not a fast correct step. The
+control run today, same tree, same build, same plan, same 8 steps, with the reset switched off
+(\`STEP_RESET=0 GRAPH=1 NBAR=1 SERVING=1\`): **2.33-2.50 ms a step, TPOT 4.69 ms (213 tok/s) -- and wrong** (step 1
+predicts 361 where the golden says 38783: the frozen-chain signature). So:
+
+    2.33-2.50 ms   the racing step (wrong)
+    4.48-4.53 ms   the same step with every consumer waiting for its producer (correct)
+    ~2.0 ms        the dependency chain itself -- the price of correctness, not overhead
+    0.12 ms        the whole per-step reset + rendezvous
+
+The 1922.9 us differs from today's 2.4 ms racing number because it came from a different build/flags and from
+\`--reps\` replays of one step (which also hides the waits); it was never a correct decode step. Recovering it now
+means shortening the chain's critical path inside the kernel (PDL is on; the remaining serialization is the
+per-node release/acquire structure), which is the kernel owner's optimisation space.
