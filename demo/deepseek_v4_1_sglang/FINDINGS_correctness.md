@@ -19203,3 +19203,12 @@ Measured (3 steps, golden trajectory, 40 layers, TP8, GRAPH=1 NBAR=1 SERVING=1):
 Identical correctness to the host-reset build (13.ar.245) at a third of its cost (8.6-9.1 ms against 13-14 ms);
 the remaining 6 ms over the pure serving step is the 80 modules reset API calls plus the per-step sync/barrier, and
 is the next thing to shrink (a batched reset, or resetting only the counters and the 0xFF slots).
+
+**Default-config validation (only DSV41_E2E_GEN=3 + the golden FORCE list, everything else default):** the run
+script now selects the serving build + STEP_RESET + the kernel head. Top-1 exact on **3 of 3** steps; step 1 and
+step 2 golden top-5 **5/5**; L00 0.0247 / 0.0216 / 0.0187; step 7.6-8.9 ms.
+
+Remaining speed work (next): 8.6-9.1 ms -> 2.6 ms. The reset is 80 modules x their `s.resets` per step; the
+candidates are (a) reset only the node counters and the 0xFF slots, leaving the exchange generations to their
+generation protocol, (b) one batched C entry that walks every registered module, (c) reset the counters in the
+step's first graph instead of the host stream.
