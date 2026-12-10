@@ -32,9 +32,9 @@ import kernel_torch as _kt  # noqa: E402
 
 def _hc_split(mixes, hc_scale, hc_base, hc, sinkhorn_iters, eps, **kw):
     m = mixes.float()
-    pre = torch.sigmoid(m[:, :hc] * hc_scale[0] + hc_base[:hc]) + eps
-    post = 2.0 * torch.sigmoid(m[:, hc:2 * hc] * hc_scale[1] + hc_base[hc:2 * hc])
-    comb = (m[:, 2 * hc:].view(-1, hc, hc) * hc_scale[2] + hc_base[2 * hc:].view(hc, hc))
+    pre = torch.sigmoid(m[..., :hc] * hc_scale[0] + hc_base[:hc]) + eps
+    post = 2.0 * torch.sigmoid(m[..., hc:2 * hc] * hc_scale[1] + hc_base[hc:2 * hc])
+    comb = (m[..., 2 * hc:].reshape(*m.shape[:-1], hc, hc) * hc_scale[2] + hc_base[2 * hc:].view(hc, hc))
     comb = torch.softmax(comb, dim=-1) + eps
     for _ in range(sinkhorn_iters):
         comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
@@ -48,6 +48,17 @@ model.fp8_gemm = _kt.fp8_gemm
 model.fp4_gemm = _kt.fp4_gemm
 model.sparse_attn = _kt.sparse_attn
 model.hc_split_sinkhorn = _hc_split
+
+_orig_einsum = torch.einsum
+
+
+def _einsum(eq, *ops):
+    # (13.ar.307c) the model s fp8 weight einsums (wo_a) against bf16 activations: dequant to float
+    ops2 = [o.float() if o.dtype in (torch.float8_e4m3fn, torch.bfloat16) else o for o in ops]
+    return _orig_einsum(eq, *ops2)
+
+
+torch.einsum = _einsum
 
 device = torch.device("cuda:0")
 cfg = json.load(open(CK + "/config.json"))["text_config"]
@@ -124,10 +135,10 @@ def draft(main_hidden, anchor_ids):
     x = None
     main_x = None
     for st in stages:
-        if st.main_proj is not None:
+        if getattr(st, "main_proj", None) is not None:
             mx = st.main_norm(st.main_proj(main_hidden))
             ids = torch.full((bs, args.dspark_block_size), args.dspark_noise_token_id, dtype=torch.long, device=device)
-            ids[:, 0] = anchor_ids[:, 0]
+            ids[:, 0] = anchor_ids.reshape(bs, -1)[:, 0]
             x = torch.nn.functional.embedding(ids, embed_w)
             x = x.unsqueeze(2).repeat(1, 1, args.hc_mult, 1)
             main_x = mx
@@ -153,10 +164,9 @@ if __name__ == "__main__":
     run = sorted(glob.glob("/opt/dlami/nvme/saboxu/runs/e2e40_vt37.*"))
     R = run[-1]
     _st = [np.load(os.path.join(R, "gen_st%02d.npy" % L)) for L in (37, 38, 39)]
-    # streams_out [T][HC*HID]: collapse to the first hc copy as the target hidden
+    # streams_out [T][HC*HID]: collapse to the first hc copy as the target hidden; [1][n][15360]
     h3 = torch.cat([torch.from_numpy(a[1].reshape(4, 5120)[0]) for a in _st], dim=-1).to(device).float()
-    h3 = h3.unsqueeze(0).repeat(2, 1)
-    ids = torch.tensor([[201, 361, 38783, 33251, 1698, 7709, 81118], [201, 361, 38783, 33251, 1698, 7709, 81118]],
-                       dtype=torch.long, device=device)  # placeholder anchor rows (row1 = position 27993)
-    out = draft(h3.repeat(2, 1), ids)
+    h3 = h3.unsqueeze(0).unsqueeze(0)
+    ids = torch.tensor([[201]], dtype=torch.long, device=device)  # the anchor at position 27992
+    out = draft(h3, ids)
     print("[ref] official draft ids:", out.tolist())

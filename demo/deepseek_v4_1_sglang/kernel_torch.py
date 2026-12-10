@@ -28,11 +28,10 @@ def act_quant(x, block_size=128, scale_fmt=None, scale_dtype=torch.float32, inpl
     m = z.view(*z.shape[:-1], z.shape[-1] // block_size, block_size)
     amax = m.abs().amax(-1, keepdim=True).clamp_min(1e-30)
     s = _pow2_round(amax / FP8_MAX)
-    q = (m / s).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn).reshape(z.shape)
-    s_out = _scale_out(s.squeeze(-1), scale_dtype)
+    q = (m / s).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
     if inplace:
-        return (q.to(x.dtype) * _e8m0(s_out).unsqueeze(-1).repeat(1, 1, block_size)).reshape(z.shape) if False else q.float().reshape(z.shape) * s.reshape(z.shape)
-    return q, s_out
+        return (q.float() * s).reshape(z.shape).to(x.dtype)
+    return q.reshape(z.shape), _scale_out(s.squeeze(-1), scale_dtype)
 
 
 def fp4_act_quant(x, block_size=32, inplace=False, scale_dtype=torch.float8_e8m0fnu, **kw):
@@ -49,8 +48,14 @@ def fp4_act_quant(x, block_size=32, inplace=False, scale_dtype=torch.float8_e8m0
 def _deq8(a, a_s, block=128):
     af = a.view(torch.float8_e4m3fn).float()
     s = a_s.float() if a_s.dtype != torch.float8_e8m0fnu else _e8m0(a_s)
+    if s.dim() == 2 and af.dim() == 2 and s.shape == (af.shape[0], af.shape[1] // 32):
+        return (af.view(af.shape[0], af.shape[1] // 32, 32) * s.unsqueeze(-1)).reshape(af.shape)  # per-32 act rows
     if s.dim() == 2:                       # a weight: per-32 col AND per-32 row chunks
+        if af.dim() == 1:
+            af = af.unsqueeze(0)
         R, C = af.shape[-2], af.shape[-1]
+        if s.shape != (R // 32, C // 32):
+            raise RuntimeError("deq8: af %s scale %s (R//32,C//32)=(%d,%d)" % (tuple(af.shape), tuple(s.shape), R // 32, C // 32))
         return (af.view(R // 32, 32, C // 32, 32) * s[:, None, :, None]).reshape(af.shape)
     nb = af.shape[-1] // block             # an activation: per- along the columns
     s2 = s.reshape(*af.shape[:-1], nb, 1)
