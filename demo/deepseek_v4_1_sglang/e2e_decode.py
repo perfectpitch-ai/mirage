@@ -3823,6 +3823,11 @@ if _GEN_N > 0:
                 globals()["_STEP_LOGITS"] = _slog
                 if RANK == 0:
                     log("[draft] block %d markov drafts at %d: %s (golden drafts %s)" % (_s, _P, _dt, _draft))
+                if os.environ.get("DSV41_E2E_SPEC_DSPARK", "0") != "0":
+                    # (13.ar.298) THE DSPARK DRAFTS AS THE BLOCK S DRAFTS: the verify + accept must still emit the
+                    # golden trajectory (spec decoding s correctness is drafter-independent) -- fewer accepts when
+                    # the drafter is off, the emitted tokens unchanged. The correctness proof for the DSpark path.
+                    _draft = _dt[:]
             _slog_dbg = globals().pop("_STEP_LOGITS", None)
             _t0 = time.perf_counter()
             _out = _block_launch([_emitted[-1]] + _draft, _P)
