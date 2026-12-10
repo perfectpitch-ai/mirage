@@ -1398,6 +1398,9 @@ class StaticMegakernel(PersistentKernel):
         output: DTensor,      # the latent [T, D] bf16 (the node's buffer): rows of tokens whose group completed
         ratio: int,           # the compress ratio R (1 or 2)
         req_slots: DTensor = None,   # R = 2: [T] int64, each token's row in the state (a graph tensor, set before the launch)
+        state_prev: DTensor = None,  # R = 2 (optional): [T] int64, the row whose state copy the pool's OTHER slot
+                                     # comes from (a verify block stages one state copy per position; serving leaves it
+                                     # unbound and the row reads its own copy)
         state: DTensor = None,   # R = 2: the pooling state [slots, R, 2, D] fp32 (per slot and ring row kv | score; a graph tensor kept
                                  # across launches, read and written by pointer)
         eps: float = 1e-20,   # norm_eps
@@ -1425,7 +1428,11 @@ class StaticMegakernel(PersistentKernel):
             assert state.num_dims == 4 and (state.dim(1), state.dim(2), state.dim(3)) == (ratio, 2, D)
             assert req_slots is not None and req_slots.num_dims == 1 and req_slots.dim(0) == T
             self._dtypes("compressor_layer", req_slots=(req_slots, int64))
-            slots += [self._tensor_slot(state), self._tensor_slot(req_slots)]
+            if state_prev is not None:
+                self._dtypes("compressor_layer", state_prev=(state_prev, int64))
+                assert state_prev.num_dims == 1 and state_prev.dim(0) == T
+            slots += [self._tensor_slot(state), self._tensor_slot(req_slots),
+                      -1 if state_prev is None else self._tensor_slot(state_prev)]
         self._add_node("compressor", (T, 1, 1), block_dim, [input, gamma, positions, output],
                        [(0, -1, -1), (-1, -1, -1), (0, -1, -1), (0, -1, -1)], [D, ratio, float_bits(eps)],
                        out_buffer=lambda n: (T * D * 2, -1, False), counters=1, buf_slots=slots, cost_inputs=[0])

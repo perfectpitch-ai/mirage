@@ -127,6 +127,10 @@ def state_tensors(variant: str, ratio: int, csrc: bool, cap: int, dev) -> dict:
     if variant.startswith("full") and ratio == 2:
         s["cmp_state"] = torch.zeros(T, ratio, 2, D, dtype=torch.float32, device=dev)   # per token, ring row: kv | score
         s["req_slots"] = torch.arange(T, dtype=torch.int64, device=dev)
+        # (13.ar.285) the pool's other-slot source: a verify block stages one state copy per position and sets this
+        # to the previous row (row 0 -> 0, the committed ring); serving leaves it as the arange too (row t reads
+        # copy t-1 -- the harness sets req/prev per purpose before each launch, this is only the initial value)
+        s["state_prev"] = torch.arange(T, dtype=torch.int64, device=dev)   # serving: the ring, the row reads its own copy
     return s
 
 
@@ -243,7 +247,8 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         cmp_part, latent = nt((T, w["cmp_weight"].shape[0]), float32, "cmp_part"), nt((T, D), bfloat16, "latent")
         mpk.gemm_tile_layer(input=a("x"), weight=a("cmp_weight"), output=cmp_part)
         mpk.compressor_layer(input=cmp_part, gamma=a("cmp_norm_weight"), positions=pos, output=latent, ratio=ratio,
-                             state=a("cmp_state") if ratio == 2 else None, req_slots=a("req_slots") if ratio == 2 else None)
+                             state=a("cmp_state") if ratio == 2 else None, req_slots=a("req_slots") if ratio == 2 else None,
+                             state_prev=a("state_prev") if ratio == 2 else None)
         mpk.ckv_post_layer(input=latent, positions=pos, freqs=freqs, output=a("compress_cache"), ratio=ratio,
                            pages=a(kv_pages))
         wk_part = nt((T, 128), float32, "wk_part")

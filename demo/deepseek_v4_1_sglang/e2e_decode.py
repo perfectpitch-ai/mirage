@@ -3731,9 +3731,23 @@ if _GEN_N > 0:
                     _pg[len(_VT):] = _cp + 2 * _pc
             _rsx = _sa.w.get("req_slots")
             if _rsx is not None:
-                _rsx.fill_(int(_rsx[0].item()))
+                # (fix 13.ar.285) PER-POSITION STATE STAGING (the reference's per-position compressor state): row t
+                # writes state copy t, and the pool's other ring slot comes from copy t-1 (state_prev). Row 0 reads
+                # copy 0, the committed ring -- so the same-copy read IS the ring for it. The copies are per-block
+                # scratch; after acceptance the harness commits copy k (the last accepted row) into copy 0. This is
+                # what makes the SPEC loop's blocks independent: a rejected row can no longer clobber the state the
+                # next block's first pool reads (with a single shared copy, rows k+2 of the same block did).
+                _rsx.copy_(torch.arange(T, dtype=torch.int64, device=dev))
+                _sp = _sa.w.get("state_prev")
+                if _sp is not None:
+                    _sp.copy_(torch.clamp(torch.arange(T, dtype=torch.int64, device=dev) - 1, min=0))
                 if T > len(_VT):
-                    _rsx[len(_VT):] = 2
+                    _rsx[len(_VT):] = T - 1   # padding rows share the last copy: their state is junk nobody reads
+                _stx = _sa.w.get("cmp_state")
+                if _stx is not None:
+                    # the ring as of the eager step: the load put the fixture in copy  (= req_pool_indices[0],
+                    # 1 here) and the eager's row 0 added position 27992's kv to slot 0 there. copy 0 becomes it.
+                    _stx[0].copy_(_stx[1])
         if os.environ.get("DSV41_E2E_BUFD"):
             os.makedirs(os.path.join(a.out, "bufd"), exist_ok=True)   # (13.ar.283) rank0 may save before the later makedirs
             _rs = attn[2].w.get("req_slots")

@@ -75,6 +75,7 @@ __device__ __forceinline__ void compressor_task(float const *part,
                                                 int const *pos,
                                                 float *state,
                                                 long long const *req,
+                                                long long const *prev,
                                                 __nv_bfloat16 *out,
                                                 uint32_t *done_cnt,
                                                 int t) {
@@ -119,11 +120,16 @@ __device__ __forceinline__ void compressor_task(float const *part,
         cnt_wait(done_cnt, (uint32_t)t);
       }
 #endif
+      // (fix 13.ar.285) state_prev: with per-position state staging (a verify block stages one state copy per
+      // token, the reference s per-position compressor state), the other ring slot comes from the PREVIOUS
+      // token s copy. Without it (serving), from this row s own copy -- the ring semantics, unchanged: row 0 s
+      // "previous" is copy 0, the committed ring, so the same-copy read is right for it too.
+      float *const st_o = (prev != nullptr) ? state + (size_t)prev[t] * R * 2 * D : st0;
       if (fires) {
         float4 const *a =
-            reinterpret_cast<float4 const *>(st0 + (1 - slot) * 2 * D + c);
+            reinterpret_cast<float4 const *>(st_o + (1 - slot) * 2 * D + c);
         float4 const *b =
-            reinterpret_cast<float4 const *>(st0 + (1 - slot) * 2 * D + D + c);
+            reinterpret_cast<float4 const *>(st_o + (1 - slot) * 2 * D + D + c);
 #pragma unroll
         for (int h = 0; h < 2; h++) {
           float4 const u = a[h], v = b[h];
@@ -198,9 +204,13 @@ __device__ __forceinline__ void run_compressor(Maps const &,
                 "compressor: its GEMM's K parts in slots (at most 8)");
   float *state = nullptr;
   long long const *req = nullptr;
+  long long const *prev = nullptr;
   if constexpr (R > 1) {
     state = buf_at<float>(g, slot_at<BUF_SLOTS, 2>());
     req = buf_at<long long const>(g, slot_at<BUF_SLOTS, 3>());
+    if constexpr (slot_at<BUF_SLOTS, 4>() >= 0) {
+      prev = buf_at<long long const>(g, slot_at<BUF_SLOTS, 4>());
+    }
   }
   compressor_task<D, R, CW::v[2], CW::y, PARAMS::v[2]>(
       buf_at<float const>(g, CW::buf),
@@ -208,6 +218,7 @@ __device__ __forceinline__ void run_compressor(Maps const &,
       buf_at<int const>(g, slot_at<BUF_SLOTS, 1>()),
       state,
       req,
+      prev,
       buf_at<__nv_bfloat16>(g, SELF::buf),
       g.cnt + SELF::counter,
       tk.x);
