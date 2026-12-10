@@ -1053,15 +1053,14 @@ for L in range(a.layers):
             _pos = torch.arange(_P, _P + T, dtype=torch.int32, device=dev)
             # (13.ar.300) the reference's forward_embed: the RAW token embedding (the stage's attn_norm normalizes
             # inside; pre-norming here double-normalizes)
-            # (13.ar.304) THE REFERENCE S DRAFT INPUT: x = main_x = main_norm(main_proj(cat of the last 3
-            # layers hidden)) at the anchor, repeated over the query rows (an MTP-style draft consumes the target s
-            # projected hidden -- the reason main_proj exists -- not the token embedding).
-            _h3a = torch.cat([attn[_L].w["x_out"].view(T, HID)[0].float() for _L in (37, 38, 39)], dim=-1)
-            _mxa = (_h3a @ W_PROJ.float().t())
-            _mxa = (_mxa * torch.rsqrt(_mxa.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * MN_W).bfloat16()
-            _xn = _mxa.unsqueeze(0).repeat(T, 1).contiguous()
-            _R = _emb_dev[_toks].unsqueeze(1).repeat(1, HC, 1).contiguous()
-            x_c = _xn
+            # (13.ar.305) THE OFFICIAL DRAFT INPUT (model.py forward_embed): draft_input_ids[:, 0] = the anchor,
+            # the rest = dspark_noise_token_id (128799); x = the RAW embedding of those ids, the streams = the same
+            # expanded over hc. main_x goes to the ATTENTION as the window KV seed (the prefix fill), not the input.
+            _ids = torch.full((T,), 128799, dtype=torch.long, device=dev)
+            _ids[0] = _toks[0]
+            _ev = _emb_dev[_ids]
+            _R = _ev.unsqueeze(1).repeat(1, HC, 1).contiguous()
+            x_c = _ev.contiguous()
             for _st in range(3):
                 y_c = DRAFT[_st].run(x_c, _pos, _R)
                 _wait(DRAFT[_st], "draft attn %d" % _st)
@@ -3845,15 +3844,16 @@ if _GEN_N > 0:
             _hb = torch.stack(_H3[-128:])
             _nh = _hb.shape[0]
             _hpos0 = _p0 + 1 - _nh
-            # (13.ar.302) THE MEGAKERNEL'S KV SOURCE: the prefix rows' KV via the TOKEN ids' own chain (embedding ->
-            # the stages' norms -> q/K/V; sgl_nvidia_mega draft_stage0.rows_fn), NOT the main_x projection. The
-            # prefix tokens are the emitted trajectory.
-            _ptok = torch.tensor(_emitted[_hpos0 - 27993:_hpos0 - 27993 + _nh], dtype=torch.long, device=dev)
+            # (13.ar.305) the prefix rows' KV = wkv(main_x) -- the official model.py passes main_x to the attention
+            # which "seeds the window KV cache" from it. main_x = main_norm(main_proj(cat of the target layers 37-39
+            # hidden)).
             for _c0 in range(0, _nh, T):
                 _rows = list(range(_c0, min(_c0 + T, _nh)))
-                _xf = _emb_dev[_ptok[_rows]].contiguous()
-                _pad = _xf[-1:].repeat(T - len(_rows), 1)
-                _xf = torch.cat([_xf, _pad], 0).contiguous()
+                _hx = _hb[_rows].to(dev)
+                _mx = _hx @ W_PROJ.float().t()
+                _mx = (_mx * torch.rsqrt(_mx.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * MN_W).bfloat16()
+                _pad = _mx[-1:].repeat(T - len(_rows), 1)
+                _xf = torch.cat([_mx, _pad], 0).contiguous()
                 _posw = torch.full((T,), _hpos0 + _rows[-1], dtype=torch.int32, device=dev)
                 _posw[:len(_rows)] = torch.arange(_hpos0 + _rows[0], _hpos0 + _rows[0] + len(_rows),
                                                   dtype=torch.int32, device=dev)
