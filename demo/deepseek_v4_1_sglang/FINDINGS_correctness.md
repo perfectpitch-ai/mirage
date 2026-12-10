@@ -19212,3 +19212,27 @@ Remaining speed work (next): 8.6-9.1 ms -> 2.6 ms. The reset is 80 modules x the
 candidates are (a) reset only the node counters and the 0xFF slots, leaving the exchange generations to their
 generation protocol, (b) one batched C entry that walks every registered module, (c) reset the counters in the
 step's first graph instead of the host stream.
+
+### 13.ar.249 where the per-step reset's 6 ms goes, and why the exchange can't be skipped
+
+Instrumented (\`DSV41_E2E_STEP_RESET_TIME=1\`, 80 modules, steps 3-6):
+
+    [srst] queue 3584 us, drain 25 us, barrier 138 us
+    [srst] queue 4196 us, drain 38 us, barrier 244 us
+    [srst] queue 3918 us, drain 30 us, barrier 212 us
+    [srst] queue 3724 us, drain 30 us, barrier 182 us
+
+So the cost is the **host-side enqueue**: ~50 us a module, ~10 memsets each (counters, exchange generations, the
+0xFF slots) = ~800 CUDA calls a step. The device work is 25-38 us and the cross-rank barrier 140-240 us; both are
+negligible. Running the reset inside the first graph would remove the host cost but needs a device-side cross-rank
+rendezvous (a peer must not write into this GPU's exchange copy before this GPU's reset lands) -- the NBAR build
+has no start barrier, so that ordering does not exist today.
+
+Skipping the exchange region is **not** an option: \`DSV41_E2E_STEP_RESET=2\` (counters + 0xFF slots only, exchange
+left to its generation protocol) brings back the frozen behaviour -- step 1 L00 0.4729, L39 norm 2740 against the
+reference's 654, golden top-5 1/5 then 0/5. The exchange generation is part of what a step must start from.
+
+Next speed step, in order of value: (1) one device-side fill kernel per step over a host-built list of
+(ptr, bytes, value) dumped once from every module at start-up (a single launch, ~0 host cost, keeps the barrier);
+(2) if the exchange reset can be made selective, reset only the generations the step actually reads.
+EOF marker: keep the correctness milestone as it stands -- 3/3 steps top-1 exact at 7.6-9.1 ms.

@@ -1365,7 +1365,15 @@ static PyObject *py_reset_state(PyObject *self, PyObject *args) {
   int gpu = 0;
   unsigned long long stream;
   if (!PyArg_ParseTuple(args, "iK", &gpu, &stream)) return NULL;
-  static_host_reset_state(gpu, reinterpret_cast<cudaStream_t>(stream));
+  static_host_reset_state(gpu, reinterpret_cast<cudaStream_t>(stream), 0);
+  Py_RETURN_NONE;
+}
+static PyObject *py_reset_state_mode(PyObject *self, PyObject *args) {
+  (void)self;
+  int gpu = 0, mode = 0;
+  unsigned long long stream;
+  if (!PyArg_ParseTuple(args, "iKi", &gpu, &stream, &mode)) return NULL;
+  static_host_reset_state(gpu, reinterpret_cast<cudaStream_t>(stream), mode);
   Py_RETURN_NONE;
 }
 static PyObject *py_launch_stream(PyObject *self, PyObject *args) {
@@ -1456,6 +1464,7 @@ static PyMethodDef StaticMethods[] = {
   {"elapsed_func", py_elapsed, METH_NOARGS, "per GPU the microseconds between the events around the last launch's kernel"},
   {"set_device_func", py_set_device, METH_VARARGS, "(device): the CUDA device of GPU 0, before init_func"},
   {"launch_stream_func", py_launch_stream, METH_VARARGS, "(stream, pdl): one launch on the caller's stream (one GPU, serving build)"},
+  {"reset_state_mode_func", py_reset_state_mode, METH_VARARGS, "(gpu, stream, mode): reset_state with mode 2 = skip the exchange region"},
   {"reset_state_func", py_reset_state, METH_VARARGS,
    "(gpu, stream): queue this layer s per-step reset -- every buffer the host-reset build resets before each launch "
    "(counters, exchange generations, 0xFF slots) -- once on the caller's stream (a decode step: one reset, then the "
@@ -1534,6 +1543,10 @@ class StaticKernel:
         The serving build s kernel_begin does not reset them (13.ar.242), so without this a decode step recomputes
         the previous one; with it the step s launches are ordered behind a single reset."""
         self.module.reset_state_func(0, int(stream))
+
+    def reset_state_mode(self, stream: int, mode: int = 0):
+        """reset_state with a mode: 2 skips the exchange region (only the counters and the 0xFF slots)."""
+        self.module.reset_state_mode_func(0, int(stream), int(mode))
 
     def zero_gen_sm(self, stream: int, value: int = 0):
         """Set the per-SM launch number to `value` on the caller's stream (13.ar.21). The launch after this one reads

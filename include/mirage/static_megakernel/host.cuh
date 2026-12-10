@@ -1014,11 +1014,20 @@ static void static_host_reset(int r,
 // launch, which costs a host round trip per sublayer (80 a step, 13-14 ms). This queues the same reset -- every
 // entry of s.resets, which includes the counters, the exchange generations and the by_reader slots -- once per
 // step on the caller's stream, so the whole step's graph launches are ordered behind one reset.
-static void static_host_reset_state(int r, cudaStream_t st) {
+// mode 0: every entry (what the host-reset build does per launch). mode 2: skip the exchange region -- its
+// generations are the protocol's own; the node counters and the 0xFF-prefilled slots are what the decode step needs
+// (measured in 13.ar.248, this is the cheaper subset).
+static void static_host_reset_state(int r, cudaStream_t st, int mode = 0) {
   using namespace static_host;
   if (r < 0 || (size_t)r >= g_gpus.size()) return;
   GpuState &s = g_gpus[(size_t)r];
+  unsigned char *rv0 = reinterpret_cast<unsigned char *>(s.g.rv);
+  unsigned char *rv1 = rv0 + (size_t)static_mk::EXCHANGE_SETS * static_mk::EXCHANGE_SET;
   for (BufReset const &b : s.resets) {
+    if (mode == 2) {
+      unsigned char *p = reinterpret_cast<unsigned char *>(b.p);
+      if (p >= rv0 && p < rv1) continue;   // an exchange generation: the protocol s business
+    }
     fill_buf_reset(b, st);
   }
 }

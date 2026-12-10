@@ -2341,11 +2341,22 @@ def step():
                      if getattr(m, "sk", None) is not None]
             globals()["_STEP_RESET_MODS"] = _mods
         _st_rst = torch.cuda.current_stream().cuda_stream
+        _rmode = int(os.environ.get("DSV41_E2E_STEP_RESET", "1"))
+        _t0r = time.perf_counter()
         for _la in _mods:
-            _la.sk.reset_state(_st_rst)
+            if _rmode >= 2:
+                _la.sk.reset_state_mode(_st_rst, _rmode)
+            else:
+                _la.sk.reset_state(_st_rst)
+        _t1r = time.perf_counter()
         torch.cuda.synchronize(dev)
+        _t2r = time.perf_counter()
         if WORLD > 1:
             dist.barrier()
+        _t3r = time.perf_counter()
+        if RANK == 0 and os.environ.get("DSV41_E2E_STEP_RESET_TIME"):
+            log("[srst] step %d: queue %.0f us, drain %.0f us, barrier %.0f us (%d modules)"
+                % (_STEP_NO[0], (_t1r - _t0r) * 1e6, (_t2r - _t1r) * 1e6, (_t3r - _t2r) * 1e6, len(_mods)))
     if DRIFT_US is not None and RANK == DRIFT_US[0]:   # (12.59.10) this rank starts its step late: the drift injection
         torch.cuda._sleep(int(DRIFT_US[1] * 1e-6 * _DRIFT_CLK))
     if HOP_ON and HOP is not None and HOP_RESET:
