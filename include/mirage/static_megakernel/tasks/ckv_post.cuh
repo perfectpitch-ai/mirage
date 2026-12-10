@@ -33,7 +33,6 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
                 "ckv_post: 512 columns, 16 per lane of warp 0; RoPE on the "
                 "last 64 (lanes 28..31)");
   int const l = threadIdx.x & 31, c = 16 * l, p = pos[t];
-  bool const fires_like = (p + 1) % R == 0 && p / R < CAP;
   // warp 0, a group completed (its row in the cache: none past the cache)
   if (threadIdx.x < 32 && (p + 1) % R == 0 && p / R < CAP) {
     bool const rope = c >= D - RD;

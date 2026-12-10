@@ -20011,3 +20011,18 @@ then).
 Result (vt39): block 0 at pos 27993 accepted 5/5, emitted [38783, 33251, 1698, 7709, 81118], bonus 8180 == golden;
 launch 26.0 ms, commit 2.4 ms (the launch includes the harness's fills and syncs; perf is the next phase). The
 gen loop's own greedy trajectory (GEN=16 run) provides the longer golden list for the multi-block test.
+
+### 13.ar.288 THE MULTI-BLOCK DRIFT'S ROOT: the spec block set _GEN_PENDING, and step() then ran positions.add_(1) --
+### every row was verified at p+1 (a parity flip: an even row 0 never fired ckv, its group row stayed empty, the
+### state slots landed on the wrong parity). The verify block never set it, which is why it was bit-exact.
+
+Found by a latent probe inside ckv_post_task (the latent's raw bf16 at the store's row): block row 0's latent was
+never written (the 0xFFFF slot's remains), and the marker showed the ckv task ran with an EVEN p. The sentinel test
+(req_slots=[3]*8) then placed every state write correctly in copy 3, killing the "+1 copy" reading of the dumps --
+the shift was in the POSITION, not the slot. step() advances positions when _GEN_PENDING is set (the gen loop's own
+convention); the spec block wrote p..p+5 AND set the flag, so the kernels saw p+1..p+6. Effects measured: the L2
+compress_cache group row 13996 empty (a zero-quantised store never happened), the state slots parity-flipped, the
+topk/compressed reads off by one position -- a ~0.048 logits drift per block that accumulated and flipped block 1's
+second row's argmax. The fix: the block sets the positions explicitly and does NOT set _GEN_PENDING (the verify
+block's convention). Off-by-one measurement notes: the gen's gen_logits_i corresponds to position 27992+i (i=0 is
+the eager step).

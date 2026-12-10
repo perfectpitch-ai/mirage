@@ -3611,17 +3611,29 @@ if _GEN_N > 0:
                 _sp = _sa.w.get("state_prev")
                 if _sp is not None:
                     _sp.copy_(torch.clamp(torch.arange(T, dtype=torch.int64, device=dev) - 1, min=0))
+                if os.environ.get("DSV41_E2E_SENT"):   # (13.ar.288) the sentinel: where do the writes land?
+                    _rsx.fill_(3); _sp.fill_(3)
                 if T > _NB:
                     _rsx[_NB:] = T - 1
                 _stx = _sa.w.get("cmp_state")
                 if _stx is not None:
                     _stx[0].copy_(_stx[1])                   # the ring as of the eager step
         torch.cuda.synchronize(dev)
+        if RANK == 0 and os.environ.get("DSV41_E2E_SPECD"):
+            _sa2 = attn[2]
+            print("[spec-setup] req", _sa2.w["req_slots"].tolist())
+            print("[spec-setup] prev", _sa2.w["state_prev"].tolist())
+            print("[spec-setup] pages[0]", _sa2.w["compress_pages"][0].tolist(), "pages[5]", _sa2.w["compress_pages"][5].tolist())
+            print("[spec-setup] state copy0 %.5f copy1 %.5f" % (float(_sa2.w["cmp_state"][0].abs().mean()), float(_sa2.w["cmp_state"][1].abs().mean())))
+            _sap = attn[2].w["state_prev"]
+            print("[spec-setup] req final", _sa2.w["req_slots"].tolist(), "prev", _sap.tolist())
 
         def _block_launch(_toks, _P):
             """One launch verifying _toks (rows 0.._NB-1) at positions _P..: returns the rows' argmax."""
             assert len(_toks) == _NB
-            _GEN_PENDING[0] = True
+            # (fix 13.ar.288) DO NOT set _GEN_PENDING: step() then runs positions.add_(1) (the gen loop's own
+            # advance), and the rows would be verified at p+1 -- the measured symptom was the row 0 of a block
+            # reading an even position (no ckv fire, an empty group row, the state slots parity-flipped).
             for _t, _tok in enumerate(_toks):
                 _ev = _emb_dev[_tok].float()
                 _xn = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0v).to(dtype=torch.bfloat16)
@@ -3665,7 +3677,6 @@ if _GEN_N > 0:
             torch.cuda.synchronize(dev)
             step()
             torch.cuda.synchronize(dev)
-            _GEN_PENDING[0] = False
             return [int(torch.argmax(_GEN_LOGITS[_t]).item()) for _t in range(_NB)]
 
         def _commit(_P, _k):
@@ -3700,9 +3711,25 @@ if _GEN_N > 0:
                 _k += 1
             _bonus = _out[_k]
             _t1 = time.perf_counter()
+            if os.environ.get("DSV41_E2E_DUMPS"):
+                _db = os.path.join(a.out, "spec")
+                os.makedirs(_db, exist_ok=True)
+                for _t in range(_NB):
+                    np.save(os.path.join(_db, "b%d_p%d_row%d_logits.npy" % (_s, _P + _t, _t)),
+                            _GEN_LOGITS[_t].float().cpu().numpy())
+                # (13.ar.288) the block s caches/state, for the byte comparison against the sequential run
+                for _L2 in (2, 20):
+                    for _nm in ("compress_cache", "compress_idx", "cmp_state", "window_cache"):
+                        _t2 = attn[_L2].w.get(_nm)
+                        if _t2 is not None:
+                            np.save(os.path.join(_db, "b%d_L%d_%s.npy" % (_s, _L2, _nm)),
+                                    _t2.view(torch.uint8).cpu().numpy())
             _commit(_P, _k)
             _t2 = time.perf_counter()
             _PERF.append((_t1 - _t0, _t2 - _t1))
+            if RANK == 0 and os.environ.get("DSV41_E2E_SENT"):
+                _mq = attn[2].w["cmp_state"]
+                print("[sent] post-block copy means:", [round(float(_mq[c].abs().mean()), 4) for c in range(8)])
             if RANK == 0:
                 log("[spec] block %d at pos %d: accepted %d/%d, emitted %s, next %d (launch %.1f ms, commit %.1f ms)"
                     % (_s, _P, _k, _BLK, _draft[:_k], _bonus, 1e3 * (_t1 - _t0), 1e3 * (_t2 - _t1)))
@@ -4312,6 +4339,15 @@ if _GEN_N > 0:
             import numpy as _np
             _np.save(os.path.join(a.out, f"gen_logits_{_i}.npy"),
                      _GEN_LOGITS[0].float().cpu().numpy())
+            # (13.ar.288) the same per-step caches the spec block dumps: the sequential reference for the
+            # multi-block byte comparison
+            _gd = os.path.join(a.out, "cache"); os.makedirs(_gd, exist_ok=True)
+            for _L2 in (2, 20):
+                for _nm in ("compress_cache", "compress_idx", "cmp_state", "window_cache"):
+                    _t2 = attn[_L2].w.get(_nm)
+                    if _t2 is not None:
+                        _np.save(os.path.join(_gd, f"s{_i}_L{_L2}_{_nm}.npy"),
+                                 _t2.view(torch.uint8).cpu().numpy())
         if _DUMPS:
             _lh = int(_GEN_LOGITS[0].view(torch.int32).to(torch.int64).sum().item())
             _lm = float(_GEN_LOGITS[0].max().item())
