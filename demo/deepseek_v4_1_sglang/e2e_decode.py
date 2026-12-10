@@ -3980,6 +3980,10 @@ if _GEN_N > 0:
                     log("[draft] block %d markov drafts at %d: %s (golden drafts %s)" % (_s, _P, _dt, _draft))
                 if os.environ.get("DSV41_E2E_DLDUMP"):
                     import numpy as _npr3
+                    _hm = getattr(_moes[2], "w", {}).get("x_out") if "_moes" in dir() else None
+                    if _hm is not None:
+                        _npr3.save(os.path.join(a.out, "dl_hidden.npy"),
+                                   _hm.view(-1, HID).float().cpu().numpy())
                     for _jj in range(min(3, _dl.shape[0])):
                         _npr3.save(os.path.join(a.out, "dl_s%d_r%d.npy" % (_s, _jj)), _dl[_jj].float().cpu().numpy())
                 if os.environ.get("DSV41_E2E_SPEC_DSPARK", "0") != "0":
