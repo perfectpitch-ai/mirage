@@ -1042,6 +1042,9 @@ for L in range(a.layers):
                 _wait(DRAFT[_st], "draft prefix %d" % _st)
                 _sync()
 
+        with safe_open(os.path.join(a.checkpoint, idx["mtp.0.attn_norm.weight"]), "pt") as _h:
+            AN0_W = _h.get_slice("mtp.0.attn_norm.weight")[:].float().to(dev)
+
         def _draft_forward(_toks, _P):
             """(13.ar.294) THE DSPARK DRAFT FORWARD: x = the per-token normed embed, the streams R = the embed over hc;
             three stages of attn -> moe chained through the modules' y; the last stage's moe carries the shared head.
@@ -1050,9 +1053,13 @@ for L in range(a.layers):
             _pos = torch.arange(_P, _P + T, dtype=torch.int32, device=dev)
             # (13.ar.300) the reference's forward_embed: the RAW token embedding (the stage's attn_norm normalizes
             # inside; pre-norming here double-normalizes)
-            _ev = _emb_dev[_toks]
-            _R = _ev.unsqueeze(1).repeat(1, HC, 1).contiguous()
-            x_c = _ev.contiguous()
+            _ev = _emb_dev[_toks].float()
+            # (13.ar.303) the reference s boundary.pre: the first stage s attn_norm applies to the raw embedding
+            # (the StaticAttn graph carries no input norm -- the main chain gets it from the previous sublayer s
+            # gamma_next; a standalone draft stage needs its own mtp.0.attn_norm)
+            _xn = (_ev * torch.rsqrt(_ev.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * AN0_W).bfloat16()
+            _R = _emb_dev[_toks].unsqueeze(1).repeat(1, HC, 1).contiguous()
+            x_c = _xn.contiguous()
             for _st in range(3):
                 y_c = DRAFT[_st].run(x_c, _pos, _R)
                 _wait(DRAFT[_st], "draft attn %d" % _st)
