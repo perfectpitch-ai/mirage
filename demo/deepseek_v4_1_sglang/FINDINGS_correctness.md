@@ -20198,3 +20198,19 @@ DSpark drafter's first correctness evidence. The acceptance stays low because th
 committed rows (the fixture replay has no prefill hidden; a serving run's 128-row window fills it). Next, in
 order: the megakernel's stage-0 token-chain KV semantics (sgl_nvidia_mega draft_stage0.rows_fn), the serving-like
 prefix fill, the confidence head, and the acceptance-rate measurement as the drafter's quality bar.
+
+### 13.ar.305b THE REFERENCE TOOL: the checkpoint BUNDLES the official inference code -- models/DeepSeek-V4.1-
+### Flash-1017/inference/model.py -- and its DSpark draft classes can be instantiated directly (the next step)
+
+model.py holds the official draft semantics (Block with the mHC hc_mixes/hc_pre/hc_post + the Sinkhorn comb,
+Attention wq_a/q_norm/wq_b/wkv/kv_norm/rope/sink/wo_a/wo_b with the window KV cache, MoE top-6 + shared,
+DSparkMarkovHead/DSparkConfidenceHead, and the DSpark draft layer subclassing it). The comparison route: import
+those classes (sys.path to inference/), build the ModelArgs from config.json (alpha already lists dspark_noise_token_id
+128799, block_size 5, target ids [37,38,39]), instantiate the three mtp layers, load the checkpoint's mtp.* weights
+through its loader, and run main_x = main_norm(main_proj(cat(x_out[37..39]))) -> forward_embed -> the stages ->
+forward_head (the head + the markov walk) on the same 128-position warm trajectory + anchor our harness used. The
+official base_logits then pin the remaining difference in our kernel draft (base_logits vs ours per slot; the
+tolerance bars are NUMERICS in sgl_nvidia_mega dspark draft.py: draft_markov tokens max_abs 0.0, step_logits rel
+2^-7). All conventions are now known and implemented on our side (13.ar.305): the noise-token input, the raw
+embed, the hc streams, the main_x window-KV seed, block 5, the markov add/sample. Our drafts are plausible but
+misaligned; the official run is the scale required to close the last mile.
