@@ -3578,7 +3578,26 @@ if _GEN_N > 0:
     _GEN_LOGITS = moe[-1].w["logits"]
     # (rebuild 2026-12-10) the per-step reset (see step()): every module of the step, so the counters and the 0xFF
     # slots of all 40 layers are reset once before the step s launches instead of the serving build never doing it.
+    if EG_ON:
+        # (rebuild 2026-12-10, 13.ar.256) every step's Engram rows, once: the fixture's files, in step order.
+        _eg_pre = {}
+        for _L in sorted(EG_HOST):
+            if _L >= a.layers:
+                continue
+            _rows = []
+            for _st in range(_GEN_N + 1):
+                _f = os.path.join(PRE, "layers", f"step{_st + 1}", f"L{EG_HOST[_L]:02d}_eg_emb.f32")
+                if not os.path.exists(_f):
+                    break
+                _rows.append(torch.from_numpy(__import__("numpy").fromfile(_f, dtype=np.float32)).to(dev).bfloat16())
+            if len(_rows) == _GEN_N + 1:
+                _eg_pre[_L] = torch.stack(_rows)
+        globals()["_EG_PRE"] = _eg_pre if _eg_pre else None
     _STEP_RESET = os.environ.get("DSV41_E2E_STEP_RESET", "0") != "0"
+    # (rebuild 2026-12-10, 13.ar.256) the per-step diagnostics (the 517 KB logits copy, the KV dumps, the three
+    # `.item()` syncs) are off by default: each one drains the step's replay and writes to disk, and together they
+    # were ~2 ms of the wall time the TPOT line is measured on. Validation runs set DSV41_E2E_DUMPS=1.
+    _DUMPS = os.environ.get("DSV41_E2E_DUMPS", "0") != "0"
     _STEP_RESET_MODS = [m for m in (list(attn) + list(moe) + list(ATTN_TAIL) + list(attn_post)
                                    + [f[0] for f in FSUB] if FUSE else list(attn) + list(moe) + list(ATTN_TAIL) + list(attn_post))
                         if getattr(m, "sk", None) is not None]
@@ -3739,12 +3758,19 @@ if _GEN_N > 0:
                 if _L >= a.layers:
                     continue
                 _shift = int(os.environ.get("DSV41_E2E_EG_SHIFT", "0"))
-                _f = os.path.join(PRE, "layers", f"step{_i + 1 + _shift}", f"L{EG_HOST[_L]:02d}_eg_emb.f32")
-                if os.path.exists(_f):
-                    _row = torch.from_numpy(__import__("numpy").fromfile(_f, dtype=np.float32)).to(dev).bfloat16()
-                    # copy INTO the bound tensor: a replay uses the address captured at capture, so
-                    # replacing the object would not reach the graph
-                    EG_EMB[_L].copy_(_row.view(1, -1).expand(T, -1))
+                # (rebuild 2026-12-10, 13.ar.256) PRELOADED at start-up: the fixture's rows are static, so the step
+                # does a device-to-device copy instead of a read + a host conversion + an H2D (the last ~0.2 ms of
+                # the wall budget the TPOT line is measured on).
+                _pre = globals().get("_EG_PRE")
+                if _pre is not None and _L in _pre and 0 <= _i + _shift < _pre[_L].shape[0]:
+                    EG_EMB[_L].copy_(_pre[_L][_i + _shift].view(1, -1).expand(T, -1))
+                else:
+                    _f = os.path.join(PRE, "layers", f"step{_i + 1 + _shift}", f"L{EG_HOST[_L]:02d}_eg_emb.f32")
+                    if os.path.exists(_f):
+                        _row = torch.from_numpy(__import__("numpy").fromfile(_f, dtype=np.float32)).to(dev).bfloat16()
+                        # copy INTO the bound tensor: a replay uses the address captured at capture, so
+                        # replacing the object would not reach the graph
+                        EG_EMB[_L].copy_(_row.view(1, -1).expand(T, -1))
         if RANK == 0 and os.environ.get("DSV41_E2E_EGBIND") and _i == 0:
             # (rebuild 2026-12-10) does the per-step Engram row tensor reach the graph? The whole chain repeating
             # the previous step s trajectory points at layer 1 s Engram REPLACE: if the graph holds a different
@@ -3894,14 +3920,14 @@ if _GEN_N > 0:
                 if _t.numel() == T * HC * HID:
                     _t.view(T, HC, HID)[0].copy_(_emb_dev[_tok].expand(HC, HID))
         torch.cuda.synchronize(dev)
-        if RANK == 0:
+        if RANK == 0 and _DUMPS:
             import numpy as _npx
             _npx.save(os.path.join(a.out, f"xin_{_i}.npy"),
                       x[0].float().cpu().numpy())
             log("[xin] step%d tok=%d x_norm=%.4f x_sum=%.4f"
                 % (_i, _tok, float(x[0].float().norm()), float(x[0].float().sum())))
         _wall = (time.perf_counter() - _wall0) * 1e6
-        if RANK == 0:   # this step's first layers, for the fixture's per-step reference rows
+        if RANK == 0 and _DUMPS:   # this step's first layers, for the fixture's per-step reference rows
             import numpy as _np
             for _L in (0, 1, 2):
                 if _L < len(attn):
@@ -3909,15 +3935,18 @@ if _GEN_N > 0:
                     if _v is not None:
                         _np.save(os.path.join(a.out, f"gen_L{_L:02d}_{_i}.npy"),
                                  _v.float().cpu().numpy())
-        if RANK == 0:   # the full distribution per step, for the golden top-k comparison
+        if RANK == 0 and _DUMPS:   # the full distribution per step, for the golden top-k comparison
             import numpy as _np
             _np.save(os.path.join(a.out, f"gen_logits_{_i}.npy"),
                      _GEN_LOGITS[0].float().cpu().numpy())
-        _lh = int(_GEN_LOGITS[0].view(torch.int32).to(torch.int64).sum().item())
-        _lm = float(_GEN_LOGITS[0].max().item())
+        if _DUMPS:
+            _lh = int(_GEN_LOGITS[0].view(torch.int32).to(torch.int64).sum().item())
+            _lm = float(_GEN_LOGITS[0].max().item())
+        else:
+            _lh, _lm = 0, float("nan")
         _toks.append(_tok); _wall_us.append(_wall); _dev_us.append(_e0.elapsed_time(_e1) * 1e3)
         _lhs.append(_lh)
-        if RANK == 0 and (_i < 8 or _i == _GEN_N - 1):
+        if RANK == 0 and _DUMPS and (_i < 8 or _i == _GEN_N - 1):
             if RANK == 0:   # did the step's KV write land, and does it survive to the next step?
                 import numpy as _np
                 _wc = attn[0].w.get("window_cache")

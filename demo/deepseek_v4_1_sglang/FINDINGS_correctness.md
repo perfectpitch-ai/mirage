@@ -19354,3 +19354,23 @@ The 1922.9 us differs from today's 2.4 ms racing number because it came from a d
 \`--reps\` replays of one step (which also hides the waits); it was never a correct decode step. Recovering it now
 means shortening the chain's critical path inside the kernel (PDL is on; the remaining serialization is the
 per-node release/acquire structure), which is the kernel owner's optimisation space.
+
+### 13.ar.256 the wall overhead, first pass: the per-step dumps and the Engram file reads
+
+TPOT is measured on the wall, so the harness's per-step diagnostics count. Three of them drained the step's replay
+and touched the disk every step: a 517 KB \`gen_logits\` copy, the KV/candidate dumps, and three \`.item()\` syncs
+(now behind \`DSV41_E2E_DUMPS=1\`); and the Engram rows were re-read with \`np.fromfile\` + a host conversion + an H2D
+each step (now preloaded once into one GPU tensor, the step is a device-to-device copy).
+
+| | before | after |
+|---|---|---|
+| device step (median) | 4.47 ms | **4.32 ms** |
+| TPOT (median, wall) | 6.87 ms (145.6 tok/s) | **6.44 ms (155.3 tok/s)** |
+
+Greedy decode with no forced tokens now reproduces the golden trajectory on its own for the seven steps the golden
+file covers (361, 38783, 33251, 1698, 7709, 81118, 8180), which is the end-to-end statement of the fix.
+
+**Topology it runs on:** 8 GPUs (\`torchrun --nproc_per_node=8\`), attention TP8 (64 heads / 8 = 8 a GPU); the MoE
+runs the balanced EP layout (\`-DDSV41_MOE_BALANCED_EP=1\`, in the run log): **two EP groups of four GPUs, both groups
+holding all 384 routed experts sharded TP4, the selected experts dealt between the groups inside the CUDA task** --
+i.e. TP8 attention + EP2 (TP4 in group), not a 16-GPU TP8xEP2.
