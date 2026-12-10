@@ -19167,3 +19167,16 @@ Reverted. Two workable directions, in order of cost:
 2. a harness-level "reset once per step" mode: the host memset of every layer s buffers once before the replay
    (intra-step order is the graph s job), which removes the 80 per-launch host round trips that make the host-reset
    path 12.8-14.3 ms a step. No such knob exists today (checked); it is a design change in the harness, not a flag.
+
+### 13.ar.247 the NBAR barrier, second attempt: the private counter word deadlocks too
+
+After the shared `g.arrive` collision (13.ar.246: 50 arrivals were already there at the first launch and the count
+was reset between launches -- it is shared across modules/launches), the barrier was moved to this kernel s own
+counter block, the last word (`g.cnt[NCNT-1]`, the node counters reach ~270 of 512), with the zeroing loop skipping
+it and a cumulative target `gen_s * gridDim.x`. A 2-layer smoke build (`GRAPH=0 NBAR=1 SERVING=1`, GEN=0) still
+hangs at the first step with every GPU at 100 pct.
+
+So the serving build s start synchronization is not something to reconstruct from outside: the arrival primitives it
+has are either shared or already accounted for elsewhere, and what is missing is the permission that the non-NBAR
+branch gets from its start barrier. The host-reset build remains the correct configuration (13.ar.245, 13-14 ms a
+step); the speed fix belongs to whoever owns `kernel_begin` s NBAR contract.
