@@ -19150,3 +19150,20 @@ Layer-0 streams: step 0 0.0247, step 1 0.0216, step 2 0.0187; L39 follows the re
 run_e2e40.sh now defaults `GRAPH=0 NBAR=0 DSV41_STATIC_SERVING=0` whenever `DSV41_E2E_GEN>0`, so a multi-step run
 is correct by default; `DSV41_E2E_GEN_HEAD_HOST=0` (the kernel s head) is the exact one (the host head lands one
 token ~192 off at steps >= 1).
+
+### 13.ar.246 the serving build s reset cannot be repaired by adding the reset+barrier naively: it deadlocks
+
+The obvious speed fix -- make the serving build (NBAR, `STATIC_RESET_IN_KERNEL`) reset what the host-reset build
+resets, without the host round trip -- was tried as a pair: host.cuh adds the `by_reader` buffers to the kernel s
+reset list and core.cuh s NBAR `kernel_begin` resets that list at the live set (`dbuf_par`), with an SM-arrival
+barrier in front of the tasks. Result: the run builds, enters the first step, and **hangs with every GPU at 100 pct**
+(no "one step done" after minutes). The barrier s accounting (`gen * gridDim.x` arrivals) is the non-NBAR branch s,
+and the NBAR path keeps its launch number per SM (`g.gen_sm`), so the target is not what the arrivals reach.
+
+Reverted. Two workable directions, in order of cost:
+1. give the NBAR branch a correct arrival barrier (the owner knows what `g.arrive` means there; the harness already
+   has `arrive`/`gen_ptr` behind `STATIC_SHARE_SLOTS`), then re-run this file s step-1/step-2 gate on the serving
+   build;
+2. a harness-level "reset once per step" mode: the host memset of every layer s buffers once before the replay
+   (intra-step order is the graph s job), which removes the 80 per-launch host round trips that make the host-reset
+   path 12.8-14.3 ms a step. No such knob exists today (checked); it is a design change in the harness, not a flag.
