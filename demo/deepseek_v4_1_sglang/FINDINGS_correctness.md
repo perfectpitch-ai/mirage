@@ -20319,3 +20319,12 @@ demo only approximates (streams copy 0). Our kernel s drafts are no worse relati
 reference is to the true trajectory. The DSpark acceptance-rate validation therefore requires the exact serving
 inputs (the target model s own hidden_states from its forward) on both sides -- the serving-level capture named
 in 13.ar.325. Every other layer of the drafter (implementations, semantics, controls, fixes) is in place.
+
+### 13.ar.331d THE SAME-ANCHOR SAME-INPUT DIFF (dl3): our draft s slot-0 logits are uncorrelated with the reference s
+### and ~2.7x smaller (|max| 13.4 vs 36.9, relRMS 1.07) -- a scale defect plus a content defect in our chain
+
+The first clean quantitative anchor for the drafter: the official reference with the exact hidden (the MoE x_out of
+37-39) gives slot 0 = 361 (golden); our kernel at the same anchor and input gives [26821, 87482, ...]. The
+magnitude gap (13.4 vs 36.9) points at our chain s scaling (the head s input norm / the hc gamma chain), the
+content gap at the semantic path. Next: compare the pre-head hidden (our last moe s x_out vs the reference s
+ref_logits dump at the same anchor) to split scale from content.
