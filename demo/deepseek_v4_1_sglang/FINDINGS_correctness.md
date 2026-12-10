@@ -20392,3 +20392,24 @@ Our kernel against the corrected reference (same anchor, same inputs):
   coef (pre [4], post [4] = [0.323, 0.024, 0.175, 0.005], comb 16).
 Next: the sublayer output / wo path of the draft attention (the y marker is zero under mHC; s = the sum_store s
 sent) -- compare s directly and against a same-input control.
+
+### 13.ar.336 THE DRAFT ATTENTION S POST PIPELINE AND CROSS-RANK REDUCE ARE EXACT; THE REMAINING GAP IS THE
+### SUBLAYER OUTPUT S ITSELF (ours absmean 0.524 vs the official 3.64, cos 0.42) -- the q/score/wo arithmetic
+### under a near-empty window
+
+Three controls settle the mHC half of the draft attention:
+1. R = 0 (DSV41_E2E_DRAFT_R0): the dumped coef is exactly the prediction from the base/scale (pre
+   [0.0305,0.9658,0.0319,0.0674], post [0.7053,0.7066,0.6682,0.5511]), and the streams copy ratios
+   [1.0,1.002,0.947,0.781] equal the post ratios [1.0,1.002,0.947,0.781] to 3 digits: streams = post * s
+   exactly (residual term 0). The hc mix -> coef -> post pipeline is right.
+2. With R = the embed, comb is doubly stochastic (col sums 1), so comb@R = R and streams = post*s + R; solving
+   elementwise gives one consistent s per row (the per-copy solves agree with R=0's S).
+3. All eight ranks' streams_out are bit-identical (maxdiff 0.0): the sum_store exchange reduce works.
+
+So the only remaining difference is OUR s vs the official attention output (ref_st0_ao): absmean 0.524 vs 3.637,
+cos 0.42, |a|/|b| 0.14. The inputs (normed embed, cos 1.0), the anchor/main_x KV (cos 0.9996), the weights
+(wq_a 62.5, wq_b 64.9, wkv 65.6, wo_a 68.8, wo_b 66.2; scales e8m0 117 = 2^-10) and the rope table (SWA: plain
+RoPE at rope_theta) are all verified. What is left is inside the attention: the q projection/rope, the
+sparse_attn score scale and sink over a window that is 127/133 ZERO rows (the main chain never exercises this:
+its ring is full from the prefill), and the wo_a group partials' arithmetic. Next: compare o_pre directly (dump
+the o_q buffer's e4m3 + scale before wo_a on both sides) and instrument the sparse_attn scores.

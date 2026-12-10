@@ -1124,6 +1124,10 @@ for L in range(a.layers):
                 _ids[0] = _toks[0]
             _ev = _emb_dev[_ids]
             _R = _ev.unsqueeze(1).repeat(1, HC, 1).contiguous()
+            if os.environ.get("DSV41_E2E_DRAFT_R0", "0") != "0":
+                # (13.ar.335) CONTROLLED: residual streams zero -> streams_out = post_j * s exactly, so the
+                # dumped post and the streams cross-check the hc_post application itself.
+                _R = torch.zeros_like(_R)
             # (13.ar.327) THE INPUT NORM: the StaticAttn graph carries no input norm (the main chain pre-normalizes,
             # its x absmean ~1.5); the draft must do the same -- the raw embed (absmean 0.10) starved every stage.
             _evf = _ev.float()
@@ -1152,9 +1156,20 @@ for L in range(a.layers):
             if os.environ.get("DSV41_E2E_DBDUMP", "0") != "0" and RANK == 0:
                 log("[db] x absmean %.5f pos %s R absmean %.5f" % (
                     float(x_c.float().abs().mean()), _pos[:4].tolist(), float(_R.float().abs().mean())))
+            _DSYNC = os.environ.get("DSV41_E2E_DRAFT_FULLSYNC", "0") != "0"
             for _st in range(3):
+                if _DSYNC:
+                    torch.cuda.synchronize(dev)
+                    dist.barrier(GROUP)
                 _atts[_st].run(x_c, _pos, _R)
                 _wait(_atts[_st], "draft attn %d" % _st)
+                if _DSYNC:
+                    torch.cuda.synchronize(dev)
+                    dist.barrier(GROUP)
+                if os.environ.get("DSV41_E2E_DLDUMP"):
+                    import numpy as _npr8
+                    _npr8.save(os.path.join(a.out, "dl_st%d_as_pre_r%d.npy" % (_st, RANK)),
+                               _atts[_st].w["streams_out"].view(T, HC, HID).float().cpu().numpy())
                 _sync()
                 # (13.ar.334) THE MAIN S SUBLAYER SHAPE (what _prepare_sublayers feeds StaticMoE): the attention s
                 # post writes the FFN s input as w["x_out"] (the normed hc collapse) and the FFN s residual as
