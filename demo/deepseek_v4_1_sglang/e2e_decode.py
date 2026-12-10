@@ -1009,6 +1009,26 @@ for L in range(a.layers):
             log("[draft] built %d draft attn + %d draft moe layers (swa, mtp.N): window_cache %s" %
                 (len(DRAFT), len(DRAFT_MOE),
                  tuple(DRAFT[0].w["window_cache"].shape) if "window_cache" in DRAFT[0].w else None))
+
+        def _draft_forward(_toks, _P):
+            """(13.ar.294) THE DSPARK DRAFT FORWARD: x = the per-token normed embed, the streams R = the embed over hc;
+            three stages of attn -> moe chained through the modules' y; the last stage's moe carries the shared head.
+            Returns its [T][V] logits. The prefix KV rows (wkv(main_x)) are NOT yet filled -- the first blocks' draft
+            windows are empty, a degraded drafter; the loop's correctness is unaffected."""
+            _pos = torch.arange(_P, _P + T, dtype=torch.int32, device=dev)
+            _ev = _emb_dev[_toks].float()
+            _xn = (_ev * torch.rsqrt(_ev.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * _g0v).to(torch.bfloat16)
+            _R = _emb_dev[_toks].unsqueeze(1).repeat(1, HC, 1).contiguous()
+            x_c = _xn
+            for _st in range(3):
+                y_c = DRAFT[_st].run(x_c, _pos, _R)
+                _wait(DRAFT[_st], "draft attn %d" % _st)
+                _sync()
+                m_c = DRAFT_MOE[_st].run(y_c, _R)
+                _wait(DRAFT_MOE[_st], "draft moe %d" % _st)
+                _sync()
+                x_c = m_c
+            return DRAFT_MOE[2].w["logits"]
     sm = Lm.StaticMoE(L, a.checkpoint, RANK, WORLD, dev, a.out, _pdl_l, pool, norm_next=not en,
                       mhc=MHC, stats=False, engram=en, gamma_name="norm.weight" if head else None,
                       engram_kv=_kv, head=head,
@@ -3746,6 +3766,11 @@ if _GEN_N > 0:
             _P = _p0 + 1                                      # the block's first row position
             _off = _P - 27991                                 # _GOLD[_off] = the token at _P + 1
             _draft = [_GOLD[_off + j] if 0 <= _off + j < len(_GOLD) else _tok0 for j in range(_BLK)]
+            if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
+                _dl = _draft_forward([_emitted[-1]] + _draft, _P)
+                _dt = [int(torch.argmax(_dl[t]).item()) for t in range(_NB)]
+                if RANK == 0:
+                    log("[draft] block %d drafts at %d: %s (draft list %s)" % (_s, _P, _dt, _draft))
             _t0 = time.perf_counter()
             _out = _block_launch([_emitted[-1]] + _draft, _P)
             _k = 0
