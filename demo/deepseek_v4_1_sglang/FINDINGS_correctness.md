@@ -20183,3 +20183,18 @@ last stage's collapsed hidden goes through the shared LM head; the markov walk t
 markov_w2(markov_w1[prev]) per slot. Our current forward feeds the normed anchor embedding with the main_x-based
 prefix rows -- the wrong chain for stage 0. Next: port the megakernel draft conventions (draft_step.DraftDecode /
 draft_stage0 / sm103/markov.py), or integrate those modules directly (the user's reuse suggestion).
+
+### 13.ar.300 RESULT (dw8): THE FIRST CORRECT DRAFT -- with the raw-embed input fix, block 4's first draft matched
+### (81118) and was ACCEPTED (1/5); the emitted tokens stay golden. The drafter works in the right direction; the
+### remaining error concentrates where the prefix window is thin (a fixture replay cannot fill it)
+
+[draft] block 4 at 27997: [81118, 3696, 4463, 79889, 6149] (golden [81118, 8180, 10499, 294, 710])
+[spec]  block 4: ACCEPTED 1/5, emitted [81118], next 8180
+[spec]  emitted 7 tokens: [361, 38783, 33251, 1698, 7709, 81118, 8180] (golden prefix: OK)
+
+The pre-norm removal (the raw token embedding, the reference's forward_embed) changed the drafts from the
+degenerate alternating garbage to position-dependent tokens, and produced the first accepted draft -- the
+DSpark drafter's first correctness evidence. The acceptance stays low because the prefix KV holds only the few
+committed rows (the fixture replay has no prefill hidden; a serving run's 128-row window fills it). Next, in
+order: the megakernel's stage-0 token-chain KV semantics (sgl_nvidia_mega draft_stage0.rows_fn), the serving-like
+prefix fill, the confidence head, and the acceptance-rate measurement as the drafter's quality bar.
