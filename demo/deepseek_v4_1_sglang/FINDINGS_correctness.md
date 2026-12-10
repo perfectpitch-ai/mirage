@@ -19416,3 +19416,28 @@ Two candidate micro-optimisations were tried:
   gather): **regressed catastrophically** -- device step 4.32 -> 174 ms, TPOT 214 ms (4.7 tok/s), reverted. The
   extra 1.2 GiB table sitting in front of the embedding rows evidently wrecks the step's memory behaviour; not worth
   chasing further.
+
+### 13.ar.259 device-side loop and the alternate launch plan: both blocked, with the blockers named
+
+**(a) The device-side loop.** Instrumented stage by stage (\`[dv] ...\`), the hang is **inside the first state
+update**, and it moved as the one allocating op moved:
+
+* plain \`torch.argmax\` -> hang at the argmax: the allocation's implicit device sync against the pending collective;
+* \`torch.max(..., out=preallocated)\` -> passes the argmax, hangs at the next allocating op (\`index_select\`);
+* plus an explicit \`current_stream().synchronize()\` at the top of the update -> hangs *in that sync*: **the step's
+  own replay never completes once the per-step host sync is removed**. So the graph-launch path and interleaved eager
+  ops do not compose here without the drain -- the same ordering gap as 13.ar.246/247 (a device-side gate), not an
+  allocation detail.
+
+Given 13.ar.258's phase measurement (host work is 0.55 ms of the 6.44 ms TPOT), the most this could have bought is
+~0.5 ms. Reverted; not worth more risk without the device-side gate.
+
+**(b) The five-launch plan (\`PROJ=1 XL=1\`) as a shorter chain.** Not reachable in this configuration: with
+\`--pdl 2\` it is rejected up front ("Mega projection slots require Mega Graph slots and --pdl 0"), and with
+\`EPDL=0\` the build refuses with "Mega projection slots require clustered wo_a, publishing wo_b and one mHC" -- a
+flag combination aimed at a different shape (the clustered/publishing epilogue), not this one. The step's chain is
+what the current plan gives; shortening it further is kernel-internal (per-node release/acquire structure), the
+kernel owner's space.
+
+State of the tree: 13.ar.258 (dumps off the hot path, Engram rows preloaded, phase instrument), device step 4.32 ms,
+TPOT 6.44 ms (155.3 tok/s), golden top-1 exact on every comparable step.
