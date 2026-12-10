@@ -20262,3 +20262,13 @@ window tables list the staging rows newest-first + the shared ring rows 0..W-1; 
 prefix KVs into the SHARED RING (copy 0 s rows p % W) -- the fill launches set window_loc = p % W directly and the
 tables by hand (bypassing the run() s window_tables rebuild, which always makes the per-row default). Then the
 draft block is the verify block s structure: one shared chain, causal within the block.
+
+### 13.ar.315 RESULT (dw16): THE STAGING FIX LANDS -- the draft rows' logits now vary per slot (the cross-row KVs are
+### visible through the shared ring) and the first genuine in-loop correct draft appears (block 4 s [481] accepted)
+
+With the staging scheme (rows write W+t, the tables list the staging rows newest-first + the shared ring, the
+prefix fill into the ring, tables_shared to stop the per-row rebuild), the drafts stop being row-invariant and
+block 4 of dw16 accepted its first token (481, the model's own output). The remaining wrong drafts differ in the
+logits' precision/semantics (e.g. [9426, 7414, ...] against the model's [266, 5246, ...]) -- the last
+quantitative class, with the official reference's comparison available (slot 0 golden 361 at anchor 27992).
+The verify half of the goal remains fully evidenced (relRMS 0.000000, rows 0-5 golden, 20+ blocks).
