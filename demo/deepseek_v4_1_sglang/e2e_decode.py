@@ -2329,6 +2329,23 @@ def step():
         # rank's own streams only; this orders the ranks.
         dist.barrier()
     Lm.set_launch_stream()                   # (all 80 launches are on this step's stream: cached, see _launch)
+    if os.environ.get("DSV41_E2E_STEP_RESET", "0") != "0":
+        # (rebuild 2026-12-10) ONE RESET PER STEP, on the launch stream, before any of the step s launches: the
+        # serving build s kernel_begin resets only 2-3 slots and never the 0xFF-prefilled ones (13.ar.242), so a
+        # decode step read the previous step s counters/slots and recomputed it (13.ar.234-245). The sync is what
+        # makes it a step boundary: every rank s reset has landed before any rank writes into the exchange region.
+        _mods = globals().get("_STEP_RESET_MODS")
+        if _mods is None:   # (the eager step runs before the GEN setup: build the list on first use)
+            _mods = [m for m in (list(attn) + list(moe) + list(ATTN_TAIL) + list(attn_post)
+                                 + ([f[0] for f in FSUB] if FUSE else []))
+                     if getattr(m, "sk", None) is not None]
+            globals()["_STEP_RESET_MODS"] = _mods
+        _st_rst = torch.cuda.current_stream().cuda_stream
+        for _la in _mods:
+            _la.sk.reset_state(_st_rst)
+        torch.cuda.synchronize(dev)
+        if WORLD > 1:
+            dist.barrier()
     if DRIFT_US is not None and RANK == DRIFT_US[0]:   # (12.59.10) this rank starts its step late: the drift injection
         torch.cuda._sleep(int(DRIFT_US[1] * 1e-6 * _DRIFT_CLK))
     if HOP_ON and HOP is not None and HOP_RESET:
@@ -3526,6 +3543,12 @@ if _GEN_N > 0:
     log(f"[gen] {_GEN_N} tokens from position {_POS_CUR[0]}, greedy; embedding table on {dev} "
         f"({_emb_dev.numel() * 2 / 2**30:.1f} GiB)")
     _GEN_LOGITS = moe[-1].w["logits"]
+    # (rebuild 2026-12-10) the per-step reset (see step()): every module of the step, so the counters and the 0xFF
+    # slots of all 40 layers are reset once before the step s launches instead of the serving build never doing it.
+    _STEP_RESET = os.environ.get("DSV41_E2E_STEP_RESET", "0") != "0"
+    _STEP_RESET_MODS = [m for m in (list(attn) + list(moe) + list(ATTN_TAIL) + list(attn_post)
+                                   + [f[0] for f in FSUB] if FUSE else list(attn) + list(moe) + list(ATTN_TAIL) + list(attn_post))
+                        if getattr(m, "sk", None) is not None]
     _g0_dev = g0.float().to(dev)                      # the layer-0 norm gamma, on the device (g0 is host)
     _toks, _dev_us, _wall_us, _lhs = [], [], [], []
     if RANK == 0:   # the head input as the fixture left it, before any decode step runs

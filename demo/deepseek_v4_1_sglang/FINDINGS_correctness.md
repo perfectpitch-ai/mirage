@@ -19180,3 +19180,26 @@ So the serving build s start synchronization is not something to reconstruct fro
 has are either shared or already accounted for elsewhere, and what is missing is the permission that the non-NBAR
 branch gets from its start barrier. The host-reset build remains the correct configuration (13.ar.245, 13-14 ms a
 step); the speed fix belongs to whoever owns `kernel_begin` s NBAR contract.
+
+### 13.ar.248 FIXED on the serving build: one host reset per decode step (GRAPH=1, NBAR=1, SERVING=1)
+
+The serving build is the one the step is fast on (2.6 ms), and 13.ar.242-247 showed its per-launch reset is gone
+(13.ar.148) and cannot be rebuilt inside kernel_begin (both barrier attempts deadlock). The fix moves it to the
+harness: a new binding, `static_schedule.reset_state(stream)` -> `static_host_reset_state` in host.cuh, queues --
+once per step, on the launch stream -- exactly what the host-reset build does before every launch: every entry of
+that layer s `s.resets` (the node counters, the exchange generations, the 0xFF-prefilled slots). e2e_decode calls
+it for every module of the step (`DSV41_E2E_STEP_RESET=1`), then one device sync and one cross-rank barrier, so the
+whole step s graph launches are ordered behind a single reset.
+
+Measured (3 steps, golden trajectory, 40 layers, TP8, GRAPH=1 NBAR=1 SERVING=1):
+
+| | step 0 | step 1 | step 2 |
+|---|---|---|---|
+| L00 streams | 0.0247 | **0.0216** | **0.0187** |
+| L39 streams | 0.0574 | **0.0881** (norm 653.8 vs 654.6) | **0.0877** (764.1 vs 773.1) |
+| golden top-5 | 4/5, top-1 exact | **5/5, top-1 exact** | **5/5, top-1 exact** |
+| step time | 9.07 ms | 8.99 ms | 8.56 ms |
+
+Identical correctness to the host-reset build (13.ar.245) at a third of its cost (8.6-9.1 ms against 13-14 ms);
+the remaining 6 ms over the pure serving step is the 80 modules reset API calls plus the per-step sync/barrier, and
+is the next thing to shrink (a batched reset, or resetting only the counters and the 0xFF slots).

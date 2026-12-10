@@ -1360,6 +1360,14 @@ static PyObject *py_rebind(PyObject *self, PyObject *args) {
   static_maps_dirty();
   Py_RETURN_NONE;
 }
+static PyObject *py_reset_state(PyObject *self, PyObject *args) {
+  (void)self;
+  int gpu = 0;
+  unsigned long long stream;
+  if (!PyArg_ParseTuple(args, "iK", &gpu, &stream)) return NULL;
+  static_host_reset_state(gpu, reinterpret_cast<cudaStream_t>(stream));
+  Py_RETURN_NONE;
+}
 static PyObject *py_launch_stream(PyObject *self, PyObject *args) {
   unsigned long long stream;
   int pdl;
@@ -1448,6 +1456,10 @@ static PyMethodDef StaticMethods[] = {
   {"elapsed_func", py_elapsed, METH_NOARGS, "per GPU the microseconds between the events around the last launch's kernel"},
   {"set_device_func", py_set_device, METH_VARARGS, "(device): the CUDA device of GPU 0, before init_func"},
   {"launch_stream_func", py_launch_stream, METH_VARARGS, "(stream, pdl): one launch on the caller's stream (one GPU, serving build)"},
+  {"reset_state_func", py_reset_state, METH_VARARGS,
+   "(gpu, stream): queue this layer s per-step reset -- every buffer the host-reset build resets before each launch "
+   "(counters, exchange generations, 0xFF slots) -- once on the caller's stream (a decode step: one reset, then the "
+   "whole step s launches ordered behind it; FINDINGS 13.ar.248)"},
   {"reset_gen_func", py_reset_gen, METH_VARARGS,
    "(stream): zero the launch number, the arrival count and this GPU's hello slot, on the caller's stream (a whole-step "
    "CUDA graph: inside the capture, so every replay starts where the first launch of the first replay did)"},
@@ -1515,6 +1527,13 @@ class StaticKernel:
         whole-step CUDA graph: the start barrier is `hello >= gen` on a counter that only grows, so without this the
         second replay of a graph does not wait for its peers at all -- FINDINGS 12.45.4)."""
         self.module.reset_gen_func(int(stream))
+
+    def reset_state(self, stream: int):
+        """(rebuild 2026-12-10) Queue this layer s per-step reset on the caller s stream: every buffer the host-reset
+        build resets before each launch (the node counters, the exchange generations, the 0xFF-prefilled slots).
+        The serving build s kernel_begin does not reset them (13.ar.242), so without this a decode step recomputes
+        the previous one; with it the step s launches are ordered behind a single reset."""
+        self.module.reset_state_func(0, int(stream))
 
     def zero_gen_sm(self, stream: int, value: int = 0):
         """Set the per-SM launch number to `value` on the caller's stream (13.ar.21). The launch after this one reads

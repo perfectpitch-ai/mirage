@@ -1007,6 +1007,22 @@ static void static_host_reset(int r,
 #endif
 }
 
+// (rebuild 2026-12-10) THE SERVING BUILD'S PER-STEP RESET, driven by the harness (static_schedule.reset_state).
+// The serving build's kernel_begin resets only a 2-3 entry list and never the 0xFF-prefilled slots (13.ar.242), so
+// from the second launch every consumer's wait passed on the previous launch's data and a decode step recomputed
+// the previous one (13.ar.234-245). The host-reset build repairs that by resetting every buffer before EVERY
+// launch, which costs a host round trip per sublayer (80 a step, 13-14 ms). This queues the same reset -- every
+// entry of s.resets, which includes the counters, the exchange generations and the by_reader slots -- once per
+// step on the caller's stream, so the whole step's graph launches are ordered behind one reset.
+static void static_host_reset_state(int r, cudaStream_t st) {
+  using namespace static_host;
+  if (r < 0 || (size_t)r >= g_gpus.size()) return;
+  GpuState &s = g_gpus[(size_t)r];
+  for (BufReset const &b : s.resets) {
+    fill_buf_reset(b, st);
+  }
+}
+
 #ifdef STATIC_RESET_IN_KERNEL
 // serving mode, a test harness, before a timed launch on GPU r's stream (no
 // host wait: the GPU runs the flush while the host queues the launch): read
