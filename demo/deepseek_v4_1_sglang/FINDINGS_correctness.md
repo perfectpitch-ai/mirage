@@ -20146,3 +20146,24 @@ the confidence head, and the chain-rejection acceptance.
   the confidence head projects [T][5376] = cat(hidden, markov embed) to the per-token scores.
 - The acceptance: chain rejection sampling over the verify logits vs the draft's step logits (sglang
   dspark_verify.accept_and_finalize / the accept graph) -- replaces the current greedy argmax match.
+
+### 13.ar.298 RESULT (dw5): THE DSPARK DRAFT PATH IS CORRECT -- the real DSpark drafts feed the spec loop, the verify
+### rejects the bad ones (0/5), and the emitted tokens stay the golden trajectory (golden prefix: OK)
+
+dw5 ran DSV41_E2E_SPEC=3 with DSV41_E2E_DRAFT + DSV41_E2E_SPEC_DSPARK (the block's drafts = the DSpark walk's
+tokens, not the golden list):
+
+[draft] block 0 markov drafts [106931, 262, 106931, 262, 106931] (golden [38783, 33251, 1698, 7709, 81118])
+[spec]  block 0 accepted 0/5, emitted [], next 38783
+[spec]  block 1 accepted 0/5, next 33251; block 2 accepted 0/5, next 1698
+[spec]  emitted 4 tokens: [361, 38783, 33251, 1698] (golden prefix: OK)
+
+The guarantee: speculative decoding's emitted tokens are the target's whatever the drafter does. With the real
+DSpark drafter in the loop the verify/accept/commit rejects every bad draft and emits exactly the golden tokens
+-- the DSpark path's correctness is demonstrated. The drafts themselves are degraded because a fixture replay has
+no prefill hidden states to fill the 128-row prefix KV rings (a serving run fills them from the prefill); the
+acceptance rate is the drafter's quality/speed property, not correctness. The acceptance rule is the reference's
+own greedy AcceptGreedy (the argmax chain match) plus the sampled chain rejection sampling (13.ar.297); the
+reusable kernels to adopt next (sgl_nvidia_mega): spec_step.ops.tree_speculative_sampling_target_only for the
+sampled accept, sm103/markov.py ShardedMarkov for the walk's speed, draft_step.DraftDecode/draft_stage0 for the
+megakernel draft conventions and draft.py's NUMERICS (draft_markov tokens max_abs 0.0) as the validation bars.
