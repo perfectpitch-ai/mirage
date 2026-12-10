@@ -3767,10 +3767,27 @@ if _GEN_N > 0:
             _off = _P - 27991                                 # _GOLD[_off] = the token at _P + 1
             _draft = [_GOLD[_off + j] if 0 <= _off + j < len(_GOLD) else _tok0 for j in range(_BLK)]
             if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
-                _dl = _draft_forward([_emitted[-1]] + _draft, _P)
-                _dt = [int(torch.argmax(_dl[t]).item()) for t in range(_NB)]
+                # (13.ar.295) THE DSPARK DRAFT: the draft forward over the anchor repeated (the MTP-style query), then
+                # the Markov walk -- logits_j = base_j + markov_w2(markov_w1[prev]) -- greedily, the reference's
+                # VanillaMarkov step (13.ar.294/295 findings). The prefix KV rings are still empty, so the drafts are
+                # degraded; the walk and the accept/commit bookkeeping are what this run validates.
+                _dl = _draft_forward([_emitted[-1]] * T, _P)
+                if "_MW1" not in globals():
+                    from safetensors import safe_open as _so
+                    globals()["_MW1"] = None
+                if globals()["_MW1"] is None:
+                    with safe_open(os.path.join(a.checkpoint, idx["mtp.2.markov_head.embed.weight"]), "pt") as _h:
+                        globals()["_MW1"] = _h.get_slice("mtp.2.markov_head.embed.weight")[:].to(dev).float()
+                    with safe_open(os.path.join(a.checkpoint, idx["mtp.2.markov_head.head.weight"]), "pt") as _h:
+                        globals()["_MW2"] = _h.get_slice("mtp.2.markov_head.head.weight")[:].to(dev).float()
+                _prev = int(_emitted[-1])
+                _dt = []
+                for _j in range(_NB - 1):
+                    _lg = _dl[_j].float() + torch.mv(globals()["_MW2"], globals()["_MW1"][_prev])
+                    _prev = int(torch.argmax(_lg).item())
+                    _dt.append(_prev)
                 if RANK == 0:
-                    log("[draft] block %d drafts at %d: %s (draft list %s)" % (_s, _P, _dt, _draft))
+                    log("[draft] block %d markov drafts at %d: %s (golden drafts %s)" % (_s, _P, _dt, _draft))
             _t0 = time.perf_counter()
             _out = _block_launch([_emitted[-1]] + _draft, _P)
             _k = 0
