@@ -2362,7 +2362,9 @@ def step():
                 else:
                     _la.sk.reset_state(_st_rst)
         _t1r = time.perf_counter()
-        torch.cuda.synchronize(dev)
+        # (rebuild 2026-12-10) the launch stream only: the reset is queued on it and nothing else has to drain
+        # (a device-wide synchronize also waits for every copy stream of the input writes).
+        torch.cuda.current_stream().synchronize()
         _t2r = time.perf_counter()
         if WORLD > 1:
             dist.barrier()

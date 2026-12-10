@@ -19273,3 +19273,24 @@ Correctness unchanged: step 0/1/2 golden top-5 4/5, **5/5, 5/5**, top-1 exact on
 
 The remaining gap to the pre-decode pure serving step (2.6 ms) is now the fill kernel (0.2 ms), the cross-rank
 rendezvous (0.1-0.25 ms) and the host-side sync before the replays; the reset itself no longer costs anything.
+
+### 13.ar.252 four consecutive golden steps exact on the serving plan; 4.7-5.0 ms a step, and where the rest goes
+
+Run: serving plan (\`GSLOTS=1 NKV=1\`), \`DSV41_E2E_GEN=4\` with the golden FORCE list, STEP_RESET on (shared list),
+the post-reset wait now a launch-stream sync instead of a device-wide one.
+
+| step | golden top-5 overlap | top-1 |
+|---|---|---|
+| 0 | 4/5 | exact |
+| 1 | **5/5** | exact |
+| 2 | **5/5** | exact |
+| 3 | **5/5** | exact |
+
+Step 4.71-4.98 ms (launch events), reset phases 11-16 us enqueue / 202-212 us fill / 96-225 us barrier.
+
+The 1930 us / 2.6 ms figures this tree measured before the decode loop existed are **not** comparable: they were a
+single verify step whose consumers never waited for their producers (13.ar.234-244). The ~2 ms between 2.6 and 4.7
+is the waits themselves -- every node now waits for the producer of the same launch -- so it is the price of
+correctness, not overhead. What is left to shave is the fill kernel (0.2 ms) and the cross-rank rendezvous
+(0.1-0.25 ms, with occasional 4 ms spikes that show up as step jitter), which would need a device-side cross-rank
+gate (13.ar.246/247's open item) or a lighter rendezvous.
