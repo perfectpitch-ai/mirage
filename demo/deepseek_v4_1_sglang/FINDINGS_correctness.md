@@ -19441,3 +19441,27 @@ kernel owner's space.
 
 State of the tree: 13.ar.258 (dumps off the hot path, Engram rows preloaded, phase instrument), device step 4.32 ms,
 TPOT 6.44 ms (155.3 tok/s), golden top-1 exact on every comparable step.
+
+### 13.ar.260 what the 1930 us was, and what the index/compress layers can still give (not much from here)
+
+**The 1930 us, reproduced and explained.** The same measurement (\`--reps 20\`, one position, one token, one build):
+
+| | median step | tok/s |
+|---|---|---|
+| \`DSV41_E2E_STEP_RESET=0\` (the historical configuration) | **1945.6 us** (min 1935.4) | 514 |
+| \`DSV41_E2E_STEP_RESET=1\` (every consumer waits) | **4017.0 us** (min 4009.1) | 249 |
+
+The historical figure is the steady state of replaying the **same step back to back**: from the second replay on, every
+buffer a consumer waits for holds exactly what the previous replay wrote (bit-identical), so all \`cnt_wait\`s pass
+immediately and the 80 launches overlap. That is why it was reachable with a passing single-step gate and yet a real
+decode loop (a different token each step) read the previous step (13.ar.245). The correct step is 4.0 ms because the
+80 launches then serialize: full_decode's own per-sublayer spans on this board sum to **3715 us** (attn 38-83 us,
+moe 44-56 us), so 40 layers x (attn+moe) + the per-step reset/rendezvous is the 4.0 ms.
+
+**The index/compress layers.** The three kernel knobs this tree documents as bit-identical for those layers
+(\`DSV41_STATIC_IS_TCGEN05=1\` indexer scores by tcgen05, \`DSV41_SA_DRY_IDX=1\` the index layers' dry pass,
+\`DSV41_I1C=2\` I1C_HCP+I1C_SA) together move the controlled measurement **4017 -> 3982 us (-0.9 pct)** and leave the
+greedy tokens identical (361, 38783, 33251, 1698, 7709, 81118, 8180, 201). Their per-layer savings (1.4-4.6 us) are
+what the notes predicted; the TPOT difference between runs (+-5 pct) is larger than the gain. The layers' remaining
+cost is inside the indexer (q/score/topk over 512 candidates) and the compressed-KV write -- kernel work, not a
+harness switch.
