@@ -1043,30 +1043,66 @@ static void static_host_reset(int r,
 // mode 0: every entry (what the host-reset build does per launch). mode 2: skip the exchange region -- its
 // generations are the protocol's own; the node counters and the 0xFF-prefilled slots are what the decode step needs
 // (measured in 13.ar.248, this is the cheaper subset).
+static void static_host_collect_resets(int r, std::vector<static_host::ResetEntry> &e, int mode = 0) {
+  using namespace static_host;
+  if (r < 0 || (size_t)r >= g_gpus.size()) return;
+  GpuState &s = g_gpus[(size_t)r];
+  unsigned char *rv0 = reinterpret_cast<unsigned char *>(s.g.rv);
+  unsigned char *rv1 = rv0 + (size_t)static_mk::EXCHANGE_SETS * static_mk::EXCHANGE_SET;
+  for (BufReset const &b : s.resets) {
+    if (mode == 2) {
+      unsigned char *p = reinterpret_cast<unsigned char *>(b.p);
+      if (p >= rv0 && p < rv1) continue;   // an exchange generation: the protocol s business
+    }
+    ResetEntry x;
+    x.p = b.p;
+    x.n = b.bytes;
+    x.w = b.value == 0x8000 ? 0x80008000u : (unsigned)b.value * 0x01010101u;
+    e.push_back(x);
+  }
+}
+
 static void static_host_reset_state(int r, cudaStream_t st, int mode = 0) {
   using namespace static_host;
   if (r < 0 || (size_t)r >= g_gpus.size()) return;
   GpuState &s = g_gpus[(size_t)r];
   if (s.resets_dev == nullptr) {   // first call: s.resets is final (init has filled it once already)
     std::vector<ResetEntry> e;
-    for (BufReset const &b : s.resets) {
-      if (mode == 2) {
-        unsigned char *rv0 = reinterpret_cast<unsigned char *>(s.g.rv);
-        unsigned char *p = reinterpret_cast<unsigned char *>(b.p);
-        if (p >= rv0 && p < rv0 + (size_t)static_mk::EXCHANGE_SETS * static_mk::EXCHANGE_SET) continue;
-      }
-      ResetEntry x;
-      x.p = b.p;
-      x.n = b.bytes;
-      x.w = b.value == 0x8000 ? 0x80008000u : (unsigned)b.value * 0x01010101u;
-      e.push_back(x);
-    }
+    static_host_collect_resets(r, e, mode);
     void *tmp = nullptr;
     MKS_CK(cudaMalloc(&tmp, sizeof(ResetEntry) * e.size()));
     s.resets_dev = reinterpret_cast<ResetEntry *>(tmp);
     MKS_CK(cudaMemcpy(s.resets_dev, e.data(), sizeof(ResetEntry) * e.size(), cudaMemcpyHostToDevice));
     s.resets_dev_n = (int)e.size();
   }
+  if (s.resets_dev_n > 0) {
+    static_reset_fill_kernel<<<static_mk::NSM, 256, 0, st>>>(s.resets_dev, s.resets_dev_n);
+  }
+}
+
+// (rebuild 2026-12-10) ONE LAUNCH FOR EVERY MODULE (13.ar.251): the harness collects each layer s list with
+// static_host_collect_resets (export), concatenates them once at start-up, hands the blob to ONE module (share) and
+// fires that module s kernel once a step. 80 host launches and their per-module enqueue become one.
+static void static_host_reset_share(int r, void const *data, size_t bytes) {
+  using namespace static_host;
+  if (r < 0 || (size_t)r >= g_gpus.size()) return;
+  GpuState &s = g_gpus[(size_t)r];
+  if (s.resets_dev != nullptr) {
+    cudaFree(s.resets_dev);
+    s.resets_dev = nullptr;
+    s.resets_dev_n = 0;
+  }
+  if (bytes == 0) return;
+  void *tmp = nullptr;
+  MKS_CK(cudaMalloc(&tmp, bytes));
+  s.resets_dev = reinterpret_cast<ResetEntry *>(tmp);
+  MKS_CK(cudaMemcpy(s.resets_dev, data, bytes, cudaMemcpyHostToDevice));
+  s.resets_dev_n = (int)(bytes / sizeof(ResetEntry));
+}
+static void static_host_reset_fire(int r, cudaStream_t st) {
+  using namespace static_host;
+  if (r < 0 || (size_t)r >= g_gpus.size()) return;
+  GpuState &s = g_gpus[(size_t)r];
   if (s.resets_dev_n > 0) {
     static_reset_fill_kernel<<<static_mk::NSM, 256, 0, st>>>(s.resets_dev, s.resets_dev_n);
   }

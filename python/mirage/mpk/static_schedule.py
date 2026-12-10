@@ -1376,6 +1376,31 @@ static PyObject *py_reset_state_mode(PyObject *self, PyObject *args) {
   static_host_reset_state(gpu, reinterpret_cast<cudaStream_t>(stream), mode);
   Py_RETURN_NONE;
 }
+static PyObject *py_reset_export(PyObject *self, PyObject *args) {
+  (void)self;
+  int gpu = 0, mode = 0;
+  if (!PyArg_ParseTuple(args, "i|i", &gpu, &mode)) return NULL;
+  std::vector<static_host::ResetEntry> e;
+  static_host_collect_resets(gpu, e, mode);
+  return PyBytes_FromStringAndSize((char const *)e.data(), (Py_ssize_t)(sizeof(static_host::ResetEntry) * e.size()));
+}
+static PyObject *py_reset_share(PyObject *self, PyObject *args) {
+  (void)self;
+  int gpu = 0;
+  Py_buffer buf;
+  if (!PyArg_ParseTuple(args, "iy*", &gpu, &buf)) return NULL;
+  static_host_reset_share(gpu, buf.buf, (size_t)buf.len);
+  PyBuffer_Release(&buf);
+  Py_RETURN_NONE;
+}
+static PyObject *py_reset_fire(PyObject *self, PyObject *args) {
+  (void)self;
+  int gpu = 0;
+  unsigned long long stream;
+  if (!PyArg_ParseTuple(args, "iK", &gpu, &stream)) return NULL;
+  static_host_reset_fire(gpu, reinterpret_cast<cudaStream_t>(stream));
+  Py_RETURN_NONE;
+}
 static PyObject *py_launch_stream(PyObject *self, PyObject *args) {
   unsigned long long stream;
   int pdl;
@@ -1465,6 +1490,9 @@ static PyMethodDef StaticMethods[] = {
   {"set_device_func", py_set_device, METH_VARARGS, "(device): the CUDA device of GPU 0, before init_func"},
   {"launch_stream_func", py_launch_stream, METH_VARARGS, "(stream, pdl): one launch on the caller's stream (one GPU, serving build)"},
   {"reset_state_mode_func", py_reset_state_mode, METH_VARARGS, "(gpu, stream, mode): reset_state with mode 2 = skip the exchange region"},
+  {"reset_export_func", py_reset_export, METH_VARARGS, "(gpu[, mode]) -> bytes: this module s reset entries (ResetEntry x n)"},
+  {"reset_share_func", py_reset_share, METH_VARARGS, "(gpu, blob): make blob this module s shared reset list"},
+  {"reset_fire_func", py_reset_fire, METH_VARARGS, "(gpu, stream): launch the shared list s fill kernel once"},
   {"reset_state_func", py_reset_state, METH_VARARGS,
    "(gpu, stream): queue this layer s per-step reset -- every buffer the host-reset build resets before each launch "
    "(counters, exchange generations, 0xFF slots) -- once on the caller's stream (a decode step: one reset, then the "
@@ -1543,6 +1571,19 @@ class StaticKernel:
         The serving build s kernel_begin does not reset them (13.ar.242), so without this a decode step recomputes
         the previous one; with it the step s launches are ordered behind a single reset."""
         self.module.reset_state_func(0, int(stream))
+
+    def reset_export(self, mode: int = 0) -> bytes:
+        """(rebuild 2026-12-10) this module s reset entries as bytes (12-16 B records): the harness concatenates every
+        layer s and hands the blob to one module, so a step s reset is ONE launch (13.ar.251)."""
+        return self.module.reset_export_func(0, int(mode))
+
+    def reset_share(self, blob: bytes):
+        """Make `blob` this module s shared reset list (the fill kernel fired once a step)."""
+        self.module.reset_share_func(0, blob)
+
+    def reset_fire(self, stream: int):
+        """Launch the shared reset list s fill kernel once on the caller s stream."""
+        self.module.reset_fire_func(0, int(stream))
 
     def reset_state_mode(self, stream: int, mode: int = 0):
         """reset_state with a mode: 2 skips the exchange region (only the counters and the 0xFF slots)."""

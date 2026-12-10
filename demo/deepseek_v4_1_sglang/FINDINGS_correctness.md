@@ -19255,3 +19255,21 @@ Correctness unchanged and exact: step 0/1/2 golden top-5 4/5, **5/5, 5/5**, top-
 0.0216 / 0.0187. Remaining gap to the pure serving step (~2.6 ms) is the 80 host launches + the barrier; the next
 lever is one launch for all modules (a shared device list) or moving the reset into the first graph with a
 device-side cross-rank gate.
+
+### 13.ar.251 ONE launch a step for the reset: 5.45-6.05 ms -> 4.85-4.95 ms
+
+Every module's reset list is collected once at start-up (\`reset_export\`, 12-16 B records per entry), concatenated
+(~\`80 modules\`), handed to one module (\`reset_share\`) and fired there once a step (\`reset_fire\`: the same fill
+kernel, now over the whole list). Measured on the 3-step golden run:
+
+| | one kernel a module (13.ar.250) | one shared launch (13.ar.251) |
+|---|---|---|
+| reset host enqueue | 622-1205 us | **12-18 us** |
+| drain (device fill) | 24-42 us | ~209 us (the whole list in one kernel) |
+| cross-rank barrier | 124-608 us | 99-238 us (one 4.2 ms outlier) |
+| **step** | 5.45-6.05 ms | **4.85-4.95 ms** |
+
+Correctness unchanged: step 0/1/2 golden top-5 4/5, **5/5, 5/5**, top-1 exact on 3 of 3; L00 0.0247 / 0.0216 / 0.0187.
+
+The remaining gap to the pre-decode pure serving step (2.6 ms) is now the fill kernel (0.2 ms), the cross-rank
+rendezvous (0.1-0.25 ms) and the host-side sync before the replays; the reset itself no longer costs anything.

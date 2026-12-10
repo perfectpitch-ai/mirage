@@ -2343,11 +2343,24 @@ def step():
         _st_rst = torch.cuda.current_stream().cuda_stream
         _rmode = int(os.environ.get("DSV41_E2E_STEP_RESET", "1"))
         _t0r = time.perf_counter()
-        for _la in _mods:
-            if _rmode >= 2:
-                _la.sk.reset_state_mode(_st_rst, _rmode)
-            else:
-                _la.sk.reset_state(_st_rst)
+        if _rmode == 1 and len(_mods) > 1:
+            # (rebuild 2026-12-10, 13.ar.251) ONE LAUNCH A STEP: every module s entries collected once, the blob
+            # handed to the first module, whose fill kernel the step fires. 80 launches -> 1.
+            if globals().get("_SRST_OWNER") is None:
+                _blob = b"".join(_la.sk.reset_export(1) for _la in _mods)
+                _owner = _mods[0]
+                _owner.sk.reset_share(_blob)
+                torch.cuda.synchronize(dev)
+                globals()["_SRST_OWNER"] = _owner
+                if RANK == 0:
+                    log("[srst] shared reset list: %d modules, %d bytes" % (len(_mods), len(_blob)))
+            globals()["_SRST_OWNER"].sk.reset_fire(_st_rst)
+        else:
+            for _la in _mods:
+                if _rmode >= 2:
+                    _la.sk.reset_state_mode(_st_rst, _rmode)
+                else:
+                    _la.sk.reset_state(_st_rst)
         _t1r = time.perf_counter()
         torch.cuda.synchronize(dev)
         _t2r = time.perf_counter()
