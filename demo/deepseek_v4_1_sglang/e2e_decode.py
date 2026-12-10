@@ -1051,8 +1051,9 @@ for L in range(a.layers):
             main_norm(h_cat @ W_proj), fed through each draft stage's kernel (its kv_post writes the ring)."""
             if not _rows:
                 return
-            # (13.ar.320) the streams-copy-0 main_hidden (the reference s best variant: its slot 0 = the golden 361)
-            _h3 = torch.cat([attn[_L].w["streams_out"].view(T, HC, HID)[_rows][:, 0].float()
+            # (13.ar.331) THE EXACT hidden (13.ar.331 s reference result): the MoE s x_out of layers 37-39 -- the
+            # head s input / the model s hidden_states; the reference s slot 0 is the golden 361 with it
+            _h3 = torch.cat([moe[_L].w["x_out"].view(T, HID)[_rows].float()
                              for _L in (37, 38, 39)], dim=-1)
             _mx = _h3 @ W_PROJ.float().t()
             _mx = (_mx * torch.rsqrt(_mx.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * MN_W).bfloat16()

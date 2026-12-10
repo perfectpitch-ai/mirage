@@ -216,7 +216,7 @@ if __name__ == "__main__":
         with safe_open(os.path.join(CK, idx["layers.%d.hc_attn_scale" % layer]), "pt") as _h:
             scale = _h.get_tensor("layers.%d.hc_attn_scale" % layer).to(device).float()
         x = _R.reshape(-1, HC * HID)
-        rq = torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+        rq = torch.rsqrt(x.square().mean(-1, keepdim=True) + args.norm_eps)   # the model s 1e-20, not 1e-6
         _fn = fn.t() if fn.shape[0] == x.shape[-1] else fn   # the checkpoint stores fn transposed vs the model s [mix_hc, hc_dim]
         print("[col-dbg] x %s fn %s _fn %s rq %s" % (tuple(x.shape), tuple(fn.shape), tuple(_fn.shape), tuple(rq.shape)), flush=True)
         mixes = torch.nn.functional.linear(x, _fn) * rq
@@ -227,9 +227,11 @@ if __name__ == "__main__":
     _hcol1 = [_collapse(a[1], L) for a, L in zip(_st, (37, 38, 39))]
     # each collapse output is [n][HID]; the cat is [n][3*HID]; batch = 1
     # (13.ar.330) the streams-copy-0 variant (its slot 0 = the golden 361, the best measured input)
-    _sv = [np.load(os.path.join(R, "gen_st%02d.npy" % L)) for L in (37, 38, 39)]
-    h3 = torch.cat([torch.from_numpy(a[0].reshape(4, 5120)[0]) for a in _sv], -1).to(device).float().reshape(1, -1, 3*args.dim).bfloat16()
-    h3r1 = torch.cat([torch.from_numpy(a[1].reshape(4, 5120)[0]) for a in _sv], -1).to(device).float().reshape(1, -1, 3*args.dim).bfloat16()
+    # (13.ar.331) the EXACT hidden: the MoE s x_out of layers 37-39 (the head s input, the model s hidden_states)
+    _RM = sorted(glob.glob("/opt/dlami/nvme/saboxu/runs/e2e40_mx1.*"))[-1]
+    _mxo = [np.load(os.path.join(_RM, "gen_mox%02d.npy" % L)) for L in (37, 38, 39)]
+    h3 = torch.cat([torch.from_numpy(a[0]) for a in _mxo], -1).to(device).float().reshape(1, -1, 3*args.dim).bfloat16()
+    h3r1 = torch.cat([torch.from_numpy(a[1]) for a in _mxo], -1).to(device).float().reshape(1, -1, 3*args.dim).bfloat16()
     ids = torch.tensor([[201]], dtype=torch.long, device=device)  # the anchor at position 27992
     out = draft(h3, ids, 27992)
     print("[ref] start27992:", out.tolist())
