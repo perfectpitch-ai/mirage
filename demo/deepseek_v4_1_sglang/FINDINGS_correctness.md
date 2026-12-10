@@ -20295,3 +20295,16 @@ streams R the draft hands its layers (the embed expand vs the main chain s hc st
 per-layer run is given, and the y/x chaining between attn and moe (the main s step reuses the module s own bound
 streams; the draft rebuilds them per call). The next session s first comparison: run the SAME control layer
 through the MAIN s own step loop (_hop or ai.run with the main s tables) on the same rows and diff the y.
+
+### 13.ar.325 RESULT: THE SAME-CALL CONTROL IS BIT-IDENTICAL TO THE MAIN L0 (y diff max 0.000000) -- the module,
+### kernel, weights and the run calling convention are all right; the draft s divergence is in WHAT IT HANDS the
+### layers (x, the streams R, positions, tables) across its 3-stage chain
+
+The final positioning of the DSpark draft defect, from three controls: (a) the clean layers.0 control with real
+weights still drafts wrong (13.ar.324), (b) the same control run with the EXACT tensors the main step hands L0
+reproduces attn[0] s y bit for bit (this entry) -- so the class/kernel/weights/call signature are correct -- and
+(c) the teacher-forced rows with the true tokens still fail (13.ar.321), so the content the draft feeds matters.
+The remaining bug is the draft forward s per-call state: the x (embed vs noise), the streams R (the hc expand), the
+positions/tables semantics and the y/x chaining between its stages. Next: compare, for one stage, the draft s
+handed tensors against the main chain s at the same position (instrument _draft_forward to dump its x/R/pos per
+stage and diff against the step loop s).
