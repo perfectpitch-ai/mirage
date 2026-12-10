@@ -83,10 +83,6 @@ __device__ __forceinline__ void compressor_task(float const *part,
                 "1 (wkv) or 2 ([wkv; wgate])");
   int const c = 8 * threadIdx.x, p = pos[t];
   bool const on = threadIdx.x < D / 8;
-  // PROBE (13.ar.280): did this task run? marker t + 1.0f in its state row's tail
-  if (threadIdx.x == 0 && R > 1 && req != nullptr && state != nullptr) {
-    state[(size_t)req[t] * R * 2 * D + (size_t)(t & 1) * D + 500] = 1000.0f + (float)t;
-  }
   bool const fires = (p + 1) % R == 0; // the same for the whole CTA
   float x[8] = {}; // the latent before the norm (bf16 values)
   uint4 gb = make_uint4(0, 0, 0, 0);

@@ -34,18 +34,6 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
                 "last 64 (lanes 28..31)");
   int const l = threadIdx.x & 31, c = 16 * l, p = pos[t];
   bool const fires_like = (p + 1) % R == 0 && p / R < CAP;
-  // PROBE (13.ar.280): did this task run, with what p, and where would it write? marker 0xC0|t at the last byte
-  // of the row it would use, BEFORE the fire guard and the wait.
-  if (threadIdx.x == 0) {
-    int const jj = p / R;
-    if (jj < CAP) {
-      int const phys = pages[(size_t)t * (CAP / 128) + jj / 128] * 128 + jj % 128;
-      cache[(size_t)phys * (D / 2 + D / 16) + D / 2 + 7] = (unsigned char)(0xC0u | (t & 15));
-      cache[(size_t)phys * (D / 2 + D / 16) + D / 2 + 6] = (unsigned char)(p & 0xFF);
-      cache[(size_t)phys * (D / 2 + D / 16) + D / 2 + 5] = (unsigned char)((p >> 8) & 0xFF);
-      cache[(size_t)phys * (D / 2 + D / 16) + D / 2 + 4] = (unsigned char)(fires_like ? 0xF1 : 0xF0);
-    }
-  }
   // warp 0, a group completed (its row in the cache: none past the cache)
   if (threadIdx.x < 32 && (p + 1) % R == 0 && p / R < CAP) {
     bool const rope = c >= D - RD;
