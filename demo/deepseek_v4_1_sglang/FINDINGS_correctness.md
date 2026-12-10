@@ -20074,3 +20074,14 @@ Code landed: weights.layer_tensors(name_prefix=...) reads "mtp.<stage>.attn.*" (
 4. The acceptance: chain rejection sampling (sglang dspark_verify.accept_and_finalize / the accept graph).
 Validation without an SGLang golden: the draft forward is deterministic; measure the acceptance rate on the golden
 trajectory (a sane drafter accepts most golden drafts) and the emitted tokens stay on the golden prefix.
+
+### 13.ar.291 the draft layers' code route: StaticAttn(name_prefix, cfg_override) lands; the draft MoE needs the same
+### prefix through moe_weights.layer_tensors / _routed_weights (the next step)
+
+Landed (backward-compatible defaults): weights.layer_tensors(name_prefix=...); dsv41_static_layer.StaticAttn(name_prefix,
+cfg_override) -- the draft layer = StaticAttn with name_prefix "mtp.<stage>", cfg_override = the model cfg with
+compress_ratios [0,0,0] / no source layers / candidate_source_layer -1, and mhc_tensors(name_prefix) for the hc_*
+tensors ("mtp.<stage>.hc_attn_*") plus the ffn_norm gamma ("mtp.<stage>.ffn_norm.weight"). An e2e gate
+(DSV41_E2E_DRAFT=1) builds the three draft attentions after the last main layer. Still to thread: moe_weights
+.layer_tensors + _routed_weights need the same name_prefix for the draft ffn (mtp.<stage>.ffn.*), the draft MoE's
+gamma_next = the next stage's ffn_norm, and the last stage's norm + the shared head for the logits.

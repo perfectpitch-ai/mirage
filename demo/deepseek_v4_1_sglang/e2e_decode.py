@@ -967,6 +967,25 @@ for L in range(a.layers):
     # exactly that (gen needs kv a graph tensor). Passing it anyway broke every Engram host on the default path
     # ("engram_gate_layer: gen is the tensor-kv path without NX"), measured on L0 of a 2-layer run.
     _kv = EG_KV[L][0] if (_egattn is not None and not _noeng) else None
+    if L == a.layers - 1 and os.environ.get("DSV41_E2E_DRAFT", "0") != "0":
+        # (13.ar.290) THE DSPARK DRAFT LAYERS' BUILD TEST: the same swa layer with the mtp.N tensors and a draft cfg
+        # (compress_ratios all 0). Attention only; the draft MoE wiring is the next step.
+        _dcfg = dict(cfg)
+        _dcfg["compress_ratios"] = [0, 0, 0]
+        _dcfg["kv_source_layers"] = []
+        _dcfg["index_source_layers"] = []
+        _dcfg["candidate_source_layer"] = -1
+        _dsources = Lm.Sources(_dcfg)
+        DRAFT = []
+        for _st in range(3):
+            _t_d = time.perf_counter()
+            _d = Lm.StaticAttn(_st, a.checkpoint, RANK, WORLD, dev, a.out, pos + 8, _dsources, bool(a.pdl), pool, None,
+                               mhc=MHC, stats=False, name_prefix="mtp.%d" % _st, cfg_override=_dcfg)
+            _ph("DraftAttn", _t_d)
+            DRAFT.append(_d)
+        if RANK == 0:
+            log("[draft] built %d draft layers (swa, mtp.N): window_cache %s" %
+                (len(DRAFT), tuple(DRAFT[0].w["window_cache"].shape) if "window_cache" in DRAFT[0].w else None))
     sm = Lm.StaticMoE(L, a.checkpoint, RANK, WORLD, dev, a.out, _pdl_l, pool, norm_next=not en,
                       mhc=MHC, stats=False, engram=en, gamma_name="norm.weight" if head else None,
                       engram_kv=_kv, head=head,

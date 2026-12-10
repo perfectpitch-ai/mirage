@@ -312,7 +312,8 @@ class PrefetchedWeights:
 HC = 4   # mHC streams
 
 
-def mhc_tensors(read, layer: int, kind: str, gamma_name: str, dev, stats: bool = False, shared: dict = None) -> dict:
+def mhc_tensors(read, layer: int, kind: str, gamma_name: str, dev, stats: bool = False, shared: dict = None,
+                name_prefix: str = None) -> dict:
     """The tensors of StaticMegakernel.dsv41_mhc_nodes for one sublayer (kind "attn" or "ffn"): the streams in and out, the mixes'
     weight (fn as bf16 hi | lo rows, padded to 128 rows), base and scale, pre, and with gamma_name the next sublayer's input.
     shared (a layer of another T, DSV41_STATIC_T): its weights (hc_fn_w, hc_small, gamma_next) instead of reading them."""
@@ -320,7 +321,7 @@ def mhc_tensors(read, layer: int, kind: str, gamma_name: str, dev, stats: bool =
     if shared is not None:
         fn_w, small = shared["hc_fn_w"], shared["hc_small"]
     else:
-        p = f"layers.{layer}."
+        p = (name_prefix + ".") if name_prefix else f"layers.{layer}."
         fn, base, scale = (read(p + f"hc_{kind}_{n}").float() for n in ("fn", "base", "scale"))
         hi = fn.bfloat16()
         fn_w = torch.cat([hi, (fn - hi.float()).bfloat16(),
@@ -688,14 +689,17 @@ _install_l2_prefetch(float(os.environ.get("DSV41_STATIC_PREFETCH_MB", "0") or 0)
 class StaticAttn(MhcMixin):
     def __init__(self, layer: int, ckpt: str, rank: int, tp: int, dev, out_root: str, max_pos: int, sources: Sources, pdl: bool,
                  exchange_pool: ExchangePool = None, tables: StepTables = None, mhc: bool = False, stats: bool = False,
-                 engram_kv: tuple = None, weights_from=None, step_gen: torch.Tensor = None):
+                 engram_kv: tuple = None, weights_from=None, step_gen: torch.Tensor = None,
+                 name_prefix: str = None, cfg_override: dict = None):
+        """(13.ar.290) name_prefix/cfg_override: the DSpark draft layers ("mtp.0".."mtp.2") -- the same swa layer with
+        the checkpoint's mtp.N tensor names and a draft cfg whose compress_ratios are all 0."""
         """engram_kv (11-20, DSV41_ENGRAM=2): (kv view, multicast address[, Engram layer, default the next[, rows]]) of
         engram_kv_buffer: this kernel also computes that layer's Engram kv into it (moe_demo.engram_kv_nodes), for the gate in
         the MoE kernel before that layer. rows (DSV41_EG_ROWS=1): {emb: engram_emb_buffer's view, emb_mc: its multicast
         address, and engram_rows_tables' tensors}: the n-gram rows looked up in this kernel too (run's ids each step).
         weights_from (11-21, DSV41_STATIC_T): the same layer of another T (StaticAttn of T = 8): its weight tensors, not read
         again (this layer's own: its inputs, outputs and state of T rows)."""
-        cfg = sources.cfg
+        cfg = cfg_override or sources.cfg
         self.T = T
         self.layer, self.pdl, self.steps, self.filled, self.pool, self.binds = layer, pdl, 0, 0, False, {}
         self.variant = attn_weights.variant_of(cfg, layer)
@@ -706,7 +710,7 @@ class StaticAttn(MhcMixin):
         cap = max(((max_pos + 1) // max(ratio, 1) + 255) // 256 * 256, attn_demo.NC)
         sw = weights_from.w if weights_from is not None else None
         lt = {k: sw[k] for k in weights_from.weight_keys} if sw is not None else \
-            attn_weights.layer_tensors(reader(ckpt), cfg, layer, tp, rank, rows, dev)
+            attn_weights.layer_tensors(reader(ckpt), cfg, layer, tp, rank, rows, dev, name_prefix=name_prefix)
         self.weight_keys = list(lt)
         w = {**lt, **attn_demo.state_tensors(self.variant, ratio, csrc, cap, dev), **sources.shared(layer, self.variant)}
         self.engram = engram_kv is not None
@@ -726,8 +730,10 @@ class StaticAttn(MhcMixin):
             if "compress_lengths" in w:
                 w["compress_lengths"] = tables.compress_lengths[ratio]
         if mhc or stats:
-            w.update(mhc_tensors(reader(ckpt), layer, "attn", f"layers.{layer}.ffn_norm.weight" if mhc else None, dev, stats,
-                                 sw))
+            w.update(mhc_tensors(reader(ckpt), layer, "attn",
+                                 (name_prefix + ".ffn_norm.weight") if (mhc and name_prefix) else
+                                 (f"layers.{layer}.ffn_norm.weight" if mhc else None), dev, stats, sw,
+                                 name_prefix=name_prefix))
             os.environ["HC_DRY"] = os.environ.get("HC_DRY_ATTN", "0")
         if step_gen is not None:   # (FINDINGS 12.59.6) the Engram kv's generation: this kernel writes it (allreduce_send
             w["step_gen"] = step_gen   # TO_T) into generation step_gen % 3, the one the gate's reader polls
