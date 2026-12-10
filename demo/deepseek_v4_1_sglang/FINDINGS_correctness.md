@@ -19530,3 +19530,23 @@ So the index/compress layers are at their harness-side floor. The next real step
 order of expected value: 128-column chunks in indexer_score (its span is the layer's largest), co-residency for
 indexer_topk, then the compressor's CTA count -- all kernel-owner work, each verifiable with this file's \`--reps 20\`
 plus the greedy-token check.
+
+### 13.ar.264 T > 1 on the static chain: three guards lifted, then the plan is the wall
+
+The DSpark draft block is 5 rows and its verify forward is 6; the serving path is T = 1 by construction. Probing it
+(`DSV41_E2E_T_ALLOW=1`, STATIC_TOKENS=8, two layers, native KV, GSLOTS=0) surfaced the guards in order:
+
+1. `e2e_decode.py`: "Mega native KV requires B=1 and TP8" and the decode-chain guard both demand
+   `STATIC_TOKENS == 1` -- lifted behind `DSV41_E2E_T_ALLOW` (defaults unchanged).
+2. `deepseek_v4_1_csa2/demo.py state_tensors`: `assert W == 128 and (mega_dsm or T == 1)` for the 584-byte page
+   path -- lifted the same way (the page index is `t*W + p%W`, i.e. one page set a token, so the layout itself is
+   not the obstacle).
+3. The **plan**. The hand plan puts some of a token's 8 tasks on one SM ("tasks ... must run at the same time, on
+   different SMs; the plan puts some on the same SM"), and widening the per-token placement rule (the `T > 8` branch
+   also for T = 8) makes the compiler reject the plan as circular ("202 of 452 tasks wait for each other in a
+   circle"). Reverted.
+
+So T > 1 is not a switch: this chain has a T = 1 plan, and the T = 8 ones the demo ships are TP4 shapes
+(`plans/*_tp4_hand.json`). The way forward, in order: generate a plan for this shape at T = 8 (the solver path,
+`--search COSTS`), then re-run this probe; each of the three guards is already behind the flag, and the numeric
+checks (row 0 of a T = 8 run against the T = 1 result) are ready.

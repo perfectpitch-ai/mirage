@@ -206,7 +206,10 @@ SA_FLASHMLA_EINSUM = os.environ.get("DSV41_SA_FLASHMLA_EINSUM", "0") == "1"
 SA_MEGA_SWAPAB = os.environ.get("DSV41_SA_MEGA_SWAPAB", "0") == "1"
 SA_MEGA_DSM = os.environ.get("DSV41_SA_MEGA_DSM", "0") == "1"
 SA_MEGA_NATIVE_KV = SA_MEGA_DSM or os.environ.get("DSV41_SA_MEGA_NATIVE_KV", "0") == "1"
-if SA_MEGA_NATIVE_KV and (int(os.environ["STATIC_TOKENS"]) != 1 or WORLD != 8):
+# (rebuild 2026-12-10, MTP probe) DSV41_E2E_T_ALLOW=1 lifts the T == 1 requirement so a T = 8 row layout can be tried
+# on the native KV path (MTP's draft block and its verify forward both need T > 1).
+_T_ALLOW = os.environ.get("DSV41_E2E_T_ALLOW", "0") != "0"
+if SA_MEGA_NATIVE_KV and ((int(os.environ["STATIC_TOKENS"]) != 1 and not _T_ALLOW) or WORLD != 8):
     raise SystemExit("Mega native KV requires B=1 and TP8")
 if SA_MEGA_SWAPAB and (SA_FLASHMLA_OQ or SA_FLASHMLA_EINSUM):
     raise SystemExit("Mega swap-AB requires the fused Mega projection path")
@@ -260,7 +263,8 @@ if MEGA_PROJECTION_SLOTS and (not MEGA_GRAPH_SLOTS or a.pdl):
 if MEGA_GRAPH_SLOTS and (FUSE or MEGA_FUSE_CHAIN or SA_MEGA_DSM):
     raise SystemExit("Mega Graph slots require DSV41_E2E_FUSE=0, DSV41_MEGA_FUSE_CHAIN=0 and DSV41_SA_MEGA_DSM=0")
 if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS or FUSE:   # (13.ar.109) the fused launch runs the shipped arithmetic
-    if not ((FUSE or MEGA_GRAPH_SLOTS) and GRAPH and MHC and WORLD == 8 and int(os.environ["STATIC_TOKENS"]) == 1
+    if not ((FUSE or MEGA_GRAPH_SLOTS) and GRAPH and MHC and WORLD == 8
+            and (int(os.environ["STATIC_TOKENS"]) == 1 or _T_ALLOW)
             and SA_MEGA_NATIVE_KV and not HOP_ON and not WO_B_LL
             and not NO_MOE_POST and os.environ.get("DSV41_NO_ATTN_POST", "0") == "0"
             and os.environ.get("DSV41_WO_B_NOP", "0") == "0"):
