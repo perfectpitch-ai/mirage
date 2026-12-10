@@ -20214,3 +20214,15 @@ tolerance bars are NUMERICS in sgl_nvidia_mega dspark draft.py: draft_markov tok
 2^-7). All conventions are now known and implemented on our side (13.ar.305): the noise-token input, the raw
 embed, the hc streams, the main_x window-KV seed, block 5, the markov add/sample. Our drafts are plausible but
 misaligned; the official run is the scale required to close the last mile.
+
+### 13.ar.306 draft_ref.py: the official-model reference runner is built and loads -- blocked only on the toolchain
+### (CUDA 13's headers vs gcc 15 in the tilelang JIT: "exception specification is incompatible with rsqrtf")
+
+The checkpoint's inference/model.py imports and its DSpark classes instantiate: the ModelArgs mapping (config keys
+-> dataclass fields, compress_ratios extended with the 3 draft stages, n_routed_experts 128 for the draft),
+the mtp.N state-dict loading (byte-packed fp4 weights viewed to the model's dtype), the 3 stages + the shared
+embed/head all load. The forward then hits kernel.py's tilelang JIT, which cannot compile under this board's
+gcc 15 (the known CUDA-13/gcc-15 math_functions.h clash; only g++-15 is installed). Closing the draft's last
+mile needs either an older gcc for -ccbin, or a pure-torch port of kernel.py's act_quant/fp8_gemm/fp4 paths for
+the reference. All harness semantics are aligned to the official code (13.ar.305); the reference numbers are one
+toolchain fix away.

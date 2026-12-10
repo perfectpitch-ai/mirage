@@ -1,0 +1,138 @@
+"""(13.ar.306) THE OFFICIAL DSPARK DRAFT REFERENCE RUN -- for the numerical comparison our kernel draft needs.
+
+Uses the checkpoint's OWN inference code (inference/model.py: DSparkBlock / DSparkAttention /
+DSparkMarkovHead / DSparkConfidenceHead -- imports verified on the board with
+LD_LIBRARY_PATH=$UV/z3/lib). Loads the mtp.* weights and runs the draft on the harness's exact inputs:
+
+    main_hidden  [n][15360]  the last 3 target layers' x_out concatenated, per position (the harness's
+                             _H3 / gen_xo37..39 dumps)
+    input_ids    [n]         the anchor tokens (the emitted trajectory)
+
+Outputs the official base logits / markov drafts for the same block, to diff against the harness kernel's
+_draft_forward's logits ([draft] block ... markov drafts log line).
+
+Run:  LD_LIBRARY_PATH=/opt/dlami/nvme/saboxu/.uv-cache/archive-v0/oibE3YIh29V4AE4r/z3/lib \
+      /opt/dlami/nvme/saboxu/venvs/sglang/bin/python draft_ref.py
+"""
+import dataclasses
+import json
+import sys
+
+import torch
+from safetensors import safe_open
+
+CK = "/opt/dlami/nvme/saboxu/models/DeepSeek-V4.1-Flash-1017"
+sys.path.insert(0, CK + "/inference")
+import model  # noqa: E402  (the official inference code)
+
+device = torch.device("cuda:0")
+cfg = json.load(open(CK + "/config.json"))["text_config"]
+idx = json.load(open(CK + "/model.safetensors.index.json"))["weight_map"]
+MAP = {
+    "dim": "hidden_size", "n_layers": "num_hidden_layers", "n_heads": "num_attention_heads",
+    "head_dim": "head_dim", "rope_head_dim": "qk_rope_head_dim", "q_lora_rank": "q_lora_rank",
+    "o_lora_rank": "o_lora_rank", "moe_inter_dim": "moe_intermediate_size",
+    "n_routed_experts": "n_routed_experts", "n_shared_experts": "n_shared_experts",
+    "n_activated_experts": "num_experts_per_tok", "route_scale": "routed_scaling_factor",
+    "norm_eps": "rms_norm_eps", "vocab_size": "vocab_size", "hc_mult": "hc_mult",
+    "hc_sinkhorn_iters": "hc_sinkhorn_iters", "hc_eps": "hc_eps", "window_size": "window_size",
+    "dspark_block_size": "dspark_block_size", "dspark_noise_token_id": "dspark_noise_token_id",
+    "dspark_target_layer_ids": "dspark_target_layer_ids", "n_mtp_layers": "num_nextn_predict_layers",
+    "index_n_heads": "index_n_heads", "index_head_dim": "index_head_dim", "index_topk": "index_topk",
+    "compress_ratios": "compress_ratios", "candidate_source_layer": "candidate_source_layer",
+}
+kw = {}
+for field_name, cfg_key in MAP.items():
+    if cfg_key in cfg:
+        kw[field_name] = cfg[cfg_key]
+valid = {f.name for f in dataclasses.fields(model.ModelArgs)}
+kw = {k: v for k, v in kw.items() if k in valid}
+args = model.ModelArgs(**kw)
+args.compress_ratios = tuple(list(args.compress_ratios) + [0] * args.n_mtp_layers)
+args.n_routed_experts = 128   # the dspark stages run 128 experts (the checkpoint s mtp gates are [128, dim])
+print("[ref] mapped: dim=%d n_heads=%d n_layers=%d cr=%d" % (args.dim, args.n_heads, args.n_layers, len(args.compress_ratios)))
+print("[ref] args: dim=%d n_heads=%d head_dim=%d n_mtp=%d noise=%d block=%s" % (
+    args.dim, args.n_heads, args.head_dim, args.n_mtp_layers,
+    getattr(args, "dspark_noise_token_id", -1), getattr(args, "dspark_block_size", -1)))
+
+
+def _t(name):
+    with safe_open(CK + "/" + idx[name], "pt") as h:
+        return h.get_tensor(name)
+
+
+def load_stage(stage_id):
+    blk = model.DSparkBlock(args.n_layers + stage_id, args).to(device)
+    pre = "mtp.%d." % stage_id
+    sd = {}
+    params = dict(blk.named_parameters())
+    for name in idx:
+        if name.startswith(pre):
+            key = name[len(pre):]
+            v = _t(name).to(device)
+            p = params.get(key)
+            if p is not None and p.dtype != v.dtype:
+                if p.dtype == getattr(torch, "float4_e2m1fn_x2", None):
+                    v = v.view(p.dtype)   # the checkpoint stores the fp4 weights byte-packed
+                else:
+                    v = v.to(p.dtype)
+            sd[key] = v
+    miss, unexp = blk.load_state_dict(sd, strict=False)
+    shown = [m for m in miss if "glm" not in m.lower()]
+    if shown:
+        print("[ref] stage%d missing %s" % (stage_id, shown[:8]))
+    blk.eval()
+    return blk
+
+
+stages = [load_stage(s) for s in range(3)]
+
+# the shared embed/head (the main model's)
+embed_w = _t("embed.weight").to(device)
+head_w = _t("head.weight").to(device)
+print("[ref] loaded 3 stages + shared embed/head")
+
+
+@torch.no_grad()
+def draft(main_hidden, anchor_ids):
+    """main_hidden: [n, 15360] (the last 3 layers' x_out concatenated); anchor_ids: [n] the query tokens."""
+    bs, n = anchor_ids.shape[0], anchor_ids.shape[1]
+    x = None
+    main_x = None
+    for st in stages:
+        if st.main_proj is not None:
+            mx = st.main_norm(st.main_proj(main_hidden))
+            ids = torch.full((bs, args.dspark_block_size), args.dspark_noise_token_id, dtype=torch.long, device=device)
+            ids[:, 0] = anchor_ids[:, 0]
+            x = torch.nn.functional.embedding(ids, embed_w)
+            x = x.unsqueeze(2).repeat(1, 1, args.hc_mult, 1)
+            main_x = mx
+        pre = model.make_identity_pre_mix(x, args.hc_mult)
+        x, pre = st.forward(x, 1, pre, main_x)  # the official block forward (labels are text: no VL bias)
+    logits, xh = None, None
+    x = stages[-1].hc_pre(x, pre)
+    logits = torch.nn.functional.linear(x.float(), head_w.float())
+    ids_out = torch.empty((bs, args.dspark_block_size + 1), dtype=torch.long, device=device)
+    ids_out[:, 0] = anchor_ids[:, 0]
+    for i in range(args.dspark_block_size):
+        logits_bias, markov_embed = stages[-1].markov_head(ids_out[:, i])
+        logits[:, i].add_(logits_bias)
+        ids_out[:, i + 1] = model.sample(logits[:, i], 1.0)
+    return ids_out
+
+
+if __name__ == "__main__":
+    # DEMO: the harness's dumps (gen_xo37/38/39 from a verify run) at row positions 27992..27997
+    import glob
+    import os
+    import numpy as np
+    run = sorted(glob.glob("/opt/dlami/nvme/saboxu/runs/e2e40_vt37.*"))
+    R = run[-1]
+    _st = [np.load(os.path.join(R, "gen_st%02d.npy" % L)) for L in (37, 38, 39)]
+    # streams_out [T][HC*HID]: collapse to the first hc copy as the target hidden
+    h3 = torch.cat([torch.from_numpy(a[1].reshape(4, 5120)[0]) for a in _st], dim=-1).to(device).float()
+    h3 = h3.unsqueeze(0).repeat(2, 1)
+    ids = torch.tensor([[201, 361, 38783, 33251, 1698, 7709, 81118], [201, 361, 38783, 33251, 1698, 7709, 81118]],
+                       dtype=torch.long, device=device)  # placeholder anchor rows (row1 = position 27993)
+    out = draft(h3.repeat(2, 1), ids)
+    print("[ref] official draft ids:", out.tolist())
