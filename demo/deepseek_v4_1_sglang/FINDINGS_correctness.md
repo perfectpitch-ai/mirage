@@ -19374,3 +19374,26 @@ file covers (361, 38783, 33251, 1698, 7709, 81118, 8180), which is the end-to-en
 runs the balanced EP layout (\`-DDSV41_MOE_BALANCED_EP=1\`, in the run log): **two EP groups of four GPUs, both groups
 holding all 384 routed experts sharded TP4, the selected experts dealt between the groups inside the CUDA task** --
 i.e. TP8 attention + EP2 (TP4 in group), not a 16-GPU TP8xEP2.
+
+### 13.ar.257 device-side autoregression: attempted, hangs at the first step; the host path stands at 6.44 ms
+
+Goal: move sampling (argmax -> embedding -> x/streams), the position/window-table advance and the Engram row copy
+into a device-side update between the step's replays, so the whole token loop is enqueued without a per-step host
+round trip (~2 ms of the 6.4 ms TPOT).
+
+Two implementations were tried, both behind \`DSV41_E2E_DEV_LOOP=1\` (default off):
+
+1. **Captured state graph** (\`torch.cuda.graph\` over the update ops): the capture completes ("state graph captured"
+   in the log) and the run then hangs before the first step's log line, every GPU at 100 pct. The same hang with the
+   per-step rendezvous made blocking (\`DEV_LOOP_NOSYNC=0\`), so it is not the async collective.
+2. **Eager update ops** (no capture; a dozen small launches, stream-ordered behind the replay): same hang at the
+   same place.
+
+The hang sits between the step-0 input preparation and the first \`step()\`; rank 0 reaches the blocking rendezvous and
+the other ranks do not, which points at the rank-skew hazard the host path avoids with its per-step
+\`torch.cuda.synchronize\` + barrier (the state ops write \`positions\`/tables that \`step()\` reads, and with the sync
+removed those writes can race the kernels of the previous step). Making this work needs the update to be ordered
+against the step's launches on every rank (a device-side gate, the same gap as 13.ar.246/247) rather than removed.
+
+Reverted: the tree is back to 13.ar.256 (dumps off the hot path, Engram rows preloaded), which is the state to keep:
+**device step 4.32 ms, TPOT 6.44 ms (155.3 tok/s), top-1 exact on every golden step**, with the host loop.
