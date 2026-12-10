@@ -20111,3 +20111,18 @@ not the draft. Next: the draft MoE's name_prefix threading (moe_weights.layer_te
 balanced-EP rank swap / the gamma_next chain), then the forward (main_x = main_norm(main_proj(cat of the last 3
 layers' hidden)) -> the draft KV rows -> the 3 stages -> the last stage's norm + the shared head), the markov walk,
 the confidence head, and the chain-rejection acceptance.
+
+### 13.ar.293 THE DRAFT MODULES BUILD AND LOAD: 3 draft attentions (swa, mtp.N) + 3 draft MoEs (128 experts, the last
+### with the shared LM head) -- the fixes were the expert count, the exchange pool's slot, the gamma chain and the head
+
+Measured, in order: the draft MoE read 384 experts (the stage gates are [128, 5120]) -> experts=128 threaded through
+_routed_weights/routed_tensors and the e2e; the moe graph's expert count E was a module constant (384) -> derived
+from the gate's shape (and the grid from the topk_route's input); the draft modules hit the main layers' exchange
+pool assert -> a separate draft pool; its first take (1.98 MB) sized the slot under the head's 8.22 MB logits
+exchange -> ExchangePool gained slot_bytes (9 MB x 8 slots); the head stage's params: norm_next=True and
+gamma_name="mtp.2.norm.weight", the stage chain's gamma = the NEXT stage's attn_norm. With those the draft gate
+builds all six modules; the run then stops in the harness's verify path (KeyError 'logits' -- the LAYERS=2
+reproduce needs 40 layers for the head), not in the draft. Next: the draft forward wiring (main_x =
+main_norm(main_proj(cat of the last 3 layers' hidden)); the draft KV rows = wkv(main_x) into each stage's window
+ring; x = embed(token).expand(HC) -> the 3 stage chain -> the last norm -> the shared head), then the markov walk,
+the confidence head, and the chain-rejection acceptance.

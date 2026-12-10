@@ -95,7 +95,9 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
         return t[k]
     nt = lambda dims, dtype, name: mpk.new_tensor(dims=dims, dtype=dtype, name=name)
     I, KO = w["sgu_weight"].shape[0] // 2, w["sd_weight"].shape[1]
-    logit_part, pairs = nt((T, E), float32, "logit_part"), nt((T, K), int64, "pairs")
+    # (13.ar.293) the routed-expert count from the gate's shape: the DSpark draft stages have 128, the main layers 384
+    E_ = int(w["gate_weight"].shape[0])
+    logit_part, pairs = nt((T, E_), float32, "logit_part"), nt((T, K), int64, "pairs")
     mpk.gemm_tile_layer(input=a("x"), weight=a("gate_weight"), output=logit_part)                    # logits, fp32 K parts
     rows = valid_rows if valid_rows is not None and valid_rows < T else None
     mpk.topk_route_layer(input=logit_part, bias=a("gate_bias"), output=pairs, routed_scaling_factor=ROUTE_SCALE,
@@ -271,7 +273,8 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     # dedicated MoE stage (DSV41_MOE_SLOT) the node's grid is the plan's entry upper bound, which the routing's shape (and
     # not the GPU) bounds -- min(E, T K) experts x (MT13 + OT2) entries.
     ex_grid = next(tuple(n.grid) for n in nodes if n.name == "swiglu_moe_experts")
-    grid = {"logit_part": (E // 128, ROUTER_PARTS, 1), "pairs": (T, 1, 1), "x_q": (T, _xq_y, 1), "sgu_part": (blocks, kg, 1),
+    _E = next(int(n.inputs[0].dim(1)) for n in nodes if n.name == "topk_route")   # (13.ar.293) 384 main, 128 draft
+    grid = {"logit_part": (_E // 128, ROUTER_PARTS, 1), "pairs": (T, 1, 1), "x_q": (T, _xq_y, 1), "sgu_part": (blocks, kg, 1),
             "hs_q": (T, 1, 1), "sd_part": (HID // 128, 1, 1), "routed_rows": ex_grid, "y": (HID // 128, 1, 1),
             "y_sent": (HID // 128, 1, 1)}
     grid.update({names[n.graph_idx]: n.grid for n in nodes if n.name in ("hc_coef", "hc_post_combine")})

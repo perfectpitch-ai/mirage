@@ -113,7 +113,7 @@ def mega_w13_logical_rows(device="cpu") -> torch.Tensor:
 
 
 def routed_tensors(read, layer: int, tp: int, ranks, device="cuda", experts: int = 384, dim: int = 5120,
-                   *, mega_w13_pack: bool = False, mega_w2_pack: bool = False) -> list:
+                   *, mega_w13_pack: bool = False, mega_w2_pack: bool = False, name_prefix: str = None) -> list:
     """The routed experts of layer `layer` for each rank in `ranks` of MoE TP `tp` (the module comment): a dict per rank, on
     `device` (or on device[i] for rank i: a list). With `mega_w13_pack`, apply Mega's up/gate interleave and 32-row shuffle
     to W13 values and scales inside each Mirage piece. `mega_w2_pack` uses the FlashInfer W2 layout described above."""
@@ -135,7 +135,7 @@ def routed_tensors(read, layer: int, tp: int, ranks, device="cuda", experts: int
             "w2": torch.empty(experts, dim, IRP // 2, dtype=torch.uint8, device=d),
             "w2_scales": torch.empty(experts, dim, IRP // 32, dtype=torch.uint8, device=d)} for d in devs]
     for e in range(experts):
-        x = lambda n: read(f"layers.{layer}.ffn.experts.{e}.{n}").contiguous().view(torch.uint8)
+        x = lambda n: read(f"{(name_prefix or ('layers.' + str(layer)))}.ffn.experts.{e}.{n}").contiguous().view(torch.uint8)
         c1, c3, c2 = x("w1.weight"), x("w3.weight"), x("w2.weight")    # [INTER, dim / 2], [INTER, dim / 2], [dim, INTER / 2]
         d1, d3, d2 = x("w1.scale"), x("w3.scale"), x("w2.scale")       # [INTER, dim / 32], [INTER, dim / 32], [dim, INTER / 32]
         for o, r, dv, row_map, w2_row_map in zip(out, ranks, devs, w13_rows, w2_rows):
@@ -197,11 +197,11 @@ def pad_rows(x: torch.Tensor, n: int, fill: int, dim: int = 0) -> torch.Tensor:
     return torch.cat([x, torch.full(shape, fill, dtype=x.dtype, device=x.device)], dim)
 
 
-def layer_tensors(read, layer: int, tp: int = 4, rank: int = 0, device="cuda") -> dict:
+def layer_tensors(read, layer: int, tp: int = 4, rank: int = 0, device="cuda", name_prefix: str = None) -> dict:
     """Layer `layer`'s MoE tensors for GPU `rank` of MoE TP `tp` on `device`, by graph tensor name (the module comment). tp is
     1, 2, 4 or 8 (I a multiple of 64 after local_inter's padding: whole 128-row blocks of gate | up)."""
     assert tp in (1, 2, 4, 8) and 0 <= rank < tp
-    p, (I, IP) = f"layers.{layer}.ffn.", local_inter(tp)
+    p, (I, IP) = (name_prefix or f"layers.{layer}") + ".ffn.", local_inter(tp)
     KO, r = shared_down_k(IP), slice(I * rank, I * (rank + 1))
     r32 = slice(r.start // 32, r.stop // 32)
     w = {"gate_weight": read(p + "gate.weight"), "gate_bias": read(p + "gate.bias")}

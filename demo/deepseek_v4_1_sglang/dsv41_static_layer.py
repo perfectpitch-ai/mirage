@@ -259,14 +259,20 @@ class ExchangePool:
     """The layers' exchange regions in one allocation over the process group (demo/glm53_flash/sglang_moe/moe_static_layer.py):
     `slots` regions of the first one's size, taken in the same order on every rank. It must stay referenced while the layers run."""
 
-    def __init__(self, group, dev, slots: int):
+    def __init__(self, group, dev, slots: int, slot_bytes: int = 0):
         self.group, self.dev, self.slots, self.taken, self.buf = group, dev, slots, 0, None
+        self.slot_bytes = slot_bytes   # (13.ar.293b) a fixed slot size: the first take's size can be too small
+                                      # for a later one (the draft head's 4 MB logits exchange)
 
     def take(self, nbytes: int) -> tuple:
         """(the multicast address, this GPU's address) of the next region of nbytes."""
         if self.buf is None:
-            self.slot = -(-nbytes // 65536) * 65536
+            self.slot = self.slot_bytes or -(-nbytes // 65536) * 65536
             self.buf, self.handle, self.mc = _exchange_region(self.slot * self.slots, self.dev, self.group)
+        if os.environ.get("DSV41_E2E_POOLDBG"):
+            import sys as _sys
+            print("[pool] take %d nbytes=%d slot=%d slots=%d" % (self.taken, nbytes, getattr(self, "slot", -1), self.slots),
+                  file=_sys.stderr, flush=True)
         assert nbytes <= self.slot and self.taken < self.slots, "ExchangePool: more or larger regions than its slots"
         off = self.taken * self.slot
         self.taken += 1
@@ -280,7 +286,7 @@ def reader(ckpt: str):
     return _readers.setdefault(ckpt, attn_weights.checkpoint_reader(ckpt))
 
 
-def _routed_weights(read, layer, tp, rank, dev):
+def _routed_weights(read, layer, tp, rank, dev, name_prefix=None, experts=384):
     flags = os.environ.get("DSV41_STATIC_FLAGS", "").split()
     if "-DDSV41_MOE_BALANCED_EP=1" in flags:
         if tp != 8 or T != 1:
@@ -292,6 +298,7 @@ def _routed_weights(read, layer, tp, rank, dev):
         read, layer, tp, [rank], dev,
         mega_w13_pack=moe_weights.mega_w13_pack_enabled(flags),
         mega_w2_pack=moe_weights.mega_w2_pack_enabled(flags),
+        name_prefix=name_prefix, experts=experts,
     )[0]
 
 
@@ -1057,7 +1064,9 @@ class StaticMoE(MhcMixin):
     def __init__(self, layer: int, ckpt: str, rank: int, tp: int, dev, out_root: str, pdl: bool,
                  exchange_pool: ExchangePool = None, mhc: bool = False, norm_next: bool = False, stats: bool = False,
                  engram: bool = False, gamma_name: str = None, engram_kv: torch.Tensor = None, head: bool = False,
-                 weights_from=None, step_gen: torch.Tensor = None, prefetched=None):
+                 weights_from=None, step_gen: torch.Tensor = None, prefetched=None, name_prefix: str = None,
+                 experts: int = 384):
+        """(13.ar.293) name_prefix: the DSpark draft stages' ffn tensors live under "mtp.<stage>.ffn.*"."""
         """engram (11-20, DSV41_ENGRAM=1, with mHC and no next input): the next layer's Engram in this kernel after the post
         (moe_demo.engram_nodes); SGLang then takes R'' (hc_state) and skips its own (dsv41_static_hook). weights_from (11-21,
         DSV41_STATIC_T): the same layer of another T (StaticMoE of T = 8): its weight tensors (the expert bank too), not read
@@ -1072,14 +1081,18 @@ class StaticMoE(MhcMixin):
         elif sw is not None:
             w = {k: sw[k] for k in weights_from.weight_keys}
         else:
-            w = moe_weights.layer_tensors(read, layer, tp, rank, dev)
-            w.update(_routed_weights(read, layer, tp, rank, dev))
+            w = moe_weights.layer_tensors(read, layer, tp, rank, dev, name_prefix=name_prefix)
+            w.update(_routed_weights(read, layer, tp, rank, dev, name_prefix=name_prefix, experts=experts))
         self.weight_keys = list(w)
         w["x"] = torch.zeros(T, HID, dtype=torch.bfloat16, device=dev)
         w["y"] = torch.zeros(T, HID, dtype=torch.bfloat16, device=dev)
         if mhc or stats:
             gn = gamma_name or f"layers.{layer + 1}.attn_norm.weight"   # (the last layer with the head: norm.weight)
-            w.update(mhc_tensors(read, layer, "ffn", gn if norm_next and mhc else None, dev, stats, sw))
+            if name_prefix and gamma_name is None:   # (13.ar.293) the draft chain: the next stage's attn_norm
+                _s2 = int(name_prefix.split(".")[1]) + 1
+                gn = f"mtp.{_s2}.attn_norm.weight"
+            w.update(mhc_tensors(read, layer, "ffn", gn if norm_next and mhc else None, dev, stats, sw,
+                                 name_prefix=name_prefix))
             os.environ["HC_DRY"] = os.environ.get("HC_DRY_MOE", "1")
         self.engram = engram
         if engram:

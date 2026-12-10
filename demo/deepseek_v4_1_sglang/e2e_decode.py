@@ -976,6 +976,7 @@ for L in range(a.layers):
         _dcfg["index_source_layers"] = []
         _dcfg["candidate_source_layer"] = -1
         _dsources = Lm.Sources(_dcfg)
+        _dpool = Lm.ExchangePool(GROUP, dev, 8, slot_bytes=9 << 20)   # (13.ar.293) the draft stages' own exchange regions; a fixed 4 MB slot (the head's logits exchange)
         DRAFT = []
         if RANK == 0:
             log("[draft-dbg] cfg cr=%s kvsrc=%s idxsrc=%s csrc=%s keys=%d" %
@@ -990,13 +991,24 @@ for L in range(a.layers):
             # are the main layers' -- sharing them corrupted the module load (SIGSEGV in _load_static).
             _dout = os.path.join(a.out, "draft")
             os.makedirs(_dout, exist_ok=True)
-            _d = Lm.StaticAttn(_st, a.checkpoint, RANK, WORLD, dev, _dout, pos + 8, _dsources, bool(a.pdl), pool, None,
+            _d = Lm.StaticAttn(_st, a.checkpoint, RANK, WORLD, dev, _dout, pos + 8, _dsources, bool(a.pdl), _dpool, None,
                                mhc=MHC, stats=False, name_prefix=_pfx, cfg_override=_dcfg)
             _ph("DraftAttn", _t_d)
             DRAFT.append(_d)
+        DRAFT_MOE = []
+        for _st in range(3):
+            _head_d = _st == 2
+            _t_d = time.perf_counter()
+            _dm = Lm.StaticMoE(_st, a.checkpoint, RANK, WORLD, dev, _dout, bool(a.pdl), _dpool,
+                               mhc=MHC, norm_next=True, stats=False, engram=False,
+                               gamma_name=("mtp.2.norm.weight" if _head_d else None),
+                               head=_head_d, name_prefix="mtp.%d" % _st, experts=128)
+            _ph("DraftMoE", _t_d)
+            DRAFT_MOE.append(_dm)
         if RANK == 0:
-            log("[draft] built %d draft layers (swa, mtp.N): window_cache %s" %
-                (len(DRAFT), tuple(DRAFT[0].w["window_cache"].shape) if "window_cache" in DRAFT[0].w else None))
+            log("[draft] built %d draft attn + %d draft moe layers (swa, mtp.N): window_cache %s" %
+                (len(DRAFT), len(DRAFT_MOE),
+                 tuple(DRAFT[0].w["window_cache"].shape) if "window_cache" in DRAFT[0].w else None))
     sm = Lm.StaticMoE(L, a.checkpoint, RANK, WORLD, dev, a.out, _pdl_l, pool, norm_next=not en,
                       mhc=MHC, stats=False, engram=en, gamma_name="norm.weight" if head else None,
                       engram_kv=_kv, head=head,
