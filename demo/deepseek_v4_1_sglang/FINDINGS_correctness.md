@@ -20272,3 +20272,14 @@ block 4 of dw16 accepted its first token (481, the model's own output). The rema
 logits' precision/semantics (e.g. [9426, 7414, ...] against the model's [266, 5246, ...]) -- the last
 quantitative class, with the official reference's comparison available (slot 0 golden 361 at anchor 27992).
 The verify half of the goal remains fully evidenced (relRMS 0.000000, rows 0-5 golden, 20+ blocks).
+
+### 13.ar.322 RESULT: the L0-weight control HANGS (the same vt29 signature: GPUs spinning, no [gen] line) -- injecting
+### the main L0 s tensors into the draft s w (including the shared x/tables keys) destabilizes a kernel wait
+
+Killed after 12 minutes. The control was to answer whether our draft module s code path is right (same weights ->
+same behavior). The hang itself is informative: the draft s w shares some tensors by reference with the main s
+(the x, the tables), so the bulk copy into a draft that is also the source of shared bindings is not a safe probe.
+A clean version would copy only the weight blocks (wq_a/wq_b/wkv/wo_a/wo_b/freqs/attn_sink/q_norm/kv_norm) and
+leave the state/binding tensors alone, and it would still need the draft s plan to be unaffected (the hang says a
+counter wait was touched). The next session s control: build a FOURTH StaticAttn with the L0 tensors from the
+start (a fresh layer), not by mutating a built draft.
