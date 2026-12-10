@@ -982,6 +982,12 @@ for L in range(a.layers):
             log("[draft-dbg] cfg cr=%s kvsrc=%s idxsrc=%s csrc=%s keys=%d" %
                 (_dcfg["compress_ratios"][:4], _dcfg.get("kv_source_layers"), _dcfg.get("index_source_layers"),
                  _dcfg.get("candidate_source_layer"), len(_dcfg)))
+        # (13.ar.339) THE OFFICIAL S wo_a ARITHMETIC: model.py keeps wo_a in bf16 (the loader folds the fp8
+        # scales in) and never act_quants o; DSV41_WO_A_BF16 gives the kernel that path (o written bf16, gemm_tile
+        # instead of the e4m3 o_q + gemm_fp8_tile). Scoped to the draft builds (the main layers are built already).
+        _woa_bf16_old = os.environ.get("DSV41_WO_A_BF16")
+        if os.environ.get("DSV41_E2E_DRAFT_WOA_BF16", "1") != "0":
+            os.environ["DSV41_WO_A_BF16"] = "1"
         for _st in range(3):
             if RANK == 0:
                 log("[draft-dbg] building stage %d (mtp.%d)" % (_st, _st))
@@ -1017,6 +1023,10 @@ for L in range(a.layers):
                                balanced_ep=False)   # (13.ar.333) plain TP8: the EP kernel is top-6-only
             _ph("DraftMoE", _t_d)
             DRAFT_MOE.append(_dm)
+        if _woa_bf16_old is None:
+            os.environ.pop("DSV41_WO_A_BF16", None)
+        else:
+            os.environ["DSV41_WO_A_BF16"] = _woa_bf16_old
         if os.environ.get("DSV41_E2E_DRAFT_CTL", "0") != "0":
             # (13.ar.323) THE CLEAN CONTROL: a FOURTH attention built from the main L0 s tensors from the start (a
             # cache hit: the same build as attn[0]) -- the draft chain runs stage0 = it (the same code path, the

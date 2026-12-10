@@ -20461,3 +20461,12 @@ arithmetic/layout and (b) the o_q scale-chunk location, i.e. exactly the E4M3 wo
 wo_a in bf16 and never quantizes o). Next: pin the o_q layout from the plan's out_buffer (static_megakernel
 sparse_attn_layer's o_q [T][H D] + scale chunks) and dequantize it; or build the draft attention with the bf16
 path (DSV41_WO_A_BF16=1, which sets wo_a_bf16 and skips o's act_quant entirely, exactly the official).
+
+### 13.ar.339 THE OFFICIAL bf16 wo_a PATH CHANGES THE DRAFT S OUTPUT BY 0.5%, NOT THE 1/8 GAP
+
+The draft attention rebuilt with DSV41_WO_A_BF16=1 (o written bf16, gemm_tile; wo_a dequantized at load, exactly
+model.py s arithmetic: no act_quant of o) gives stage-0 streams [0.366, 0.3667, 0.3468, 0.286] against the e4m3
+path s [0.368, 0.369, 0.349, 0.288]. The wo_a precision path is therefore not the remaining gap; combined with
+13.ar.338 (o_pre content matches at 90.8% sign agreement), what is unexplained is the exact o_q/bf16-o buffer
+alignment and the recovered s vs the reference s (0.52 vs 4.3). Next: pin the sparse_attn output buffer layout
+from the plan (out_buffer offsets for o_q/oa_q), then compare per element.
