@@ -25,6 +25,30 @@ CK = "/opt/dlami/nvme/saboxu/models/DeepSeek-V4.1-Flash-1017"
 sys.path.insert(0, CK + "/inference")
 import model  # noqa: E402  (the official inference code)
 
+# (13.ar.307) the tilelang JIT cannot compile on this board (gcc 15 vs CUDA 13); swap the kernel.py functions the
+# draft path uses for pure-torch equivalents (kernel_torch.py).
+import kernel_torch as _kt  # noqa: E402
+
+
+def _hc_split(mixes, hc_scale, hc_base, hc, sinkhorn_iters, eps, **kw):
+    m = mixes.float()
+    pre = torch.sigmoid(m[:, :hc] * hc_scale[0] + hc_base[:hc]) + eps
+    post = 2.0 * torch.sigmoid(m[:, hc:2 * hc] * hc_scale[1] + hc_base[hc:2 * hc])
+    comb = (m[:, 2 * hc:].view(-1, hc, hc) * hc_scale[2] + hc_base[2 * hc:].view(hc, hc))
+    comb = torch.softmax(comb, dim=-1) + eps
+    for _ in range(sinkhorn_iters):
+        comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
+        comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
+    return pre, post, comb
+
+
+model.act_quant = _kt.act_quant
+model.fp4_act_quant = _kt.fp4_act_quant
+model.fp8_gemm = _kt.fp8_gemm
+model.fp4_gemm = _kt.fp4_gemm
+model.sparse_attn = _kt.sparse_attn
+model.hc_split_sinkhorn = _hc_split
+
 device = torch.device("cuda:0")
 cfg = json.load(open(CK + "/config.json"))["text_config"]
 idx = json.load(open(CK + "/model.safetensors.index.json"))["weight_map"]
