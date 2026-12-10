@@ -19568,3 +19568,26 @@ i.e. the plan layer of the kernel work.
 Everything for MTP is now written down: `HANDOFF_mtp.md` (weights, the reference semantics, the three milestones),
 13.ar.264 (the guards and the plan wall), this entry (why the solver cannot help), and the acceptance/spec loop is
 pure Python once a T > 1 step exists.
+
+### 13.ar.266 T = 8 fails at one placement in hand_plan: hc_post_combine's per-token parts
+
+Same configuration as the native-KV probe but on the older path (`NKV=0`), T = 8, two layers:
+
+    ValueError: GPU 0: tasks [(51, (0,0,0)), (51, (1,0,0)), (51, (2,0,0)), (51, (3,0,0))]
+    must run at the same time, on different SMs; the plan puts some on the same SM
+
+Node 51 is `hc_post_combine` (its output tensor is `streams_out`, grid (4, T, 1)); at T > 1 a token's four parts are
+the `concurrent_along_axis == 0` group and must be co-resident on four SMs. In `hand_plan` those tasks are taken out
+of the round-robin by the 13.ar.156 "lightest lists" placement
+
+    hcp = [tk for tk in after if names[tk[0]] == "streams_out" and tk[0] not in cluster_nodes]
+    hcmin: for i, tk in enumerate(hcp): _place(tk, _lightest(i))
+
+`_lightest(k)` picks `sorted(range(m, sms), key=len)[k % n]` *after* the earlier placements, and at T = 8 the 32
+hc_post_combine tasks (8 tokens x 4) are walked in order, so a token's four do not land on four distinct lists.
+The per-token grouping (`conc`, the `T > 8` branch) never runs at T = 8.
+
+That is the single change stage A needs: **place the `streams_out` tasks of one token on four distinct SMs** (and the
+same for the other `concurrent_along_axis == 0` nodes) at any T > 1, keeping graph order inside each list (13.ar.157's
+`_place` already inserts by node index). Everything else about the T = 8 build got as far as the planner, i.e. the
+shapes, the page layout and the weights are all fine for six or eight rows.
