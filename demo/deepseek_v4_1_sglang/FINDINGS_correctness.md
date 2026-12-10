@@ -20238,3 +20238,14 @@ anchor drafts the golden token 2 positions ahead, so the remaining difference is
 attention s window/table read; the official base logits are now the comparison basis (tolerance bars: sgl_nvidia_mega
 dspark draft.py NUMERICS: draft_markov tokens max_abs 0.0, step_logits rel 2^-7). The reference s magnitudes still
 run large (the hc/act scales to tune) but its first slot is right, which is what the comparison needs.
+
+### 13.ar.313 THE SLOT-BY-SLOT COMPARISON S FIRST DATA (dl1): our kernel s draft logits are FLAT and ROW-INVARIANT
+### (slots 1 and 2 bit-identical), while the official s vary per slot with slot 0 = the golden 361
+
+Our draft at the anchor 361@27993: slot 0 top5 [26821, 87482, ...] with values ~11.1-11.4 (a ~0.3 spread), and
+slots 1 and 2 EXACTLY the same -- the draft attention is insensitive to the row position and the hidden is nearly
+degenerate. The official at the same anchor: slot 0 = 361 (the golden), its slots differing (982, 57331, 12,
+26411). The localization is now sharper than the earlier whole-draft offset: the draft rows rope/position
+context does not reach the computation in our kernel (and the logits magnitudes are flat). Next: examine the
+draft layer s q rope and the per-row window reads (the swa layer s tables per row) against the main layers
+attn path, which is bit-exact.
