@@ -4212,6 +4212,8 @@ if _GEN_N > 0:
         # Probe self-check: row 0 must match step 1 in every layer, or the dump is misbound.
         for _L in (0, 1, 2, 20, 37, 38, 39):
             # the attention sublayer's own output: splits a layer-0 fork into "window attention" vs "MoE/mHC"
+            # (13.ar.331) THE EXACT HIDDEN the head consumes: the MoE s x_out (the mHC post s next input, gamma
+            # normed) -- what the model s forward returns as hidden_states; dumped for 37-39 via the moe loop below
             # (13.ar.318) the LAYER INPUT x (the hc collapse of the residual streams) -- the exact main_hidden the
             # DSpark draft s main_proj consumes
             _xv = attn[_L].w.get("x")
@@ -4240,6 +4242,12 @@ if _GEN_N > 0:
                 if _mo is not None:
                     _npv.save(os.path.join(a.out, "gen_mo%02d.npy" % _L),
                               _mo.view(-1, HID).float().cpu().numpy())
+                _mx = moe[_L].w.get("x_out")
+            if _L in (37, 38, 39):
+                _mxo = moe[_L].w.get("x_out")
+                if _mxo is not None:
+                    _npv.save(os.path.join(a.out, "gen_mox%02d.npy" % _L),
+                              _mxo.view(-1, HID).float().cpu().numpy())
         for _t in range(len(_VT)):
             _npv.save(os.path.join(a.out, "gen_logits_row%d.npy" % _t),
                       _GEN_LOGITS.reshape(-1, _GEN_LOGITS.shape[-1])[_t].float().cpu().numpy())
