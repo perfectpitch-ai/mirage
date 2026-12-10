@@ -199,13 +199,12 @@ if __name__ == "__main__":
     import numpy as np
     run = sorted(glob.glob("/opt/dlami/nvme/saboxu/runs/e2e40_vt37.*"))
     R = run[-1]
-    _st = [np.load(os.path.join(R, "gen_st%02d.npy" % L)) for L in (37, 38, 39)]
-    # streams_out [T][HC*HID]: collapse to the first hc copy as the target hidden; [1][n][15360]
-    h3 = torch.cat([torch.from_numpy(a[1].reshape(4, 5120)[0]) for a in _st], dim=-1).to(device).bfloat16()
-    h3 = h3.unsqueeze(0).unsqueeze(0)
-    # row1 = the position 27993 s hidden (the vt37 block s second row) -- the matched anchor for our harness block
-    h3r1 = torch.cat([torch.from_numpy(a[1].reshape(4, 5120)[1]) for a in _st], dim=-1).to(device).bfloat16()
-    h3r1 = h3r1.unsqueeze(0).unsqueeze(0)
+    # (13.ar.317) THE EXACT main_hidden: the layers 37-39 MoE x_out (the layer outputs = the model s hidden_states),
+    # not the streams hc-copy approximation
+    _mo = [np.load(os.path.join(R, "gen_mo%02d.npy" % L)) for L in (37, 38, 39)]
+    h3 = torch.cat([torch.from_numpy(a[0]).reshape(-1).to(torch.bfloat16) if False else torch.from_numpy(a[0]) for a in _mo], dim=-1)
+    h3 = torch.cat([torch.from_numpy(a[0]).reshape(-1) for a in _mo], dim=-1).to(device).bfloat16().unsqueeze(0).unsqueeze(0)
+    h3r1 = torch.cat([torch.from_numpy(a[1].reshape(-1)) for a in _mo], dim=-1).to(device).bfloat16().unsqueeze(0).unsqueeze(0)
     ids = torch.tensor([[201]], dtype=torch.long, device=device)  # the anchor at position 27992
     out = draft(h3, ids, 27992)
     print("[ref] start27992:", out.tolist())
