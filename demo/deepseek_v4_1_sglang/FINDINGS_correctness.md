@@ -20126,3 +20126,23 @@ reproduce needs 40 layers for the head), not in the draft. Next: the draft forwa
 main_norm(main_proj(cat of the last 3 layers' hidden)); the draft KV rows = wkv(main_x) into each stage's window
 ring; x = embed(token).expand(HC) -> the 3 stage chain -> the last norm -> the shared head), then the markov walk,
 the confidence head, and the chain-rejection acceptance.
+
+### 13.ar.294 the draft forward's API facts (for the next session): the modules' run contracts and the chaining
+
+- StaticAttn.run(x [T][HID], positions [T] int32, R [T][HC][HID], emb=None) -- the main loop's per-layer call
+  (e2e_decode ~1567); StaticMoE.run(x, R, emb=None) (~1164). The layer-to-layer chaining in the main's step goes
+  through the _hop_attn/_hop_moe helpers (the FUSE modes); the simpler paths read the next input from the
+  attn's w["x_out"] / the moe's w["x_out"] (lines ~1630/1678).
+- The draft's input: the reference's forward_embed = embed(token) expanded over hc (no norm at the boundary; the
+  stages' own attn_norm applies it); the draft stages chain attn -> moe -> next attn.
+- The draft's prefix KV: main_x = main_norm(main_proj(cat of the last 3 layers' x_out per position)) and each
+  draft stage's window ring [T][W][528] gets wkv(main_x) rows at the committed positions (the ring row p % W);
+  the prefill's 128 positions are not in the fixture (the first blocks' draft windows are degraded -- the
+  acceptance lower; the loop's correctness unaffected).
+- The logits: the last draft MoE carries the shared head (built with head=True, gamma mtp.2.norm.weight); its
+  w["logits"] holds the [T][V] result.
+- The markov walk: base_logits [T][V] (per row) + for each of gamma-1 steps: logits' = base + markov_head.head
+  (markov_head.embed(prev token)), taken per row; the draft tokens are the argmax (greedy drafter for the test);
+  the confidence head projects [T][5376] = cat(hidden, markov embed) to the per-token scores.
+- The acceptance: chain rejection sampling over the verify logits vs the draft's step logits (sglang
+  dspark_verify.accept_and_finalize / the accept graph) -- replaces the current greedy argmax match.
