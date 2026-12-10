@@ -20581,3 +20581,8 @@ Accepts in that run: 1/5, 0/5, 1/5, 0/5; the earlier run accepted 4/5 at 28123. 
 drafter can be exact; the variance across anchors is the thing to explain next -- candidates: the prefix fill s
 main_hidden for some rows (the verify launch s row-to-position mapping), and the markov chain s anchor token
 (_emitted[-1]) vs the row that produced it.
+
+### 13.ar.348 THE PREFIX-FILL PROBE IS INCONCLUSIVE SO FAR: with the fill s main_x scaled 100x (FILLX) the accepts
+### were 1/5, 0/5, 3/5, 0/5 -- indistinguishable from the unprobed variance, and the row dump was gated on the
+### wrong env name (DBDUMP; the prefix dump now uses DLDUMP). Next: rerun with DSV41_E2E_DLDUMP=1 and FILLX=100
+### and read dl_prefix_st0_wc.npy rows 91..96 (which rows the fill writes, and whether their bytes move with x100).

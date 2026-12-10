@@ -1100,6 +1100,12 @@ for L in range(a.layers):
             # (13.ar.296) the trailing rows repeat the LAST accepted row: their kv_post rewrites the same ring row
             # with the same value (a duplicate, harmless), where zeros at future positions would clobber it.
             _pad_x = _mx[len(_rows) - 1]
+            if os.environ.get("DSV41_E2E_DRAFT_FILLX", "0") not in ("0", ""):
+                # (13.ar.348) THE PREFIX-FILL PROBE: scaling the fill s main_x by 100 must change the ring rows
+                # the fill writes. If the next block s drafter is unaffected, the fill s writes are not reaching
+                # the ring slot the table reads (the measured one-block lag).
+                _mx = (_mx.float() * float(os.environ["DSV41_E2E_DRAFT_FILLX"])).bfloat16()
+                _pad_x = _mx[len(_rows) - 1]
             _xf = _pad_x.unsqueeze(0).repeat(T, 1).contiguous()
             _xf[:len(_rows)] = _mx
             _pos = torch.full((T,), int(_P + len(_rows) - 1), dtype=torch.int32, device=dev)
@@ -1114,6 +1120,11 @@ for L in range(a.layers):
                 DRAFT[_st].run(_xf, _pos, None)
                 _wait(DRAFT[_st], "draft prefix %d" % _st)
                 _sync()
+            if os.environ.get("DSV41_E2E_DLDUMP") and RANK == 0:
+                import numpy as _npf
+                for _st in range(3):
+                    _npf.save(os.path.join(a.out, "dl_prefix_st%d_wc.npy" % _st),
+                              DRAFT[_st].w["window_cache"].view(torch.uint8).cpu().numpy())
 
         with safe_open(os.path.join(a.checkpoint, idx["mtp.0.attn_norm.weight"]), "pt") as _h:
             AN0_W = _h.get_slice("mtp.0.attn_norm.weight")[:].float().to(dev)
