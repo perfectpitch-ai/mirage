@@ -20328,3 +20328,38 @@ The first clean quantitative anchor for the drafter: the official reference with
 magnitude gap (13.4 vs 36.9) points at our chain s scaling (the head s input norm / the hc gamma chain), the
 content gap at the semantic path. Next: compare the pre-head hidden (our last moe s x_out vs the reference s
 ref_logits dump at the same anchor) to split scale from content.
+
+### 13.ar.333 THE FOUR REAL DEFECTS IN THE DSPARK DRAFTER (read off model.py + SGLang, not guessed), and the
+### reference run that pins the input
+
+Reading the two authoritative implementations (the checkpoint's inference/model.py and SGLang's
+srt/models/deepseek_v4_dspark.py + speculative/dspark_components) settled what the drafter is fed:
+
+1. main_hidden (model.py Transformer.forward): `if i in self.target_layer_ids: main_hiddens.append(h.mean(dim=2))`
+   at the TOP of layer i's iteration -- the residual streams' mean over hc at the layer's INPUT, i.e. the MoE
+   streams_out of layers 36/37/38 for target layers 37/38/39. SGLang captures the same row
+   (`mhc_stream_mean(state.residual)`). Our chain used moe[37..39].w["x_out"] (the normed next input) -- two
+   layers' worth of error.
+2. The draft MoE routes top-3 of 128: config dspark_num_experts_per_tok = 3 (the config key; model.py names the
+   field dspark_n_activated_experts and its loader misses the key, so the reference run had to set it explicitly).
+   Our build used the kernel's hardcoded K = 6 (topk_route.cuh's static_assert), i.e. a different network. Added
+   K = 3 (sum_top3) and threaded `topk=3` through StaticMoE -> moe demo -> topk_route_layer.
+3. The anchor is the last PROCESSED position (model.py start_pos): the draft's row 0 is the bonus token at
+   _p0+1, whose main_x KV at _p0 seeds the window; SGLang's draft row 0 = bonus_tokens and its KV inject writes
+   the verified rows' hidden at prefix_len+[0..]. Our call passed _P = _p0+1, i.e. every row one position too far
+   with an unseeded anchor slot; and nothing seeded _p0 before block 0.
+4. The 13.ar.332 dump edit had moved `x_c = m_c` after the stage loop, so stages 1 and 2 were both fed stage 0's
+   embed input -- a regression that invalidated every draft run after it. The chain is back inside the loop.
+
+The proposals follow SGLang sample_from_anchor: block_size = gamma = 5 draft rows, row 0 = the bonus, the verify
+stride = gamma + 1 = 6 rows; the verified proposals are the draft's slots 1..4 (the harness's T = 6 verify block
+with row 0 = the bonus, one pad row). Accept compares row t's argmax with slot t+1.
+
+REFERENCE RUN (draft_ref.py, official model.py + the torch kernel equivalents): with main_hidden = the streams
+mean at the vt37 verify replay's row 0, start 27992 / anchor 201: slot-0 base+markov logits top5
+[528, 361, 1445, 15, 30050] (golden 361 at rank 2; the old x_out input gave [361, 528, 28986, ...]). The vt37
+dump/moe*_streams_out.bin files hold only the eager step's row 0 (rows 1..7 zero), so multi-row reference data
+needs the verify-path gen_st dumps or a re-dump; the row-0 anchor comparison is the usable one.
+
+Next: run the harness at the same anchor (DSV41_E2E_DRAFT + SPEC_DSPARK + DLDUMP), diff dl_hidden row 0 (stage 2's
+normed head input) against /tmp/ref_hx_27992.npy, and the base logits against the reference's.

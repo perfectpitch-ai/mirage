@@ -112,6 +112,11 @@ __device__ __forceinline__ float rank_score(float score, float bias) {
 __device__ __forceinline__ float sum_top6(float const *w) {
   return add(add(add(w[0], w[1]), add(w[2], w[3])), add(w[4], w[5]));
 }
+// (13.ar.333) the DSpark draft gate (dspark_num_experts_per_tok = 3): torch's sum of a
+// [T, 3] row, accumulated left to right in the topk order.
+__device__ __forceinline__ float sum_top3(float const *w) {
+  return add(add(w[0], w[1]), w[2]);
+}
 __device__ __forceinline__ float weight(float w, float sum, float scale) {
   // Mega's text path passes eps = 0; it guards the denominator before div.full.
   float const norm = sum > 0.0f ? sum : 1.0f;
@@ -190,9 +195,9 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
   static_assert(NE % 32 == 0 && PER_WARP <= 128 && PER_WARP >= K &&
                     NCAND <= 256,
                 "topk_route: 8 warps of up to 128 experts, top K of each");
-  static_assert(SCORE == 0 || (SCORE == 1 && K == 6),
+  static_assert(SCORE == 0 || (SCORE == 1 && (K == 6 || K == 3)),
                 "topk_route: gate 0 (sigmoid) or 1 (DeepSeek-V4: torch's sum "
-                "order is fitted for K = 6)");
+                "order is fitted for K = 6, and K = 3 for the DSpark draft)");
   // scratch: sc_s [NE] sigmoid scores, [NE] not used, key_s [NE] + cand_s
   // [NCAND] 64-bit keys, sel_s [K], wsel_s [K]
   float *sc_s = reinterpret_cast<float *>(sm);
@@ -331,7 +336,8 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
       unsigned at = threadIdx.x; // the pair's place in the token's K
 #if defined(DSV41_MEGA_PARITY_WIP) && DSV41_MEGA_PARITY_WIP
       if constexpr (SCORE == 1) {
-        float const sum = mega_text_gate::sum_top6(wsel_s);
+        float const sum = K == 6 ? mega_text_gate::sum_top6(wsel_s)
+                                 : mega_text_gate::sum_top3(wsel_s);
         float const scale = SCALE_BITS == 0 ? 1.0f : __int_as_float(SCALE_BITS);
         w = mega_text_gate::weight(wsel_s[threadIdx.x], sum, scale);
       } else
@@ -343,9 +349,13 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
             sum += wsel_s[k];
           }
           w = wsel_s[threadIdx.x] / sum;
-        } else { // torch's sum of a [T, 6] row (fitted on the golden cases)
-          sum = ((wsel_s[0] + wsel_s[4]) + wsel_s[2]) +
-                ((wsel_s[1] + wsel_s[5]) + wsel_s[3]);
+        } else { // torch's sum of a [T, K] row (fitted on the golden cases for 6)
+          if constexpr (K == 6) {
+            sum = ((wsel_s[0] + wsel_s[4]) + wsel_s[2]) +
+                  ((wsel_s[1] + wsel_s[5]) + wsel_s[3]);
+          } else { // K == 3 (the DSpark draft), left to right in the topk order
+            sum = (wsel_s[0] + wsel_s[1]) + wsel_s[2];
+          }
           w = wsel_s[threadIdx.x] / (sum + 1e-20f);
           at = 0; // sorted by expert id (the ids are distinct)
           for (int k = 0; k < K; k++) {

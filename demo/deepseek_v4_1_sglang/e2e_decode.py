@@ -1002,7 +1002,7 @@ for L in range(a.layers):
             _dm = Lm.StaticMoE(_st, a.checkpoint, RANK, WORLD, dev, _dout, bool(a.pdl), _dpool,
                                mhc=MHC, norm_next=True, stats=False, engram=False,
                                gamma_name=("mtp.2.norm.weight" if _head_d else None),
-                               head=_head_d, name_prefix="mtp.%d" % _st, experts=128)
+                               head=_head_d, name_prefix="mtp.%d" % _st, experts=128, topk=3)
             _ph("DraftMoE", _t_d)
             DRAFT_MOE.append(_dm)
         if os.environ.get("DSV41_E2E_DRAFT_CTL", "0") != "0":
@@ -1046,17 +1046,35 @@ for L in range(a.layers):
         with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_norm.weight"]), "pt") as _h:
             MN_W = _h.get_slice("mtp.0.main_norm.weight")[:].float().to(dev)
 
+        def _main_hidden_rows(_rows):
+            """(13.ar.333) THE OFFICIAL main_hidden (model.py Transformer.forward):
+                main_hiddens.append(h.mean(dim=2))            # at the TOP of each target layer's iteration
+            i.e. the residual streams' mean over the hc copies at the layer's INPUT (= the PREVIOUS layer's output
+            streams), for target layers 37/38/39 -> the streams_out of layers 36/37/38. NOT the layer's x_out
+            (that is the normed next input) and NOT 37/38/39's own outputs -- the earlier wiring's two errors."""
+            def _m(_lprev):
+                _w = moe[_lprev].w
+                _so = _w["streams_eg"] if "streams_eg" in _w else _w["streams_out"]
+                return _so.view(T, HC, HID)[_rows].float().mean(dim=1).bfloat16()
+            return torch.cat([_m(_L - 1) for _L in (37, 38, 39)], dim=-1)
+
+        def _main_x(_h3):
+            """main_x = main_norm(main_proj(main_hidden)) with the official linear()'s arithmetic: act_quant
+            (per-32 blocks, amax floor 1e-4, scale 2^ceil(log2(amax/448)), e4m3) then the fp8 gemm (W_PROJ is the
+            dequantized weight, so dequant(act) @ W_PROJ^T is the same product in float)."""
+            _z = _h3.float()
+            _m = _z.view(*_z.shape[:-1], _z.shape[-1] // 32, 32)
+            _s = torch.exp2(torch.ceil(torch.log2(_m.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448.0)))
+            _qd = ((_m / _s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * _s).reshape(_z.shape)
+            _mx = _qd @ W_PROJ.t()
+            return (_mx * torch.rsqrt(_mx.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * MN_W).bfloat16()
+
         def _draft_prefix_kv(_P, _rows):
-            """(13.ar.296) the accepted rows' prefix KV: h_cat = the last 3 layers' x_out, main_x =
-            main_norm(h_cat @ W_proj), fed through each draft stage's kernel (its kv_post writes the ring)."""
+            """(13.ar.296) the accepted rows' prefix KV: main_x from the target layers' INPUT streams, fed through
+            each draft stage's kernel (its kv_post writes the ring at p % W)."""
             if not _rows:
                 return
-            # (13.ar.331) THE EXACT hidden (13.ar.331 s reference result): the MoE s x_out of layers 37-39 -- the
-            # head s input / the model s hidden_states; the reference s slot 0 is the golden 361 with it
-            _h3 = torch.cat([moe[_L].w["x_out"].view(T, HID)[_rows].float()
-                             for _L in (37, 38, 39)], dim=-1)
-            _mx = _h3 @ W_PROJ.float().t()
-            _mx = (_mx * torch.rsqrt(_mx.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * MN_W).bfloat16()
+            _mx = _main_x(_main_hidden_rows(_rows))
             # (13.ar.296) the trailing rows repeat the LAST accepted row: their kv_post rewrites the same ring row
             # with the same value (a duplicate, harmless), where zeros at future positions would clobber it.
             _pad_x = _mx[len(_rows) - 1]
@@ -1127,6 +1145,8 @@ for L in range(a.layers):
                 _wait(_atts[_st], "draft attn %d" % _st)
                 _sync()
                 m_c = _moes[_st].run(y_c, _R)
+                _wait(_moes[_st], "draft moe %d" % _st)
+                _sync()
                 # (13.ar.328) THE MAIN S STREAM CHAIN: the next layer s R is the MOE s streams_out (R = mR), and the
                 # next layer s x is the MOE s x_out -- the mHC post s NEXT INPUT (normed by the gamma_next) -- not
                 # the moe s raw y (13.ar.329).
@@ -1136,15 +1156,16 @@ for L in range(a.layers):
                 _xs = _moes[_st].w.get("x_out")
                 if _xs is not None:
                     m_c = _xs.view(T, HID)
+                # (13.ar.333) THE CHAIN, INSIDE THE LOOP (the 13.ar.332 dump edit had left this after it: stages 1
+                # and 2 were both fed the stage-0 embed input, never the previous stage's output).
+                x_c = m_c
             if os.environ.get("DSV41_E2E_DLDUMP") and RANK == 0:
                 log("[hid-dbg] moe2 w keys: %s" % sorted(_moes[2].w.keys())[:12])
-            if os.environ.get("DSV41_E2E_DLDUMP") and _moes[2].w.get("x_out") is not None:
-                import numpy as _npr4
-                _npr4.save(os.path.join(a.out, "dl_hidden.npy"),
-                           _moes[2].w["x_out"].view(-1, HID).float().cpu().numpy())
-                _wait(DRAFT_MOE[_st], "draft moe %d" % _st)
-                _sync()
-                x_c = m_c
+                if _moes[2].w.get("x_out") is not None:
+                    import numpy as _npr4
+                    _npr4.save(os.path.join(a.out, "dl_hidden.npy"),
+                               _moes[2].w["x_out"].view(-1, HID).float().cpu().numpy())
+                    log("[hid-dbg] saved dl_hidden.npy (stage 2 s normed head input)")
             return DRAFT_MOE[2].w["logits"]
     sm = Lm.StaticMoE(L, a.checkpoint, RANK, WORLD, dev, a.out, _pdl_l, pool, norm_next=not en,
                       mhc=MHC, stats=False, engram=en, gamma_name="norm.weight" if head else None,
@@ -3921,8 +3942,8 @@ if _GEN_N > 0:
             for _i in range(_WARM):
                 _prevw = _tokw
                 _tokw = _seq_step(_tokw)
-                _H3.append(torch.cat([attn[_L].w["x_out"].view(T, HID)[0].float()
-                                      for _L in (37, 38, 39)], dim=-1).cpu())
+                # (13.ar.333) the official main_hidden: the input streams' hc mean at layers 37-39
+                _H3.append(_main_hidden_rows([0]).float().cpu())
                 _emitted.append(_tokw)
                 if RANK == 0 and _i % 32 == 0:
                     log("[warm] step %d token %d" % (_i, _tokw))
@@ -3935,9 +3956,7 @@ if _GEN_N > 0:
             # hidden)).
             for _c0 in range(0, _nh, T):
                 _rows = list(range(_c0, min(_c0 + T, _nh)))
-                _hx = _hb[_rows].to(dev)
-                _mx = _hx @ W_PROJ.float().t()
-                _mx = (_mx * torch.rsqrt(_mx.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * MN_W).bfloat16()
+                _mx = _main_x(_hb[_rows].to(dev))
                 _pad = _mx[-1:].repeat(T - len(_rows), 1)
                 _xf = torch.cat([_mx, _pad], 0).contiguous()
                 _posw = torch.full((T,), _hpos0 + _rows[-1], dtype=torch.int32, device=dev)
@@ -3955,6 +3974,11 @@ if _GEN_N > 0:
                     _sync()
             if RANK == 0:
                 log("[warm] filled the draft prefix rings with %d positions %d..%d" % (_nh, _hpos0, _hpos0 + _nh - 1))
+        if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
+            # (13.ar.333) SEED THE DRAFT RING AT _p0: the first block's draft anchors at the last PROCESSED
+            # position (model.py's start_pos), whose main_x KV is the window's newest history row (SGLang's
+            # target-hidden KV inject). The eager step (or the last warm step) just produced that row.
+            _draft_prefix_kv(_p0, [0])
         for _s in range(_SPEC_N):
             _P = _p0 + 1                                      # the block's first row position
             _off = _P - 27991                                 # _GOLD[_off] = the token at _P + 1
@@ -3964,7 +3988,10 @@ if _GEN_N > 0:
                 # the Markov walk -- logits_j = base_j + markov_w2(markov_w1[prev]) -- greedily, the reference's
                 # VanillaMarkov step (13.ar.294/295 findings). The prefix KV rings are still empty, so the drafts are
                 # degraded; the walk and the accept/commit bookkeeping are what this run validates.
-                _dl = _draft_forward([_emitted[-1]] * T, _P)
+                # (13.ar.333) start_pos = _p0, the last PROCESSED position (model.py forward_spec): the draft's
+                # rows sit at _p0+1.. (row 0 = the bonus token at _P), whose main_x KV was just seeded. The old
+                # argument _P put every row one position too far and read an unseeded anchor row.
+                _dl = _draft_forward([_emitted[-1]] * T, _p0)
                 if "_MW1" not in globals():
                     from safetensors import safe_open as _so
                     globals()["_MW1"] = None
@@ -3986,20 +4013,27 @@ if _GEN_N > 0:
                     log("[draft] block %d markov drafts at %d: %s (golden drafts %s)" % (_s, _P, _dt, _draft))
                 if os.environ.get("DSV41_E2E_DLDUMP"):
                     import numpy as _npr3
-                    _hm = getattr(_moes[2], "w", {}).get("x_out") if "_moes" in dir() else None
-                    if _hm is not None:
-                        _npr3.save(os.path.join(a.out, "dl_hidden.npy"),
-                                   _hm.view(-1, HID).float().cpu().numpy())
-                    for _jj in range(min(3, _dl.shape[0])):
+                    # (13.ar.333) the BASE logits of every draft row (the hidden dump lives in _draft_forward,
+                    # where its tensors are in scope) and the final per-slot logits after the markov bias.
+                    for _jj in range(min(5, _dl.shape[0])):
                         _npr3.save(os.path.join(a.out, "dl_s%d_r%d.npy" % (_s, _jj)), _dl[_jj].float().cpu().numpy())
+                    for _jj in range(len(_slog)):
+                        _npr3.save(os.path.join(a.out, "dl_l%d.npy" % _jj), _slog[_jj].float().cpu().numpy())
                 if os.environ.get("DSV41_E2E_SPEC_DSPARK", "0") != "0":
                     # (13.ar.298) THE DSPARK DRAFTS AS THE BLOCK S DRAFTS: the verify + accept must still emit the
                     # golden trajectory (spec decoding s correctness is drafter-independent) -- fewer accepts when
                     # the drafter is off, the emitted tokens unchanged. The correctness proof for the DSpark path.
-                    _draft = _dt[:]
+                    # (13.ar.333) THE OFFICIAL PROPOSAL (SGLang sample_from_anchor, model.py forward_spec): the
+                    # draft's row 0 predicts the token at _p0+1 = _P, which the target ALREADY knows (the bonus):
+                    # the block's row 0 is that bonus, so the proposals verified are _dt[1:] (4 of them with the
+                    # checkpoint's block_size = 5 = gamma; verify stride = gamma + 1 = 6 rows).
+                    _draft = _dt[1:]
             _slog_dbg = globals().pop("_STEP_LOGITS", None)
             _t0 = time.perf_counter()
-            _out = _block_launch([_emitted[-1]] + _draft, _P)
+            # (13.ar.333) rows = [the bonus at _P] + the proposals + a pad row to _NB (the golden drafter has 5
+            # proposals and fills all 6 rows; the DSpark path has 4 and its 6th row is never read).
+            _bt = ([_emitted[-1]] + list(_draft) + [list(_draft)[-1]] * _NB)[:_NB]
+            _out = _block_launch(_bt, _P)
             _k = 0
             _TEMP = float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0"))
             if _TEMP > 0 and _slog_dbg is not None:
@@ -4021,7 +4055,7 @@ if _GEN_N > 0:
                 else:
                     _bonus = int(torch.argmax(_vl[_k].float()))
             else:
-                while _k < _BLK and _out[_k] == _draft[_k]:
+                while _k < len(_draft) and _out[_k] == _draft[_k]:
                     _k += 1
                 _bonus = _out[_k]
             _t1 = time.perf_counter()
@@ -4048,7 +4082,7 @@ if _GEN_N > 0:
                 print("[sent] post-block copy means:", [round(float(_mq[c].abs().mean()), 4) for c in range(8)])
             if RANK == 0:
                 log("[spec] block %d at pos %d: accepted %d/%d, emitted %s, next %d (launch %.1f ms, commit %.1f ms)"
-                    % (_s, _P, _k, _BLK, _draft[:_k], _bonus, 1e3 * (_t1 - _t0), 1e3 * (_t2 - _t1)))
+                    % (_s, _P, _k, len(_draft), _draft[:_k], _bonus, 1e3 * (_t1 - _t0), 1e3 * (_t2 - _t1)))
             _emitted.extend(_draft[:_k])
             _emitted.append(_bonus)
             _p0 = _P + _k                                     # the last consumed position

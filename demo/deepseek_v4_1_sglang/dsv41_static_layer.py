@@ -1065,7 +1065,7 @@ class StaticMoE(MhcMixin):
                  exchange_pool: ExchangePool = None, mhc: bool = False, norm_next: bool = False, stats: bool = False,
                  engram: bool = False, gamma_name: str = None, engram_kv: torch.Tensor = None, head: bool = False,
                  weights_from=None, step_gen: torch.Tensor = None, prefetched=None, name_prefix: str = None,
-                 experts: int = 384):
+                 experts: int = 384, topk: int = None):
         """(13.ar.293) name_prefix: the DSpark draft stages' ffn tensors live under "mtp.<stage>.ffn.*"."""
         """engram (11-20, DSV41_ENGRAM=1, with mHC and no next input): the next layer's Engram in this kernel after the post
         (moe_demo.engram_nodes); SGLang then takes R'' (hc_state) and skips its own (dsv41_static_hook). weights_from (11-21,
@@ -1083,6 +1083,8 @@ class StaticMoE(MhcMixin):
         else:
             w = moe_weights.layer_tensors(read, layer, tp, rank, dev, name_prefix=name_prefix)
             w.update(_routed_weights(read, layer, tp, rank, dev, name_prefix=name_prefix, experts=experts))
+        if topk is not None:   # (13.ar.333) the draft stages: top 3 of 128 (dspark_num_experts_per_tok)
+            w["topk"] = int(topk)
         self.weight_keys = list(w)
         w["x"] = torch.zeros(T, HID, dtype=torch.bfloat16, device=dev)
         w["y"] = torch.zeros(T, HID, dtype=torch.bfloat16, device=dev)

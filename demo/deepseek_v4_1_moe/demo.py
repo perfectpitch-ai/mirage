@@ -97,7 +97,9 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     I, KO = w["sgu_weight"].shape[0] // 2, w["sd_weight"].shape[1]
     # (13.ar.293) the routed-expert count from the gate's shape: the DSpark draft stages have 128, the main layers 384
     E_ = int(w["gate_weight"].shape[0])
-    logit_part, pairs = nt((T, E_), float32, "logit_part"), nt((T, K), int64, "pairs")
+    # (13.ar.333) the activated-expert count is per build too: the DSpark draft's dspark_num_experts_per_tok = 3
+    K_ = int(w.get("topk", K))
+    logit_part, pairs = nt((T, E_), float32, "logit_part"), nt((T, K_), int64, "pairs")
     mpk.gemm_tile_layer(input=a("x"), weight=a("gate_weight"), output=logit_part)                    # logits, fp32 K parts
     rows = valid_rows if valid_rows is not None and valid_rows < T else None
     mpk.topk_route_layer(input=logit_part, bias=a("gate_bias"), output=pairs, routed_scaling_factor=ROUTE_SCALE,
@@ -118,7 +120,7 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     sd_part = nt((T, HID), float32, "sd_part")
     mpk.gemm_fp8_tile_layer(input=hs, weight=a("sd_weight"), weight_scales=a("sd_scales"), output=sd_part,
                            swiglu_limit=SWIGLU_LIMIT if shared_fold else None)
-    routed = nt((T * K, HID), float32, "routed_rows")
+    routed = nt((T * K_, HID), float32, "routed_rows")
     mpk.swiglu_moe_experts_layer(x_q=x_q, pairs=pairs, w13=a("w13"), w13_scales=a("w13_scales"), w2=a("w2"),
                                  w2_scales=a("w2_scales"), output=routed, swiglu_limit=SWIGLU_LIMIT,
                                  mega_w2_pack=mega_w2_pack)

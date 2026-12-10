@@ -107,6 +107,10 @@ kw = {k: v for k, v in kw.items() if k in valid}
 args = model.ModelArgs(**kw)
 args.compress_ratios = tuple(list(args.compress_ratios) + [0] * args.n_mtp_layers)
 args.n_routed_experts = 128   # the dspark stages run 128 experts (the checkpoint s mtp gates are [128, dim])
+# (13.ar.333) THE DRAFT S ROUTING: the checkpoint s config key is dspark_num_experts_per_tok = 3, which this
+# model.py names dspark_n_activated_experts (left at 0 = fall back to the main 6: wrong for the draft).
+args.dspark_n_routed_experts = 128
+args.dspark_n_activated_experts = int(cfg.get("dspark_num_experts_per_tok", 3))
 args.max_seq_len = 32768      # the rope/window tables must cover the decode position (the default 4096 is too small)
 print("[ref] mapped: dim=%d n_heads=%d n_layers=%d cr=%d" % (args.dim, args.n_heads, args.n_layers, len(args.compress_ratios)))
 print("[ref] args: dim=%d n_heads=%d head_dim=%d n_mtp=%d noise=%d block=%s" % (
@@ -186,6 +190,11 @@ def draft(main_hidden, anchor_ids, start_pos=27992):
         print("[ref-dbg] stage out absmean %.5f nan=%d" % (float(torch.nan_to_num(x).abs().mean()), int(torch.isnan(x).sum())))
     # (13.ar.307d) the OFFICIAL head path: hc collapse + norm + the shared head + the markov walk per slot
     print("[ref-dbg] x (streams) absmean %.5f" % float(x.abs().mean()))
+    import numpy as _np2
+    _np2.save("/tmp/ref_hid_%d.npy" % int(start_pos), stages[-1].hc_pre(x, pre).float().cpu().numpy())
+    # (13.ar.333) the head's exact input: norm(hc_pre(x, pre)) -- what the harness's stage-2 MoE x_out holds
+    _np2.save("/tmp/ref_hx_%d.npy" % int(start_pos),
+              stages[-1].norm(stages[-1].hc_pre(x, pre)).float().cpu().numpy())
     out_ids, logits, conf = stages[-1].forward_head(x, pre, anchor_ids[:, :1])
     import numpy as _np2
     _np2.save("/tmp/ref_outlogits_%d.npy" % int(start_pos), logits.float().cpu().numpy())
@@ -195,47 +204,32 @@ def draft(main_hidden, anchor_ids, start_pos=27992):
 
 
 if __name__ == "__main__":
-    # DEMO: the harness's dumps (gen_xo37/38/39 from a verify run) at row positions 27992..27997
+    # (13.ar.333) THE OFFICIAL INPUT (model.py Transformer.forward):
+    #     main_hiddens.append(h.mean(dim=2))     # at the TOP of each target layer's iteration
+    # = the residual STREAMS' mean over hc at the INPUT of layers 37/38/39 (= the MoE streams_out of
+    # layers 36/37/38), NOT layer 37-39's x_out. Read from the verify replay e2e40_vt37, whose rows
+    # 0..5 are the golden trajectory at positions 27992..27997 and whose dump/ has every layer s
+    # streams_out as the post-reduction bf16 [T, HC*HID].
     import glob
     import os
     import numpy as np
-    run = sorted(glob.glob("/opt/dlami/nvme/saboxu/runs/e2e40_vt37.*"))
-    R = run[-1]
-    # (13.ar.317) THE EXACT main_hidden: the layers 37-39 MoE x_out (the layer outputs = the model s hidden_states),
-    # not the streams hc-copy approximation
     R = sorted(glob.glob("/opt/dlami/nvme/saboxu/runs/e2e40_vt37.*"))[-1]
     HC, HID = args.hc_mult, args.dim
-    # (13.ar.319) THE EXACT main_hidden: the residual streams of the target layers 37-39 collapsed with the hc
-    # mixes (the model.py s hc_mixes/hc_pre: mixes = fn(streams.flatten) * rsqrt, split by our _hc_split)
-    def _collapse(streams_np, layer):
-        _R = torch.from_numpy(streams_np).to(device).float().view(-1, HC, HID)
-        with safe_open(os.path.join(CK, idx["layers.%d.hc_attn_fn" % layer]), "pt") as _h:
-            fn = _h.get_tensor("layers.%d.hc_attn_fn" % layer).to(device).float()
-        with safe_open(os.path.join(CK, idx["layers.%d.hc_attn_base" % layer]), "pt") as _h:
-            base = _h.get_tensor("layers.%d.hc_attn_base" % layer).to(device).float()
-        with safe_open(os.path.join(CK, idx["layers.%d.hc_attn_scale" % layer]), "pt") as _h:
-            scale = _h.get_tensor("layers.%d.hc_attn_scale" % layer).to(device).float()
-        x = _R.reshape(-1, HC * HID)
-        rq = torch.rsqrt(x.square().mean(-1, keepdim=True) + args.norm_eps)   # the model s 1e-20, not 1e-6
-        _fn = fn.t() if fn.shape[0] == x.shape[-1] else fn   # the checkpoint stores fn transposed vs the model s [mix_hc, hc_dim]
-        print("[col-dbg] x %s fn %s _fn %s rq %s" % (tuple(x.shape), tuple(fn.shape), tuple(_fn.shape), tuple(rq.shape)), flush=True)
-        mixes = torch.nn.functional.linear(x, _fn) * rq
-        pre, post, comb = _hc_split(mixes, scale, base, HC, 20, 1e-6)
-        return torch.sum(pre.unsqueeze(-1) * _R, dim=1)
-    _st = [np.load(os.path.join(R, "gen_st%02d.npy" % L)) for L in (37, 38, 39)]
-    _hcol = [_collapse(a[0], L) for a, L in zip(_st, (37, 38, 39))]
-    _hcol1 = [_collapse(a[1], L) for a, L in zip(_st, (37, 38, 39))]
-    # each collapse output is [n][HID]; the cat is [n][3*HID]; batch = 1
-    # (13.ar.330) the streams-copy-0 variant (its slot 0 = the golden 361, the best measured input)
-    # (13.ar.331) the EXACT hidden: the MoE s x_out of layers 37-39 (the head s input, the model s hidden_states)
-    _RM = sorted(glob.glob("/opt/dlami/nvme/saboxu/runs/e2e40_mx1.*"))[-1]
-    _mxo = [np.load(os.path.join(_RM, "gen_mox%02d.npy" % L)) for L in (37, 38, 39)]
-    h3 = torch.cat([torch.from_numpy(a[0]) for a in _mxo], -1).to(device).float().reshape(1, -1, 3*args.dim).bfloat16()
-    h3r1 = torch.cat([torch.from_numpy(a[1]) for a in _mxo], -1).to(device).float().reshape(1, -1, 3*args.dim).bfloat16()
-    ids = torch.tensor([[201]], dtype=torch.long, device=device)  # the anchor at position 27992
-    out = draft(h3, ids, 27992)
-    print("[ref] start27992:", out.tolist())
-    ids2 = torch.tensor([[361]], dtype=torch.long, device=device)  # the anchor at 27993 (our harness block 0)
-    out2 = draft(h3r1, ids2, 27993)
-    print("[ref] start27993:", out2.tolist())
-    print("[ref] official draft ids:", out.tolist())
+
+    def _streams(layer):
+        raw = np.fromfile(os.path.join(R, "dump", "moe%02d_streams_out.bin" % layer), dtype="<u2")
+        t = torch.from_numpy(raw).view(torch.bfloat16).to(device).view(-1, HC, HID)
+        return t.float().mean(dim=1).to(torch.bfloat16)       # [rows, HID] = model.py h.mean(dim=2)
+
+    h3 = torch.cat([_streams(36), _streams(37), _streams(38)], dim=-1).unsqueeze(0)
+    print("[ref] main_hidden (streams mean 36/37/38) %s absmean %.2f"
+          % (tuple(h3.shape), float(h3.float().abs().mean())))
+    # the golden tokens at rows 0..5 (positions 27992..27997)
+    gold = [201, 361, 38783, 33251, 1698, 7709]
+    for r in range(6):
+        ids = torch.tensor([[gold[r]]], dtype=torch.long, device=device)
+        out = draft(h3[:, r:r + 1], ids, 27992 + r)
+        print("[ref] start%d (anchor %d):" % (27992 + r, gold[r]), out.tolist())
+        if r == 0:
+            L = torch.from_numpy(np.load("/tmp/ref_outlogits_27992.npy")[0, 0]).to(device)
+            print("[ref] start27992 row0 top5:", torch.topk(L, 5).indices.tolist(), out.tolist())

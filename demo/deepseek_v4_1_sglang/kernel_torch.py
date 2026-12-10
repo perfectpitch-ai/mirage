@@ -10,7 +10,8 @@ FP8_MAX = 448.0
 
 
 def _pow2_round(x):
-    return torch.exp2(torch.round(torch.log2(x.clamp_min(1e-30))))
+    # (13.ar.312) the official fast_log2_ceil: the power-of-two scale rounds UP, not to nearest
+    return torch.exp2(torch.ceil(torch.log2(x.clamp_min(1e-30))))
 
 
 def _e8m0(s):

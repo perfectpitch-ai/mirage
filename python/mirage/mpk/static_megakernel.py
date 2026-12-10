@@ -599,8 +599,10 @@ class StaticMegakernel(PersistentKernel):
                 raise ValueError(f"topk_route_layer: valid_rows {valid_rows} must be in 1 .. {T}")
             params = params + [0] * (5 - len(params)) + [valid_rows]
         if score_func == "sqrtsoftplus":
-            if K != 6:
-                raise ValueError(f"topk_route_layer: sqrtsoftplus takes K = 6 (torch's sum order is fitted for 6), not {K}")
+            # (13.ar.333) K = 3: the DSpark draft's dspark_num_experts_per_tok = 3
+            if K not in (6, 3):
+                raise ValueError(f"topk_route_layer: sqrtsoftplus takes K = 6 (or 3 for the DSpark draft; "
+                                 f"torch's sum order is fitted for both), not {K}")
             params = params + [0] * (6 - len(params)) + [1]
         elif score_func != "sigmoid":
             raise ValueError(f"topk_route_layer: score_func 'sigmoid' or 'sqrtsoftplus', not {score_func!r}")
