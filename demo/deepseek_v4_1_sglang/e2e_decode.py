@@ -1100,16 +1100,23 @@ for L in range(a.layers):
             for _t_ in range(T):
                 _rows += [_W_TAB + _j_ for _j_ in range(_t_, -1, -1)]
                 _rows += [((_P - _j_) % _W_TAB) for _j_ in range(_W_TAB - _t_ - 1)]
+            # (13.ar.323) the control chain (DSV41_E2E_DRAFT_CTL): stage0 = the layers.0-built layer, its moe = the
+            # main L0 s; otherwise the draft s own three stages
+            if os.environ.get("DSV41_E2E_DRAFT_CTL", "0") != "0" and "DRAFT_CTL" in globals():
+                _atts = [DRAFT_CTL, DRAFT[1], DRAFT[2]]
+                _moes = [moe[0], DRAFT_MOE[1], DRAFT_MOE[2]]
+            else:
+                _atts, _moes = DRAFT, DRAFT_MOE
             for _st in range(3):
-                DRAFT[_st].tables_shared = True
-                DRAFT[_st].w["positions"].copy_(_pos)
-                DRAFT[_st].w["window_loc"][:T].copy_(torch.tensor(_loc, dtype=torch.int32, device=dev))
-                DRAFT[_st].w["window_rows"][:T].copy_(torch.tensor(_rows, dtype=torch.int32, device=dev).view(T, _W_TAB))
+                _atts[_st].tables_shared = True
+                _atts[_st].w["positions"].copy_(_pos)
+                _atts[_st].w["window_loc"][:T].copy_(torch.tensor(_loc, dtype=torch.int32, device=dev))
+                _atts[_st].w["window_rows"][:T].copy_(torch.tensor(_rows, dtype=torch.int32, device=dev).view(T, _W_TAB))
             for _st in range(3):
-                y_c = DRAFT[_st].run(x_c, _pos, _R)
-                _wait(DRAFT[_st], "draft attn %d" % _st)
+                y_c = _atts[_st].run(x_c, _pos, _R)
+                _wait(_atts[_st], "draft attn %d" % _st)
                 _sync()
-                m_c = DRAFT_MOE[_st].run(y_c, _R)
+                m_c = _moes[_st].run(y_c, _R)
                 _wait(DRAFT_MOE[_st], "draft moe %d" % _st)
                 _sync()
                 x_c = m_c
