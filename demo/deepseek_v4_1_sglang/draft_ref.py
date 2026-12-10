@@ -201,14 +201,31 @@ if __name__ == "__main__":
     R = run[-1]
     # (13.ar.317) THE EXACT main_hidden: the layers 37-39 MoE x_out (the layer outputs = the model s hidden_states),
     # not the streams hc-copy approximation
-    R = sorted(glob.glob("/opt/dlami/nvme/saboxu/runs/e2e40_xin2.*"))[-1]
-    _xi = [np.load(os.path.join(R, "gen_xin%02d.npy" % L)) for L in (38, 39)]
-    _mo = [np.load(os.path.join(R, "gen_mo39.npy"))]
+    R = sorted(glob.glob("/opt/dlami/nvme/saboxu/runs/e2e40_vt37.*"))[-1]
+    HC, HID = args.hc_mult, args.dim
+    # (13.ar.319) THE EXACT main_hidden: the residual streams of the target layers 37-39 collapsed with the hc
+    # mixes (the model.py s hc_mixes/hc_pre: mixes = fn(streams.flatten) * rsqrt, split by our _hc_split)
+    def _collapse(streams_np, layer):
+        _R = torch.from_numpy(streams_np).to(device).float().view(-1, HC, HID)
+        with safe_open(os.path.join(CK, idx["layers.%d.hc_attn_fn" % layer]), "pt") as _h:
+            fn = _h.get_tensor("layers.%d.hc_attn_fn" % layer).to(device).float()
+        with safe_open(os.path.join(CK, idx["layers.%d.hc_attn_base" % layer]), "pt") as _h:
+            base = _h.get_tensor("layers.%d.hc_attn_base" % layer).to(device).float()
+        with safe_open(os.path.join(CK, idx["layers.%d.hc_attn_scale" % layer]), "pt") as _h:
+            scale = _h.get_tensor("layers.%d.hc_attn_scale" % layer).to(device).float()
+        x = _R.flatten(2)
+        rq = torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+        mixes = torch.nn.functional.linear(x, fn) * rq
+        pre, post, comb = _hc_split(mixes, scale, base, HC, 20, 1e-6)
+        return torch.sum(pre.unsqueeze(-1) * _R, dim=1)
+    _st = [np.load(os.path.join(R, "gen_st%02d.npy" % L)) for L in (37, 38, 39)]
+    _hcol = [_collapse(a[0], L) for a, L in zip(_st, (37, 38, 39))]
+    _hcol1 = [_collapse(a[1], L) for a, L in zip(_st, (37, 38, 39))]
+    _mo = [_hcol]
+    _xi = [_hcol1]
     h3 = torch.cat([torch.from_numpy(a[0]).reshape(-1).to(torch.bfloat16) if False else torch.from_numpy(a[0]) for a in _mo], dim=-1)
-    h3 = torch.cat([torch.from_numpy(_xi[0][0]), torch.from_numpy(_xi[1][0]),
-                    torch.from_numpy(_mo[0][0])], dim=-1).to(device).bfloat16().unsqueeze(0).unsqueeze(0)
-    h3r1 = torch.cat([torch.from_numpy(_xi[0][1]), torch.from_numpy(_xi[1][1]),
-                      torch.from_numpy(_mo[0][1])], dim=-1).to(device).bfloat16().unsqueeze(0).unsqueeze(0)
+    h3 = torch.cat(_hcol, dim=-1).bfloat16().unsqueeze(0).unsqueeze(0)
+    h3r1 = torch.cat(_hcol1, dim=-1).bfloat16().unsqueeze(0).unsqueeze(0)
     ids = torch.tensor([[201]], dtype=torch.long, device=device)  # the anchor at position 27992
     out = draft(h3, ids, 27992)
     print("[ref] start27992:", out.tolist())
