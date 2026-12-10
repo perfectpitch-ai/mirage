@@ -19487,3 +19487,23 @@ So the index/compress layers keep their cost: the indexer score over 512 candida
 index, the compressor's write. Those were the subject of 13.ar.100-196 on this tree (the CSRC block was removed part
 by part there and its tail never moved), which is why the remaining knobs are worth <1 pct. A further step needs a
 kernel change with a new idea, not a switch.
+
+### 13.ar.262 indexer_score is 55 CTAs by construction: the parallel headroom needs a kernel change
+
+The full index layer's grid (from the build log): \`indexer_score#51 [1, 55, 1]\`, \`indexer_topk#53 [1, 1, 1]\`,
+\`compressor#31 [1, 1, 1]\`, \`sparse_attn#57 [1, 2, 5]\`. On 148 SMs the score node uses **55**, the topk **1**.
+
+* \`GRID_OVERRIDE=scores=1,110,1\` is rejected: "node 51 (indexer_score): grid (1, 110, 1) is not one of
+  [(1, 55, 1)]" -- the compiler's candidate list is the node's declared grid only.
+* And the kernel pins the granularity: \`indexer_score_task<..., NCH = SELF::y>\` asserts
+  \`(CAP / 256 + CH / 256 - 1) / (CH / 256) == NCH\` and takes its column range from \`is_ch(CAP, SELF::y)\`, i.e. the
+  chunk width **must be a whole number of 256-column blocks**. With CAP = 14080 that is 55 chunks of 256 and no more:
+  110 would need 128-column chunks, which the assert and the scale-chunk layout (SF_CHUNK = 4 pages) do not allow.
+
+So the indexer's parallelism is capped by a kernel constant, not by the plan. Doubling it is a real change: 128-column
+chunks in \`indexer_score.cuh\` (the assert, \`is_ch\`, and the scale-chunk addressing), then a grid of (1, 110, 1) --
+which would put the score node on 110 of the 148 SMs instead of 55. Same for \`indexer_topk\` (one CTA; IT_CTAS>1
+deadlocks because the two CTAs of a token must co-reside and the plan does not guarantee it).
+
+That is the concrete next step for the kernel owner, and it is the only one left with a sizeable ceiling: the index
+layers are 8 of the 40 and their attn spans are 71-83 us against the swa layers' 38-41.
