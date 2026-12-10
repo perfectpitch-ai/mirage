@@ -20097,3 +20097,17 @@ yielding a tensor-shape mismatch that the host's init trusts). Next session: rep
 load, print the draft cfg and the w dict's keys/sizes before StaticAttn's build, and bisect the segfault (the
 Python side raises before any native call if a key is missing -- so the crash is likely in the host init's
 buffer sizing or the module load).
+
+### 13.ar.292b THE DRAFT LAYERS BUILD: the SIGSEGV was the SHARED OUT DIR -- the draft stages reuse layer indices
+### 0..2, whose build directories are the main layers' (the module load read a mismatched table). With a distinct
+### dir the three draft attentions build and load: "built 3 draft layers (swa, mtp.N): window_cache (8,128,528)"
+
+faulthandler pinned it: the crash was in _load_static (the .so's PyInit = static_host_init) for the draft layer,
+with both the mtp.N and the layers.0 weights -- so it was not the weights but the build path. The draft passed
+layer=0..2 into StaticAttn, and its out dir = out_root/rankN/attn{layer} = the main layers' directories; the
+stale/mismatched schedules there corrupted the module's buffer table. Fix: the draft builds into out_root/draft.
+The follow-on KeyError 'logits' on the LAYERS=2 reproduce is the harness's verify block needing the 40-layer head,
+not the draft. Next: the draft MoE's name_prefix threading (moe_weights.layer_tensors / routed_tensors / the
+balanced-EP rank swap / the gamma_next chain), then the forward (main_x = main_norm(main_proj(cat of the last 3
+layers' hidden)) -> the draft KV rows -> the 3 stages -> the last stage's norm + the shared head), the markov walk,
+the confidence head, and the chain-rejection acceptance.

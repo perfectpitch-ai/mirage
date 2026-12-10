@@ -977,10 +977,21 @@ for L in range(a.layers):
         _dcfg["candidate_source_layer"] = -1
         _dsources = Lm.Sources(_dcfg)
         DRAFT = []
+        if RANK == 0:
+            log("[draft-dbg] cfg cr=%s kvsrc=%s idxsrc=%s csrc=%s keys=%d" %
+                (_dcfg["compress_ratios"][:4], _dcfg.get("kv_source_layers"), _dcfg.get("index_source_layers"),
+                 _dcfg.get("candidate_source_layer"), len(_dcfg)))
         for _st in range(3):
+            if RANK == 0:
+                log("[draft-dbg] building stage %d (mtp.%d)" % (_st, _st))
             _t_d = time.perf_counter()
-            _d = Lm.StaticAttn(_st, a.checkpoint, RANK, WORLD, dev, a.out, pos + 8, _dsources, bool(a.pdl), pool, None,
-                               mhc=MHC, stats=False, name_prefix="mtp.%d" % _st, cfg_override=_dcfg)
+            _pfx = os.environ.get("DSV41_E2E_DRAFT_PREFIX") or ("mtp.%d" % _st)
+            # (13.ar.292b) a DISTINCT out dir: the draft stages reuse layer indices 0..2, whose attn0..2 build dirs
+            # are the main layers' -- sharing them corrupted the module load (SIGSEGV in _load_static).
+            _dout = os.path.join(a.out, "draft")
+            os.makedirs(_dout, exist_ok=True)
+            _d = Lm.StaticAttn(_st, a.checkpoint, RANK, WORLD, dev, _dout, pos + 8, _dsources, bool(a.pdl), pool, None,
+                               mhc=MHC, stats=False, name_prefix=_pfx, cfg_override=_dcfg)
             _ph("DraftAttn", _t_d)
             DRAFT.append(_d)
         if RANK == 0:
