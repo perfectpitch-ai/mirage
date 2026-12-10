@@ -23,7 +23,9 @@ from safetensors import safe_open
 
 CK = "/opt/dlami/nvme/saboxu/models/DeepSeek-V4.1-Flash-1017"
 sys.path.insert(0, CK + "/inference")
+import os as _os2
 torch.set_default_dtype(torch.bfloat16)   # the official s kernels assert bf16 outputs
+_AQ_DBG = _os2.environ.get("DSV41_REF_REAL", "0") != "0"
 import model  # noqa: E402  (the official inference code)
 
 # (13.ar.307) the tilelang JIT cannot compile on this board (gcc 15 vs CUDA 13); swap the kernel.py functions the
@@ -43,9 +45,13 @@ def _hc_split(mixes, hc_scale, hc_base, hc, sinkhorn_iters, eps, **kw):
     return pre, post, comb
 
 
-import os as _os2
-if _os2.environ.get("DSV41_REF_REAL", "0") != "0":
+if _AQ_DBG:
     print("[ref] using the checkpoint s REAL kernels (gcc-14 installed)")
+    _aq = model.act_quant
+    def _aq_wrap(x, *a, **k):
+        print("[aq-dbg]", tuple(x.shape), x.dtype, a[:2], flush=True)
+        return _aq(x, *a, **k)
+    model.act_quant = _aq_wrap
 else:
     model.act_quant = _kt.act_quant
     model.fp4_act_quant = _kt.fp4_act_quant
@@ -63,7 +69,8 @@ def _einsum(eq, *ops):
     return _orig_einsum(eq, *ops2)
 
 
-torch.einsum = _einsum
+if not _AQ_DBG:
+    torch.einsum = _einsum
 
 
 def _topk_cuda(window_size, bsz, block_size, start_pos):
