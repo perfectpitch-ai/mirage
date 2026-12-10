@@ -19822,3 +19822,68 @@ Checking it is a measurement, not a guess: dump `attn[1].w["x"]` (and `attn[14]`
 row t against the T = 1 reference's layer-1 input at position 27992+t (the fixture's `L01_in`, mean over hc), or simply
 run the same six-row verify with `DSV41_E2E_EG_HOST_NOENGRAM=1` (the host MoE as a plain hop layer) and see whether the
 rows converge.
+
+### 13.ar.277 the layer-by-layer fork point: the batched verify is wrong from L0 on; the write side is verified correct; the window row LIST ORDER in the harness table was wrong
+
+Method (no more subsystem guessing): dump every layer's streams_out for the single-launch verify, and compare row t
+both with the fixture step t+1 and with the SAME token/position computed by the sequential one-step-a-row loop
+(DSV41_E2E_GEN with GEN_FORCE=361,38783,33251 -- the trajectory the spec loop accepts 5/5). streams_out, relRMS:
+
+| | seq step0 vs batch r0 | seq step1 vs batch r1 | seq step2 vs batch r2 | seq step1 vs fixture step2 |
+|---|---|---|---|---|
+| L0 | 0.00000 | 0.13059 | 0.39695 | 0.02159 |
+| L39 | 0.00000 | 0.14552 | 2.42056 | 0.08807 |
+
+- Batch row0 is BIT-IDENTICAL to the sequential step in every layer (0.00000) -- the dump pipeline is sound and the
+  sequential loop on the same build produces the golden trajectory's logits (361/38783/33251).
+- The fork is at L0 (0.1306 in layer 0's returned streams; 0.2224 in its attention x_out): the error lives in the
+  WINDOW ATTENTION itself -- layer 0 has no Engram, no compressor, no indexer. This RETRACTS 13.ar.276's Engram-host
+  hypothesis: the row >= 1 error exists in a layer the Engram path never touches.
+- Padding rows are not the cause: feeding all 8 rows real golden tokens (27992..27999) reproduces the 6-row numbers
+  bit for bit (row1 0.12728, row2 0.39627, both runs).
+- A position-addressed ring cannot host a verify block at all (structural, read from the reference):
+  `get_window_topk_idxs`/TARGET_VERIFY in SGLang writes every verify token to its own FRESH cache slot
+  (out_cache_loc) and each query reads its causal window through the slot map; the ring slot of position p-W is
+  never touched while an earlier row still needs it. The harness now stages the block's rows at window_cache rows
+  W+t (flat) and reads pristine ring rows + staging rows -- the reference's fresh-page semantics -- with
+  -DKVP_LOC_FROM_POS=0 so kv_post honours window_loc instead of computing t*W + p%W (the read tables under
+  SA_SHARED_RING were shared-ring while the write stayed per-row: row > 0 could never see its own KV).
+- Write-side self-check (decisive): with the 528-byte legacy rows (NKV=0; 8*128*528 bytes; NOT the 584-byte mega
+  page layout -- slicing by the wrong row width makes the check meaningless, as two attempts here showed), the
+  batch's staging row 128 (row 0's own write, pos 27992 tok 201) is byte-identical to ring row 88 (the eager step's
+  write of the same token/position), and staging rows 129..135 are all fully written. kv_post honours window_loc
+  and every row's KV lands where the table says.
+- The staging table's first version listed the history rows first and the staging rows last, violating the kernel's
+  contract: sparse_attn.cuh L1388, "wr[j] the cache row of position p - j, j < W ... newest first", and L1729
+  treats wr[0] as "this launch's row". Fixed to staging-first (W+t .. W+1), then history (base .. base-(W-1-t)).
+  The measurement of that fix is 13.ar.278 below.
+
+### 13.ar.279 L2-onward: compress_lengths staleness flipped row1 golden; the compressor state-ring race is real but is not the last error; per-buffer batch-vs-sequential comparison is the tool
+
+Two more T = 1-by-construction defects in the verify block, plus one re-examination:
+
+1. **compress_lengths is a per-row function of the position, recomputed only when the generation loop advances**
+   (`step()`: `if SA_MEGA_DSM or _POS_ADV or _GEN_PENDING[0]`). The verify block sets positions itself, so every
+   row kept the eager step's `(27992 + 1) // ratio` and missed the latents of the groups the rows before it
+   complete. Recomputing it in the block flipped row 1's top-1 to golden (38783): rows 0..5 then emit the golden
+   tokens [361, 38783, 33251, 1698, 7709, 81118] from one launch.
+
+2. **The compressor state ring's slot write is not ordered against the next row's pool read.** The state is
+   `[req][R][2][D]`, slot = p % R: rows t and t + R write the SAME slot, and the pool at row t (fires) reads the
+   slot row t - 1 wrote. The 13.ar.275 wait covered only firing rows, so a non-firing row t + 1 can overwrite the
+   slot before row t pools it. The fix (every row waits for rows 0 .. t - 1 before touching the state) is
+   structurally the reference's order, but it made row 1's logits FARTHER from the sequential step (relRMS 0.324
+   against 0.281) while top-1 went from golden to 362 -- the error surface is close enough to the decision
+   boundary that argmax flips on unrelated residuals. Recorded as such: the serialization is kept (it is the
+   reference's semantics), and the remaining distance is measured per buffer rather than by argmax.
+
+3. What remains at L2+ is a residual (logits relRMS 0.28 (row1) / 1.26 (row2) against the sequential step, which
+   is golden) that does NOT flip rows 0..5's top-1 but does corrupt rows 6..7. The window path (L0) and the
+   Engram path (L1) are bit-exact against the sequential step for row 1; the fork is inside the compressed path
+   of layer 2 (ratio 2, kv source, index source). Verified correct so far against the reference code: the
+   latent's RoPE position is the group's first token (p + 1 - R) in both ckv_post and index_k_post; the index
+   key write is at group j = p // R; compress_len = (p + 1) // R includes the row's own group.
+
+The tool for the rest is the one that found every defect so far: DSV41_E2E_BUFD dumps of L2's compress_cache,
+compress_idx, index_k, cmp_state (and the latent) after the batch launch and after each sequential step -- the
+same tensor, byte-compared row t against step t. The first such comparison runs next.

@@ -3669,17 +3669,108 @@ if _GEN_N > 0:
                     if _tb.numel() == T * HC * HID:
                         _tb.view(T, HC, HID)[_t].copy_(_emb_dev[_tok].expand(HC, HID))
             positions[_t] = _base + _t
+        # (fix 2026-12-10) compress_lengths is a per-row function of the position ((p+1)//ratio) and step()
+        # recomputes it only when the generation loop advances. The verify block sets positions itself: without
+        # this every row keeps the eager step s value and misses the latents of the groups completed by the rows
+        # before it -- the L2-onward fork (row t s own group s latent is part of its attention).
+        for _sa in attn:
+            Lm.attn_demo.compress_lengths(_sa.w, _sa.ratio)
         if _HP_TAB_PIN is not None:
-            # (rebuild 2026-12-10, spec verify) a SHARED ring: every row addresses the one ring by its own position
-            # (loc = p % W, rows = (p - j) % W), so the six rows are six consecutive positions of one sequence that
-            # see each other's KV -- the per-row layout t*W + ... would make them independent sequences.
+            # (rebuild 2026-12-10, structure) THE VERIFY BLOCK IS AN EXTEND, NOT A RING OVERWRITE. The reference
+            # (SGLang TARGET_VERIFY) writes every verify token to its own fresh cache slot (out_cache_loc) and each
+            # query reads its causal window THROUGH THE SLOT MAP; the ring slot of position p-W is never touched
+            # while an earlier row still needs it. A position-addressed ring cannot do that: writing row t at
+            # p_t % W overwrites the slot holding p_t-W, which is the OLDEST position of every earlier row's window.
+            # So the block's rows go to STAGING slots (window_cache region 1, flat W+t) and every row's table is the
+            # pristine ring (positions p0 .. p0+t-127, region 0 -- untouched during the launch) plus the staging
+            # rows p0+1 .. p0+t. Row 0's own KV (p0) is already in the ring from the previous step. After
+            # acceptance the harness commits the accepted staging rows into the ring at p % W.
+            # Needs -DKVP_LOC_FROM_POS=0: kv_post must honour window_loc instead of computing t*W + p % W.
             _w = _W_TAB
-            _loc = [(_base + t) % _w for t in range(T)]
-            _rows = [(((base_t := _base + t) - j) % _w) for t in range(T) for j in range(_w)]
+            _loc = []
+            _rows = []
+            for _t in range(T):
+                if _t < len(_VT):
+                    _loc.append(_w + _t)
+                    # (fix 2026-12-10) wr[j] = row of position p_t - j, NEWEST FIRST (sparse_attn.cuh
+                    # L1388: "wr[j] the cache row of position p - j, j < W ... newest first", wr[0] is
+                    # "this launch's row"). The staging rows therefore come first (W+t .. W+1), then the
+                    # ring's history (base .. base - (W-1-t)). The first version listed the ring first,
+                    # putting the newest row at the list's end.
+                    _rows += [_w + _j for _j in range(_t, 0, -1)]
+                    _rows += [((_base - _j) % _w) for _j in range(_w - _t)]
+                else:
+                    _loc.append(7 * _w + _t)      # padding row: its own unused region, read by nobody
+                    _rows += [_w + _t] * _w
             _HP_TAB_PIN.copy_(torch.tensor(_loc + _rows, dtype=torch.int32))
+        if os.environ.get("DSV41_E2E_BUFD"):
+            _rs = attn[2].w.get("req_slots")
+            if _rs is not None and RANK == 0:
+                import numpy as _npr
+                _npr.save(os.path.join(a.out, "bufd", "req_slots_v.npy"), _rs.cpu().numpy())
+                print("[req_slots]", _rs.cpu().numpy().tolist(), flush=True)
+            for _bnm in ("latent", "cmp_part"):
+                _bt = (attn[2].bufs[0].get(_bnm) if getattr(attn[2], "bufs", None) else None)
+                if _bt is not None and RANK == 0:
+                    import numpy as _npr
+                    _npr.save(os.path.join(a.out, "bufd", "%s_v.npy" % _bnm), _bt.float().cpu().numpy())
+
+            # the compressed path s per-row buffers, for the batch-vs-sequential byte comparison
+            import numpy as _npb2
+            _bd2 = os.path.join(a.out, "bufd")
+            os.makedirs(_bd2, exist_ok=True)
+            for _L2 in (2, 20):
+                for _nm in ("compress_cache", "compress_idx", "compress_lengths", "index_k", "cmp_state", "latent"):
+                    _t2 = attn[_L2].w.get(_nm)
+                    if _t2 is not None:
+                        _npb2.save(os.path.join(_bd2, "L%d_%s_v.npy" % (_L2, _nm)),
+                                   _t2.detach().float().cpu().numpy())
+        if EG_ON:
+            # (fix 2026-12-10, 13.ar.278) THE VERIFY BLOCK S ENGRAM ROWS: the Engram layers (1, 14) REPLACE the
+            # residual from the gathered rows, and row t of the block needs step t+1 s rows (the position it
+            # verifies). The load-time EG_EMB holds step 1 s rows in row 0 only, and the GEN loop broadcasts one
+            # step s rows over all T -- fine for one token a step, wrong for a block: rows >= 1 gate on zeros /
+            # step-1 rows, which is exactly a fork at L1 with L0 exact (measured).
+            for _L in sorted(EG_HOST):
+                if _L >= a.layers:
+                    continue
+                for _t in range(len(_VT)):
+                    _f = os.path.join(PRE, "layers", "step%d" % (_t + 1), "L%02d_eg_emb.f32" % EG_HOST[_L])
+                    if os.path.exists(_f):
+                        _row = torch.from_numpy(_npv.fromfile(_f, dtype=_npv.float32)).to(dev).bfloat16()
+                        EG_EMB[_L][_t].copy_(_row)
         torch.cuda.synchronize(dev)
         step()
         torch.cuda.synchronize(dev)
+        # (rebuild 2026-12-10, structure-verify) THE LAYER-BY-LAYER FORK POINT: for every layer dump the streams
+        # the layer returns (20480, the tensor the reference table maps to the fixture L{LL}_st) and the MoE
+        # sublayer's x_out (5120, L{LL}_mpost_x), per row. Row t at position 27992+t must equal fixture step t+1.
+        # Probe self-check: row 0 must match step 1 in every layer, or the dump is misbound.
+        for _L in (0, 1, 2, 20):
+            # the attention sublayer's own output: splits a layer-0 fork into "window attention" vs "MoE/mHC"
+            _xov = attn[_L].w.get("x_out")
+            if _xov is not None:
+                _npv.save(os.path.join(a.out, "gen_xo%02d.npy" % _L),
+                          _xov.view(-1, HID).float().cpu().numpy())
+            _wcv = attn[_L].w.get("window_cache")
+            if _wcv is not None:
+                # the raw bytes: staging rows (region 1, flat W+t) and the ring rows this launch read
+                _npv.save(os.path.join(a.out, "gen_wc%02d.npy" % _L),
+                          _wcv.view(torch.uint8).cpu().numpy())
+            _qb = (attn[_L].bufs[0].get("wq_b_part") if getattr(attn[_L], "bufs", None) else None)
+            if _qb is not None:
+                _npv.save(os.path.join(a.out, "gen_qb%02d.npy" % _L),
+                          _qb.float().cpu().numpy())
+        for _L in range(len(attn)):
+            _st = attn[_L].w.get("streams_out")
+            if _st is not None:
+                _npv.save(os.path.join(a.out, "gen_st%02d.npy" % _L),
+                          _st.view(-1, HC * HID).float().cpu().numpy())
+            if _L < len(moe):
+                _mo = moe[_L].w.get("x_out")
+                if _mo is not None:
+                    _npv.save(os.path.join(a.out, "gen_mo%02d.npy" % _L),
+                              _mo.view(-1, HID).float().cpu().numpy())
         for _t in range(len(_VT)):
             _npv.save(os.path.join(a.out, "gen_logits_row%d.npy" % _t),
                       _GEN_LOGITS.reshape(-1, _GEN_LOGITS.shape[-1])[_t].float().cpu().numpy())
@@ -3936,7 +4027,7 @@ if _GEN_N > 0:
             for _nm in ("x_q", "wkv_part", "wq_a_part", "hc_coef", "hc_mix"):
                 pass
             for _L2 in (2, 20):
-                for _nm in ("compress_cache", "compress_idx", "compress_lengths", "index_k"):
+                for _nm in ("compress_cache", "compress_idx", "compress_lengths", "index_k", "cmp_state", "latent"):
                     _t = attn[_L2].w.get(_nm)
                     if _t is not None:
                         _npb.save(os.path.join(_bd, "L%d_%s_%d.npy" % (_L2, _nm, _i)),
@@ -4062,6 +4153,29 @@ if _GEN_N > 0:
                     if _v is not None:
                         _np.save(os.path.join(a.out, f"gen_L{_L:02d}_{_i}.npy"),
                                  _v.float().cpu().numpy())
+        if RANK == 0 and _DUMPS:
+            # (rebuild 2026-12-10, structure-verify) the SEQUENTIAL reference for a verify row: every layer's
+            # streams_out and attention x_out after this step, so row t of a batched verify can be compared with
+            # the same token/position computed one step at a time.
+            import numpy as _npg
+            for _L in range(len(attn)):
+                _stg = attn[_L].w.get("streams_out")
+                if _stg is not None:
+                    _npg.save(os.path.join(a.out, "gen_st%02d_%d.npy" % (_L, _i)),
+                              _stg.view(-1, HC * HID).float().cpu().numpy())
+                _xog = attn[_L].w.get("x_out")
+                if _xog is not None:
+                    _npg.save(os.path.join(a.out, "gen_xo%02d_%d.npy" % (_L, _i)),
+                              _xog.view(-1, HID).float().cpu().numpy())
+                if _L in (0, 20):
+                    _wcg = attn[_L].w.get("window_cache")
+                    if _wcg is not None:
+                        _npg.save(os.path.join(a.out, "gen_wc%02d_%d.npy" % (_L, _i)),
+                                  _wcg.view(torch.uint8).cpu().numpy())
+                _qbg = (attn[_L].bufs[0].get("wq_b_part") if getattr(attn[_L], "bufs", None) else None)
+                if _qbg is not None and _L == 0:
+                    _npg.save(os.path.join(a.out, "gen_qb%02d_%d.npy" % (_L, _i)),
+                              _qbg.float().cpu().numpy())
         if RANK == 0 and _DUMPS:   # the full distribution per step, for the golden top-k comparison
             import numpy as _np
             _np.save(os.path.join(a.out, f"gen_logits_{_i}.npy"),

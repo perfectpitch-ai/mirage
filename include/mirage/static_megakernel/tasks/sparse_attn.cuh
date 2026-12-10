@@ -1494,6 +1494,22 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       }
     }
   }
+#ifdef SA_SHARED_RING
+  // (fix 2026-12-10, 13.ar.278) A VERIFY'S STAGED ROWS MAKE wr[1..] THIS LAUNCH'S TOO. The loop below loads
+  // wr[1 .. W-2] as "earlier launches' rows" -- correct for a decode step, whose only same-launch row is wr[0]
+  // -- and the kv wait lives further down, right before wr[0]'s own load. A verify block stages several rows in
+  // one launch, so row t reads peers' staged KV through wr[1..]: without this wait those loads race the peer's
+  // kv_post (measured: with both rows' KV bytes verified correct, row 1 exact and row 2 off by 0.398 relRMS in
+  // L0's attention). Wait for every row's kv_post HERE, before any window row is loaded.
+  if (tid == 0) {
+    for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);
+    if constexpr (NC > 0 && CCNODE) {
+      // same defect on the compressed side: row t reads compressed rows peers ckv_post wrote this launch
+      for (int _tt = 0; _tt < T; ++_tt) cnt_wait(cc_cnt + _tt, 1);
+    }
+  }
+  __syncthreads();
+#endif
 // K at list positions 0 .. W - 2 (earlier launches' rows): warp w positions
 // w, w + 8, ..; lane l columns 16 l .. 16 l + 15 (scale byte l / 2); 0 for
 // the unwritten slots. 4 rounds of 4 rows (a round's loads in flight

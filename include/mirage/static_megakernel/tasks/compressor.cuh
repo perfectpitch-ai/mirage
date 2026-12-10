@@ -83,6 +83,10 @@ __device__ __forceinline__ void compressor_task(float const *part,
                 "1 (wkv) or 2 ([wkv; wgate])");
   int const c = 8 * threadIdx.x, p = pos[t];
   bool const on = threadIdx.x < D / 8;
+  // PROBE (13.ar.280): did this task run? marker t + 1.0f in its state row's tail
+  if (threadIdx.x == 0 && R > 1 && req != nullptr && state != nullptr) {
+    state[(size_t)req[t] * R * 2 * D + (size_t)(t & 1) * D + 500] = 1000.0f + (float)t;
+  }
   bool const fires = (p + 1) % R == 0; // the same for the whole CTA
   float x[8] = {}; // the latent before the norm (bf16 values)
   uint4 gb = make_uint4(0, 0, 0, 0);
@@ -111,7 +115,11 @@ __device__ __forceinline__ void compressor_task(float const *part,
       // the write to be visible; a compressed latent is a pooled, order-dependent value, so the row must also be
       // complete. The node's counter counts finished tasks and is added at the end of each, so waiting for `t`
       // orders rows 0..t-1 ahead of row t. Task 0 never waits, so there is no cycle.
-      if (fires && t > 0) {
+      // (fix 2026-12-10) EVERY row touches the state ring, not just the firing one: the row after a firing row
+      // writes the SAME slot the pool still has to read (p % R repeats every R rows). A firing-only wait lets
+      // row t + 1 overwrite slot p % R before row t pool reads it -- the pool then mixes the wrong pair.
+      // Every row waits for rows 0 .. t - 1: state access is serialized in row order, task 0 waits for nothing.
+      if (t > 0) {
         cnt_wait(done_cnt, (uint32_t)t);
       }
 #endif
