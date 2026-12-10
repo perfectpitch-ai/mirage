@@ -19507,3 +19507,26 @@ deadlocks because the two CTAs of a token must co-reside and the plan does not g
 
 That is the concrete next step for the kernel owner, and it is the only one left with a sizeable ceiling: the index
 layers are 8 of the 40 and their attn spans are 71-83 us against the swa layers' 38-41.
+
+### 13.ar.263 the last kernel-level switches, measured: none of them move the step
+
+| configuration | median step (reps 20, p10 < 0.2 pct) |
+|---|---|
+| baseline | 4017 us |
+| \`IS_TCGEN05=1 SA_DRY_IDX=1 I1C=2\` | 3982 us (-0.9 pct, tokens identical) |
+| \`IS_SHARDS=4\` | 4025 us (worse) |
+
+And the structural bounds, read from the sources:
+
+* \`indexer_score\`: grid (T, 55, 1); \`is_ch\` gives chunk widths in **256-position halves** and the body loops
+  \`h < CH / 256\` / \`r < (CH / 256 + 1) / 2\`, so 128-column chunks (110 tasks) is not a constant flip: the MMA tiling
+  and the scale-chunk addressing assume the 256 granularity (\`SF_CHUNK == 4 * IX_PAGE\`, the \`IX_PAGE\` staging).
+* \`indexer_topk\`: \`SELF::x == T && SELF::y == IT_TOPK_GRID_Y\` with \`IT_CTAS\` position splits; \`IT_CTAS=2\` builds
+  but deadlocks because a token's two CTAs must co-reside (their scratch barrier) and the plan does not place them
+  together in this configuration.
+* \`compressor\`: \`static_assert(SELF::x == T && SELF::y == 1 && SELF::z == 1)\` -- one CTA by construction.
+
+So the index/compress layers are at their harness-side floor. The next real step is one of those three rewrites, in
+order of expected value: 128-column chunks in indexer_score (its span is the layer's largest), co-residency for
+indexer_topk, then the compressor's CTA count -- all kernel-owner work, each verifiable with this file's \`--reps 20\`
+plus the greedy-token check.
