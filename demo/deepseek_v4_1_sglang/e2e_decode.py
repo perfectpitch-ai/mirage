@@ -4146,7 +4146,7 @@ if _GEN_N > 0:
         # the layer returns (20480, the tensor the reference table maps to the fixture L{LL}_st) and the MoE
         # sublayer's x_out (5120, L{LL}_mpost_x), per row. Row t at position 27992+t must equal fixture step t+1.
         # Probe self-check: row 0 must match step 1 in every layer, or the dump is misbound.
-        for _L in (0, 1, 2, 20):
+        for _L in (0, 1, 2, 20, 37, 38, 39):
             # the attention sublayer's own output: splits a layer-0 fork into "window attention" vs "MoE/mHC"
             # (13.ar.318) the LAYER INPUT x (the hc collapse of the residual streams) -- the exact main_hidden the
             # DSpark draft s main_proj consumes
