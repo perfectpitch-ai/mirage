@@ -1093,7 +1093,11 @@ for L in range(a.layers):
                 _ids[0] = _toks[0]
             _ev = _emb_dev[_ids]
             _R = _ev.unsqueeze(1).repeat(1, HC, 1).contiguous()
-            x_c = _ev.contiguous()
+            # (13.ar.327) THE INPUT NORM: the StaticAttn graph carries no input norm (the main chain pre-normalizes,
+            # its x absmean ~1.5); the draft must do the same -- the raw embed (absmean 0.10) starved every stage.
+            _evf = _ev.float()
+            _xn = (_evf * torch.rsqrt(_evf.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * AN0_W).bfloat16()
+            x_c = _xn.contiguous()
             # (13.ar.315) THE STAGING SCHEME (13.ar.314 s root): the draft rows write W+t; their tables list the
             # staging rows newest-first plus the SHARED ring (rows 0..W-1, the prefix fill s chain); tables_shared
             # stops run() from rebuilding the per-row default tables.
