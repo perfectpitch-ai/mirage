@@ -20050,3 +20050,27 @@ them per step); the KV = wkv(main_norm(main_proj(cat))) rows per committed posit
 
 Implementation of the drafter + the true chain-rejection acceptance is the remaining correctness work
 (13.ar.287/289), then the perf phase.
+
+### 13.ar.290 DSpark drafter: the build route confirmed -- the draft layers are the demo's "swa" variant with the
+### same attention shapes as the main (verified against the checkpoint), only the weight prefix differs (mtp.N)
+
+Facts pinned: the draft layer's attn tensors are shape-IDENTICAL to the main layers' (wq_b [32768,1280], wo_a
+[8192,4096], wo_b [5120,8192]); the draft config = the model config with compress_ratio 0 (DSparkAttention asserts
+compress_ratio==0, window_size=sliding_window=128), num_nextn_predict_layers=3. So the draft layers need no new
+kernel config -- they are the existing "swa" variant (window-only sparse attention, 128) with the mtp.N weights,
+their own window_cache, no compress/index caches, and (per the reference) their KV rows = wkv(main_x) where
+main_x = main_norm(main_proj(cat of the LAST 3 target layers' hidden)) at each committed position
+(main_proj [5120,15360]).
+
+Code landed: weights.layer_tensors(name_prefix=...) reads "mtp.<stage>.attn.*" (13.ar.290). Remaining build steps:
+1. StaticAttn(draft_prefix, cfg_override) -- the draft cfg = the model cfg with compress_ratios [0,0,0] (variant
+   "swa"), candidate_source_layer -1, the hc tensors under "mtp.<stage>." too.
+2. The harness: build 3 draft modules; per committed position compute main_x and store wkv(main_x) into each
+   draft layer's window ring (the prefill's 128 positions' hidden are NOT in the fixture -- the draft's early
+   windows are degraded, the acceptance lower; correctness of the loop is unaffected).
+3. The draft forward: x = embed(token).expand(HC), 3 stages, the last stage's norm -> the shared LM head; the
+   markov walk (base_logits gamma steps, logits = base + markov_head.head(markov_head.embed(prev token))) and the
+   confidence head [1,5376].
+4. The acceptance: chain rejection sampling (sglang dspark_verify.accept_and_finalize / the accept graph).
+Validation without an SGLang golden: the draft forward is deterministic; measure the acceptance rate on the golden
+trajectory (a sane drafter accepts most golden drafts) and the emitted tokens stay on the golden prefix.

@@ -96,12 +96,15 @@ def freqs_of(cfg: dict, layer: int, rows: int, device="cuda") -> torch.Tensor:
     return precompute_freqs_cis(RD, rows, 0, cfg["rope_theta"], cfg["rope_factor"], cfg["beta_fast"], cfg["beta_slow"], device)
 
 
-def layer_tensors(read, cfg: dict, layer: int, tp: int = 1, rank: int = 0, rows: int = 32768, device="cuda") -> dict:
+def layer_tensors(read, cfg: dict, layer: int, tp: int = 1, rank: int = 0, rows: int = 32768, device="cuda",
+                  name_prefix: str = None) -> dict:
     """Return layer `layer`'s attention tensors for GPU `rank` of attention TP `tp`, with the RoPE table for positions
     0 .. rows - 1. tp is 1, 2, 4 or 8: 8 heads a GPU at TP8 (sparse_attn's MMA tile keeps 16 rows, the ones past the 8
     zeroed: tasks/sparse_attn.cuh SA_HL)."""
     assert tp in (1, 2, 4, 8) and 0 <= rank < tp
-    p, var = f"layers.{layer}.attn.", variant_of(cfg, layer)
+    # (13.ar.290) name_prefix: the DSpark draft layers (mtp.0..2) carry the same attention tensors under
+    # "mtp.<stage>." instead of "layers.<L>."
+    p, var = (name_prefix or f"layers.{layer}") + ".attn.", variant_of(cfg, layer)
     H, G = HEADS // tp, GROUPS // tp
     q0, a0 = H * D * rank, G * OL * rank
 
