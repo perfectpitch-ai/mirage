@@ -3836,13 +3836,15 @@ if _GEN_N > 0:
             _hb = torch.stack(_H3[-128:])
             _nh = _hb.shape[0]
             _hpos0 = _p0 + 1 - _nh
+            # (13.ar.302) THE MEGAKERNEL'S KV SOURCE: the prefix rows' KV via the TOKEN ids' own chain (embedding ->
+            # the stages' norms -> q/K/V; sgl_nvidia_mega draft_stage0.rows_fn), NOT the main_x projection. The
+            # prefix tokens are the emitted trajectory.
+            _ptok = torch.tensor(_emitted[_hpos0 - _p0:_hpos0 - _p0 + _nh], dtype=torch.long, device=dev)
             for _c0 in range(0, _nh, T):
                 _rows = list(range(_c0, min(_c0 + T, _nh)))
-                _hx = _hb[_rows].to(dev)
-                _mx = _hx @ W_PROJ.float().t()
-                _mx = (_mx * torch.rsqrt(_mx.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * MN_W).bfloat16()
-                _pad = _mx[-1:].repeat(T - len(_rows), 1)
-                _xf = torch.cat([_mx, _pad], 0).contiguous()
+                _xf = _emb_dev[_ptok[_rows]].contiguous()
+                _pad = _xf[-1:].repeat(T - len(_rows), 1)
+                _xf = torch.cat([_xf, _pad], 0).contiguous()
                 _posw = torch.full((T,), _hpos0 + _rows[-1], dtype=torch.int32, device=dev)
                 _posw[:len(_rows)] = torch.arange(_hpos0 + _rows[0], _hpos0 + _rows[0] + len(_rows),
                                                   dtype=torch.int32, device=dev)
