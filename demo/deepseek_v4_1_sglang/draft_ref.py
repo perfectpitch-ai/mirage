@@ -128,9 +128,25 @@ def load_stage(stage_id):
     pre = "mtp.%d." % stage_id
     sd = {}
     params = dict(blk.named_parameters())
+
+    def _deq_woa(w8, sc):
+        """(13.ar.335) the checkpoint s wo_a is e4m3 + a per-32x32 e8m0 scale, but model.py s module keeps it
+        in BF16 (ColumnParallelLinear(dtype=torch.bfloat16)): the loader must fold the scales in. Loading the
+        raw bytes (what this harness did before) inflates the attention output by 2^10."""
+        f = w8.view(torch.float8_e4m3fn).float()
+        s = sc.float()                       # torch s e8m0 -> 2^(x-127)
+        R, C = f.shape
+        return (f.view(R // 32, 32, C // 32, 32) * s[:, None, :, None]).reshape(R, C).to(torch.bfloat16)
+
     for name in idx:
         if name.startswith(pre):
             key = name[len(pre):]
+            if key == "attn.wo_a.weight":
+                v = _deq_woa(_t(name).to(device), _t(pre + "attn.wo_a.scale").to(device))
+                sd[key] = v
+                continue
+            if key == "attn.wo_a.scale":
+                continue
             v = _t(name).to(device)
             p = params.get(key)
             if p is not None and p.dtype != v.dtype:
@@ -186,7 +202,35 @@ def draft(main_hidden, anchor_ids, start_pos=27992):
         pre = model.make_identity_pre_mix(x, args.hc_mult)
         if x is not None:
             print("[ref-dbg] stage in absmean %.5f" % float(torch.nan_to_num(x).abs().mean()))
-        x, pre = st.forward(x, start_pos, pre, main_x)  # the official block forward (no VL bias for text)
+        # (13.ar.334) model.py Block.forward INLINE, with the fork-point dumps (start_pos 27992):
+        # the attention input, its output, the attention post streams (the FFN residual) and the FFN input.
+        import numpy as _np3
+        _dbg = int(start_pos) == 27992
+        if _dbg and _si == 0:
+            _np3.save("/tmp/ref_mainx.npy", main_x.float().cpu().numpy())
+        residual = x
+        attn_pre, attn_post, attn_comb = st.hc_mixes(x, st.hc_attn_fn, st.hc_attn_scale, st.hc_attn_base)
+        xh = st.hc_pre(x, pre)
+        xh = st.attn_norm(xh)
+        if _dbg:
+            _np3.save("/tmp/ref_st%d_ain.npy" % _si, xh.float().cpu().numpy())
+        _o = st.attn(xh, start_pos, main_x)
+        if _dbg:
+            _np3.save("/tmp/ref_st%d_ao.npy" % _si, _o.float().cpu().numpy())
+        _x2 = st.hc_post(_o, residual, attn_post, attn_comb)
+        if _dbg:
+            _np3.save("/tmp/ref_st%d_apost.npy" % _si, _x2.float().cpu().numpy())
+            _np3.save("/tmp/ref_st%d_amix.npy" % _si,
+                      torch.stack([attn_pre, attn_post], 0).float().cpu().numpy())
+        residual = _x2
+        ffn_pre, ffn_post, ffn_comb = st.hc_mixes(_x2, st.hc_ffn_fn, st.hc_ffn_scale, st.hc_ffn_base)
+        xh = st.hc_pre(_x2, attn_pre)
+        xh = st.ffn_norm(xh)
+        if _dbg:
+            _np3.save("/tmp/ref_st%d_fin.npy" % _si, xh.float().cpu().numpy())
+        _f = st.ffn(xh)
+        x = st.hc_post(_f, residual, ffn_post, ffn_comb)
+        pre = ffn_pre
         print("[ref-dbg] stage out absmean %.5f nan=%d" % (float(torch.nan_to_num(x).abs().mean()), int(torch.isnan(x).sum())))
         if int(start_pos) == 27992:
             # (13.ar.334) the per-stage fork-point dumps: the stage s output streams and its ffn_pre
@@ -200,6 +244,15 @@ def draft(main_hidden, anchor_ids, start_pos=27992):
     # (13.ar.333) the head's exact input: norm(hc_pre(x, pre)) -- what the harness's stage-2 MoE x_out holds
     _np2.save("/tmp/ref_hx_%d.npy" % int(start_pos),
               stages[-1].norm(stages[-1].hc_pre(x, pre)).float().cpu().numpy())
+    if int(start_pos) == 27992:
+        # (13.ar.335) the anchor KV the attention seeded: stages[0].attn.window_kv_cache[start_pos % win]
+        _np3.save("/tmp/ref_st0_wrow.npy",
+                  stages[0].attn.window_kv_cache[0, int(start_pos) % args.window_size].float().cpu().numpy())
+    if int(start_pos) == 27992:
+        _a0 = stages[0].attn
+        print("[ref-dbg] wo_a dtype %s scale %s has_scale %s absmean %.4f" % (
+            _a0.wo_a.weight.dtype, getattr(_a0, "scale", None),
+            getattr(_a0.wo_a, "scale", None) is not None, float(_a0.wo_a.weight.float().abs().mean())), flush=True)
     out_ids, logits, conf = stages[-1].forward_head(x, pre, anchor_ids[:, :1])
     import numpy as _np2
     _np2.save("/tmp/ref_outlogits_%d.npy" % int(start_pos), logits.float().cpu().numpy())
@@ -207,6 +260,36 @@ def draft(main_hidden, anchor_ids, start_pos=27992):
     print(torch.topk(logits[0, 0].float(), 5))
     return out_ids
 
+
+# (13.ar.335) THE REFERENCE-SIDE SCALE AUDIT: the draft attention's output came out ~1e3-1e6 larger than the
+# target model's own stream magnitudes; these wrappers print every quantize/gemm/attention operand's scale.
+if _os2.environ.get("DSV41_REF_DBG", "0") != "0":
+    _aq0 = model.act_quant
+    def _aq_dbg(x, *a, **k):
+        y = _aq0(x, *a, **k)
+        _z = y[0] if isinstance(y, tuple) else y
+        print("[aq] in %s %.4f (max %.3f) -> out %s %.4f" %
+              (tuple(x.shape), float(x.float().abs().mean()), float(x.float().abs().max()),
+               tuple(_z.shape), float(_z.float().abs().mean())), flush=True)
+        return y
+    model.act_quant = _aq_dbg
+    _sa0 = model.sparse_attn
+    def _sa_dbg(q, kv, sink, idx, scale, **k):
+        out = _sa0(q, kv, sink, idx, scale, **k)
+        print("[sa] q %.3f kv %.3f out %.3f (sink %.2f..%.2f)" %
+              (float(q.float().abs().mean()), float(kv.float().abs().mean()), float(out.float().abs().mean()),
+               float(sink.float().min()), float(sink.float().max())), flush=True)
+        return out
+    model.sparse_attn = _sa_dbg
+    _ei0 = torch.einsum
+    def _ei_dbg(eq, *ops):
+        r = _ei0(eq, *ops)
+        print("[einsum] %s in %s absmeans %s out %.3f" % (
+            eq, [tuple(o.shape) for o in ops], [round(float(o.float().abs().mean()), 5) for o in ops],
+            float(r.float().abs().mean())), flush=True)
+        return r
+    torch.einsum = _ei_dbg
+    print("[ref] debug wrappers installed", flush=True)
 
 if __name__ == "__main__":
     # (13.ar.333) THE OFFICIAL INPUT (model.py Transformer.forward):
@@ -231,7 +314,7 @@ if __name__ == "__main__":
           % (tuple(h3.shape), float(h3.float().abs().mean())))
     # the golden tokens at positions 27992..27998 (27998: the row-5 argmax of the vt37 replay)
     gold = [201, 361, 38783, 33251, 1698, 7709, 81118]
-    for r in range(6):
+    for r in range(int(_os2.environ.get("DSV41_REF_ROWS", "6"))):
         # (13.ar.333) THE OFFICIAL TOKEN ALIGNMENT: draft_input_ids[0] is the token at the FIRST DRAFT ROW's
         # position start_pos+1 (the model s MTP convention: the row at p carries x_p and predicts x_p; SGLang
         # passes bonus_tokens here), while main_hidden is the target s hidden at start_pos.

@@ -20363,3 +20363,32 @@ needs the verify-path gen_st dumps or a re-dump; the row-0 anchor comparison is 
 
 Next: run the harness at the same anchor (DSV41_E2E_DRAFT + SPEC_DSPARK + DLDUMP), diff dl_hidden row 0 (stage 2's
 normed head input) against /tmp/ref_hx_27992.npy, and the base logits against the reference's.
+
+### 13.ar.335 THE REFERENCE WAS THE BROKEN SIDE: model.py keeps wo_a in BF16 (the checkpoint s is e4m3 + e8m0
+### scales) and draft_ref loaded the raw bytes, inflating the draft attention ~2^10; with the scales folded in,
+### the official DSpark draft predicts the golden tokens
+
+The stage-0 fork-point comparison (attention input, attention output, post streams, FFN input) against the
+reference showed our attention input matching to 1e-3 relative but the post streams' copy structure diverging. The
+reference-side audit (`DSV41_REF_DBG` wrappers on act_quant / sparse_attn / einsum) showed the wo_a einsum's
+weight operand at absmean 69.97 -- the raw e4m3 VALUES -- where the dequantized weight is 0.065. model.py's
+`self.wo_a = ColumnParallelLinear(..., dtype=torch.bfloat16)`: the module expects the loader to fold the
+checkpoint's per-32x32 e8m0 scales into bf16. draft_ref's loader copied the fp8 bytes into the bf16 parameter,
+dropping the 2^-10 scales, so the reference's attention output was ~1000x too large and its drafts worthless.
+The 13.ar.310 model.py einsum patch is inert for this module (`self.wo_a.scale` is None on a bf16 Linear).
+
+After the loader dequantizes wo_a (`_deq_woa`), the reference at anchor 361@27992 (start_pos 27992) gives
+output_ids [361, 38783, 33251, 1698, ...] and row-0 logits top5 [38783, 362, 855, 1823, 2912] -- slot 0 IS the
+target's next token 38783, and the sampled chain follows the golden drafts [38783, 33251, 1698, 7709, 81118].
+The DSpark drafter is accurate; every earlier reference number was against the broken reference.
+
+Our kernel against the corrected reference (same anchor, same inputs):
+- attention input: relRMS 0.0016, cos 1.0000 (host normed embed = the official hc_pre + attn_norm)  OK
+- anchor KV row: cos 0.9996, relRMS 0.028 (main_x through wkv+kv_norm+rope+quant)                     OK
+- hc attn mixes: our h_pre [0.0291, 0.9558, 0.0777, 0.4146] vs the official [0.0294, 0.9546, 0.0893, 0.4971] OK
+- attention post streams: ours [0.368, 0.369, 0.349, 0.288] across hc copies vs the official
+  [1.02, 0.054, 0.501, 0.027]; solving s from streams = post*s + comb@R (R = the embed streams, identical
+  copies) leaves no common s, so the draft attention's sublayer output s does not follow our own dumped
+  coef (pre [4], post [4] = [0.323, 0.024, 0.175, 0.005], comb 16).
+Next: the sublayer output / wo path of the draft attention (the y marker is zero under mHC; s = the sum_store s
+sent) -- compare s directly and against a same-input control.

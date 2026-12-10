@@ -994,6 +994,17 @@ for L in range(a.layers):
             _d = Lm.StaticAttn(_st, a.checkpoint, RANK, WORLD, dev, _dout, pos + 8, _dsources, bool(a.pdl), _dpool, None,
                                mhc=MHC, stats=False, name_prefix=_pfx, cfg_override=_dcfg)
             _ph("DraftAttn", _t_d)
+            if RANK == 0 and _st == 0:
+                # (13.ar.335) the draft attention s weights: fp8 value magnitudes (packed bytes) vs the checkpoint s
+                _ww = {k: v for k, v in _d.w.items() if k.endswith("_weight") and v.dtype == torch.uint8}
+                log("[draft-dbg] attn0 fp8 values absmean " + ", ".join(
+                    "%s %.1f" % (k, float(v.view(torch.float8_e4m3fn).float().abs().mean())) for k, v in sorted(_ww.items())))
+                _ss = {k: v for k, v in _d.w.items() if k.endswith("_scales")}
+                log("[draft-dbg] attn0 scales bytes " + ", ".join(
+                    "%s %s" % (k, [int(x) for x in v.flatten()[:4]]) for k, v in sorted(_ss.items())))
+                log("[draft-dbg] attn0 q_norm absmean %.4f kv_norm %.4f sink %s" % (
+                    float(_d.w["q_norm_weight"].float().abs().mean()), float(_d.w["kv_norm_weight"].float().abs().mean()),
+                    [round(float(x), 3) for x in _d.w["attn_sink"].float().flatten()[:4]]))
             DRAFT.append(_d)
         DRAFT_MOE = []
         for _st in range(3):
@@ -1168,10 +1179,42 @@ for L in range(a.layers):
                     m_c = _xs.view(T, HID)
                 if os.environ.get("DSV41_E2E_DLDUMP") and RANK == 0:
                     import numpy as _npr5
+                    # (13.ar.335) the window contents: are the anchor (main_x) and the rows own KV rows written,
+                    # and where? (the empty-window hypothesis for the tiny attention output)
+                    _wc = _atts[_st].w.get("window_cache")
+                    if _wc is not None:
+                        _npr5.save(os.path.join(a.out, "dl_st%d_wc.npy" % _st), _wc.view(torch.uint8).cpu().numpy())
+                        _npr5.save(os.path.join(a.out, "dl_st%d_wloc.npy" % _st), _atts[_st].w["window_loc"].cpu().numpy())
+                        _npr5.save(os.path.join(a.out, "dl_st%d_wrows.npy" % _st), _atts[_st].w["window_rows"].cpu().numpy())
+                    if _st == 0:
+                        log("[hid-dbg] draft attn0 w keys: %s" % sorted(_atts[_st].w.keys()))
+                        # (13.ar.335) the attention s internal buffers: where the magnitude drops
+                        log("[hid-dbg] attn0 h_pre rows %s" % [ [round(float(x),4) for x in r] for r in _atts[_st].w["h_pre"][:2]])
+                        for _nm in ("hc_mix", "hc_coef"):
+                            _b = _atts[_st].bufs[0].get(_nm)
+                            if torch.is_tensor(_b) and _b.numel() % 4 == 0:
+                                try:
+                                    _f = _b.view(torch.float32)
+                                    log("[hid-dbg] attn0 %s shape %s row0 %s" % (
+                                        _nm, tuple(_f.shape), [round(float(x), 4) for x in _f.flatten()[:16]]))
+                                except Exception as _e2:
+                                    log("[hid-dbg] attn0 %s view failed %s" % (_nm, _e2))
+                        log("[hid-dbg] attn0 hc_small %s" % [round(float(x),4) for x in _atts[_st].w["hc_small"].float().flatten()[:9]])
+                        try:
+                            _bs = _atts[_st].bufs[0]
+                            _sm = []
+                            for _k, _v in sorted(_bs.items()):
+                                if torch.is_tensor(_v) and _v.numel() and _v.dtype not in (torch.int32, torch.int64):
+                                    _sm.append("%s %.4f" % (_k, float(_v.float().abs().mean())))
+                            log("[hid-dbg] draft attn0 bufs: " + ", ".join(_sm[:24]))
+                        except Exception as _e:
+                            log("[hid-dbg] draft attn0 bufs unreadable: %s" % _e)
                     # (13.ar.334) the per-stage chain tensors: the attention s x_out (the MoE s input) and the
                     # MoE s x_out (the next stage s input / the head s input at stage 2)
                     if _ain is not None:
                         _npr5.save(os.path.join(a.out, "dl_st%d_ax.npy" % _st), _ain.float().cpu().numpy())
+                    _npr5.save(os.path.join(a.out, "dl_st%d_as.npy" % _st),
+                               _aR.view(T, HC, HID).float().cpu().numpy())
                     _npr5.save(os.path.join(a.out, "dl_st%d_m.npy" % _st), m_c.view(T, HID).float().cpu().numpy())
                 # (13.ar.333) THE CHAIN, INSIDE THE LOOP (the 13.ar.332 dump edit had left this after it: stages 1
                 # and 2 were both fed the stage-0 embed input, never the previous stage's output).
