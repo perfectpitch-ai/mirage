@@ -3703,7 +3703,28 @@ if _GEN_N > 0:
                     _loc.append(7 * _w + _t)      # padding row: its own unused region, read by nobody
                     _rows += [_w + _t] * _w
             _HP_TAB_PIN.copy_(torch.tensor(_loc + _rows, dtype=torch.int32))
+        # (fix 13.ar.282) THE COMPRESSED PATH S PER-ROW COPIES: compress_cache / index_k / cmp_state are [T][...]
+        # with an identity pages table (kernel row t = copy t) and the load s req_slots = [1, 0, ...] (T=1
+        # semantics). The fixture fills copy 0 only, so rows >= 1 score/attend against an EMPTY history (topk
+        # degenerates to [0..511]) and the state ring s pairing splits across copies (row 1 s pool reads zeros
+        # while row 0 s write landed in copy 1) -- the L2 residual and the wrong latent at group 13996 both come
+        # from there. The reference (TARGET_VERIFY) writes each verify token s group to fresh cache slots and
+        # reads through the slot map: the rows of ONE request share one chain. Share copy 0 (pages identity for
+        # every row) and the load s state copy (req_slots all equal) -- the compressor s row-ordered ring (the
+        # unconditional wait) then pairs the rows exactly as the sequential steps do.
+        # (13.ar.283) every layer that has the table shares it -- INCLUDING the reuse layers (L3..L7, ...): they
+        # have no compressor/indexer of their own but their sparse_attn reads the source layer s cache THROUGH
+        # THEIR OWN compress_pages, and an unfixed copy is the first fork (L0..L2 exact, L3 relRMS 0.28).
+        for _sa in attn:
+            _pg = _sa.w.get("compress_pages")
+            if _pg is not None:
+                _cp = torch.arange(_pg.shape[1], device=dev, dtype=_pg.dtype)
+                _pg.copy_(_cp.unsqueeze(0).expand(_pg.shape[0], _pg.shape[1]))
+            _rsx = _sa.w.get("req_slots")
+            if _rsx is not None:
+                _rsx.fill_(int(_rsx[0].item()))
         if os.environ.get("DSV41_E2E_BUFD"):
+            os.makedirs(os.path.join(a.out, "bufd"), exist_ok=True)   # (13.ar.283) rank0 may save before the later makedirs
             _rs = attn[2].w.get("req_slots")
             if _rs is not None and RANK == 0:
                 import numpy as _npr
