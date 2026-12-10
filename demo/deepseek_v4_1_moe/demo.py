@@ -97,8 +97,9 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     I, KO = w["sgu_weight"].shape[0] // 2, w["sd_weight"].shape[1]
     # (13.ar.293) the routed-expert count from the gate's shape: the DSpark draft stages have 128, the main layers 384
     E_ = int(w["gate_weight"].shape[0])
-    # (13.ar.333) the activated-expert count is per build too: the DSpark draft's dspark_num_experts_per_tok = 3
-    K_ = int(w.get("topk", K))
+    # (13.ar.333) the activated-expert count is per build too: the DSpark draft's dspark_num_experts_per_tok = 3.
+    # pop: the weight dict becomes the kernel's tensor table (compile_static walks its values as tensors).
+    K_ = int(w.pop("topk", K))
     logit_part, pairs = nt((T, E_), float32, "logit_part"), nt((T, K_), int64, "pairs")
     mpk.gemm_tile_layer(input=a("x"), weight=a("gate_weight"), output=logit_part)                    # logits, fp32 K parts
     rows = valid_rows if valid_rows is not None and valid_rows < T else None

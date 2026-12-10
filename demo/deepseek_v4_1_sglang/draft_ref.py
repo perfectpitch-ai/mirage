@@ -171,7 +171,7 @@ def draft(main_hidden, anchor_ids, start_pos=27992):
     bs, n = anchor_ids.shape[0], anchor_ids.shape[1]
     x = None
     main_x = None
-    for st in stages:
+    for _si, st in enumerate(stages):
         if getattr(st, "main_proj", None) is not None:
             print("[ref-dbg] main_hidden nan=%d absmean %.5f" % (int(torch.isnan(main_hidden).sum()), float(torch.nan_to_num(main_hidden).abs().mean())))
             print("[ref-dbg] mp.weight dtype %s scale dtype %s" % (st.main_proj.weight.dtype, st.main_proj.scale.dtype))
@@ -188,6 +188,11 @@ def draft(main_hidden, anchor_ids, start_pos=27992):
             print("[ref-dbg] stage in absmean %.5f" % float(torch.nan_to_num(x).abs().mean()))
         x, pre = st.forward(x, start_pos, pre, main_x)  # the official block forward (no VL bias for text)
         print("[ref-dbg] stage out absmean %.5f nan=%d" % (float(torch.nan_to_num(x).abs().mean()), int(torch.isnan(x).sum())))
+        if int(start_pos) == 27992:
+            # (13.ar.334) the per-stage fork-point dumps: the stage s output streams and its ffn_pre
+            import numpy as _np3
+            _np3.save("/tmp/ref_st%d_x.npy" % _si, x.float().cpu().numpy())
+            _np3.save("/tmp/ref_st%d_pre.npy" % _si, pre.float().cpu().numpy())
     # (13.ar.307d) the OFFICIAL head path: hc collapse + norm + the shared head + the markov walk per slot
     print("[ref-dbg] x (streams) absmean %.5f" % float(x.abs().mean()))
     import numpy as _np2
@@ -224,12 +229,15 @@ if __name__ == "__main__":
     h3 = torch.cat([_streams(36), _streams(37), _streams(38)], dim=-1).unsqueeze(0)
     print("[ref] main_hidden (streams mean 36/37/38) %s absmean %.2f"
           % (tuple(h3.shape), float(h3.float().abs().mean())))
-    # the golden tokens at rows 0..5 (positions 27992..27997)
-    gold = [201, 361, 38783, 33251, 1698, 7709]
+    # the golden tokens at positions 27992..27998 (27998: the row-5 argmax of the vt37 replay)
+    gold = [201, 361, 38783, 33251, 1698, 7709, 81118]
     for r in range(6):
-        ids = torch.tensor([[gold[r]]], dtype=torch.long, device=device)
+        # (13.ar.333) THE OFFICIAL TOKEN ALIGNMENT: draft_input_ids[0] is the token at the FIRST DRAFT ROW's
+        # position start_pos+1 (the model s MTP convention: the row at p carries x_p and predicts x_p; SGLang
+        # passes bonus_tokens here), while main_hidden is the target s hidden at start_pos.
+        ids = torch.tensor([[gold[r + 1]]], dtype=torch.long, device=device)
         out = draft(h3[:, r:r + 1], ids, 27992 + r)
-        print("[ref] start%d (anchor %d):" % (27992 + r, gold[r]), out.tolist())
+        print("[ref] start%d (anchor %d):" % (27992 + r, gold[r + 1]), out.tolist())
         if r == 0:
             L = torch.from_numpy(np.load("/tmp/ref_outlogits_27992.npy")[0, 0]).to(device)
             print("[ref] start27992 row0 top5:", torch.topk(L, 5).indices.tolist(), out.tolist())

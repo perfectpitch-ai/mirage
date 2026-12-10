@@ -286,9 +286,11 @@ def reader(ckpt: str):
     return _readers.setdefault(ckpt, attn_weights.checkpoint_reader(ckpt))
 
 
-def _routed_weights(read, layer, tp, rank, dev, name_prefix=None, experts=384):
+def _routed_weights(read, layer, tp, rank, dev, name_prefix=None, experts=384, balanced_ep=None):
     flags = os.environ.get("DSV41_STATIC_FLAGS", "").split()
-    if "-DDSV41_MOE_BALANCED_EP=1" in flags:
+    # (13.ar.333) the DSpark draft MoE is NOT the balanced-EP kernel (that path is top-6-specific: its expert
+    # dealing and static_assert assume K = 6, I = 576): balanced_ep=False gives it the plain TP8 shard layout.
+    if ("-DDSV41_MOE_BALANCED_EP=1" in flags) if balanced_ep is None else balanced_ep:
         if tp != 8 or T != 1:
             raise ValueError("balanced MoE EP requires world TP8 and B=1")
         # Both EP groups store all experts, with identical TP4 shard layouts.
@@ -1065,7 +1067,7 @@ class StaticMoE(MhcMixin):
                  exchange_pool: ExchangePool = None, mhc: bool = False, norm_next: bool = False, stats: bool = False,
                  engram: bool = False, gamma_name: str = None, engram_kv: torch.Tensor = None, head: bool = False,
                  weights_from=None, step_gen: torch.Tensor = None, prefetched=None, name_prefix: str = None,
-                 experts: int = 384, topk: int = None):
+                 experts: int = 384, topk: int = None, balanced_ep: bool = None):
         """(13.ar.293) name_prefix: the DSpark draft stages' ffn tensors live under "mtp.<stage>.ffn.*"."""
         """engram (11-20, DSV41_ENGRAM=1, with mHC and no next input): the next layer's Engram in this kernel after the post
         (moe_demo.engram_nodes); SGLang then takes R'' (hc_state) and skips its own (dsv41_static_hook). weights_from (11-21,
@@ -1082,7 +1084,8 @@ class StaticMoE(MhcMixin):
             w = {k: sw[k] for k in weights_from.weight_keys}
         else:
             w = moe_weights.layer_tensors(read, layer, tp, rank, dev, name_prefix=name_prefix)
-            w.update(_routed_weights(read, layer, tp, rank, dev, name_prefix=name_prefix, experts=experts))
+            w.update(_routed_weights(read, layer, tp, rank, dev, name_prefix=name_prefix, experts=experts,
+                                     balanced_ep=balanced_ep))
         if topk is not None:   # (13.ar.333) the draft stages: top 3 of 128 (dspark_num_experts_per_tok)
             w["topk"] = int(topk)
         self.weight_keys = list(w)
@@ -1125,6 +1128,8 @@ class StaticMoE(MhcMixin):
                 raise
         out = os.path.join(out_root, f"rank{rank}", f"moe{layer}" + (f"_t{T}" if T != 8 else ""))
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
+        if balanced_ep is False:   # (13.ar.333) the draft stages: the plain TP8 MoE, no top-6 EP kernel
+            flags = [f for f in flags if f.split("=", 1)[0] != "-DDSV41_MOE_BALANCED_EP"]
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the
         # kernel always runs its TP start barrier). The serving build resets only 3 buffers per launch and leaves the
         # 7 by_reader ones to their readers, so whatever the harness wrote into them is consumed once.

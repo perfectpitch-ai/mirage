@@ -1002,7 +1002,8 @@ for L in range(a.layers):
             _dm = Lm.StaticMoE(_st, a.checkpoint, RANK, WORLD, dev, _dout, bool(a.pdl), _dpool,
                                mhc=MHC, norm_next=True, stats=False, engram=False,
                                gamma_name=("mtp.2.norm.weight" if _head_d else None),
-                               head=_head_d, name_prefix="mtp.%d" % _st, experts=128, topk=3)
+                               head=_head_d, name_prefix="mtp.%d" % _st, experts=128, topk=3,
+                               balanced_ep=False)   # (13.ar.333) plain TP8: the EP kernel is top-6-only
             _ph("DraftMoE", _t_d)
             DRAFT_MOE.append(_dm)
         if os.environ.get("DSV41_E2E_DRAFT_CTL", "0") != "0":
@@ -1141,10 +1142,19 @@ for L in range(a.layers):
                 log("[db] x absmean %.5f pos %s R absmean %.5f" % (
                     float(x_c.float().abs().mean()), _pos[:4].tolist(), float(_R.float().abs().mean())))
             for _st in range(3):
-                y_c = _atts[_st].run(x_c, _pos, _R)
+                _atts[_st].run(x_c, _pos, _R)
                 _wait(_atts[_st], "draft attn %d" % _st)
                 _sync()
-                m_c = _moes[_st].run(y_c, _R)
+                # (13.ar.334) THE MAIN S SUBLAYER SHAPE (what _prepare_sublayers feeds StaticMoE): the attention s
+                # post writes the FFN s input as w["x_out"] (the normed hc collapse) and the FFN s residual as
+                # w["streams_out"]. run() s return value is w["y"], which under mHC is a MARKER (zero here): the
+                # earlier chain fed the MoE x = y = 0, so its output depended on R alone and rows 1..7 (identical
+                # noise embeds) came out bit-identical.
+                _ax = _atts[_st].w.get("x_out")
+                _as = _atts[_st].w.get("streams_out")
+                _ain = _ax.view(T, HID) if _ax is not None else None
+                _aR = _as.view(T, HC, HID).contiguous() if _as is not None else _R
+                m_c = _moes[_st].run(_ain, _aR)
                 _wait(_moes[_st], "draft moe %d" % _st)
                 _sync()
                 # (13.ar.328) THE MAIN S STREAM CHAIN: the next layer s R is the MOE s streams_out (R = mR), and the
@@ -1156,6 +1166,13 @@ for L in range(a.layers):
                 _xs = _moes[_st].w.get("x_out")
                 if _xs is not None:
                     m_c = _xs.view(T, HID)
+                if os.environ.get("DSV41_E2E_DLDUMP") and RANK == 0:
+                    import numpy as _npr5
+                    # (13.ar.334) the per-stage chain tensors: the attention s x_out (the MoE s input) and the
+                    # MoE s x_out (the next stage s input / the head s input at stage 2)
+                    if _ain is not None:
+                        _npr5.save(os.path.join(a.out, "dl_st%d_ax.npy" % _st), _ain.float().cpu().numpy())
+                    _npr5.save(os.path.join(a.out, "dl_st%d_m.npy" % _st), m_c.view(T, HID).float().cpu().numpy())
                 # (13.ar.333) THE CHAIN, INSIDE THE LOOP (the 13.ar.332 dump edit had left this after it: stages 1
                 # and 2 were both fed the stage-0 embed input, never the previous stage's output).
                 x_c = m_c
