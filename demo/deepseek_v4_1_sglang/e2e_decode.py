@@ -2067,7 +2067,7 @@ def capture_graph() -> None:
         _CAP = False
     if RANK == 0:
         if RANK == 0:
-            for _L in (0, 2):
+            for _L in [x for x in (0, 2) if x < len(attn)]:   # (LAYERS=2 probes: no layer 2)
                 _w0 = attn[_L].w.get("window_cache")
                 log("[cap] post-capture L%d wc_ptr=%s" % (_L, int(_w0.data_ptr()) if _w0 is not None else -1))
                 try:

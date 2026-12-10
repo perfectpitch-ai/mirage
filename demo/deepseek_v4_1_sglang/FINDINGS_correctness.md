@@ -19591,3 +19591,22 @@ That is the single change stage A needs: **place the `streams_out` tasks of one 
 same for the other `concurrent_along_axis == 0` nodes) at any T > 1, keeping graph order inside each list (13.ar.157's
 `_place` already inserts by node index). Everything else about the T = 8 build got as far as the planner, i.e. the
 shapes, the page layout and the weights are all fine for six or eight rows.
+
+### 13.ar.267 T = 8 builds and runs at two layers; the 40-layer plan hits a cycle in the per-token placement
+
+The stage-A fix: at T > 1 `hc_post_combine`'s four parts of one token are a concurrent group and must sit on four
+distinct SMs. `hand_plan` now places the `streams_out` tasks token by token on the lightest lists each token has not
+used yet (`_place`, so graph order inside a list is kept). With that, and a guard on a capture-time probe that
+indexed `attn[2]` in a two-layer build:
+
+* **T = 8, two layers: builds, runs, 250.6 us a step** -- about 125 us a layer, the same order as the T = 1 chain's
+  ~100 us, so a six-row verify is not inherently six times a one-row step.
+* **T = 8, 40 layers: the planner rejects the layer plans** -- "the task lists can deadlock: 198 of 508 tasks wait
+  for each other in a circle". The layers 0-1 build is `swa`; the 40-layer set adds `full_r2`/`reuse`, whose node set
+  (compressor, indexer, the compressed sparse_attn) has waits across the SMs the per-token grouping moves tasks to.
+
+So the remaining stage-A work is the placement for those variants at T > 1: the grouping has to respect the
+cross-node waits the checker finds (the same class of problem 13.ar.157 solved for T = 1 by inserting in graph order).
+
+Where the flow stands: T = 1 remains the correct serving path (device step 4.02 ms, TPOT 6.44 ms, golden top-1 exact);
+T = 8 is reachable and a two-layer probe runs at 250.6 us.

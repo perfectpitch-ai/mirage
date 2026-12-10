@@ -789,11 +789,23 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
         lists[sm].insert(j, tk)
 
     hcmin = hcp_env == "min"
-    for i, tk in enumerate(hcp):
-        if hcmin:
-            _place(tk, _lightest(i))
-        else:
-            lists[(int(hcp_env) + i) % sms].append(tk)
+    if T > 1:
+        # (rebuild 2026-12-10, 13.ar.266) at T > 1 a token's hc_post_combine parts (x = 0..3) are one concurrent group
+        # and must sit on distinct SMs; the lightest-list walk below can hand two of them the same list. Place each
+        # token's tasks on the lightest lists it has not used yet, keeping graph order inside each list (_place).
+        _used, _ord = {}, sorted(range(m, sms), key=lambda x: (len(lists[x]), x))
+        for tk in hcp:
+            _y = tk[1][1]
+            _u = _used.setdefault(_y, set())
+            _sm = next(s for s in _ord if s not in _u)
+            _u.add(_sm)
+            _place(tk, _sm)
+    else:
+        for i, tk in enumerate(hcp):
+            if hcmin:
+                _place(tk, _lightest(i))
+            else:
+                lists[(int(hcp_env) + i) % sms].append(tk)
     if hc_light:
         for i, tk in enumerate(mix):
             _place(tk, _lightest(len(hcp) + i))
