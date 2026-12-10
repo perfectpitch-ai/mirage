@@ -23,6 +23,7 @@ from safetensors import safe_open
 
 CK = "/opt/dlami/nvme/saboxu/models/DeepSeek-V4.1-Flash-1017"
 sys.path.insert(0, CK + "/inference")
+torch.set_default_dtype(torch.bfloat16)   # the official s kernels assert bf16 outputs
 import model  # noqa: E402  (the official inference code)
 
 # (13.ar.307) the tilelang JIT cannot compile on this board (gcc 15 vs CUDA 13); swap the kernel.py functions the
@@ -42,12 +43,16 @@ def _hc_split(mixes, hc_scale, hc_base, hc, sinkhorn_iters, eps, **kw):
     return pre, post, comb
 
 
-model.act_quant = _kt.act_quant
-model.fp4_act_quant = _kt.fp4_act_quant
-model.fp8_gemm = _kt.fp8_gemm
-model.fp4_gemm = _kt.fp4_gemm
-model.sparse_attn = _kt.sparse_attn
-model.hc_split_sinkhorn = _hc_split
+import os as _os2
+if _os2.environ.get("DSV41_REF_REAL", "0") != "0":
+    print("[ref] using the checkpoint s REAL kernels (gcc-14 installed)")
+else:
+    model.act_quant = _kt.act_quant
+    model.fp4_act_quant = _kt.fp4_act_quant
+    model.fp8_gemm = _kt.fp8_gemm
+    model.fp4_gemm = _kt.fp4_gemm
+    model.sparse_attn = _kt.sparse_attn
+    model.hc_split_sinkhorn = _hc_split
 
 _orig_einsum = torch.einsum
 
@@ -59,6 +64,16 @@ def _einsum(eq, *ops):
 
 
 torch.einsum = _einsum
+
+
+def _topk_cuda(window_size, bsz, block_size, start_pos):
+    matrix = torch.cat([
+        torch.arange(min(window_size, start_pos + 1), device=device),
+        window_size + torch.arange(block_size, device=device)])
+    return matrix.int().view(1, 1, -1).expand(bsz, block_size, -1).contiguous()
+
+
+model.get_dspark_topk_idxs = _topk_cuda
 
 device = torch.device("cuda:0")
 cfg = json.load(open(CK + "/config.json"))["text_config"]
@@ -179,8 +194,15 @@ if __name__ == "__main__":
     R = run[-1]
     _st = [np.load(os.path.join(R, "gen_st%02d.npy" % L)) for L in (37, 38, 39)]
     # streams_out [T][HC*HID]: collapse to the first hc copy as the target hidden; [1][n][15360]
-    h3 = torch.cat([torch.from_numpy(a[1].reshape(4, 5120)[0]) for a in _st], dim=-1).to(device).float()
+    h3 = torch.cat([torch.from_numpy(a[1].reshape(4, 5120)[0]) for a in _st], dim=-1).to(device).bfloat16()
     h3 = h3.unsqueeze(0).unsqueeze(0)
+    # row1 = the position 27993 s hidden (the vt37 block s second row) -- the matched anchor for our harness block
+    h3r1 = torch.cat([torch.from_numpy(a[1].reshape(4, 5120)[1]) for a in _st], dim=-1).to(device).bfloat16()
+    h3r1 = h3r1.unsqueeze(0).unsqueeze(0)
     ids = torch.tensor([[201]], dtype=torch.long, device=device)  # the anchor at position 27992
-    out = draft(h3, ids)
+    out = draft(h3, ids, 27992)
+    print("[ref] start27992:", out.tolist())
+    ids2 = torch.tensor([[361]], dtype=torch.long, device=device)  # the anchor at 27993 (our harness block 0)
+    out2 = draft(h3r1, ids2, 27993)
+    print("[ref] start27993:", out2.tolist())
     print("[ref] official draft ids:", out.tolist())
