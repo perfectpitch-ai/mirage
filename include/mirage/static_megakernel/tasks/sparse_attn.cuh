@@ -876,7 +876,15 @@ __device__ __forceinline__ void sa_mega_stage(
   int const window = min(128, max(0, wlen[t]));
   int const begin = split * K;
   if (tid == 0) {
-    if (begin < window) cnt_wait(kv_cnt + t, 1);
+    if (begin < window) {
+#ifdef SA_SHARED_RING
+      // a verify's rows are consecutive positions of one ring: every row's kv_post must have written before any
+      // row reads (the per-token counter only covers this row).
+      for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);
+#else
+      cnt_wait(kv_cnt + t, 1);
+#endif
+    }
     if constexpr (NC > 0) {
       if (begin + K > window) {
         if constexpr (CNODE) cnt_wait(ci_cnt + t, 1);
@@ -1698,7 +1706,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     if (real) {
       if (tid == 0) {
         if (newest) {
+#ifdef SA_SHARED_RING
+          for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);  // every row of the verify
+#else
           cnt_wait(kv_cnt + t, 1); // kv_post wrote row p % W
+#endif
         }
         if constexpr (NC > 0 && CNODE && !SPLIT) {
           cnt_wait(ci_cnt + t, 1); // indexer_topk wrote token t's list

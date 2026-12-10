@@ -19673,3 +19673,29 @@ So the speculative loop's verify requires two kernel changes, in this order:
 With those two, the verify forward is one launch; acceptance and the KV advance are then pure harness bookkeeping
 (row t's KV is at slot (p+t) % W, and a rejected draft's slot is beyond the accepted position, so it is overwritten
 by the next step's writes before a reader could look at it -- no rollback needed).
+
+### 13.ar.271 the speculative loop is wired end to end (draft -> verify -> accept -> KV advance -> next); first run and the off-by-one it found
+
+`DSV41_E2E_SPEC=<steps>` runs the loop in `e2e_decode`: a drafter (the golden next tokens for now) -> the verify rows
+(one T = 1 step a row until the batched verify lands) -> the acceptance -> the position advance -> the next draft.
+First run (3 steps, golden drafts 361, 38783, 33251, 1698, 7709):
+
+    [spec] step 0: pos 27992 accepted 0/5 drafts, next 38783
+    [spec] step 1: pos 27992 accepted 0/5 drafts, next 33251
+    [spec] step 2: pos 27993 accepted 0/5 drafts, next 1698
+    [spec] emitted 4 tokens: [361, 38783, 33251, 1698]
+
+The mechanics run (the loop advances, emits, terminates), and the sink shows the bookkeeping error plainly: the
+**first verify row re-feeds the token the eager step already consumed at that position** (`_emitted[-1]` at
+`_adv=False` for j = 0 of step 0), so every row is one position early and no draft can ever match. The fix is to
+start the first row at the advanced position: the eager step's output token belongs at pos+1, and the drafts after it.
+The emitted tokens being the golden continuation anyway (361, 38783, 33251, 1698) is the chain predicting correctly
+from the misaligned rows, not the accept path working.
+
+**The acceptance rule** (the question this raised): speculative decoding's exact rule is rejection sampling --
+accept the drafted token x with probability `min(1, p(x)/q(x))` (p the target, q the drafter), and on rejection draw
+the replacement from the normalised `max(0, p - q)`; that is what makes the emitted distribution identical to the
+target's. Under **temperature 0** (this harness) both distributions are one-hot, so the rule degenerates to
+`argmax(p) == drafted`, i.e. the greedy prefix match the loop uses -- exact for greedy, and the place a sampled mode
+must add the p/q rule. DSpark's confidence head (stage 2) is an extra gate (how many drafts to keep), not the
+distributional rule.

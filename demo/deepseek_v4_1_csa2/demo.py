@@ -172,12 +172,23 @@ def index_k_rows(pages: torch.Tensor) -> torch.Tensor:
                      -1).view(n, cap, IROW)
 
 
+# (rebuild 2026-12-10, spec verify) DSV41_SA_SHARED_RING=1: every row addresses the SAME ring by its own position
+# (loc = p % W, rows = (p - j) % W) instead of the per-row block t*W + ... -- the layout a speculative verify needs,
+# six consecutive positions of one sequence attending to each other's KV. Pairs with -DSA_SHARED_RING in the kernels
+# (sparse_attn then waits for every row's kv_post before reading the ring).
+_SHARED_RING = os.environ.get("DSV41_SA_SHARED_RING", "0") != "0"
+
+
 def window_tables(w: dict):
     """The window's rows for the positions in w: window_cache [T][W][ROW] as one list of rows, row t W + p % W of position p of
     token t (a serving layer rebinds the tensors to the framework's pool and its tables: the kernel reads only these)."""
     p, t = w["positions"].long(), torch.arange(T, device=w["positions"].device)
-    w["window_loc"].copy_(t * W + p % W)
-    w["window_rows"].copy_(t[:, None] * W + (p[:, None] - torch.arange(W, device=p.device)) % W)
+    if _SHARED_RING:
+        w["window_loc"].copy_(p % W)
+        w["window_rows"].copy_((p[:, None] - torch.arange(W, device=p.device)) % W)
+    else:
+        w["window_loc"].copy_(t * W + p % W)
+        w["window_rows"].copy_(t[:, None] * W + (p[:, None] - torch.arange(W, device=p.device)) % W)
     if "window_lengths" in w:
         w["window_lengths"].copy_((p + 1).clamp(0, W))
 

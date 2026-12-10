@@ -3584,6 +3584,64 @@ if _GEN_N > 0:
     # positions POS, POS+1, ...; run one step; dump every row's logits (gen_logits_row{t}.npy). This is the verify
     # forward of the speculative loop: row t's logits must equal what a single-token step at POS+t would produce
     # (they are the same forward, just batched).
+    # (rebuild 2026-12-10) THE SPECULATIVE LOOP (DSV41_E2E_SPEC=<steps>): draft -> verify -> accept -> KV advance ->
+    # next draft, wired end to end. The drafter here is the GOLDEN next tokens (GEN_FORCE) -- a perfect drafter, which
+    # is what makes the accept/KV bookkeeping checkable: every draft must be accepted and the emitted tokens must be
+    # the golden ones. The verify is one T = 1 step a row for now (a batched single-launch verify needs the kernel's
+    # cross-row kv_post wait, 13.ar.270); swapping the drafter to DSpark and the verify to one launch does not change
+    # this bookkeeping.
+    _SPEC_N = int(os.environ.get("DSV41_E2E_SPEC", "0"))
+    if _SPEC_N:
+        _fl = [int(t) for t in os.environ.get("DSV41_E2E_GEN_FORCE", "").split(",") if t.strip()]
+        _BLK = 5
+
+        def _feed(_tok, _adv):
+            # one input row: x and the layer buffers, then the position/table advance
+            if _adv:
+                _GEN_PENDING[0] = True
+            _g0v = globals().get("_g0_dev") or g0.float().to(dev)
+            _ev = _emb_dev[_tok].float()
+            _xn = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0v).to(dtype=torch.bfloat16)
+            x[0].copy_(_xn)
+            zeros_R[0].copy_(_emb_dev[_tok].expand(HC, HID))
+            if "x" in attn[0].w:
+                attn[0].w["x"].view(T, HID)[0].copy_(_xn)
+            for _nm in ("streams", "R"):
+                if _nm in attn[0].w:
+                    _tb = attn[0].w[_nm]
+                    if _tb.numel() == T * HC * HID:
+                        _tb.view(T, HC, HID)[0].copy_(_emb_dev[_tok].expand(HC, HID))
+            torch.cuda.synchronize(dev)
+            step()
+            _GEN_PENDING[0] = False
+            torch.cuda.synchronize(dev)
+            return int(torch.argmax(_GEN_LOGITS[0]).item())
+
+        _p0 = int(positions[0].item())
+        _tok0 = int(torch.argmax(_GEN_LOGITS[0]).item())      # the token after the eager step
+        _emitted = [_tok0]
+        for _s in range(_SPEC_N):
+            _draft = _fl[:_BLK] if _fl else [_tok0] * _BLK       # golden drafts (a perfect drafter)
+            _acc = 0
+            _logs = []
+            _last = None
+            for _j in range(_BLK + 1):                            # verify rows: token i, then the drafts
+                _t = _emitted[-1] if _j == 0 else _draft[_j - 1]
+                _last = _feed(_t, _adv=(_s > 0 or _j > 0))
+                _logs.append(_last)
+                if _j < _BLK and _last == _draft[_j]:
+                    _acc += 1
+                else:
+                    break
+            if RANK == 0:
+                log("[spec] step %d: pos %d accepted %d/%d drafts, emitted %s, next %d"
+                    % (_s, _p0, _acc, _BLK, _draft[:_acc], _last))
+            _emitted.extend(_draft[:_acc])
+            _emitted.append(_last)
+            _p0 = int(positions[0].item())
+        if RANK == 0:
+            log("[spec] emitted %d tokens: %s" % (len(_emitted), _emitted))
+        raise SystemExit(0)
     _VT = [int(t) for t in os.environ.get("DSV41_E2E_VERIFY_TOK", "").split(",") if t.strip()]
     if _VT:
         assert len(_VT) <= T, f"VERIFY_TOK: {len(_VT)} tokens for T={T}"
@@ -3603,9 +3661,12 @@ if _GEN_N > 0:
                         _tb.view(T, HC, HID)[_t].copy_(_emb_dev[_tok].expand(HC, HID))
             positions[_t] = _base + _t
         if _HP_TAB_PIN is not None:
+            # (rebuild 2026-12-10, spec verify) a SHARED ring: every row addresses the one ring by its own position
+            # (loc = p % W, rows = (p - j) % W), so the six rows are six consecutive positions of one sequence that
+            # see each other's KV -- the per-row layout t*W + ... would make them independent sequences.
             _w = _W_TAB
-            _loc = [t * _w + ((_base + t) % _w) for t in range(T)]
-            _rows = [t * _w + (((_base + t) - j) % _w) for t in range(T) for j in range(_w)]
+            _loc = [(_base + t) % _w for t in range(T)]
+            _rows = [(((base_t := _base + t) - j) % _w) for t in range(T) for j in range(_w)]
             _HP_TAB_PIN.copy_(torch.tensor(_loc + _rows, dtype=torch.int32))
         torch.cuda.synchronize(dev)
         step()
