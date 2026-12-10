@@ -214,7 +214,11 @@ def draft(main_hidden, anchor_ids, start_pos=27992):
         xh = st.attn_norm(xh)
         if _dbg:
             _np3.save("/tmp/ref_st%d_ain.npy" % _si, xh.float().cpu().numpy())
-        _o = st.attn(xh, start_pos, main_x)
+        # (13.ar.337) the attention output before wo_a (post sparse_attn, pre act_quant), for the o_pre compare
+        _opre = st.attn(xh, start_pos, main_x)
+        if _dbg:
+            _np3.save("/tmp/ref_st%d_opre.npy" % _si, _opre.float().cpu().numpy())
+        _o = _opre
         if _dbg:
             _np3.save("/tmp/ref_st%d_ao.npy" % _si, _o.float().cpu().numpy())
         _x2 = st.hc_post(_o, residual, attn_post, attn_comb)

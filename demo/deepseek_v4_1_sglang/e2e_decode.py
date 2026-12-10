@@ -1124,6 +1124,10 @@ for L in range(a.layers):
                 _ids[0] = _toks[0]
             _ev = _emb_dev[_ids]
             _R = _ev.unsqueeze(1).repeat(1, HC, 1).contiguous()
+            if os.environ.get("DSV41_E2E_DRAFT_ZERO_R0", "0") != "0" and RANK == 0:
+                # (13.ar.337) THE REDUCE PROBE: rank 0 feeds zeros; if the cross-rank reduce works the other ranks
+                # still carry the full sum, if the post reads only rank 0 s slot their sent collapses to 0.
+                _R = torch.zeros_like(_R)
             if os.environ.get("DSV41_E2E_DRAFT_R0", "0") != "0":
                 # (13.ar.335) CONTROLLED: residual streams zero -> streams_out = post_j * s exactly, so the
                 # dumped post and the streams cross-check the hc_post application itself.
@@ -1133,6 +1137,8 @@ for L in range(a.layers):
             _evf = _ev.float()
             _xn = (_evf * torch.rsqrt(_evf.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * AN0_W).bfloat16()
             x_c = _xn.contiguous()
+            if os.environ.get("DSV41_E2E_DRAFT_ZERO_R0", "0") != "0" and RANK == 0:
+                x_c = torch.zeros_like(x_c)
             # (13.ar.315) THE STAGING SCHEME (13.ar.314 s root): the draft rows write W+t; their tables list the
             # staging rows newest-first plus the SHARED ring (rows 0..W-1, the prefix fill s chain); tables_shared
             # stops run() from rebuilding the per-row default tables.
@@ -1214,6 +1220,11 @@ for L in range(a.layers):
                                         _nm, tuple(_f.shape), [round(float(x), 4) for x in _f.flatten()[:16]]))
                                 except Exception as _e2:
                                     log("[hid-dbg] attn0 %s view failed %s" % (_nm, _e2))
+                        _oq = _atts[_st].bufs[0].get("o_q")
+                        if torch.is_tensor(_oq):
+                            import numpy as _npr9
+                            _npr9.save(os.path.join(a.out, "dl_attn0_oq_r%d.npy" % RANK),
+                                       _oq.view(torch.uint8).cpu().numpy())
                         log("[hid-dbg] attn0 hc_small %s" % [round(float(x),4) for x in _atts[_st].w["hc_small"].float().flatten()[:9]])
                         try:
                             _bs = _atts[_st].bufs[0]

@@ -20413,3 +20413,26 @@ RoPE at rope_theta) are all verified. What is left is inside the attention: the 
 sparse_attn score scale and sink over a window that is 127/133 ZERO rows (the main chain never exercises this:
 its ring is full from the prefill), and the wo_a group partials' arithmetic. Next: compare o_pre directly (dump
 the o_q buffer's e4m3 + scale before wo_a on both sides) and instrument the sparse_attn scores.
+
+### 13.ar.337 ROOT CAUSE OF THE DRAFT ATTENTION S SCALE: ITS CROSS-RANK SUM IS NOT SUMMING -- THE mHC POST SEES
+### ONE SHARED PARTIAL (zeroing rank 0 s x/R changes nothing), so our s is ~1/8 of the official o with cos ~1/sqrt(8)
+
+The decisive probe (DSV41_E2E_DRAFT_ZERO_R0): rank 0's attention input x and residual R are zeroed, so rank 0
+contributes nothing. If the cross-rank sum worked, the sublayer output s would drop by rank 0's share (~1/8) and
+the streams with it; the other ranks' streams would still carry the 7/8 sum. Measured: rank1/rank2 streams
+0.36808 vs 0.36942 in the normal run -- a 0.3% change, i.e. rank 0's contribution never entered. The post reads
+one SHARED partial value (which is also why all eight ranks' streams are bit-identical).
+
+That is consistent with the main chain's design: its attention post is not computed by the attention kernel at
+all -- the HOP's AllReduceMHC (3-generation Lamport mailbox) publishes each rank's local partial and the consumer
+reads the sum (dsv41_static_layer: "sum_store writes a LOCAL_ONLY partial and the hop publishes/polls it"). Our
+draft chain launches each draft attention bare (no hop, no graph), so the in-kernel post consumes a single
+partial: s = 1/8 of the official o (ours absmean 0.524 vs 3.637) with cos = 1/sqrt(8) ~= 0.354 (measured 0.42).
+
+Everything downstream then follows: the 7x-small s propagates through the 3 stages and the head, giving the
+uncorrelated-but-plausible-scale hides.
+
+Fix direction: give the draft attention the same all-reduce the main chain has -- either drive the draft stages
+through the hop helpers (AllReduceMHC + PDL), or run each stage's attention per rank and all-reduce its output
+(the MoE's input) on the host before the MoE launch. Correctness first: a host all-reduce per draft stage is
+acceptable. Re-measure stage 0 against /tmp/ref_st0_opre.npy (the official's post-wo_b o, 5120-dim, row 0).
