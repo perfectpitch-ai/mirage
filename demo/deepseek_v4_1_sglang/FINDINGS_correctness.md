@@ -20598,3 +20598,21 @@ main_hidden for some rows (the verify launch s row-to-position mapping), and the
 Next: compare the CONTENT the fill writes for a known position against an independent computation (e.g. run
 the draft forward with that position as a staging row and diff the bytes), and dump the draft s ring rows the
 next block s table lists (p%W for the anchor and the previous 4) to see which row carries stale content.
+
+### 13.ar.350 THE RING IS NOW REBUILT FROM A DEDUPED PROCESSED-POSITION HISTORY EVERY BLOCK (no incremental
+### seeding state), AND THE REMAINING ACCEPTANCE VARIANCE IS NONDETERMINISTIC ACROSS RUNS -- a race in the draft
+### path, not a state error
+
+- _DHIST: (position, main_x) for every processed position (warm chunks + each block s accepted rows), position
+  de-duplicated (the seed re-added the warm s newest position; a duplicate shifted the rebuilt window by one and
+  every later block stayed shifted -- measured 4/5, 3/5 then 0/5 x8).
+- _draft_refill() before every draft forward rewrites the whole 128-row ring from the history (chunks of T, pad
+  rows repeat the newest position). With it the systematic one-block lag disappeared: dl12.Koy74J accepted
+  2/5, 3/5, 2/5, 0/5.
+- BUT the SAME anchor's acceptance differs across runs (block 0 at 28122: 2/5, 4/5, 0/5 in three runs; block 0 of
+  a 10-block run: 4, 3, 0 x8 vs 0, 0, 1, 0, 0, 0, 0, 0, 2, 1 after the dedup). Greedy drafts must be
+  deterministic: the draft path has a race (candidates: the refill s 16x3 launches vs the draft forward s reads;
+  the reset mode 2 + rank barrier ordering; the cross-rank mailbox generations under bare launches). The emitted
+  trajectory remains the target s in every run (verify), so output correctness is unaffected.
+Next: make the draft path deterministic first (synchronize after the refill and after each stage; compare two
+identical runs bit for bit), then re-measure the acceptance.

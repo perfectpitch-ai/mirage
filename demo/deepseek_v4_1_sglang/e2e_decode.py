@@ -1091,12 +1091,52 @@ for L in range(a.layers):
             _mx = _qd @ W_PROJ.t()
             return (_mx * torch.rsqrt(_mx.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * MN_W).bfloat16()
 
+        # (13.ar.350) THE PROCESSED-POSITION HISTORY: (position, main_x row) for every position the target has
+        # processed in this run. The draft's ring is REBUILT from it before every draft forward, so no incremental
+        # seeding state can lag: the ring the drafter reads is always the last 128 real positions.
+        _DHIST = []
+
+        def _his_add(_P, _mx):
+            # (13.ar.351) POSITION-DEDUP: the seed re-adds the warm s newest position; a duplicate shifts the
+            # rebuilt 128-row window by one and every later block stays shifted (measured: 4/5, 3/5 then 0/5 x8).
+            _p0i = int(_P)
+            while _DHIST and _DHIST[-1][0] >= _p0i:
+                _DHIST.pop()
+            for _i in range(_mx.shape[0]):
+                _DHIST.append((_p0i + _i, _mx[_i].float().cpu()))
+            if len(_DHIST) > 256:
+                del _DHIST[:len(_DHIST) - 256]
+
+        def _draft_refill():
+            """Rewrite the draft stages' whole window ring from the history (chunks of T rows; the pad rows repeat
+            the newest position, which rewrites the same slot with the same value)."""
+            if not _DHIST:
+                return
+            _h = _DHIST[-128:]
+            for _c0 in range(0, len(_h), T):
+                _ch = _h[_c0:_c0 + T]
+                _mx = torch.stack([m for _, m in _ch]).bfloat16().to(dev)
+                _pad = _mx[-1:].repeat(T - len(_ch), 1)
+                _xf = torch.cat([_mx, _pad], 0).contiguous()
+                _pos = torch.full((T,), int(_ch[-1][0]), dtype=torch.int32, device=dev)
+                _pos[:len(_ch)] = torch.tensor([p for p, _ in _ch], dtype=torch.int32, device=dev)
+                _loc = [int(_pos[_i_]) % _W_TAB for _i_ in range(T)]
+                for _st in range(3):
+                    DRAFT[_st].tables_shared = True
+                    DRAFT[_st].w["positions"].copy_(_pos)
+                    DRAFT[_st].w["window_loc"][:T].copy_(torch.tensor(_loc, dtype=torch.int32, device=dev))
+                    _draft_reset(DRAFT[_st])
+                    DRAFT[_st].run(_xf, _pos, None)
+                    _wait(DRAFT[_st], "draft refill %d" % _st)
+                    _sync()
+
         def _draft_prefix_kv(_P, _rows):
             """(13.ar.296) the accepted rows' prefix KV: main_x from the target layers' INPUT streams, fed through
             each draft stage's kernel (its kv_post writes the ring at p % W)."""
             if not _rows:
                 return
             _mx = _main_x(_main_hidden_rows(_rows))
+            _his_add(_P, _mx)
             # (13.ar.296) the trailing rows repeat the LAST accepted row: their kv_post rewrites the same ring row
             # with the same value (a duplicate, harmless), where zeros at future positions would clobber it.
             _pad_x = _mx[len(_rows) - 1]
@@ -1138,6 +1178,8 @@ for L in range(a.layers):
             three stages of attn -> moe chained through the modules' y; the last stage's moe carries the shared head.
             Returns its [T][V] logits. The prefix KV rows (wkv(main_x)) are NOT yet filled -- the first blocks' draft
             windows are empty, a degraded drafter; the loop's correctness is unaffected."""
+            # (13.ar.350) REBUILD the ring from the processed-position history before this block's draft
+            _draft_refill()
             # (13.ar.311) THE OFFICIAL S QUERY OFFSET: the draft rows sit at start_pos+1 .. start_pos+block (the MTP
             # convention: the row at a position predicts the token at that position), one ahead of our block s first row.
             _pos = torch.arange(_P + 1, _P + 1 + T, dtype=torch.int32, device=dev)
@@ -4124,6 +4166,7 @@ if _GEN_N > 0:
             for _c0 in range(0, _nh, T):
                 _rows = list(range(_c0, min(_c0 + T, _nh)))
                 _mx = _main_x(_hb[_rows].to(dev))
+                _his_add(_hpos0 + _rows[0], _mx)
                 _pad = _mx[-1:].repeat(T - len(_rows), 1)
                 _xf = torch.cat([_mx, _pad], 0).contiguous()
                 _posw = torch.full((T,), _hpos0 + _rows[-1], dtype=torch.int32, device=dev)
