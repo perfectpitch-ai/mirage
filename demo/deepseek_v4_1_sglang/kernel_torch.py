@@ -14,7 +14,8 @@ def _pow2_round(x):
 
 
 def _e8m0(s):
-    return torch.pow(2.0, s.view(torch.float8_e8m0fnu).float() - 127.0)
+    # torch s e8m0 -> float conversion IS 2^(x-127); do not subtract again
+    return s.view(torch.float8_e8m0fnu).float()
 
 
 def _scale_out(s, scale_dtype):
@@ -29,6 +30,8 @@ def act_quant(x, block_size=128, scale_fmt=None, scale_dtype=torch.float32, inpl
     amax = m.abs().amax(-1, keepdim=True).clamp_min(1e-30)
     s = _pow2_round(amax / FP8_MAX)
     q = (m / s).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+    if torch.isnan(s).any() or torch.isnan(m).any():
+        print("[kt-dbg] act_quant nan s=%d m=%d amax0=%s" % (int(torch.isnan(s).sum()), int(torch.isnan(m).sum()), float(amax.flatten()[0])))
     if inplace:
         return (q.float() * s).reshape(z.shape).to(x.dtype)
     return q.reshape(z.shape), _scale_out(s.squeeze(-1), scale_dtype)
@@ -74,12 +77,19 @@ def _deq4(a, a_s):
 
 
 def fp8_gemm(a, a_s, b, b_s, scale_dtype=torch.float32, block_size=128, **kw):
-    # the checkpoint s weight scales are per-32 (the e4m3 32x32 chunks); the acts per block_size
-    return _deq8(a, a_s, block_size) @ _deq8(b, b_s, 32).t()
+    af = _deq8(a, a_s, block_size)
+    bf = _deq8(b, b_s, 32)
+    if torch.isnan(af).any() or torch.isnan(bf).any():
+        print("[kt-dbg] fp8_gemm nan a=%d b=%d shapes %s %s scales %s %s" % (int(torch.isnan(af).sum()), int(torch.isnan(bf).sum()), tuple(af.shape), tuple(bf.shape), tuple(a_s.shape), tuple(b_s.shape)))
+    return af @ bf.t()
 
 
 def fp4_gemm(a, a_s, b, b_s, scale_dtype=torch.float32, act_block_size=128, **kw):
-    return _deq8(a, a_s, act_block_size) @ _deq4(b, b_s).t()
+    af = _deq8(a, a_s, act_block_size)
+    bf = _deq4(b, b_s)
+    if torch.isnan(af).any() or torch.isnan(bf).any():
+        print("[kt-dbg] fp4_gemm nan a=%d b=%d shapes %s %s" % (int(torch.isnan(af).sum()), int(torch.isnan(bf).sum()), tuple(af.shape), tuple(bf.shape)))
+    return af @ bf.t()
 
 
 def sparse_attn(q, kv, attn_sink, topk_idxs, softmax_scale, **kw):

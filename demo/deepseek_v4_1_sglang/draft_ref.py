@@ -85,6 +85,7 @@ kw = {k: v for k, v in kw.items() if k in valid}
 args = model.ModelArgs(**kw)
 args.compress_ratios = tuple(list(args.compress_ratios) + [0] * args.n_mtp_layers)
 args.n_routed_experts = 128   # the dspark stages run 128 experts (the checkpoint s mtp gates are [128, dim])
+args.max_seq_len = 32768      # the rope/window tables must cover the decode position (the default 4096 is too small)
 print("[ref] mapped: dim=%d n_heads=%d n_layers=%d cr=%d" % (args.dim, args.n_heads, args.n_layers, len(args.compress_ratios)))
 print("[ref] args: dim=%d n_heads=%d head_dim=%d n_mtp=%d noise=%d block=%s" % (
     args.dim, args.n_heads, args.head_dim, args.n_mtp_layers,
@@ -125,35 +126,48 @@ stages = [load_stage(s) for s in range(3)]
 # the shared embed/head (the main model's)
 embed_w = _t("embed.weight").to(device)
 head_w = _t("head.weight").to(device)
-print("[ref] loaded 3 stages + shared embed/head")
+# (13.ar.307d) attach the shared modules the official forward_embed/forward_head assert on
+_emb = model.ParallelEmbedding(args.vocab_size, args.dim).to(device)
+with torch.no_grad():
+    _emb.weight.copy_(_t("embed.weight"))
+_hd = model.ParallelHead(args.vocab_size, args.dim).to(device)
+with torch.no_grad():
+    _hd.weight.copy_(_t("head.weight").float())
+for _st_ in stages:
+    _st_.head = _hd
+    _st_.embed = _emb
+print("[ref] loaded 3 stages + shared embed/head (attached)")
 
 
 @torch.no_grad()
-def draft(main_hidden, anchor_ids):
-    """main_hidden: [n, 15360] (the last 3 layers' x_out concatenated); anchor_ids: [n] the query tokens."""
+def draft(main_hidden, anchor_ids, start_pos=27992):
+    """main_hidden [bs][n][15360]; anchor_ids [bs][1]; start_pos = the anchor's position (the rope/window)."""
     bs, n = anchor_ids.shape[0], anchor_ids.shape[1]
     x = None
     main_x = None
     for st in stages:
         if getattr(st, "main_proj", None) is not None:
+            print("[ref-dbg] main_hidden nan=%d absmean %.5f" % (int(torch.isnan(main_hidden).sum()), float(torch.nan_to_num(main_hidden).abs().mean())))
+            print("[ref-dbg] mp.weight dtype %s scale dtype %s" % (st.main_proj.weight.dtype, st.main_proj.scale.dtype))
             mx = st.main_norm(st.main_proj(main_hidden))
             ids = torch.full((bs, args.dspark_block_size), args.dspark_noise_token_id, dtype=torch.long, device=device)
             ids[:, 0] = anchor_ids.reshape(bs, -1)[:, 0]
             x = torch.nn.functional.embedding(ids, embed_w)
+            print("[ref-dbg] embed nan=%d absmean %.5f ids %s" % (int(torch.isnan(x).sum()), float(torch.nan_to_num(x).abs().mean()), ids.tolist()))
+            print("[ref-dbg] main_x nan=%d absmean %.5f" % (int(torch.isnan(mx).sum()), float(torch.nan_to_num(mx).abs().mean())))
             x = x.unsqueeze(2).repeat(1, 1, args.hc_mult, 1)
             main_x = mx
         pre = model.make_identity_pre_mix(x, args.hc_mult)
-        x, pre = st.forward(x, 1, pre, main_x)  # the official block forward (labels are text: no VL bias)
-    logits, xh = None, None
-    x = stages[-1].hc_pre(x, pre)
-    logits = torch.nn.functional.linear(x.float(), head_w.float())
-    ids_out = torch.empty((bs, args.dspark_block_size + 1), dtype=torch.long, device=device)
-    ids_out[:, 0] = anchor_ids[:, 0]
-    for i in range(args.dspark_block_size):
-        logits_bias, markov_embed = stages[-1].markov_head(ids_out[:, i])
-        logits[:, i].add_(logits_bias)
-        ids_out[:, i + 1] = model.sample(logits[:, i], 1.0)
-    return ids_out
+        if x is not None:
+            print("[ref-dbg] stage in absmean %.5f" % float(torch.nan_to_num(x).abs().mean()))
+        x, pre = st.forward(x, start_pos, pre, main_x)  # the official block forward (no VL bias for text)
+        print("[ref-dbg] stage out absmean %.5f nan=%d" % (float(torch.nan_to_num(x).abs().mean()), int(torch.isnan(x).sum())))
+    # (13.ar.307d) the OFFICIAL head path: hc collapse + norm + the shared head + the markov walk per slot
+    print("[ref-dbg] x (streams) absmean %.5f" % float(x.abs().mean()))
+    out_ids, logits, conf = stages[-1].forward_head(x, pre, anchor_ids[:, :1])
+    print("[ref-dbg] logits absmax %.3f the row0 top5:" % float(logits.abs().max()))
+    print(torch.topk(logits[0, 0].float(), 5))
+    return out_ids
 
 
 if __name__ == "__main__":
