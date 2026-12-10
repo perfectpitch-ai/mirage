@@ -3882,7 +3882,7 @@ if _GEN_N > 0:
             # (13.ar.325) THE SAME-CALL CONTROL: the control layer with the EXACT tensors the main step hands L0
             torch.cuda.synchronize(dev)
             _y_m = attn[0].w["y"].clone()
-            _y_c = DRAFT_CTL.run(x, positions, R)
+            _y_c = DRAFT_CTL.run(x, positions, zeros_R)
             torch.cuda.synchronize(dev)
             _d = (_y_c.float() - _y_m.float()).abs()
             if RANK == 0:
