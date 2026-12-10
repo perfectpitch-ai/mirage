@@ -1136,6 +1136,8 @@ for L in range(a.layers):
                 _xs = _moes[_st].w.get("x_out")
                 if _xs is not None:
                     m_c = _xs.view(T, HID)
+            if os.environ.get("DSV41_E2E_DLDUMP") and RANK == 0:
+                log("[hid-dbg] moe2 w keys: %s" % sorted(_moes[2].w.keys())[:12])
             if os.environ.get("DSV41_E2E_DLDUMP") and _moes[2].w.get("x_out") is not None:
                 import numpy as _npr4
                 _npr4.save(os.path.join(a.out, "dl_hidden.npy"),
