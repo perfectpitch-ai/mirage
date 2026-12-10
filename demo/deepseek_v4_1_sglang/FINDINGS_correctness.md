@@ -20511,3 +20511,10 @@ tables make row t read PEER-STAGED rows BOTH earlier and LATER in the block (wr[
 wait's coverage must be checked for l > t: a future row's kv_post may not have run, and the read would take the
 0xFF/zero slot. That would degrade exactly the later/earlier rows differently -- the monotone shape measured
 here. Verify the wait's row range (it must cover every staged row the table lists, not just l < t).
+
+RESOLVED (same session): the wait IS #ifdef SA_SHARED_RING, which our builds define (EXTRA), and it waits for
+ALL T rows' kv_post before any window row loads -- so the future-row race is ruled out and staged rows are read
+correctly. The monotone row pattern therefore is NOT a KV race: with the same KV set for every query it must come
+from the q side (per-row rope/position) or from the o_q buffer's row mapping. Next: dump the q for two rows and
+compare their magnitudes; and check the o_q buffer's row order against the query order (the buffer is the
+sparse_attn node's output, [T][H D] -- confirm the token index's stride).
