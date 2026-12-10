@@ -20432,7 +20432,16 @@ partial: s = 1/8 of the official o (ours absmean 0.524 vs 3.637) with cos = 1/sq
 Everything downstream then follows: the 7x-small s propagates through the 3 stages and the head, giving the
 uncorrelated-but-plausible-scale hides.
 
-Fix direction: give the draft attention the same all-reduce the main chain has -- either drive the draft stages
+CORRECTION (same session): the zero-rank-0 probe is INCONCLUSIVE -- with x = 0 the rank still attends with q = 0
+to the anchor KV (main_x, written by the seeding call), so its partial is not zero and the absence of a change
+does not prove a missing sum. Also HOP_ON is OFF in these runs (run_e2e40.sh does not set DSV41_E2E_HOP), so the
+main chain's in-kernel attention post IS the validated path; the draft's difference from it is therefore not the
+hop. The 1/8 magnitude and cos ~ 1/sqrt(8) remain unexplained by any verified input (input, KV, weights, scales,
+rope, coef and post are all exact), so the next test must separate the attention's per-head/group output from the
+wo_a/wo_b partials directly (dump o_q with its scale chunks on both sides and compare o_pre against the official
+ref_st0_opre.npy).
+
+Original fix direction (kept for reference): give the draft attention the same all-reduce the main chain has -- either drive the draft stages
 through the hop helpers (AllReduceMHC + PDL), or run each stage's attention per rank and all-reduce its output
 (the MoE's input) on the host before the MoE launch. Correctness first: a host all-reduce per draft stage is
 acceptable. Re-measure stage 0 against /tmp/ref_st0_opre.npy (the official's post-wo_b o, 5120-dim, row 0).
