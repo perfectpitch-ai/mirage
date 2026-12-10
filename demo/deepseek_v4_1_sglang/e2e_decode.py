@@ -1126,6 +1126,11 @@ for L in range(a.layers):
                 _wait(_atts[_st], "draft attn %d" % _st)
                 _sync()
                 m_c = _moes[_st].run(y_c, _R)
+                # (13.ar.328) THE MAIN S STREAM CHAIN: the next layer s R is the MOE s streams_out (the main does
+                # R = mR); the draft previously carried one constant stream tensor through all three stages.
+                _Rs = _moes[_st].w.get("streams_out")
+                if _Rs is not None:
+                    _R = _Rs
                 _wait(DRAFT_MOE[_st], "draft moe %d" % _st)
                 _sync()
                 x_c = m_c
