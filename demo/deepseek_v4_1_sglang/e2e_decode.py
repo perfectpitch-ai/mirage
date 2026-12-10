@@ -1010,6 +1010,38 @@ for L in range(a.layers):
                 (len(DRAFT), len(DRAFT_MOE),
                  tuple(DRAFT[0].w["window_cache"].shape) if "window_cache" in DRAFT[0].w else None))
 
+        # (13.ar.296) THE PREFIX KV: main_proj/main_norm dequantized once; the projected rows go through each draft
+        # stage's own kernel (x = main_x) so its kv_post writes the exact K rows into the ring at p % W.
+        with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_proj.weight"]), "pt") as _h:
+            _wp_u = _h.get_slice("mtp.0.main_proj.weight")[:].view(torch.float8_e4m3fn).float()
+        with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_proj.scale"]), "pt") as _h:
+            _sp = _h.get_slice("mtp.0.main_proj.scale")[:].float()
+        _R, _C = _wp_u.shape
+        W_PROJ = (_wp_u.view(_R // 32, 32, _C // 32, 32) * _sp[:, None, :, None]).reshape(_R, _C).to(dev)
+        del _wp_u
+        with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_norm.weight"]), "pt") as _h:
+            MN_W = _h.get_slice("mtp.0.main_norm.weight")[:].float().to(dev)
+
+        def _draft_prefix_kv(_P, _rows):
+            """(13.ar.296) the accepted rows' prefix KV: h_cat = the last 3 layers' x_out, main_x =
+            main_norm(h_cat @ W_proj), fed through each draft stage's kernel (its kv_post writes the ring)."""
+            if not _rows:
+                return
+            _h3 = torch.cat([attn[_L].w["x_out"].view(T, HID)[_rows] for _L in (37, 38, 39)], dim=-1).float()
+            _mx = _h3 @ W_PROJ.float().t()
+            _mx = (_mx * torch.rsqrt(_mx.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * MN_W).bfloat16()
+            # (13.ar.296) the trailing rows repeat the LAST accepted row: their kv_post rewrites the same ring row
+            # with the same value (a duplicate, harmless), where zeros at future positions would clobber it.
+            _pad_x = _mx[len(_rows) - 1]
+            _xf = _pad_x.unsqueeze(0).repeat(T, 1).contiguous()
+            _xf[:len(_rows)] = _mx
+            _pos = torch.full((T,), int(_P + len(_rows) - 1), dtype=torch.int32, device=dev)
+            _pos[:len(_rows)] = torch.arange(_P, _P + len(_rows), dtype=torch.int32, device=dev)
+            for _st in range(3):
+                DRAFT[_st].run(_xf, _pos, None)
+                _wait(DRAFT[_st], "draft prefix %d" % _st)
+                _sync()
+
         def _draft_forward(_toks, _P):
             """(13.ar.294) THE DSPARK DRAFT FORWARD: x = the per-token normed embed, the streams R = the embed over hc;
             three stages of attn -> moe chained through the modules' y; the last stage's moe carries the shared head.
@@ -3809,6 +3841,8 @@ if _GEN_N > 0:
                             np.save(os.path.join(_db, "b%d_L%d_%s.npy" % (_s, _L2, _nm)),
                                     _t2.view(torch.uint8).cpu().numpy())
             _commit(_P, _k)
+            if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
+                _draft_prefix_kv(_P, list(range(_k + 1)))
             _t2 = time.perf_counter()
             _PERF.append((_t1 - _t0, _t2 - _t1))
             if RANK == 0 and os.environ.get("DSV41_E2E_SENT"):
