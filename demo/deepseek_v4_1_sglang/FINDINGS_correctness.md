@@ -19236,3 +19236,22 @@ Next speed step, in order of value: (1) one device-side fill kernel per step ove
 (ptr, bytes, value) dumped once from every module at start-up (a single launch, ~0 host cost, keeps the barrier);
 (2) if the exchange reset can be made selective, reset only the generations the step actually reads.
 EOF marker: keep the correctness milestone as it stands -- 3/3 steps top-1 exact at 7.6-9.1 ms.
+
+### 13.ar.250 the per-step reset as one kernel a module: 8.6-9.1 ms -> 5.4-6.0 ms, still exact
+
+13.ar.249 measured the reset s cost as host enqueue (3.6-4.2 ms for 80 modules x ~10 memsets). \`static_host_reset_state\`
+now builds, on its first call, one device array of \`(ptr, bytes, word)\` per module -- every entry is a byte fill
+(0xFF), a zero fill, or the 16-bit Lamport pattern (0x8000, whose 32-bit repetition is 0x80008000) -- and launches
+\`static_reset_fill_kernel<<<NSM, 256>>>\` once per module. Measured on the same 3-step golden run:
+
+| | per-entry memsets (13.ar.248) | one kernel a module |
+|---|---|---|
+| reset host enqueue | 3584-4196 us | **622-1205 us** |
+| drain | 25-38 us | 24-42 us |
+| cross-rank barrier | 138-244 us | 124-608 us |
+| **step** | 7.6-9.1 ms | **5.45-6.05 ms** |
+
+Correctness unchanged and exact: step 0/1/2 golden top-5 4/5, **5/5, 5/5**, top-1 exact on 3 of 3; L00 0.0247 /
+0.0216 / 0.0187. Remaining gap to the pure serving step (~2.6 ms) is the 80 host launches + the barrier; the next
+lever is one launch for all modules (a shared device list) or moving the reset into the first graph with a
+device-side cross-rank gate.

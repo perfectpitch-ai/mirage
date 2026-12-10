@@ -85,6 +85,30 @@ inline void fill_buf_reset(BufReset const &b, cudaStream_t stream = nullptr) {
     MKS_CK(cudaMemset(b.p, b.value, b.bytes));
   }
 }
+// (rebuild 2026-12-10) the per-step reset as ONE kernel launch a module instead of ~10 memsets (13.ar.249: the host
+// enqueue was 3.6-4.2 ms a step). Every entry is a byte fill (0xFF), a zero fill, or a 16-bit Lamport pattern
+// (0x8000, whose 32-bit repetition is 0x80008000), so one word-strided fill covers all of them.
+struct ResetEntry {
+  void *p;
+  unsigned long long n;
+  unsigned w;
+};
+__global__ void static_reset_fill_kernel(ResetEntry const *e, int cnt) {
+  for (int i = 0; i < cnt; ++i) {
+    unsigned char *b = reinterpret_cast<unsigned char *>(e[i].p);
+    size_t const n = (size_t)e[i].n;
+    size_t const n4 = n / 4;
+    uint32_t const w = e[i].w;
+    for (size_t k = (size_t)blockIdx.x * blockDim.x + threadIdx.x; k < n4;
+         k += (size_t)gridDim.x * blockDim.x) {
+      reinterpret_cast<uint32_t *>(b)[k] = w;
+    }
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+      unsigned char const *wb = reinterpret_cast<unsigned char const *>(&w);
+      for (size_t k = n4 * 4; k < n; ++k) b[k] = wb[k & 3];
+    }
+  }
+}
 struct GpuState {
   G g;       // the kernel's parameter g (by value)
 #ifdef STATIC_NO_START_BARRIER
@@ -104,6 +128,8 @@ struct GpuState {
   std::vector<void *> owned;          // cudaMalloc'd here
   void *flush = nullptr; // serving mode: the buffer static_host_prelude reads
   size_t flush_bytes = 0;
+  ResetEntry *resets_dev = nullptr; // (rebuild 2026-12-10) s.resets as one device array (the per-step reset kernel)
+  int resets_dev_n = 0;
   std::map<std::string, std::string> args; // the slot args (static_host_rebind)
   std::map<std::string, void *> tensors;   // the graph tensors by name
 };
@@ -1021,14 +1047,28 @@ static void static_host_reset_state(int r, cudaStream_t st, int mode = 0) {
   using namespace static_host;
   if (r < 0 || (size_t)r >= g_gpus.size()) return;
   GpuState &s = g_gpus[(size_t)r];
-  unsigned char *rv0 = reinterpret_cast<unsigned char *>(s.g.rv);
-  unsigned char *rv1 = rv0 + (size_t)static_mk::EXCHANGE_SETS * static_mk::EXCHANGE_SET;
-  for (BufReset const &b : s.resets) {
-    if (mode == 2) {
-      unsigned char *p = reinterpret_cast<unsigned char *>(b.p);
-      if (p >= rv0 && p < rv1) continue;   // an exchange generation: the protocol s business
+  if (s.resets_dev == nullptr) {   // first call: s.resets is final (init has filled it once already)
+    std::vector<ResetEntry> e;
+    for (BufReset const &b : s.resets) {
+      if (mode == 2) {
+        unsigned char *rv0 = reinterpret_cast<unsigned char *>(s.g.rv);
+        unsigned char *p = reinterpret_cast<unsigned char *>(b.p);
+        if (p >= rv0 && p < rv0 + (size_t)static_mk::EXCHANGE_SETS * static_mk::EXCHANGE_SET) continue;
+      }
+      ResetEntry x;
+      x.p = b.p;
+      x.n = b.bytes;
+      x.w = b.value == 0x8000 ? 0x80008000u : (unsigned)b.value * 0x01010101u;
+      e.push_back(x);
     }
-    fill_buf_reset(b, st);
+    void *tmp = nullptr;
+    MKS_CK(cudaMalloc(&tmp, sizeof(ResetEntry) * e.size()));
+    s.resets_dev = reinterpret_cast<ResetEntry *>(tmp);
+    MKS_CK(cudaMemcpy(s.resets_dev, e.data(), sizeof(ResetEntry) * e.size(), cudaMemcpyHostToDevice));
+    s.resets_dev_n = (int)e.size();
+  }
+  if (s.resets_dev_n > 0) {
+    static_reset_fill_kernel<<<static_mk::NSM, 256, 0, st>>>(s.resets_dev, s.resets_dev_n);
   }
 }
 
