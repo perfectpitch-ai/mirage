@@ -3660,7 +3660,7 @@ if _GEN_N > 0:
                         _f = os.path.join(PRE, "layers", "step%d" % (_P + _t - 27991),
                                           "L%02d_eg_emb.f32" % EG_HOST[_L])
                         if os.path.exists(_f):
-                            _row = torch.from_numpy(_npv.fromfile(_f, dtype=_npv.float32)).to(dev).bfloat16()
+                            _row = torch.from_numpy(_np.fromfile(_f, dtype=_np.float32)).to(dev).bfloat16()
                             EG_EMB[_L][_t].copy_(_row)
             torch.cuda.synchronize(dev)
             step()
@@ -3711,7 +3711,7 @@ if _GEN_N > 0:
             _emitted.append(_bonus)
             _p0 = _P + _k                                     # the last consumed position
         if RANK == 0:
-            _ok = _emitted == _GOLD[:len(_emitted)]
+            _ok = _emitted == _GOLD[1:1 + len(_emitted)]   # _GOLD[0] = 201, the eager step token
             log("[spec] emitted %d tokens: %s (golden prefix: %s)"
                 % (len(_emitted), _emitted, "OK" if _ok else "MISMATCH"))
             if _PERF:
@@ -3852,7 +3852,7 @@ if _GEN_N > 0:
                 for _t in range(len(_VT)):
                     _f = os.path.join(PRE, "layers", "step%d" % (_t + 1), "L%02d_eg_emb.f32" % EG_HOST[_L])
                     if os.path.exists(_f):
-                        _row = torch.from_numpy(_npv.fromfile(_f, dtype=_npv.float32)).to(dev).bfloat16()
+                        _row = torch.from_numpy(_np.fromfile(_f, dtype=_np.float32)).to(dev).bfloat16()
                         EG_EMB[_L][_t].copy_(_row)
         torch.cuda.synchronize(dev)
         step()
