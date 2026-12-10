@@ -20,7 +20,9 @@ def _e8m0(s):
 
 def _scale_out(s, scale_dtype):
     if scale_dtype == torch.float8_e8m0fnu:
-        return torch.round(torch.log2(s)).clamp(-127, 127).to(torch.int32).to(torch.uint8).view(torch.float8_e8m0fnu)
+        # e8m0 stores the BIASED exponent: byte = log2(scale) + 127
+        b = (torch.round(torch.log2(s)) + 127).clamp(0, 254).to(torch.int32).to(torch.uint8)
+        return b.view(torch.float8_e8m0fnu)
     return s.float()
 
 
