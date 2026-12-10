@@ -1130,7 +1130,7 @@ for L in range(a.layers):
                 # R = mR); the draft previously carried one constant stream tensor through all three stages.
                 _Rs = _moes[_st].w.get("streams_out")
                 if _Rs is not None:
-                    _R = _Rs
+                    _R = _Rs.view(T, HC, HID).contiguous()
                 _wait(DRAFT_MOE[_st], "draft moe %d" % _st)
                 _sync()
                 x_c = m_c
