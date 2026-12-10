@@ -20249,3 +20249,16 @@ degenerate. The official at the same anchor: slot 0 = 361 (the golden), its slot
 context does not reach the computation in our kernel (and the logits magnitudes are flat). Next: examine the
 draft layer s q rope and the per-row window reads (the swa layer s tables per row) against the main layers
 attn path, which is bit-exact.
+
+### 13.ar.314 THE ROOT OF THE ROW-INVARIANT DRAFT LOGITS: the draft rows write their window KVs to their OWN per-row
+### copies (t*W + p%W) while row t+1's window table reads the ring inside ITS copy -- the cross-row KVs are invisible
+
+The main chain never hits this: its rows all sit at one position (the classic decode, the ring read is copy 0 and
+every row writes only its own unused copy). The draft block has DISTINCT positions per row, so each row must see
+the earlier rows' KVs (the MTP block is causal). Our slots 1 and 2 logits came out bit-identical because both rows
+read the same prefix and neither saw the other s KV. The fix is the verify block s own staging scheme applied to
+the draft: (a) the draft rows write to staging rows W+t (window_loc = W+t, KVP_LOC_FROM_POS=0 as built) and their
+window tables list the staging rows newest-first + the shared ring rows 0..W-1; (b) the prefix fill writes the
+prefix KVs into the SHARED RING (copy 0 s rows p % W) -- the fill launches set window_loc = p % W directly and the
+tables by hand (bypassing the run() s window_tables rebuild, which always makes the per-row default). Then the
+draft block is the verify block s structure: one shared chain, causal within the block.
