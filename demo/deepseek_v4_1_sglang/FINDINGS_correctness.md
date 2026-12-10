@@ -19465,3 +19465,25 @@ greedy tokens identical (361, 38783, 33251, 1698, 7709, 81118, 8180, 201). Their
 what the notes predicted; the TPOT difference between runs (+-5 pct) is larger than the gain. The layers' remaining
 cost is inside the indexer (q/score/topk over 512 candidates) and the compressed-KV write -- kernel work, not a
 harness switch.
+
+### 13.ar.261 the indexer/compressor sweep: the harness knobs are spent; the rest is inside the kernels
+
+Measured with the controlled harness (\`--reps 20\`, p10 spread < 0.2 pct, serving plan + per-step reset):
+
+| configuration | median step | note |
+|---|---|---|
+| baseline | **4017 us** | |
+| \`IS_TCGEN05=1 SA_DRY_IDX=1 I1C=2\` | **3982 us** (-0.9 pct) | greedy tokens identical |
+| \`IT_CTAS=2\` | -- | build refuses: "IT_CSRC_SPLIT is the 2-CTA role split, not IT_CTAS position split" |
+| \`IT_CTAS=2 IT_CSRC_SPLIT=0\` | -- | builds, then **deadlocks** at the first timed replay (two CTAs of a token must co-reside for the scratch barrier; the plan does not guarantee it here) |
+| \`IT_CSRC_SPLIT\` alone | n/a | already the default (1), and only for a layer with a candidates output -- this configuration has none |
+
+ncu was tried and is not usable on this harness: with \`GRAPH=0\` the decode chain refuses to build ("requires
+CUDA Graph"), and with graphs ncu's replay hangs -- the kernels spin-wait on cross-rank counters, so any replay mode
+that serialises one rank deadlocks the other seven. nsys works (\`DSV41_E2E_NSYS=1\` + \`--capture-range=cudaProfilerApi\`)
+but reports one span a launch (a layer is one megakernel), which is the 38-83 us table already have.
+
+So the index/compress layers keep their cost: the indexer score over 512 candidates, the top-k over the compressed
+index, the compressor's write. Those were the subject of 13.ar.100-196 on this tree (the CSRC block was removed part
+by part there and its tail never moved), which is why the remaining knobs are worth <1 pct. A further step needs a
+kernel change with a new idea, not a switch.
