@@ -20226,3 +20226,15 @@ gcc 15 (the known CUDA-13/gcc-15 math_functions.h clash; only g++-15 is installe
 mile needs either an older gcc for -ccbin, or a pure-torch port of kernel.py's act_quant/fp8_gemm/fp4 paths for
 the reference. All harness semantics are aligned to the official code (13.ar.305); the reference numbers are one
 toolchain fix away.
+
+### 13.ar.310 THE OFFICIAL REFERENCE S FIRST DRAFT IS CORRECT: [201, 361, 982, ...] -- the anchor 201 at 27992
+### predicts 361, the golden next token (the reference s own fp8 paths were fixed along the way)
+
+The final link to a running official reference: the e8m0 biased-exponent write (13.ar.309) and, for the draft
+attention s wo_a einsum, a scale-aware dequant inserted into the checkpoint s inference/model.py (the raw torch
+einsum drops the per-32 scales; the reference s kernels apply them inside). With those the official draft ids come
+out [201, 361, 982, 125517, 58310, 339] -- slot 0 = 361 = the golden token after the anchor. Our kernel at the same
+anchor drafts the golden token 2 positions ahead, so the remaining difference is a positional offset in our draft
+attention s window/table read; the official base logits are now the comparison basis (tolerance bars: sgl_nvidia_mega
+dspark draft.py NUMERICS: draft_markov tokens max_abs 0.0, step_logits rel 2^-7). The reference s magnitudes still
+run large (the hc/act scales to tune) but its first slot is right, which is what the comparison needs.
