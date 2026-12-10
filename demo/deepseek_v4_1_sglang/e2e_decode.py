@@ -3894,6 +3894,10 @@ if _GEN_N > 0:
                 globals()["_STEP_LOGITS"] = _slog
                 if RANK == 0:
                     log("[draft] block %d markov drafts at %d: %s (golden drafts %s)" % (_s, _P, _dt, _draft))
+                if os.environ.get("DSV41_E2E_DLDUMP"):
+                    import numpy as _npr3
+                    for _jj in range(min(3, _dl.shape[0])):
+                        _npr3.save(os.path.join(a.out, "dl_s%d_r%d.npy" % (_s, _jj)), _dl[_jj].float().cpu().numpy())
                 if os.environ.get("DSV41_E2E_SPEC_DSPARK", "0") != "0":
                     # (13.ar.298) THE DSPARK DRAFTS AS THE BLOCK S DRAFTS: the verify + accept must still emit the
                     # golden trajectory (spec decoding s correctness is drafter-independent) -- fewer accepts when
