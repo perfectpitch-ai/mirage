@@ -3657,7 +3657,8 @@ if _GEN_N > 0:
         _base = int(positions[0].item())
         for _t, _tok in enumerate(_VT):
             _ev = _emb_dev[_tok].float()
-            _xr = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0_dev).to(dtype=torch.bfloat16)
+            _g0v = globals().get("_g0_dev") or g0.float().to(dev)
+            _xr = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0v).to(dtype=torch.bfloat16)
             x[_t].copy_(_xr)
             zeros_R[_t].copy_(_emb_dev[_tok].expand(HC, HID))
             if "x" in attn[0].w:

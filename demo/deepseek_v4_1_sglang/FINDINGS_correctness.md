@@ -19723,3 +19723,31 @@ stale.
 The drafter is still the golden list (a perfect-drafter check of the loop); the acceptance rule for a sampled mode is
 the chain rejection sampling SGLang uses (`chain_speculative_sampling_triton`, greedy being its temperature-0
 degenerate), and the real drafter is DSpark's markov + low-M head (sgl_nvidia_mega/deepseek_v41/draft.py).
+
+### 13.ar.273 the single-launch T = 6 verify runs; row 0 exact, the later rows diverge on the compressed path
+
+`-DSA_SHARED_RING` (a shared ring: `loc = p % W`, `rows = (p - j) % W`; sparse_attn waits for every row's kv_post)
+plus the harness tables, 40 layers, six golden tokens at 27992..27997, **one launch**. Against the T = 1 reference at
+the same positions:
+
+| row | relRMS | top-1 (ours / ref) | top-5 overlap |
+|---|---|---|---|
+| 0 | **0.00000** | 361 / 361 | 100 pct |
+| 1 | 0.27694 | 362 / 38783 | 100 pct (order only) |
+| 2 | 1.57185 | 438 / 33251 | 0 pct |
+
+Row 0 exact says the shared ring and the cross-row `kv_post` wait are right. The growth with the row index is the
+compressed path: layers 2-19 (ratio 2) and 20-39 (ratio 1) accumulate `compress_cache`, `compress_idx` and the
+indexer's `index_k` **by position**, so feeding six rows in one launch folds the later rows into compressed groups
+whose state the reference builds one step at a time. Row 1 is close (the compressed contributions are small there),
+row 2 is not.
+
+Two ways to make the batch exact, and the plan for each:
+* **save/restore** the compressed state at the accepted boundary (the tensors: `compress_cache`, `compress_idx`,
+  `index_k`, and `cmp_state.kv_score_buffer` -- the compressor keeps a partially filled group);
+* or **re-run the compressed path only for the accepted prefix**, which needs the accept count before the compressed
+  nodes run -- i.e. they cannot be in the same launch as the verify, a second launch.
+
+Everything else about the loop is in place and correct: the per-row loop accepts 5/5 and emits the golden tokens
+(13.ar.272), and the acceptance rule for a sampled mode is the chain rejection sampling of
+`sgl_nvidia_mega/muse_spark/components/spec_sample_split.py` (greedy is its temperature-0 case).
