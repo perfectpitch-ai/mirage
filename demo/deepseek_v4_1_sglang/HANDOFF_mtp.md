@@ -48,3 +48,40 @@ except for the row count. C follows.
 3. **DSpark stage 0-2** on the same T: main_proj/norm, the attention variant, markov + confidence.
 4. **Spec loop + acceptance**, validated against the golden trajectory: with the golden tokens, the draft must
    reproduce the reference's `output_ids` for the step.
+
+## Owner plan and the arithmetic of 2500 tok/s at B = 1
+
+### The budget
+
+2500 tok/s at B = 1 is **0.40 ms a token**. DSpark's block is 5, so one step is draft (5) + one verify forward over
+6 rows, and with full acceptance that step may cost at most **6 x 0.40 = 2.4 ms**. Today's step, for ONE token, is
+**4.02 ms device** (6.44 ms TPOT with the host loop), of which ~2 ms is the dependency chain and ~2 ms the kernels'
+own work (the same kernels reach 1.95 ms when nothing waits, 13.ar.260). So the target needs, together:
+
+1. **T = 6** (the draft block and the verify forward) -- today the chain is T = 1 by construction (13.ar.264/265);
+2. **the per-step cost at T = 6 close to today's T = 1 cost** (the weights are read once for six rows, so this is
+   plausible for the GEMMs);
+3. **the ~2 ms of dependency serialization removed** (the serving build's in-kernel reset/parity, 13.ar.148/242 --
+   the thing this session deferred to keep correctness).
+
+### Stages, with the number each one buys (estimated from today's measurements)
+
+| stage | work | expected |
+|---|---|---|
+| A. T > 1 plan | `hand_plan` places a token's tasks on distinct SMs at T = 8 without a cycle (the `T > 8` branch's rule, re-derived for T = 8; the solver is single-GPU only) | T = 8 builds at all |
+| B. T = 6 verify | the target forward over the draft block: KV rows, window tables, mHC and MoE for 6 rows | ~4.5-6 ms a step |
+| C. DSpark stages | `main_proj`/`main_norm`, the `DSparkAttention` variant (window + block kv, `get_dspark_topk_idxs`), `markov_head` (2 x [129280, 256]), `confidence_head` | draft ~0.5-0.8 ms |
+| D. spec + accept | the Python loop: draft 5, verify 6, accept the greedy prefix | **~750-1000 tok/s** at k = 4-5 |
+| E. critical path | serving-mode reset/parity (13.ar.148) + per-sublayer spans at T = 6 | **~2500 tok/s** at k = 5 |
+
+Nothing in B-F changes the numbers of the single-token path, which stays at 4.02 ms / 155 tok/s and remains the
+correctness gate.
+
+### Where the work stands
+
+* weights: in the checkpoint (`mtp.0/1/2`), verified;
+* semantics: `HANDOFF_mtp.md` -- main_proj over the layers 37-39 attention inputs, the draft block's construction,
+  `DSparkAttention` (window ring of `main_x`'s kv + the block's own 5 rows, rope at start_pos+1..+5), the markov
+  bias and the confidence head, and the reference's one-forward verify;
+* T = 1 guards: lifted behind `DSV41_E2E_T_ALLOW` (13.ar.264), the 584-byte page index is per token by construction;
+* blocked at: A (the plan), then B/C/D can start.
