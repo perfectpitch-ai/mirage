@@ -19930,3 +19930,41 @@ step (the eager step leaves it at 8), so ckv_post's wait (>= 8) returns immediat
 while the compressor tasks of the verify step still never write -- a stale counter hides the missing work instead
 of spinning on it. vt29's new build may have changed the reset path's timing and turned the mask into a real spin.
 The p-encoded marker (which p the guard actually reads) and the completion marker in the latent separate these.
+
+### 13.ar.282-283 THE COMPRESSED-PATH SHARING FIX: with one shared chain L2 is bit-exact against the sequential
+### step (rows 1 and 2, relRMS 0.000000); the first remaining fork was the REUSE layers' own page tables
+
+13.ar.280/281 retracted the "tasks never run" reading: the bufd block ran BEFORE step() (the dump read the eager
+step's leftovers). The real defect behind the L2 residual:
+
+1. **the per-row copies are not one request's chain.** compress_cache / index_k / cmp_state are [T][...] with an
+   identity pages table (kernel row t = copy t) and req_slots = [1, 0, ...] from the load (T = 1 semantics); the
+   fixture fills copy 0 only. So a verify row >= 1 attended/scored against an EMPTY history (compress_idx
+   degenerated to [0..511]) and the state ring's pairing split across copies (row 1's pool read zeros while row
+   0's write landed in copy 1) -- the latent written at group 13996 was wrong, and every later row's compressed
+   attention read it. Measured post-step (the fixed dump): copy0 n=13996 (history only), copy1 n=1 (its own new
+   row), copies 2..7 empty.
+2. **the fix is the reference's own layout**: share copy 0 (compress_pages identity for every row) and one state
+   copy (req_slots all = the load's chosen row); the compressor's row-ordered ring (13.ar.279's unconditional
+   wait) then pairs rows exactly as sequential steps do, and ckv_post/index_k_post write the group rows
+   13996/13997/13998 of the one chain. Measured after the fix: copy0 n=13999 with rows 13996..13998 (the three
+   groups), compress_idx = real sparse lists (543, 2016, 2017, 2081, ...), and **L2's streams and attn x_out for
+   rows 1 and 2 are bit-identical to the sequential steps 1 and 2 (relRMS 0.000000)**.
+3. **the next fork is L3, a reuse layer.** Reuse layers (L3..L7, ...) have no compressor/indexer of their own --
+   their kernel only has sparse_attn reading the source layer's cache THROUGH THEIR OWN compress_pages slot. The
+   first version of the fix filtered on variant "full" and left those tables per-row: L0..L2 exact, L3 relRMS
+   0.279 for row 1. The fix now covers every layer that has the table (13.ar.283).
+
+The measurement notes that made this findable: the post-step dump (13.ar.281b) and the per-layer fork sweep
+(row t's streams vs sequential step t's row 0 against the same fixture).
+
+### 13.ar.283b RESULT: rows 0-5 of ONE T=8 launch emit the golden tokens; rows 1-2 are BIT-EXACT against the
+### sequential steps through L19, the first residue is L20 (full_r1, relRMS 0.0057)
+
+top1 rows 0..5 = [361, 38783, 33251, 1698, 7709, 81118] = golden, from a single launch with the shared chain
+(13.ar.282-283). Per-layer fork sweep (row t streams vs sequential step t, same fixture): L0..L19 relRMS
+0.000000 for rows 1 and 2; L20 0.0057/0.0067 (first fork), L21 0.0306, L39 0.0595. L20 is the first full_r1
+(ratio-1) layer exercised: it has no compressor state/pool (the latent is wkv(x) directly) and its ckv_post /
+index_k_post fire on EVERY row (n = p + 1 rows of chain), so its remaining difference is specific to that path
+-- the next measurement (L20's window_cache and attn x_out against sequential step 1) separates window from
+compressed.
