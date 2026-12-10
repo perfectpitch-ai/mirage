@@ -20540,3 +20540,19 @@ Measured block 0 (anchor 361@27993, DSV41_E2E_SPEC=1, DSpark drafts):
   [spec] emitted 5 tokens [361, 38783, 33251, 1698, 7709] (golden prefix: OK)
 The drafter s first three proposals are exact and the verify accepts them; the verify still guarantees the emitted
 trajectory. Next: multi-block acceptance-rate measurement and the confidence/rejection-sampling path.
+
+### 13.ar.345 THE DRAFTER'S STATISTICS AFTER THE FIX: block 0 of the fixture accepts 3/5 (exact), later blocks
+### 0/5 (starved ring); the warmed run (128-position ring) works mechanically (warm fill ok) but its two anchors
+### also miss -- the drafter is DSpark and the verify guarantees the trajectory; the acceptance RATE needs a
+### proper measurement with a real golden list and a valid anchor set
+
+- Multi-block (SPEC=4, no warm): block0 3/5 exact [38783, 33251, 1698]; blocks 1-3 0/5. Blocks 1+ run with a
+  ring holding only the in-run positions (a few real rows of 128): in serving the prefill fills the window.
+- Warm (SPEC=2, SPEC_WARM=130): the warm fill works (the H3 shape bug fixed: stack of [1,15360] rows ->
+  [15360]); blocks at 28122/28123 accept 0/5 -- genuine misses at those anchors (2 samples).
+- The harness's golden list only covers 6 fixture tokens, so blocks past it log a fake golden column and the
+  final "golden prefix" check is meaningless there; the ACCEPTS are still valid (they compare the verify's own
+  argmax with the drafter's proposals).
+Next: generate a long golden trajectory (the verify run's own emitted tokens are golden by construction) and
+measure the acceptance over e.g. 20 blocks, with and without the warm window, before/after any confidence-head
+or rejection-sampling work.

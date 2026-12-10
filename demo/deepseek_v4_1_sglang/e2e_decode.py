@@ -4084,7 +4084,7 @@ if _GEN_N > 0:
                 _prevw = _tokw
                 _tokw = _seq_step(_tokw)
                 # (13.ar.333) the official main_hidden: the input streams' hc mean at layers 37-39
-                _H3.append(_main_hidden_rows([0]).float().cpu())
+                _H3.append(_main_hidden_rows([0]).float().cpu()[0])   # (13.ar.344) [15360], not [1,15360]
                 _emitted.append(_tokw)
                 if RANK == 0 and _i % 32 == 0:
                     log("[warm] step %d token %d" % (_i, _tokw))
