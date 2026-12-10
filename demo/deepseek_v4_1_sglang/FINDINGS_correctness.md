@@ -19628,3 +19628,19 @@ Measured with the golden trajectory (row 0 real, rows 1-7 the pool's padding), 4
 Eight rows cost 1.0-1.2 ms over one: the weights are read once for all of them, which is what makes a six-row verify
 affordable at all. With the draft at ~0.5 ms and five of six accepted, a step of ~5.6 ms is ~1.1 ms a token
 (~880 tok/s); the 2500 target needs the step at 2.4 ms, i.e. the dependency-chain work (stage E) on top.
+
+### 13.ar.269 the three "cheap" items: one measured flat, two already shipped
+
+| item | result |
+|---|---|
+| `TOPK_SM_EXCL=1` (keep the nodes after sparse_attn off indexer_topk's SMs) | **4019.9 us against the baseline 4017.0** -- no gain (p10 4017.2 against 4015.3, i.e. inside the spread) |
+| `SWIGLU_FRONT_HOIST` | **already the default (2)** in this tree (13.ar.220, and the balanced-EP path is covered: no `#error` for it) |
+| MoE single W13/W2 queue + h_q handshake | **already the shipped design** of this tree's `swiglu_moe_experts` |
+
+So of the six optimization families, what is left out of the current flow is nothing that a switch reaches: the
+launch/graph reduction, NBAR, PDL, NODRY (default list), the shared window tables, `HP_TABLES_HOST`, the hoist and the
+expert queue are all in; `TOPK_SM_EXCL` and the three index-layer flags are measured flat to -0.9 pct at best.
+
+The step is what the dependency chain makes it: 4.02 ms at T = 1, 5.2 ms at T = 8 (the weights read once for eight
+rows). With six rows verified and five accepted that is ~1.1 ms a token; 2500 tok/s needs the step at 2.4 ms, which
+is exactly the ~2 ms of dependency serialization (stage E in HANDOFF_mtp.md).
