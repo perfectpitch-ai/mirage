@@ -3795,6 +3795,63 @@ if _GEN_N > 0:
         _GOLD = [201] + _fl            # 201: the eager step s token; _fl: the tokens forced into the steps after it
         _emitted = [_tok0]
         _PERF = []
+
+        def _seq_step(_tok):
+            """One ordinary sequential decode step (the gen loop's convention: position += 1, T=8 rows of the same
+            token, greedy). Returns the sampled token. (13.ar.301, DSV41_E2E_SPEC_WARM)"""
+            _GEN_PENDING[0] = True
+            _ev = _emb_dev[_tok].float()
+            _xn = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0v).to(torch.bfloat16)
+            x[0].copy_(_xn)
+            zeros_R[0].copy_(_emb_dev[_tok].expand(HC, HID))
+            if "x" in attn[0].w:
+                attn[0].w["x"].view(T, HID)[0].copy_(_xn)
+            for _nm in ("streams", "R"):
+                if _nm in attn[0].w:
+                    _tb = attn[0].w[_nm]
+                    if _tb.numel() == T * HC * HID:
+                        _tb.view(T, HC, HID)[0].copy_(_emb_dev[_tok].expand(HC, HID))
+            torch.cuda.synchronize(dev)
+            step()
+            torch.cuda.synchronize(dev)
+            _GEN_PENDING[0] = False
+            return int(torch.argmax(_GEN_LOGITS[0]).item())
+
+        _WARM = int(os.environ.get("DSV41_E2E_SPEC_WARM", "0"))
+        if _WARM > 0 and "DRAFT" in globals():
+            # (13.ar.301) THE SEQUENTIAL WARMUP: fill the draft stages' 128-row prefix KV rings with the main
+            # model's own hidden from the decode positions it runs here (a fixture replay has no prefill hidden,
+            # so this is the only way to give the drafter a full window before the blocks).
+            _H3 = []
+            _tokw = _emitted[-1]
+            for _i in range(_WARM):
+                _prevw = _tokw
+                _tokw = _seq_step(_tokw)
+                _H3.append(torch.cat([attn[_L].w["x_out"].view(T, HID)[0].float()
+                                      for _L in (37, 38, 39)], dim=-1).cpu())
+                _emitted.append(_tokw)
+                if RANK == 0 and _i % 32 == 0:
+                    log("[warm] step %d token %d" % (_i, _tokw))
+            _p0 = int(positions[0].item()) - 1
+            _hb = torch.stack(_H3[-128:])
+            _nh = _hb.shape[0]
+            _hpos0 = _p0 + 1 - _nh
+            for _c0 in range(0, _nh, T):
+                _rows = list(range(_c0, min(_c0 + T, _nh)))
+                _hx = _hb[_rows].to(dev)
+                _mx = _hx @ W_PROJ.float().t()
+                _mx = (_mx * torch.rsqrt(_mx.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * MN_W).bfloat16()
+                _pad = _mx[-1:].repeat(T - len(_rows), 1)
+                _xf = torch.cat([_mx, _pad], 0).contiguous()
+                _posw = torch.full((T,), _hpos0 + _rows[-1], dtype=torch.int32, device=dev)
+                _posw[:len(_rows)] = torch.arange(_hpos0 + _rows[0], _hpos0 + _rows[0] + len(_rows),
+                                                  dtype=torch.int32, device=dev)
+                for _st in range(3):
+                    DRAFT[_st].run(_xf, _posw, None)
+                    _wait(DRAFT[_st], "draft warm %d" % _st)
+                    _sync()
+            if RANK == 0:
+                log("[warm] filled the draft prefix rings with %d positions %d..%d" % (_nh, _hpos0, _hpos0 + _nh - 1))
         for _s in range(_SPEC_N):
             _P = _p0 + 1                                      # the block's first row position
             _off = _P - 27991                                 # _GOLD[_off] = the token at _P + 1
