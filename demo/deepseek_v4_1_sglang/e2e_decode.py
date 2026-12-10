@@ -1048,10 +1048,11 @@ for L in range(a.layers):
             Returns its [T][V] logits. The prefix KV rows (wkv(main_x)) are NOT yet filled -- the first blocks' draft
             windows are empty, a degraded drafter; the loop's correctness is unaffected."""
             _pos = torch.arange(_P, _P + T, dtype=torch.int32, device=dev)
-            _ev = _emb_dev[_toks].float()
-            _xn = (_ev * torch.rsqrt(_ev.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * _g0v).to(torch.bfloat16)
-            _R = _emb_dev[_toks].unsqueeze(1).repeat(1, HC, 1).contiguous()
-            x_c = _xn
+            # (13.ar.300) the reference's forward_embed: the RAW token embedding (the stage's attn_norm normalizes
+            # inside; pre-norming here double-normalizes)
+            _ev = _emb_dev[_toks]
+            _R = _ev.unsqueeze(1).repeat(1, HC, 1).contiguous()
+            x_c = _ev.contiguous()
             for _st in range(3):
                 y_c = DRAFT[_st].run(x_c, _pos, _R)
                 _wait(DRAFT[_st], "draft attn %d" % _st)
