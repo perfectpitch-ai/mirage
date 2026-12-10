@@ -20085,3 +20085,15 @@ tensors ("mtp.<stage>.hc_attn_*") plus the ffn_norm gamma ("mtp.<stage>.ffn_norm
 (DSV41_E2E_DRAFT=1) builds the three draft attentions after the last main layer. Still to thread: moe_weights
 .layer_tensors + _routed_weights need the same name_prefix for the draft ffn (mtp.<stage>.ffn.*), the draft MoE's
 gamma_next = the next stage's ffn_norm, and the last stage's norm + the shared head for the logits.
+
+### 13.ar.292 db1: the draft attention build SEGFAULTS (-11) after the main layers load -- the draft-cfg host init is
+### the next debugging target
+
+DSV41_E2E_DRAFT=1 with the three StaticAttn(name_prefix="mtp.N", cfg_override=draft_cfg) constructions: the run
+dies with SIGSEGV right after the main layers' build-cache hits (the draft construction is the next step, so the
+crash is in the draft layer's build/init: candidates -- the synthetic draft cfg's keys read by build_graph /
+state_tensors / freqs_of, the static_host_init buffer table of the swa-only graph, or the mhc_tensors' mtp prefix
+yielding a tensor-shape mismatch that the host's init trusts). Next session: reproduce with LAYERS=2 to shrink the
+load, print the draft cfg and the w dict's keys/sizes before StaticAttn's build, and bisect the segfault (the
+Python side raises before any native call if a key is missing -- so the crash is likely in the host init's
+buffer sizing or the module load).
