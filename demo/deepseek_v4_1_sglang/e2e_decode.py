@@ -1153,10 +1153,22 @@ for L in range(a.layers):
             # staging rows newest-first plus the SHARED ring (rows 0..W-1, the prefix fill s chain); tables_shared
             # stops run() from rebuilding the per-row default tables.
             _loc = [(_W_TAB + _t_) for _t_ in range(T)]
-            _rows = []
-            for _t_ in range(T):
-                _rows += [_W_TAB + _j_ for _j_ in range(_t_, -1, -1)]
-                _rows += [((_P - _j_) % _W_TAB) for _j_ in range(_W_TAB - _t_ - 1)]
+            # (13.ar.342) THE OFFICIAL BLOCK VISIBILITY: model.py's get_dspark_topk_idxs returns the SAME list
+            # for every query row -- the 128 window rows plus ALL 5 block rows (no causal mask inside the
+            # block; DSpark denoises the block in parallel). Each query therefore lists the 5 staging rows
+            # plus 123 ring rows (positions _P, _P-1, ...). The earlier causal tables gave row 0 only two
+            # real KVs (its own + the anchor) against the official's six, which is the direction of the
+            # measured o magnitude deficit.
+            if os.environ.get("DSV41_E2E_DRAFT_CAUSAL", "0") != "0":
+                _rows = []
+                for _t_ in range(T):
+                    _rows += [_W_TAB + _j_ for _j_ in range(_t_, -1, -1)]
+                    _rows += [((_P - _j_) % _W_TAB) for _j_ in range(_W_TAB - _t_ - 1)]
+            else:
+                _rows = []
+                for _t_ in range(T):
+                    _rows += [(_W_TAB + _j_) for _j_ in range(5)]
+                    _rows += [((_P - _j_) % _W_TAB) for _j_ in range(_W_TAB - 5)]
             # (13.ar.323) the control chain (DSV41_E2E_DRAFT_CTL): stage0 = the layers.0-built layer, its moe = the
             # main L0 s; otherwise the draft s own three stages
             if os.environ.get("DSV41_E2E_DRAFT_CTL", "0") != "0" and "DRAFT_CTL" in globals():

@@ -20487,3 +20487,18 @@ wo_a/wo_b, whose weights, e8m0 scales and bf16 path are all verified. Next: comp
 ### 0.61, cos 0.17 -- the buffer is PRE-rope, so the direction is not comparable); a 0.6x score scale cannot
 ### flatten a ~14-score softmax 22x. The remaining suspects are the kv rows the queries actually read and the
 ### score/sink epilogue, not q.
+
+### 13.ar.343 THE RELIABLE o COMPARISON: our bf16 o (pre-wo_a) row0 absmean 0.030 vs the official 0.060 (a/b 0.34,
+### cos 0.37), but the ROW PATTERN differs qualitatively -- official [0.060, 0.178, 0.120, 0.083, 0.058] (row 1
+### peaks) vs ours a monotone decay [0.030, 0.0297, 0.0278, 0.0243, 0.0196, ...]
+
+The earlier 1/22 came from a mis-read wo_a_part buffer (its 8 rows are literally identical within a set,
+maxdiff 0.0, while the o_q rows differ: so that buffer read is not the per-row GEMM output). The reliable
+comparison is the o_q node buffer as BF16 [8,4096] (65536 bytes): row0 0.0301 vs the official o_pre group-0
+0.0599, cos 0.373. Per-row: ours [0.0301, 0.0297, 0.0278, 0.0243, 0.0196, 0.0145, 0.0104, 0.0078]; the official
+[0.0599, 0.1782, 0.1199, 0.0828, 0.0576] (g0). Row 0 is 0.5x; the SHAPE is different (official peaks at row 1,
+ours decays monotonically), which points at the per-row window content, not a scale: with the official's
+non-causal block every query sees 5 draft rows + the window; our monotone decay is what a causal/position-masked
+read of the same tables would produce. Next: verify whether the sparse_attn task applies a position mask to the
+listed rows (window_rows) and, if so, which condition; then align the row set per query with the official's
+topk list and re-measure the o row pattern.
