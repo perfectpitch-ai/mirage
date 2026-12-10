@@ -1053,13 +1053,15 @@ for L in range(a.layers):
             _pos = torch.arange(_P, _P + T, dtype=torch.int32, device=dev)
             # (13.ar.300) the reference's forward_embed: the RAW token embedding (the stage's attn_norm normalizes
             # inside; pre-norming here double-normalizes)
-            _ev = _emb_dev[_toks].float()
-            # (13.ar.303) the reference s boundary.pre: the first stage s attn_norm applies to the raw embedding
-            # (the StaticAttn graph carries no input norm -- the main chain gets it from the previous sublayer s
-            # gamma_next; a standalone draft stage needs its own mtp.0.attn_norm)
-            _xn = (_ev * torch.rsqrt(_ev.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * AN0_W).bfloat16()
+            # (13.ar.304) THE REFERENCE S DRAFT INPUT: x = main_x = main_norm(main_proj(cat of the last 3
+            # layers hidden)) at the anchor, repeated over the query rows (an MTP-style draft consumes the target s
+            # projected hidden -- the reason main_proj exists -- not the token embedding).
+            _h3a = torch.cat([attn[_L].w["x_out"].view(T, HID)[0].float() for _L in (37, 38, 39)], dim=-1)
+            _mxa = (_h3a @ W_PROJ.float().t())
+            _mxa = (_mxa * torch.rsqrt(_mxa.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * MN_W).bfloat16()
+            _xn = _mxa.unsqueeze(0).repeat(T, 1).contiguous()
             _R = _emb_dev[_toks].unsqueeze(1).repeat(1, HC, 1).contiguous()
-            x_c = _xn.contiguous()
+            x_c = _xn
             for _st in range(3):
                 y_c = DRAFT[_st].run(x_c, _pos, _R)
                 _wait(DRAFT[_st], "draft attn %d" % _st)
