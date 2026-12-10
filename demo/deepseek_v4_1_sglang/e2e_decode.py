@@ -1005,6 +1005,18 @@ for L in range(a.layers):
                                head=_head_d, name_prefix="mtp.%d" % _st, experts=128)
             _ph("DraftMoE", _t_d)
             DRAFT_MOE.append(_dm)
+        if os.environ.get("DSV41_E2E_DRAFT_L0W", "0") != "0":
+            # (13.ar.322) THE MODULE-MACHINERY CONTROL: give the draft layers the MAIN L0 s weights (same keys and
+            # shapes -- both swa) and the L0 s moe; if the drafts then track the model, our draft module s code path
+            # is right and the deviation is in the draft s own weights/config path.
+            for _k in list(DRAFT[0].w):
+                if _k in attn[0].w and DRAFT[0].w[_k].shape == attn[0].w[_k].shape:
+                    DRAFT[0].w[_k].copy_(attn[0].w[_k])
+            for _k in list(DRAFT_MOE[0].w):
+                if _k in moe[0].w and DRAFT_MOE[0].w[_k].shape == moe[0].w[_k].shape:
+                    DRAFT_MOE[0].w[_k].copy_(moe[0].w[_k])
+            if RANK == 0:
+                log("[draft] L0-weight control installed")
         if RANK == 0:
             log("[draft] built %d draft attn + %d draft moe layers (swa, mtp.N): window_cache %s" %
                 (len(DRAFT), len(DRAFT_MOE),
