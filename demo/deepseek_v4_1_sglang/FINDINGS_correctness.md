@@ -19989,3 +19989,25 @@ pollution). The fix routes the padding rows' cache rows and state to copy 2 (rea
 The verify block is now: one staged T=8 launch (window staging rows W+t, newest-first row lists), the compressed
 caches shared as ONE chain (pages identity for every layer that has the table, req_slots all the load's row), the
 padding rows in scratch, per-row positions / compress_lengths / Engram rows, and the compressor's row-ordered ring.
+
+### 13.ar.285-286 THE SPEC LOOP RUNS ON ONE BATCHED LAUNCH PER BLOCK: per-position compressor state (state_prev),
+### greedy chain accept, and the commit that makes blocks independent
+
+13.ar.285 (state): the compressor's state is now per-position staged in a verify block -- row t writes state copy
+t and the pool's other ring slot comes from copy t-1 (new `state_prev` slot; serving leaves it at the row's own
+copy = the ring, unchanged). After acceptance the harness commits copy k (the last accepted row) into copy 0, the
+ring. Why it is needed: with a single shared copy, a block's REJECTED rows overwrite the ring slots the next
+block's first pool reads (rows k+2 share the parity of row k). vt37 re-verified the single block stays bit-exact
+(rows 0..5 golden, rows 1-2 relRMS 0.000000 through L39).
+
+13.ar.286 (loop): DSV41_E2E_SPEC drafts 5 tokens and verifies all 6 rows in ONE launch; the accepted prefix is
+found by greedy chain match against the drafts, the first mismatch's argmax is the bonus. The commit: the state
+copy k -> copy 0, the accepted staging window rows W+j -> the ring at (P+j) % W. The compressed chains need no
+commit: position-addressed, the next block re-verifies the same positions (P+k+1..P+k+6 covers every rejected
+position) and the all-rows cc waits ensure its reads see its own re-written rows. The general staging table takes
+position _P from the staging row W+0 (the first block had relied on the eager step writing the ring -- true only
+then).
+
+Result (vt39): block 0 at pos 27993 accepted 5/5, emitted [38783, 33251, 1698, 7709, 81118], bonus 8180 == golden;
+launch 26.0 ms, commit 2.4 ms (the launch includes the harness's fills and syncs; perf is the next phase). The
+gen loop's own greedy trajectory (GEN=16 run) provides the longer golden list for the multi-block test.

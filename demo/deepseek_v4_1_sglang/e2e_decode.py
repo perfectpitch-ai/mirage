@@ -3692,8 +3692,7 @@ if _GEN_N > 0:
         for _s in range(_SPEC_N):
             _P = _p0 + 1                                      # the block's first row position
             _off = _P - 27991                                 # _GOLD[_off] = the token at _P + 1
-            _draft = ([_GOLD[_off + j] for j in range(_BLK)]
-                      if _GOLD and _off + _BLK <= len(_GOLD) else [_tok0] * _BLK)
+            _draft = [_GOLD[_off + j] if 0 <= _off + j < len(_GOLD) else _tok0 for j in range(_BLK)]
             _t0 = time.perf_counter()
             _out = _block_launch([_emitted[-1]] + _draft, _P)
             _k = 0
