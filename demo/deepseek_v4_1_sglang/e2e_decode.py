@@ -1027,7 +1027,9 @@ for L in range(a.layers):
             main_norm(h_cat @ W_proj), fed through each draft stage's kernel (its kv_post writes the ring)."""
             if not _rows:
                 return
-            _h3 = torch.cat([attn[_L].w["x_out"].view(T, HID)[_rows] for _L in (37, 38, 39)], dim=-1).float()
+            # (13.ar.320) the streams-copy-0 main_hidden (the reference s best variant: its slot 0 = the golden 361)
+            _h3 = torch.cat([attn[_L].w["streams_out"].view(T, HC, HID)[_rows][:, 0].float()
+                             for _L in (37, 38, 39)], dim=-1)
             _mx = _h3 @ W_PROJ.float().t()
             _mx = (_mx * torch.rsqrt(_mx.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * MN_W).bfloat16()
             # (13.ar.296) the trailing rows repeat the LAST accepted row: their kv_post rewrites the same ring row
