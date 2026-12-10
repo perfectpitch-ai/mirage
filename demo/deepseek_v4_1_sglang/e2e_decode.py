@@ -4148,6 +4148,11 @@ if _GEN_N > 0:
         # Probe self-check: row 0 must match step 1 in every layer, or the dump is misbound.
         for _L in (0, 1, 2, 20):
             # the attention sublayer's own output: splits a layer-0 fork into "window attention" vs "MoE/mHC"
+            # (13.ar.318) the LAYER INPUT x (the hc collapse of the residual streams) -- the exact main_hidden the
+            # DSpark draft s main_proj consumes
+            _xv = attn[_L].w.get("x")
+            if _xv is not None:
+                _npv.save(os.path.join(a.out, "gen_xin%02d.npy" % _L), _xv.view(-1, HID).float().cpu().numpy())
             _xov = attn[_L].w.get("x_out")
             if _xov is not None:
                 _npv.save(os.path.join(a.out, "gen_xo%02d.npy" % _L),
