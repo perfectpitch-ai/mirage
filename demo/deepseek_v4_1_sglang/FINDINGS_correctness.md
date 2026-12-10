@@ -19550,3 +19550,21 @@ So T > 1 is not a switch: this chain has a T = 1 plan, and the T = 8 ones the de
 (`plans/*_tp4_hand.json`). The way forward, in order: generate a plan for this shape at T = 8 (the solver path,
 `--search COSTS`), then re-run this probe; each of the three guards is already behind the flag, and the numeric
 checks (row 0 of a T = 8 run against the T = 1 result) are ready.
+
+### 13.ar.265 the T > 1 plan cannot be generated from here: the solver is single-GPU only
+
+`deepseek_v4_1_csa2/demo.py`'s plan sources are the hand plan (the same `hand_plan()` this chain uses at T = 1) and the
+solver (`--search COSTS`), and the solver **refuses multi-GPU** by construction:
+`if gpus > 1: raise ValueError("--search: one GPU only")`. The shipped plan files are TP4 shapes
+(`plans/*_tp4_hand.json`). So there is no supported path to a T = 8 plan for this TP8 chain today: the hand plan's
+per-token placement (the `T > 8` branch) is what fails, and the only generator that could re-derive it is the
+single-GPU solver.
+
+That closes the T > 1 probe at the boundary of this harness: the three T == 1 guards are lifted behind
+`DSV41_E2E_T_ALLOW`, the page layout is per-token by construction, and what is missing is a hand plan that places a
+token's 8 tasks on distinct SMs without a cycle -- a `hand_plan` change plus a `compile_plan` validation at T = 8,
+i.e. the plan layer of the kernel work.
+
+Everything for MTP is now written down: `HANDOFF_mtp.md` (weights, the reference semantics, the three milestones),
+13.ar.264 (the guards and the plan wall), this entry (why the solver cannot help), and the acceptance/spec loop is
+pure Python once a T > 1 step exists.
