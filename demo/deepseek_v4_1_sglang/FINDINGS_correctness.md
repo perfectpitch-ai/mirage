@@ -19887,3 +19887,46 @@ Two more T = 1-by-construction defects in the verify block, plus one re-examinat
 The tool for the rest is the one that found every defect so far: DSV41_E2E_BUFD dumps of L2's compress_cache,
 compress_idx, index_k, cmp_state (and the latent) after the batch launch and after each sequential step -- the
 same tensor, byte-compared row t against step t. The first such comparison runs next.
+
+### 13.ar.280 (in flight) L2 compressed path: kernel probes place the failure inside the R=2 tasks -- ckv_post starts but never stores; compressor rows >= 1 never write; no spin anywhere
+
+The L2 residual (rows 6-7 wrong, logits relRMS 0.28-1.26 for rows 1-2 against the sequential step) dissected to
+the kernel with probes (markers written inside ckv_post_task / compressor_task, plus the run's own dumps):
+
+| measurement | result |
+|---|---|
+| ckv_post task t started? | YES for all t (marker 0xC0|t at the would-be row, written before the fire guard) |
+| ckv_post store ran? | NO for t >= 1 (the marker survives; a real store would overwrite it -- and 0xC1's high bit cannot be an e4m3 scale) |
+| compressor state writes | only t = 0 lands (copy1 slot0 = 0.374 via req_slots=[1,0,...]); copies written by rows 1..7 are all zero |
+| L20 (R = 1, same launch, same plan) | ckv_post stores land for EVERY row (copy t row 27992+t nonzero) |
+| hang? | none: rc=0, [vtok] printed, dumps written -- and cnt_wait is a true spin (runtime.cuh:480), so nothing can be waiting forever |
+| seq run (same build, same plan, all rows at p=27993) | all 8 compressor tasks write (copy0 0.08-0.12), all 8 ckv_post stores land |
+| positions at kv_post (L0 window rope) | p = 27992+t, byte-proven (staging row == seq ring row byte for byte) |
+
+The contradiction to resolve: the ckv_post counter wait (compressor count >= 8) completed -- otherwise the launch
+would spin -- which means the compressor tasks reached their `cnt_add`, which is AFTER the state write. The state
+write is unconditional (R == 2 branch). Yet rows 1..7's state copies show zeros. The next probes encode p into the
+ckv_post marker (is the guard seeing a stale even position?) and drop a completion marker into the latent (the
+non-firing rows keep it: did the task reach the end?).
+
+Retracted along the way (each was a measurement, not a guess, but the wrong tensor or the wrong slice): the
+"per-row cache copies must be shared" theory explains the topk [0..511] degenerate lists (rows 1..7 score against
+empty index_k copies) but not the missing stores; the L2 row-list order and the Engram inputs were real bugs with
+real fixes; the latent/cmp_part bufs dumps are shadows (all zeros: not the kernel's slot buffers) -- compress_cache,
+compress_idx and cmp_state ARE the live tensors (row 0's state write is visible at copy1).
+
+### 13.ar.280 addendum: the vt29 hang and the stale-counter hypothesis
+
+vt29 (a fresh build with the p-encoded ckv_post probe) hung in the verify phase: 8 workers owned all 8 GPUs and a
+GPU kernel spun for 27+ minutes (killed). vt27/vt28 with the plain markers completed in ~2 minutes. Two candidate
+explanations, tested by vt30 (the cache_vt28 build, same two-row verify):
+
+1. the vt29 build was patched mid-compile (the compressor completion marker was installed while nvcc was reading
+   the header) -- the build is indeterminate, so that run is not a controlled experiment;
+2. the hang is the real signature of the missing-rows defect under the probe build.
+
+The decisive hypothesis under test: the compressor counter is not reset between the eager step and the verify
+step (the eager step leaves it at 8), so ckv_post's wait (>= 8) returns immediately and the probe's tasks run on,
+while the compressor tasks of the verify step still never write -- a stale counter hides the missing work instead
+of spinning on it. vt29's new build may have changed the reset path's timing and turned the mask into a real spin.
+The p-encoded marker (which p the guard actually reads) and the completion marker in the latent separate these.

@@ -169,6 +169,11 @@ __device__ __forceinline__ void compressor_task(float const *part,
                       make_float4(y[4], y[5], y[6], y[7]));
     }
   }
+  if (threadIdx.x == 0 && out != nullptr) {
+    // PROBE (13.ar.280): completion marker in the latent row (firing rows overwrite it with the real latent;
+    // non-firing rows keep it -- did the task reach the end?)
+    out[(size_t)t * D + 1] = __float2bfloat16(2000.0f + (float)t);
+  }
   __syncthreads();
   if (threadIdx.x == 0) {
     cnt_add(done_cnt, 1); // release: the CTA's stores before (the barrier)
