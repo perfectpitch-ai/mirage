@@ -20556,3 +20556,18 @@ trajectory. Next: multi-block acceptance-rate measurement and the confidence/rej
 Next: generate a long golden trajectory (the verify run's own emitted tokens are golden by construction) and
 measure the acceptance over e.g. 20 blocks, with and without the warm window, before/after any confidence-head
 or rejection-sampling work.
+
+### 13.ar.346 THE PREFIX FILL MUST REBUILD THE TABLES: block 1 of the warmed run accepts 4/5 once fixed; later
+### blocks still LAG (they predict the previous block's tokens) -- the drafter's inter-block state, not the head
+
+- Defect: _draft_prefix_kv's run() inherited tables_shared=True (set by the preceding _draft_forward), so run()
+  skipped window_tables and the anchor's KV landed in the staging rows (W+t) instead of the ring (p % W). Block 0
+  (seeded before any draft forward) was unaffected; every later block's ring entry was stale.
+- Fix: DRAFT[_st].tables_shared = False before the prefix run (rebuilds window_tables from the positions).
+- Measured (SPEC=10, SPEC_WARM=130, DSpark drafts): block 1 at 28123 accepted 4/5 with drafts
+  [18598, 5246, 1137, 775, 9359] -- the true continuation. Blocks 2+ accept 0/5 and their drafts REPEAT the
+  previous block's tokens (e.g. block 4 drafts [18598, 5246, 1137, 775, 9359] again), i.e. the drafter's ring
+  state lags one block: the inter-block prefix fill's effect is not reaching the next draft's window in the way
+  the in-run seed does. Next: compare the ring rows at _P % W after a prefix fill against the anchor's expected
+  KV (the same x100-style probe, but on the prefix fill), and check whether the draft module's reset mode 2
+  interacts with the ring counters.

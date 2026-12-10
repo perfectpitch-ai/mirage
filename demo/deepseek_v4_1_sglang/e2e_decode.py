@@ -1105,6 +1105,11 @@ for L in range(a.layers):
             _pos = torch.full((T,), int(_P + len(_rows) - 1), dtype=torch.int32, device=dev)
             _pos[:len(_rows)] = torch.arange(_P, _P + len(_rows), dtype=torch.int32, device=dev)
             for _st in range(3):
+                # (13.ar.346) THE PREFIX FILL MUST REBUILD THE TABLES: _draft_forward sets tables_shared and the
+                # staging window_loc, and a prefix fill that inherits that state writes the anchor s KV into the
+                # STAGING rows (W+t) instead of the ring (p % W) -- the next block s ring entry is then stale. That
+                # is why block 0 (seeded before any draft forward) accepted 3/5 and every later block 0/5.
+                DRAFT[_st].tables_shared = False
                 _draft_reset(DRAFT[_st])
                 DRAFT[_st].run(_xf, _pos, None)
                 _wait(DRAFT[_st], "draft prefix %d" % _st)
