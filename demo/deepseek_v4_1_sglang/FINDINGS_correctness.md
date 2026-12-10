@@ -19294,3 +19294,21 @@ is the waits themselves -- every node now waits for the producer of the same lau
 correctness, not overhead. What is left to shave is the fill kernel (0.2 ms) and the cross-rank rendezvous
 (0.1-0.25 ms, with occasional 4 ms spikes that show up as step jitter), which would need a device-side cross-rank
 gate (13.ar.246/247's open item) or a lighter rendezvous.
+
+### 13.ar.253 the fill kernel, second pass: one CTA an entry -- 202-212 us -> 30-45 us
+
+Every thread of every CTA looped over all ~800 entries (a grid-stride over each entry's words inside), so the fill
+cost 200 us for 23 KB of buffers. Restructured to one CTA an entry strided by the grid, each entry filled by its
+block's threads:
+
+| | before | after |
+|---|---|---|
+| fill (drain) | 202-212 us | **30-45 us** |
+| step | 4.71-4.98 ms | **4.61-4.88 ms** (one 9.05 ms step from a 5.5 ms barrier spike) |
+
+Correctness unchanged: top-1 exact on 4 of 4 steps, top-5 5/5 on steps 1-3.
+
+The reset is now 12-18 us enqueue + 30-45 us fill; what remains between this (4.6 ms) and the pre-decode "pure
+serving" 2.6 ms is the dependency waits themselves plus the cross-rank rendezvous (150-270 us, with occasional
+multi-ms spikes that show as step jitter). The waits are the correctness; the spikes are the next target (a lighter
+rendezvous, or tolerating skew by moving the reset one step ahead).

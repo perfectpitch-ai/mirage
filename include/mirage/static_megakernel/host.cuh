@@ -94,16 +94,18 @@ struct ResetEntry {
   unsigned w;
 };
 __global__ void static_reset_fill_kernel(ResetEntry const *e, int cnt) {
-  for (int i = 0; i < cnt; ++i) {
+  // (rebuild 2026-12-10) one CTA an entry, strided by the grid: every thread used to loop over ALL entries, which
+  // made the fill 200 us for 23 KB of buffers. With 148 CTAs the ~800 entries are 5-6 a CTA, each filled by a full
+  // block.
+  for (int i = blockIdx.x; i < cnt; i += gridDim.x) {
     unsigned char *b = reinterpret_cast<unsigned char *>(e[i].p);
     size_t const n = (size_t)e[i].n;
     size_t const n4 = n / 4;
     uint32_t const w = e[i].w;
-    for (size_t k = (size_t)blockIdx.x * blockDim.x + threadIdx.x; k < n4;
-         k += (size_t)gridDim.x * blockDim.x) {
+    for (size_t k = threadIdx.x; k < n4; k += blockDim.x) {
       reinterpret_cast<uint32_t *>(b)[k] = w;
     }
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
+    if (threadIdx.x == 0) {
       unsigned char const *wb = reinterpret_cast<unsigned char const *>(&w);
       for (size_t k = n4 * 4; k < n; ++k) b[k] = wb[k & 3];
     }
