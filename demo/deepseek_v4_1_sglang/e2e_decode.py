@@ -1198,6 +1198,12 @@ for L in range(a.layers):
                 log("[db-bind] x bind ptr %s  x_c ptr %s  w[x] ptr %s  absent %s" % (
                     hex(_a0.binds.get("x", 0)), hex(x_c.data_ptr()), hex(_a0.w["x"].data_ptr()),
                     sorted(getattr(_a0, "absent", set()))))
+            if os.environ.get("DSV41_E2E_DBBIND", "0") != "0" and RANK == 0:
+                # (13.ar.347) THE RING STATE: which position the draft s newest ring row holds and its bytes
+                _wc = _atts[0].w["window_cache"]
+                _fl = _wc.view(-1, _wc.shape[-1])[_P % _W_TAB].view(torch.uint8)
+                log("[db-ring] P=%d tok0=%d ringrow=%d nz=%d sum=%d" % (
+                    int(_P), int(_toks[0]), _P % _W_TAB, int((_fl != 0).sum()), int(_fl.sum())))
             if os.environ.get("DSV41_E2E_DBDUMP", "0") != "0" and RANK == 0:
                 log("[db] x absmean %.5f pos %s R absmean %.5f" % (
                     float(x_c.float().abs().mean()), _pos[:4].tolist(), float(_R.float().abs().mean())))

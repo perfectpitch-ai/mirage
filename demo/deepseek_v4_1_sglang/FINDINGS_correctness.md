@@ -20571,3 +20571,13 @@ or rejection-sampling work.
   the in-run seed does. Next: compare the ring rows at _P % W after a prefix fill against the anchor's expected
   KV (the same x100-style probe, but on the prefix fill), and check whether the draft module's reset mode 2
   interacts with the ring counters.
+
+### 13.ar.347 THE RING IS CORRECT AND ADVANCES; THE ACCEPTANCE VARIES 0-4/5 ACROSS ANCHORS WITH A FULL WARM
+### WINDOW -- the remaining variable is the anchor hidden / markov state per block, not the ring s presence
+
+[db-ring] probe (DSV41_E2E_DBBIND, SPEC=4, WARM=130): each block s newest ring row is the anchor s position,
+fully written (nz=528): P=28121 row 89, P=28123 row 91, P=28124 row 92, P=28126 row 94 -- contiguous and fresh.
+Accepts in that run: 1/5, 0/5, 1/5, 0/5; the earlier run accepted 4/5 at 28123. So the ring is right and the
+drafter can be exact; the variance across anchors is the thing to explain next -- candidates: the prefix fill s
+main_hidden for some rows (the verify launch s row-to-position mapping), and the markov chain s anchor token
+(_emitted[-1]) vs the row that produced it.
