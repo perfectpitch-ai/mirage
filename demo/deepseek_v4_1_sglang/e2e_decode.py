@@ -1061,7 +1061,12 @@ for L in range(a.layers):
             # the rest = dspark_noise_token_id (128799); x = the RAW embedding of those ids, the streams = the same
             # expanded over hc. main_x goes to the ATTENTION as the window KV seed (the prefix fill), not the input.
             _ids = torch.full((T,), 128799, dtype=torch.long, device=dev)
-            _ids[0] = _toks[0]
+            if os.environ.get("DSV41_E2E_TFORCE", "0") != "0":
+                # (13.ar.321) the TEACHER-FORCING diagnostic: the rows carry the TRUE tokens (so the draft s
+                # attention machinery is exercised with real context); row j should then predict the next true token.
+                _ids = torch.tensor(_toks, dtype=torch.long, device=dev)
+            else:
+                _ids[0] = _toks[0]
             _ev = _emb_dev[_ids]
             _R = _ev.unsqueeze(1).repeat(1, HC, 1).contiguous()
             x_c = _ev.contiguous()
