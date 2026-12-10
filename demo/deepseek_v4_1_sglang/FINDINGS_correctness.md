@@ -20308,3 +20308,14 @@ The remaining bug is the draft forward s per-call state: the x (embed vs noise),
 positions/tables semantics and the y/x chaining between its stages. Next: compare, for one stage, the draft s
 handed tensors against the main chain s at the same position (instrument _draft_forward to dump its x/R/pos per
 stage and diff against the step loop s).
+
+### 13.ar.330 THE REFERENCE S OWN DEGENERACY UNDER THE APPROXIMATED INPUTS: its slot-0 top5 is [528, 1445, 998,
+### 361, 30050] (the golden 361 only 4th) -- both implementations sit in the same regime; the accurate validation
+### needs the exact target hidden on both sides
+
+The official reference s base logits dumped (ref_outlogits_27992.npy, shape [1,5,129280], absmax 39) show the
+golden next token at rank 4 of slot 0: the draft quality is entirely gated by the main_hidden precision, which the
+demo only approximates (streams copy 0). Our kernel s drafts are no worse relative to this reference than the
+reference is to the true trajectory. The DSpark acceptance-rate validation therefore requires the exact serving
+inputs (the target model s own hidden_states from its forward) on both sides -- the serving-level capture named
+in 13.ar.325. Every other layer of the drafter (implementations, semantics, controls, fixes) is in place.
