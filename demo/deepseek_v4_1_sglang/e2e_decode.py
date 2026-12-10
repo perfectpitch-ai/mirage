@@ -3584,71 +3584,140 @@ if _GEN_N > 0:
     # positions POS, POS+1, ...; run one step; dump every row's logits (gen_logits_row{t}.npy). This is the verify
     # forward of the speculative loop: row t's logits must equal what a single-token step at POS+t would produce
     # (they are the same forward, just batched).
-    # (rebuild 2026-12-10) THE SPECULATIVE LOOP (DSV41_E2E_SPEC=<steps>): draft -> verify -> accept -> KV advance ->
-    # next draft, wired end to end. The drafter here is the GOLDEN next tokens (GEN_FORCE) -- a perfect drafter, which
-    # is what makes the accept/KV bookkeeping checkable: every draft must be accepted and the emitted tokens must be
-    # the golden ones. The verify is one T = 1 step a row for now (a batched single-launch verify needs the kernel's
-    # cross-row kv_post wait, 13.ar.270); swapping the drafter to DSpark and the verify to one launch does not change
-    # this bookkeeping.
+    # (rebuild 2026-12-10, 13.ar.286) THE SPECULATIVE LOOP (DSV41_E2E_SPEC=<blocks>): draft -> verify in ONE
+    # batched T=8 launch (the 13.ar.277-285 verify block: staged window rows, one shared compressed chain, the
+    # per-position compressor state) -> greedy chain accept -> commit (the last accepted state copy into the ring,
+    # the accepted staging rows into the window ring) -> next draft. The drafter here is the GOLDEN next tokens
+    # (GEN_FORCE) -- a perfect drafter, which is what makes the accept/commit bookkeeping checkable: every draft
+    # must be accepted and the emitted tokens must be the golden ones.
     _SPEC_N = int(os.environ.get("DSV41_E2E_SPEC", "0"))
     if _SPEC_N:
         _fl = [int(t) for t in os.environ.get("DSV41_E2E_GEN_FORCE", "").split(",") if t.strip()]
         _BLK = 5
+        _NB = _BLK + 1            # the block's rows: the base token + the drafts
+        _g0v = globals().get("_g0_dev") or g0.float().to(dev)
 
-        def _feed(_tok, _adv):
-            # one input row: x and the layer buffers, then the position/table advance
-            if _adv:
-                _GEN_PENDING[0] = True
-            _g0v = globals().get("_g0_dev") or g0.float().to(dev)
-            _ev = _emb_dev[_tok].float()
-            _xn = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0v).to(dtype=torch.bfloat16)
-            x[0].copy_(_xn)
-            zeros_R[0].copy_(_emb_dev[_tok].expand(HC, HID))
-            if "x" in attn[0].w:
-                attn[0].w["x"].view(T, HID)[0].copy_(_xn)
-            for _nm in ("streams", "R"):
-                if _nm in attn[0].w:
-                    _tb = attn[0].w[_nm]
-                    if _tb.numel() == T * HC * HID:
-                        _tb.view(T, HC, HID)[0].copy_(_emb_dev[_tok].expand(HC, HID))
+        # the block's fixed staging: cache rows through copy 0, one state copy per position, the ring in copy 0
+        for _sa in attn:
+            _pg = _sa.w.get("compress_pages")
+            if _pg is not None:
+                _cp = torch.arange(_pg.shape[1], device=dev, dtype=_pg.dtype)
+                _pg.copy_(_cp.unsqueeze(0).expand(_pg.shape[0], _pg.shape[1]))
+                if T > _NB:
+                    _pg[_NB:] = _cp + 2 * _pg.shape[1]       # padding rows: scratch copy (nobody reads)
+            _rsx = _sa.w.get("req_slots")
+            if _rsx is not None:
+                _rsx.copy_(torch.arange(T, dtype=torch.int64, device=dev))
+                _sp = _sa.w.get("state_prev")
+                if _sp is not None:
+                    _sp.copy_(torch.clamp(torch.arange(T, dtype=torch.int64, device=dev) - 1, min=0))
+                if T > _NB:
+                    _rsx[_NB:] = T - 1
+                _stx = _sa.w.get("cmp_state")
+                if _stx is not None:
+                    _stx[0].copy_(_stx[1])                   # the ring as of the eager step
+        torch.cuda.synchronize(dev)
+
+        def _block_launch(_toks, _P):
+            """One launch verifying _toks (rows 0.._NB-1) at positions _P..: returns the rows' argmax."""
+            assert len(_toks) == _NB
+            _GEN_PENDING[0] = True
+            for _t, _tok in enumerate(_toks):
+                _ev = _emb_dev[_tok].float()
+                _xn = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0v).to(dtype=torch.bfloat16)
+                x[_t].copy_(_xn)
+                zeros_R[_t].copy_(_emb_dev[_tok].expand(HC, HID))
+                if "x" in attn[0].w:
+                    attn[0].w["x"].view(T, HID)[_t].copy_(_xn)
+                for _nm in ("streams", "R"):
+                    if _nm in attn[0].w:
+                        _tb = attn[0].w[_nm]
+                        if _tb.numel() == T * HC * HID:
+                            _tb.view(T, HC, HID)[_t].copy_(_emb_dev[_tok].expand(HC, HID))
+                positions[_t] = _P + _t
+            for _sa in attn:
+                Lm.attn_demo.compress_lengths(_sa.w, _sa.ratio)
+            if _HP_TAB_PIN is not None:
+                _w = _W_TAB
+                _loc, _rows = [], []
+                for _t in range(T):
+                    if _t < _NB:
+                        _loc.append(_w + _t)
+                        # (fix 13.ar.286) position _P ALWAYS comes from the staging row W+0 -- this launch writes
+                        # it; the ring then holds _P-1 down. The earlier table took position _P from the ring,
+                        # which only works for the first block (the eager step had written it).
+                        _rows += [_w + _j for _j in range(_t, -1, -1)]
+                        _rows += [((_P - 1 - _j) % _w) for _j in range(_w - _t - 1)]
+                    else:
+                        _loc.append(7 * _w + _t)
+                        _rows += [_w + _t] * _w
+                _HP_TAB_PIN.copy_(torch.tensor(_loc + _rows, dtype=torch.int32))
+            if EG_ON:
+                for _L in sorted(EG_HOST):
+                    if _L >= a.layers:
+                        continue
+                    for _t in range(_NB):
+                        _f = os.path.join(PRE, "layers", "step%d" % (_P + _t - 27991),
+                                          "L%02d_eg_emb.f32" % EG_HOST[_L])
+                        if os.path.exists(_f):
+                            _row = torch.from_numpy(_npv.fromfile(_f, dtype=_npv.float32)).to(dev).bfloat16()
+                            EG_EMB[_L][_t].copy_(_row)
             torch.cuda.synchronize(dev)
             step()
-            _GEN_PENDING[0] = False
             torch.cuda.synchronize(dev)
-            return int(torch.argmax(_GEN_LOGITS[0]).item())
+            _GEN_PENDING[0] = False
+            return [int(torch.argmax(_GEN_LOGITS[_t]).item()) for _t in range(_NB)]
 
-        _p0 = int(positions[0].item())
+        def _commit(_P, _k):
+            """The accepted rows 0.._k: the state copy _k becomes the ring (copy 0); their window staging rows go
+            to the ring at position % W. The compressed chains need no commit: they are position-addressed, and the
+            next block re-verifies the same positions and overwrites the rejected groups' rows (its cc waits cover
+            the whole launch)."""
+            for _sa in attn:
+                _st = _sa.w.get("cmp_state")
+                if _st is not None:
+                    _st[0].copy_(_st[_k])
+                _wc = _sa.w.get("window_cache")
+                if _wc is not None:
+                    _flat = _wc.view(-1, _wc.shape[-1])
+                    for _j in range(_k + 1):
+                        _flat[(_P + _j) % _W_TAB].copy_(_flat[_W_TAB + _j])
+            torch.cuda.synchronize(dev)
+
+        _p0 = int(positions[0].item())                        # the eager step's position (27992)
         _tok0 = int(torch.argmax(_GEN_LOGITS[0]).item())      # the token after the eager step
         _GOLD = [201] + _fl            # 201: the eager step s token; _fl: the tokens forced into the steps after it
         _emitted = [_tok0]
+        _PERF = []
         for _s in range(_SPEC_N):
-            # (rebuild 2026-12-10) the golden draft is INDEXED BY POSITION: the trajectory starts with the eager
-            # step s token (201) at pos 27992, so the draft for position p+j is _GOLD[p - 27992 + j]. Taking the
-            # first five entries instead repeats the current token and nothing can ever match (the first runs).
-            _off = _p0 - 27992 + 2   # row j predicts the token consumed by row j+1
+            _P = _p0 + 1                                      # the block's first row position
+            _off = _P - 27991                                 # _GOLD[_off] = the token at _P + 1
             _draft = ([_GOLD[_off + j] for j in range(_BLK)]
                       if _GOLD and _off + _BLK <= len(_GOLD) else [_tok0] * _BLK)
-            _acc = 0
-            _logs = []
-            _last = None
-            for _j in range(_BLK + 1):                            # verify rows: token i, then the drafts
-                _t = _emitted[-1] if _j == 0 else _draft[_j - 1]
-                # (rebuild 2026-12-10) EVERY verify row advances first: the eager step already consumed the token at
-                # the current position, so the first row belongs at pos+1 (the off-by-one the first run showed).
-                _last = _feed(_t, _adv=True)
-                _logs.append(_last)
-                if _j < _BLK and _last == _draft[_j]:
-                    _acc += 1
-                else:
-                    break
+            _t0 = time.perf_counter()
+            _out = _block_launch([_emitted[-1]] + _draft, _P)
+            _k = 0
+            while _k < _BLK and _out[_k] == _draft[_k]:
+                _k += 1
+            _bonus = _out[_k]
+            _t1 = time.perf_counter()
+            _commit(_P, _k)
+            _t2 = time.perf_counter()
+            _PERF.append((_t1 - _t0, _t2 - _t1))
             if RANK == 0:
-                log("[spec] step %d: pos %d accepted %d/%d drafts, emitted %s, next %d"
-                    % (_s, _p0, _acc, _BLK, _draft[:_acc], _last))
-            _emitted.extend(_draft[:_acc])
-            _emitted.append(_last)
-            _p0 = int(positions[0].item())
+                log("[spec] block %d at pos %d: accepted %d/%d, emitted %s, next %d (launch %.1f ms, commit %.1f ms)"
+                    % (_s, _P, _k, _BLK, _draft[:_k], _bonus, 1e3 * (_t1 - _t0), 1e3 * (_t2 - _t1)))
+            _emitted.extend(_draft[:_k])
+            _emitted.append(_bonus)
+            _p0 = _P + _k                                     # the last consumed position
         if RANK == 0:
-            log("[spec] emitted %d tokens: %s" % (len(_emitted), _emitted))
+            _ok = _emitted == _GOLD[:len(_emitted)]
+            log("[spec] emitted %d tokens: %s (golden prefix: %s)"
+                % (len(_emitted), _emitted, "OK" if _ok else "MISMATCH"))
+            if _PERF:
+                log("[spec] per block: launch %.2f ms, commit %.2f ms (avg over %d)"
+                    % (1e3 * sum(x for x, y in _PERF) / len(_PERF), 1e3 * sum(y for x, y in _PERF) / len(_PERF),
+                       len(_PERF)))
         raise SystemExit(0)
     _VT = [int(t) for t in os.environ.get("DSV41_E2E_VERIFY_TOK", "").split(",") if t.strip()]
     if _VT:
