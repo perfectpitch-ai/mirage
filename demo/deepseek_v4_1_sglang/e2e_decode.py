@@ -1005,6 +1005,16 @@ for L in range(a.layers):
                                head=_head_d, name_prefix="mtp.%d" % _st, experts=128)
             _ph("DraftMoE", _t_d)
             DRAFT_MOE.append(_dm)
+        if os.environ.get("DSV41_E2E_DRAFT_CTL", "0") != "0":
+            # (13.ar.323) THE CLEAN CONTROL: a FOURTH attention built from the main L0 s tensors from the start (a
+            # cache hit: the same build as attn[0]) -- the draft chain runs stage0 = it (the same code path, the
+            # main s own weights) to tell a code-path problem from a weights/config-path problem.
+            _t_c = time.perf_counter()
+            DRAFT_CTL = Lm.StaticAttn(0, a.checkpoint, RANK, WORLD, dev, _dout, pos + 8, _dsources, bool(a.pdl),
+                                      _dpool, None, mhc=MHC, stats=False, name_prefix="layers.0")
+            _ph("DraftCtl", _t_c)
+            if RANK == 0:
+                log("[draft] control layer (layers.0) built")
         if os.environ.get("DSV41_E2E_DRAFT_L0W", "0") != "0":
             # (13.ar.322) THE MODULE-MACHINERY CONTROL: give the draft layers the MAIN L0 s weights (same keys and
             # shapes -- both swa) and the L0 s moe; if the drafts then track the model, our draft module s code path
