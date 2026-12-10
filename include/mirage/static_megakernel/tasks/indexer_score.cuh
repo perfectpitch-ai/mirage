@@ -106,6 +106,12 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
     if constexpr (KNODE) { // index_k_post wrote token t's row this launch
       if (tid == 0) {
         cnt_wait(k_cnt + t, 1);
+#ifdef SA_SHARED_RING
+        // (rebuild 2026-12-10, 13.ar.276) A VERIFY'S ROWS ARE CONSECUTIVE POSITIONS OF ONE REQUEST: this row scores
+        // against the index K of EVERY position up to p_t, including the rows before it that index_k_post wrote in
+        // THIS launch. Wait for those too (the per-token counter above covers only this row).
+        for (int _tt = 0; _tt < t; ++_tt) cnt_wait(k_cnt + _tt, 1);
+#endif
       }
       __syncthreads();
     }
@@ -455,6 +461,12 @@ __device__ __forceinline__ void
     if constexpr (KNODE) { // index_k_post wrote token t's row this launch
       if (tid == 0) {
         cnt_wait(k_cnt + t, 1);
+#ifdef SA_SHARED_RING
+        // (rebuild 2026-12-10, 13.ar.276) A VERIFY'S ROWS ARE CONSECUTIVE POSITIONS OF ONE REQUEST: this row scores
+        // against the index K of EVERY position up to p_t, including the rows before it that index_k_post wrote in
+        // THIS launch. Wait for those too (the per-token counter above covers only this row).
+        for (int _tt = 0; _tt < t; ++_tt) cnt_wait(k_cnt + _tt, 1);
+#endif
       }
       __syncthreads();
     }

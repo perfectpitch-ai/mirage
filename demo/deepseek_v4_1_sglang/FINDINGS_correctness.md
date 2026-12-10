@@ -19799,3 +19799,26 @@ Also recorded here for the record: the compressed KV write and the ring write ar
 row a position, position-indexed, stateless; the compressed latent is one row a GROUP, order-dependent (softmax over
 the group's R slots, a state ring `[slots][R][2][D]`), and it is consumed through `compress_cache` + `index_k` +
 `compress_idx`. Both must be made per-row-ordered for the batched verify, and the compressor one is now in.
+
+### 13.ar.276 compressed ordering and the indexer's cross-row wait both measured inert; the Engram host path is the next suspect
+
+Three controlled changes on the six-row single-launch verify:
+
+| | row0 | row1 | row2 |
+|---|---|---|---|
+| baseline | 0.00000 | 0.30033 | 1.57185 |
+| + compressor chunk ordering (`cnt_wait(done_cnt, t)` before the pool) | 0.00000 | 0.28642 | 1.57185 |
+| + indexer's cross-row `index_k` wait | 0.00000 | 0.29217 | 1.57185 |
+
+The two waits move nothing beyond noise, and row 2 is identical to four decimals across all three. So neither the
+pooled latent's ordering nor the indexer's K-cache ordering is the row >= 1 error. The next suspect is structural and
+T = 1 by construction: the **Engram host path**. Layers 1 and 14 are Engram hosts; the harness re-derives the next
+layer's `x` for them **on the host** from `streams_eg` of the layer before (`eg_next_x_into(X_EG[0], moe[i-1], ...)`
+in the segmented path, and the same in `_seg_entry`), and it writes that into the layer's bound `x`. That derivation
+is a function of one token's streams -- at T = 8 it would produce row 0's value for every row, or a single row's
+value broadcast, which is exactly a moderate error at row 1 and a large one at row 2.
+
+Checking it is a measurement, not a guess: dump `attn[1].w["x"]` (and `attn[14]`'s) for the six-row verify and compare
+row t against the T = 1 reference's layer-1 input at position 27992+t (the fixture's `L01_in`, mean over hc), or simply
+run the same six-row verify with `DSV41_E2E_EG_HOST_NOENGRAM=1` (the host MoE as a plain hop layer) and see whether the
+rows converge.
