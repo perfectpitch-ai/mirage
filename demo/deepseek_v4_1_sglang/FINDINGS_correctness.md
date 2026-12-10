@@ -19751,3 +19751,26 @@ Two ways to make the batch exact, and the plan for each:
 Everything else about the loop is in place and correct: the per-row loop accepts 5/5 and emits the golden tokens
 (13.ar.272), and the acceptance rule for a sampled mode is the chain rejection sampling of
 `sgl_nvidia_mega/muse_spark/components/spec_sample_split.py` (greedy is its temperature-0 case).
+
+### 13.ar.274 the batched verify's row >= 1 error is the compressor's chunk semantics, not future-row pollution
+
+Decisive experiment: feed only TWO rows (201 at 27992, 361 at 27993) so no row after row 1 exists to pollute
+anything. Against the T = 1 reference at the same positions:
+
+    row0 relRMS=0.00000 top1 361 = 361
+    row1 relRMS=0.30033 top1 362 != 38783
+
+Row 1 is wrong with no future rows, so the divergence is the compressed path's own semantics:
+
+* the reference's `Compressor.forward(x, start_pos)` pools a whole **chunk**: `compress_ratio` consecutive tokens of
+  the chunk become one latent, with the group completed inside the chunk (decode is the one-token case);
+* this tree's `compressor.cuh` is written for T = 1: at ratio 2 the positions 27992 and 27993 are the **same group**,
+  so a two-row launch has both rows writing independent partial states into one `compress_cache` slot -- whichever
+  lands last, neither is the two-position pooled latent;
+* and `sparse_attn`'s cross-row wait covers `kv_post` only: at ratio 1 (layers 20-39) row 1 reads the compressed
+  entry row 0 wrote in the same launch with no ordering.
+
+So step 1 of the landing order is a kernel feature, not harness bookkeeping: make the compressor pool a chunk
+(group state machine across the T rows, the reference's `Compressor.forward`), and add the compressed cache's
+cross-row wait next to the `kv_post` one (both under `SA_SHARED_RING`). Row 0 being exact today is the proof that
+the ring/attention half is already right; the compressed half is what the batch still misses.
