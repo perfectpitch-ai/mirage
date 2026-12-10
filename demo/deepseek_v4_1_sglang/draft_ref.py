@@ -187,6 +187,8 @@ def draft(main_hidden, anchor_ids, start_pos=27992):
     # (13.ar.307d) the OFFICIAL head path: hc collapse + norm + the shared head + the markov walk per slot
     print("[ref-dbg] x (streams) absmean %.5f" % float(x.abs().mean()))
     out_ids, logits, conf = stages[-1].forward_head(x, pre, anchor_ids[:, :1])
+    import numpy as _np2
+    _np2.save("/tmp/ref_outlogits_%d.npy" % int(start_pos), logits.float().cpu().numpy())
     print("[ref-dbg] logits absmax %.3f the row0 top5:" % float(logits.abs().max()))
     print(torch.topk(logits[0, 0].float(), 5))
     return out_ids
@@ -213,19 +215,21 @@ if __name__ == "__main__":
             base = _h.get_tensor("layers.%d.hc_attn_base" % layer).to(device).float()
         with safe_open(os.path.join(CK, idx["layers.%d.hc_attn_scale" % layer]), "pt") as _h:
             scale = _h.get_tensor("layers.%d.hc_attn_scale" % layer).to(device).float()
-        x = _R.flatten(2)
+        x = _R.reshape(-1, HC * HID)
         rq = torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
-        mixes = torch.nn.functional.linear(x, fn) * rq
+        _fn = fn.t() if fn.shape[0] == x.shape[-1] else fn   # the checkpoint stores fn transposed vs the model s [mix_hc, hc_dim]
+        print("[col-dbg] x %s fn %s _fn %s rq %s" % (tuple(x.shape), tuple(fn.shape), tuple(_fn.shape), tuple(rq.shape)), flush=True)
+        mixes = torch.nn.functional.linear(x, _fn) * rq
         pre, post, comb = _hc_split(mixes, scale, base, HC, 20, 1e-6)
         return torch.sum(pre.unsqueeze(-1) * _R, dim=1)
     _st = [np.load(os.path.join(R, "gen_st%02d.npy" % L)) for L in (37, 38, 39)]
     _hcol = [_collapse(a[0], L) for a, L in zip(_st, (37, 38, 39))]
     _hcol1 = [_collapse(a[1], L) for a, L in zip(_st, (37, 38, 39))]
-    _mo = [_hcol]
-    _xi = [_hcol1]
-    h3 = torch.cat([torch.from_numpy(a[0]).reshape(-1).to(torch.bfloat16) if False else torch.from_numpy(a[0]) for a in _mo], dim=-1)
-    h3 = torch.cat(_hcol, dim=-1).bfloat16().unsqueeze(0).unsqueeze(0)
-    h3r1 = torch.cat(_hcol1, dim=-1).bfloat16().unsqueeze(0).unsqueeze(0)
+    # each collapse output is [n][HID]; the cat is [n][3*HID]; batch = 1
+    # (13.ar.330) the streams-copy-0 variant (its slot 0 = the golden 361, the best measured input)
+    _sv = [np.load(os.path.join(R, "gen_st%02d.npy" % L)) for L in (37, 38, 39)]
+    h3 = torch.cat([torch.from_numpy(a[0].reshape(4, 5120)[0]) for a in _sv], -1).to(device).float().reshape(1, -1, 3*args.dim).bfloat16()
+    h3r1 = torch.cat([torch.from_numpy(a[1].reshape(4, 5120)[0]) for a in _sv], -1).to(device).float().reshape(1, -1, 3*args.dim).bfloat16()
     ids = torch.tensor([[201]], dtype=torch.long, device=device)  # the anchor at position 27992
     out = draft(h3, ids, 27992)
     print("[ref] start27992:", out.tolist())
