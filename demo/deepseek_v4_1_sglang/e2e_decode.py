@@ -3720,9 +3720,20 @@ if _GEN_N > 0:
             if _pg is not None:
                 _cp = torch.arange(_pg.shape[1], device=dev, dtype=_pg.dtype)
                 _pg.copy_(_cp.unsqueeze(0).expand(_pg.shape[0], _pg.shape[1]))
+                # (fix 13.ar.284) THE PADDING ROWS (positions left at the eager step s) RUN EVERY NODE TOO: at a
+                # ratio-1 layer they fire ((p+1) % 1 == 0) and their ckv_post / index_k_post stores land on the
+                # SHARED chain -- rows 6,7 (garbage x) clobbered copy0 rows 27992/27993, which rows 0..5 of the
+                # same launch read (measured: L20 row0 0.023 and row1 0.019 vs the sequential steps; L19 exact).
+                # Send the padding rows cache rows AND state to copy 2 (read by nobody): their garbage lands in
+                # scratch and the real chain (copy0/1) matches the sequential run exactly.
+                if T > len(_VT):
+                    _pc = _pg.shape[1]
+                    _pg[len(_VT):] = _cp + 2 * _pc
             _rsx = _sa.w.get("req_slots")
             if _rsx is not None:
                 _rsx.fill_(int(_rsx[0].item()))
+                if T > len(_VT):
+                    _rsx[len(_VT):] = 2
         if os.environ.get("DSV41_E2E_BUFD"):
             os.makedirs(os.path.join(a.out, "bufd"), exist_ok=True)   # (13.ar.283) rank0 may save before the later makedirs
             _rs = attn[2].w.get("req_slots")

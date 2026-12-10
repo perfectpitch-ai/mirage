@@ -19968,3 +19968,24 @@ top1 rows 0..5 = [361, 38783, 33251, 1698, 7709, 81118] = golden, from a single 
 index_k_post fire on EVERY row (n = p + 1 rows of chain), so its remaining difference is specific to that path
 -- the next measurement (L20's window_cache and attn x_out against sequential step 1) separates window from
 compressed.
+
+### 13.ar.284 RESULT: the verify block is BIT-EXACT end to end -- rows 0..2 of ONE T=8 launch match the sequential
+### steps at every sampled layer (L2, L13, L19, L20, L21, L30, L39: relRMS 0.000000) and rows 0..5 emit the
+### golden tokens
+
+The last defect was the padding rows: rows 6-7 keep the eager step's position (27992) and run every node; at a
+ratio-1 layer they fire ((p+1) % 1 == 0) and their ckv_post / index_k_post stores land on the SHARED chain --
+their garbage x clobbered copy0 rows 27992/27993, which rows 0..5 of the same launch read (L20 row0 0.023 and
+row1 0.019 vs the sequential steps, L19 exact; row0 needs no new rows, so a pure-history row diverging proved the
+pollution). The fix routes the padding rows' cache rows and state to copy 2 (read by nobody). With that:
+
+| check | result |
+|---|---|
+| top-1 of rows 0..5, one T=8 launch | [361, 38783, 33251, 1698, 7709, 81118] = golden |
+| row t streams vs sequential step t, every sampled layer | relRMS 0.000000 for t = 0, 1, 2 through L39 |
+| L2 compress_cache post-step | one contiguous chain (copy0 n=13999, rows 13996..13998 = the three groups) |
+| L2 compress_idx | real sparse lists (543, 2016, 2017, 2081, ...), row1 == sequential step1 |
+
+The verify block is now: one staged T=8 launch (window staging rows W+t, newest-first row lists), the compressed
+caches shared as ONE chain (pages identity for every layer that has the table, req_slots all the load's row), the
+padding rows in scratch, per-row positions / compress_lengths / Engram rows, and the compressor's row-ordered ring.
