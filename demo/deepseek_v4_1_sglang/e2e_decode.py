@@ -1046,6 +1046,19 @@ for L in range(a.layers):
         with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_norm.weight"]), "pt") as _h:
             MN_W = _h.get_slice("mtp.0.main_norm.weight")[:].float().to(dev)
 
+        if os.environ.get("DSV41_E2E_CTL_SAME", "0") != "0":
+            # (13.ar.325) THE SAME-CALL CONTROL: the control layer run with the EXACT tensors the main step hands L0
+            # (x, positions, the streams R); its y must equal attn[0] s y (the same class, the same weights, the
+            # same inputs) -- a diff here pins the calling convention or the per-layer state.
+            torch.cuda.synchronize(dev)
+            _y_m = attn[0].w["y"].clone()
+            _y_c = DRAFT_CTL.run(x, positions, R)
+            torch.cuda.synchronize(dev)
+            _d = (_y_c.float() - _y_m.float()).abs()
+            if RANK == 0:
+                log("[ctl-same] y diff max %.6f absmean %.6f (main absmean %.4f)" %
+                    (float(_d.max()), float(_d.mean()), float(_y_m.float().abs().mean())))
+
         def _draft_prefix_kv(_P, _rows):
             """(13.ar.296) the accepted rows' prefix KV: h_cat = the last 3 layers' x_out, main_x =
             main_norm(h_cat @ W_proj), fed through each draft stage's kernel (its kv_post writes the ring)."""
