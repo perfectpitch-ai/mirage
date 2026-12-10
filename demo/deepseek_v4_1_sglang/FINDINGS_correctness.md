@@ -19610,3 +19610,21 @@ cross-node waits the checker finds (the same class of problem 13.ar.157 solved f
 
 Where the flow stands: T = 1 remains the correct serving path (device step 4.02 ms, TPOT 6.44 ms, golden top-1 exact);
 T = 8 is reachable and a two-layer probe runs at 250.6 us.
+
+### 13.ar.268 T = 8 now runs the full 40-layer chain, and row 0 is exact
+
+The plan fix: at T > 1 `hc_post_combine`'s four parts of a token go back to the normal round-robin (four consecutive
+SMs, graph order kept by appending) instead of the 13.ar.156 "lightest list" placement, which is a T = 1 shape and,
+re-derived per token, put tasks on SMs that wait across nodes (the checker's cycle).
+
+Measured with the golden trajectory (row 0 real, rows 1-7 the pool's padding), 40 layers, NKV=0:
+
+| | T = 1 | **T = 8** |
+|---|---|---|
+| device step | 4.02 ms | **5.19-5.32 ms** |
+| row 0, golden top-5 | 5/5 (step 1-6) | **5/5 (steps 1-6), 4/5 at step 0 (a tie)** |
+| row 0, top-1 | exact | **exact on 7 of 7** |
+
+Eight rows cost 1.0-1.2 ms over one: the weights are read once for all of them, which is what makes a six-row verify
+affordable at all. With the draft at ~0.5 ms and five of six accepted, a step of ~5.6 ms is ~1.1 ms a token
+(~880 tok/s); the 2500 target needs the step at 2.4 ms, i.e. the dependency-chain work (stage E) on top.

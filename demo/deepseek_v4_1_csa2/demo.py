@@ -735,7 +735,12 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     # 2134.7 -> 2067.1 us and mean 2144.9 -> 2077.8, 3 of 3 pairs, bit-exact. A number pins the first SM list instead,
     # 0 restoring the round-robin.
     hcp_env = os.environ.get("HCP_SMS", "min")
-    hcp = [tk for tk in after if names[tk[0]] == "streams_out" and tk[0] not in cluster_nodes] if hcp_env else []
+    # (rebuild 2026-12-10, 13.ar.268) T > 1: leave hc_post_combine's tasks to the normal round-robin below. A token's
+    # four parts are then four consecutive lists (four distinct SMs, the concurrent-group rule) and each list keeps
+    # graph order because they are appended. The 13.ar.156 "lightest list" placement is a T = 1 shape (one task a
+    # token) and re-deriving it per token put the four parts on lists that wait across nodes (the checker's cycle).
+    hcp = [tk for tk in after if names[tk[0]] == "streams_out" and tk[0] not in cluster_nodes] \
+        if (hcp_env and T == 1) else []
     cluster_bases = {}
     placed_groups = {}
     # A cluster-8 node cannot have more resident clusters than the device allows (15 on B300: the occupancy API
@@ -789,23 +794,11 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
         lists[sm].insert(j, tk)
 
     hcmin = hcp_env == "min"
-    if T > 1:
-        # (rebuild 2026-12-10, 13.ar.266) at T > 1 a token's hc_post_combine parts (x = 0..3) are one concurrent group
-        # and must sit on distinct SMs; the lightest-list walk below can hand two of them the same list. Place each
-        # token's tasks on the lightest lists it has not used yet, keeping graph order inside each list (_place).
-        _used, _ord = {}, sorted(range(m, sms), key=lambda x: (len(lists[x]), x))
-        for tk in hcp:
-            _y = tk[1][1]
-            _u = _used.setdefault(_y, set())
-            _sm = next(s for s in _ord if s not in _u)
-            _u.add(_sm)
-            _place(tk, _sm)
-    else:
-        for i, tk in enumerate(hcp):
-            if hcmin:
-                _place(tk, _lightest(i))
-            else:
-                lists[(int(hcp_env) + i) % sms].append(tk)
+    for i, tk in enumerate(hcp):
+        if hcmin:
+            _place(tk, _lightest(i))
+        else:
+            lists[(int(hcp_env) + i) % sms].append(tk)
     if hc_light:
         for i, tk in enumerate(mix):
             _place(tk, _lightest(len(hcp) + i))
