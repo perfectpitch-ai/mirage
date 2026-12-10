@@ -1063,6 +1063,19 @@ for L in range(a.layers):
             _ev = _emb_dev[_ids]
             _R = _ev.unsqueeze(1).repeat(1, HC, 1).contiguous()
             x_c = _ev.contiguous()
+            # (13.ar.315) THE STAGING SCHEME (13.ar.314 s root): the draft rows write W+t; their tables list the
+            # staging rows newest-first plus the SHARED ring (rows 0..W-1, the prefix fill s chain); tables_shared
+            # stops run() from rebuilding the per-row default tables.
+            _loc = [(_W_TAB + _t_) for _t_ in range(T)]
+            _rows = []
+            for _t_ in range(T):
+                _rows += [_W_TAB + _j_ for _j_ in range(_t_, -1, -1)]
+                _rows += [((_P - _j_) % _W_TAB) for _j_ in range(_W_TAB - _t_ - 1)]
+            for _st in range(3):
+                DRAFT[_st].tables_shared = True
+                DRAFT[_st].w["positions"].copy_(_pos)
+                DRAFT[_st].w["window_loc"][:T].copy_(torch.tensor(_loc, dtype=torch.int32, device=dev))
+                DRAFT[_st].w["window_rows"][:T].copy_(torch.tensor(_rows, dtype=torch.int32, device=dev).view(T, _W_TAB))
             for _st in range(3):
                 y_c = DRAFT[_st].run(x_c, _pos, _R)
                 _wait(DRAFT[_st], "draft attn %d" % _st)
@@ -3859,7 +3872,13 @@ if _GEN_N > 0:
                 _posw = torch.full((T,), _hpos0 + _rows[-1], dtype=torch.int32, device=dev)
                 _posw[:len(_rows)] = torch.arange(_hpos0 + _rows[0], _hpos0 + _rows[0] + len(_rows),
                                                   dtype=torch.int32, device=dev)
+                # (13.ar.315) the prefix KVs go to the SHARED ring (copy 0 s rows p % W): the fill s window_loc
+                # written directly (the run s window_tables would rebuild the per-row default)
+                _locw = [int(_posw[_i_]) % _W_TAB for _i_ in range(T)]
                 for _st in range(3):
+                    DRAFT[_st].tables_shared = True
+                    DRAFT[_st].w["positions"].copy_(_posw)
+                    DRAFT[_st].w["window_loc"][:T].copy_(torch.tensor(_locw, dtype=torch.int32, device=dev))
                     DRAFT[_st].run(_xf, _posw, None)
                     _wait(DRAFT[_st], "draft warm %d" % _st)
                     _sync()
