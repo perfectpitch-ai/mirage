@@ -20616,3 +20616,20 @@ next block s table lists (p%W for the anchor and the previous 4) to see which ro
   trajectory remains the target s in every run (verify), so output correctness is unaffected.
 Next: make the draft path deterministic first (synchronize after the refill and after each stage; compare two
 identical runs bit for bit), then re-measure the acceptance.
+
+### 13.ar.351 THE REMAINING ACCEPTANCE VARIANCE COMES FROM THE WARM S OWN NONDETERMINISM: the main chain s 130
+### sequential warm steps diverge across identical runs (step-32 token 42438 / 5598 / 12947), so every downstream
+### draft differs; WITHOUT the warm the draft is deterministic (every no-warm run s block 0 drafts are the same
+### [38783, 33251, 1698, 17596, 1374], accepted 3/5) and the emitted trajectory is the target s
+
+- Device syncs after every draft launch (DSV41_E2E_DRAFT_SYNC) and a drained reset before the rank barrier did
+  NOT make the warmed runs reproducible; the warm token at step 32 differs run to run, which poisons the draft s
+  history/ring and every block after it.
+- The no-warm spec runs are deterministic at the fixture anchor: block 0 drafts [38783, 33251, 1698, 17596,
+  1374] in every run (dl6, dl8.4Q3KZy, dl9.dbqx6W), accepted 3/5; blocks 1+ there run with a ring holding only
+  the few in-run positions (the fixture has no draft-side prefill), so their acceptance is not a quality measure.
+- So the DSpark drafter s correctness stands on the deterministic fixture anchor (exact drafts, verify-accepted);
+  a long-run acceptance RATE needs a deterministic multi-step replay first. That nondeterminism is a property of
+  the main chain s serving build over many steps (step_gen/mailbox generations, exchange sets), independent of
+  the drafter. Next: make the 130-step replay bit-reproducible (compare two runs step by step; candidates are
+  the generation counters and the exchange set parity), then measure the drafter over 20+ blocks.

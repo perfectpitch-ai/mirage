@@ -1127,6 +1127,7 @@ for L in range(a.layers):
                     DRAFT[_st].w["window_loc"][:T].copy_(torch.tensor(_loc, dtype=torch.int32, device=dev))
                     _draft_reset(DRAFT[_st])
                     DRAFT[_st].run(_xf, _pos, None)
+                    _dsect()
                     _wait(DRAFT[_st], "draft refill %d" % _st)
                     _sync()
 
@@ -1162,6 +1163,7 @@ for L in range(a.layers):
                 DRAFT[_st].tables_shared = False
                 _draft_reset(DRAFT[_st])
                 DRAFT[_st].run(_xf, _pos, None)
+                _dsect()
                 _wait(DRAFT[_st], "draft prefix %d" % _st)
                 _sync()
             if os.environ.get("DSV41_E2E_DLDUMP") and RANK == 0:
@@ -1271,6 +1273,7 @@ for L in range(a.layers):
                     dist.barrier(GROUP)
                 _draft_reset(_atts[_st])
                 _atts[_st].run(x_c, _pos, _R)
+                _dsect()
                 _wait(_atts[_st], "draft attn %d" % _st)
                 if _DSYNC:
                     torch.cuda.synchronize(dev)
@@ -1291,6 +1294,7 @@ for L in range(a.layers):
                 _aR = _as.view(T, HC, HID).contiguous() if _as is not None else _R
                 _draft_reset(_moes[_st])
                 m_c = _moes[_st].run(_ain, _aR)
+                _dsect()
                 _wait(_moes[_st], "draft moe %d" % _st)
                 _sync()
                 # (13.ar.328) THE MAIN S STREAM CHAIN: the next layer s R is the MOE s streams_out (R = mR), and the
@@ -3056,6 +3060,13 @@ def step():
         _sublayer(i)
 
 
+def _dsect():
+    """(13.ar.351) DETERMINISM FIRST: the draft path s launches are drained after each one. Greedy drafts must be
+    reproducible; measured drafts differed across identical runs (a race). DSV41_E2E_DRAFT_SYNC=0 removes this."""
+    if os.environ.get("DSV41_E2E_DRAFT_SYNC", "1") != "0":
+        torch.cuda.synchronize()
+
+
 def _draft_reset(mod):
     """(13.ar.344) THE PER-LAUNCH RESET the main chain s step() does for every module. The serving build resets
     only 3 of its buffers in-kernel; the rest are the caller s (13.ar.242/248). Without this, a draft module s
@@ -3065,6 +3076,10 @@ def _draft_reset(mod):
         # mode 2: counters + 0xFF slots only, no exchange region -- the main chain resets the exchange with a
         # rendezvous after it; a bare per-launch exchange reset deadlocked (measured, first attempt).
         mod.sk.reset_state_mode(torch.cuda.current_stream().cuda_stream, 2)
+        # (13.ar.351) DRAIN the reset before lining the ranks up: a bare host barrier lets a rank s next launch
+        # race a peer s reset through the exchange, which makes the draft s cross-rank sum timing-dependent
+        # (measured: identical greedy runs produced different drafts even with per-launch device syncs).
+        torch.cuda.synchronize()
         if WORLD > 1:
             dist.barrier()
 
