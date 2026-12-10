@@ -19699,3 +19699,27 @@ target's. Under **temperature 0** (this harness) both distributions are one-hot,
 `argmax(p) == drafted`, i.e. the greedy prefix match the loop uses -- exact for greedy, and the place a sampled mode
 must add the p/q rule. DSpark's confidence head (stage 2) is an extra gate (how many drafts to keep), not the
 distributional rule.
+
+### 13.ar.272 the speculative loop runs correctly end to end: 5/5 accepted, the golden trajectory emitted
+
+`DSV41_E2E_SPEC` now does the whole cycle: draft -> verify -> accept -> KV/position advance -> next draft, and with a
+perfect drafter (the golden next tokens) it accepts everything and emits exactly the reference tokens:
+
+    [spec] step 0: pos 27992 accepted 5/5 drafts, emitted [38783, 33251, 1698, 7709, 81118], next 8180
+    [spec] step 1: pos 27998 accepted 0/5 drafts (the golden draft table is exhausted; the repeat fallback cannot match)
+    [spec] emitted 8 tokens: [361, 38783, 33251, 1698, 7709, 81118, 8180, 10499]
+
+The two bugs the first runs exposed, both fixed here:
+* **position advance**: the eager step has already consumed the token at the current position, so the FIRST verify row
+  belongs at pos+1 -- every row advances before it is fed;
+* **draft index**: row j predicts the token that row j+1 consumes, so the golden draft for row j is the trajectory
+  entry at `pos + 2 + j`, not `pos + 1 + j` (the off-by-one is why the first three runs accepted 0/5).
+
+Bookkeeping that makes the KV right without a rollback: each verify row writes its position's ring slot, and the
+rejected rows are never fed (the loop stops at the first mismatch), so after k accepted drafts the position is
+`p + k + 1` and every slot beyond it still holds what the prefill left -- nothing a reader at `p + k + 1` can see is
+stale.
+
+The drafter is still the golden list (a perfect-drafter check of the loop); the acceptance rule for a sampled mode is
+the chain rejection sampling SGLang uses (`chain_speculative_sampling_triton`, greedy being its temperature-0
+degenerate), and the real drafter is DSpark's markov + low-M head (sgl_nvidia_mega/deepseek_v41/draft.py).

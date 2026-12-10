@@ -3619,15 +3619,23 @@ if _GEN_N > 0:
 
         _p0 = int(positions[0].item())
         _tok0 = int(torch.argmax(_GEN_LOGITS[0]).item())      # the token after the eager step
+        _GOLD = [201] + _fl            # 201: the eager step s token; _fl: the tokens forced into the steps after it
         _emitted = [_tok0]
         for _s in range(_SPEC_N):
-            _draft = _fl[:_BLK] if _fl else [_tok0] * _BLK       # golden drafts (a perfect drafter)
+            # (rebuild 2026-12-10) the golden draft is INDEXED BY POSITION: the trajectory starts with the eager
+            # step s token (201) at pos 27992, so the draft for position p+j is _GOLD[p - 27992 + j]. Taking the
+            # first five entries instead repeats the current token and nothing can ever match (the first runs).
+            _off = _p0 - 27992 + 2   # row j predicts the token consumed by row j+1
+            _draft = ([_GOLD[_off + j] for j in range(_BLK)]
+                      if _GOLD and _off + _BLK <= len(_GOLD) else [_tok0] * _BLK)
             _acc = 0
             _logs = []
             _last = None
             for _j in range(_BLK + 1):                            # verify rows: token i, then the drafts
                 _t = _emitted[-1] if _j == 0 else _draft[_j - 1]
-                _last = _feed(_t, _adv=(_s > 0 or _j > 0))
+                # (rebuild 2026-12-10) EVERY verify row advances first: the eager step already consumed the token at
+                # the current position, so the first row belongs at pos+1 (the off-by-one the first run showed).
+                _last = _feed(_t, _adv=True)
                 _logs.append(_last)
                 if _j < _BLK and _last == _draft[_j]:
                     _acc += 1
