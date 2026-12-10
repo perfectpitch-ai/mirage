@@ -20470,3 +20470,15 @@ path s [0.368, 0.369, 0.349, 0.288]. The wo_a precision path is therefore not th
 13.ar.338 (o_pre content matches at 90.8% sign agreement), what is unexplained is the exact o_q/bf16-o buffer
 alignment and the recovered s vs the reference s (0.52 vs 4.3). Next: pin the sparse_attn output buffer layout
 from the plan (out_buffer offsets for o_q/oa_q), then compare per element.
+
+### 13.ar.340 THE SIGN MATCH WAS SCALE-BLIND: OUR o_pre DIRECTION IS RIGHT BUT ABOUT 1/22 THE OFFICIAL MAGNITUDE
+### (wo_a OUT 0.023 vs 0.507) -- A FLATTER SOFTMAX OVER THE 127/133 EMPTY WINDOW ROWS, NOT A PROJECTION BUG
+
+This run (the bf16 wo_a build): our wo_a_part row 0 absmean 0.02325 against the official o_a group-0 row 0
+0.50721 (a/b 0.046). The official's o_pre 0.1078 times the dequantized wo_a 0.065 summed over 4096 columns gives
+0.507, exactly a random-sign sum; ours is 22x below. Since our e4m3 o_q sign pattern matched the official o_pre
+at 90.8 percent (13.ar.338), the direction is right and the magnitude is missing: a nearly uniform softmax over
+the 127/133 zero rows scales the output by roughly peak-mass over uniform-mass, about 20-25x, with signs
+preserved. So the defect is the attention's SCORE SHARPNESS -- q and/or kv magnitude or the score scale -- not
+wo_a/wo_b, whose weights, e8m0 scales and bf16 path are all verified. Next: compare the official q
+(/tmp/ref_attn_q.npy, absmean 2.142) with ours (the wq_b_part / qr_q buffers) and inspect the score and sink path.
