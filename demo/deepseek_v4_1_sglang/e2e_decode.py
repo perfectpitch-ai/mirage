@@ -1105,6 +1105,7 @@ for L in range(a.layers):
             _pos = torch.full((T,), int(_P + len(_rows) - 1), dtype=torch.int32, device=dev)
             _pos[:len(_rows)] = torch.arange(_P, _P + len(_rows), dtype=torch.int32, device=dev)
             for _st in range(3):
+                _draft_reset(DRAFT[_st])
                 DRAFT[_st].run(_xf, _pos, None)
                 _wait(DRAFT[_st], "draft prefix %d" % _st)
                 _sync()
@@ -1147,6 +1148,11 @@ for L in range(a.layers):
             _evf = _ev.float()
             _xn = (_evf * torch.rsqrt(_evf.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * AN0_W).bfloat16()
             x_c = _xn.contiguous()
+            if os.environ.get("DSV41_E2E_DRAFT_XSCALE", "0") not in ("0", ""):
+                # (13.ar.344) THE x-BINDING PROBE: the staged KV rows came out IDENTICAL (non-rope columns, cos
+                # 1.0) for main_x, token 361 and the noise tokens; scaling x by 100 must change every KV byte
+                # if the kernel reads this x at all.
+                x_c = (x_c.float() * float(os.environ["DSV41_E2E_DRAFT_XSCALE"])).bfloat16().contiguous()
             if os.environ.get("DSV41_E2E_DRAFT_ZERO_R0", "0") != "0" and RANK == 0:
                 x_c = torch.zeros_like(x_c)
             # (13.ar.315) THE STAGING SCHEME (13.ar.314 s root): the draft rows write W+t; their tables list the
@@ -1181,6 +1187,12 @@ for L in range(a.layers):
                 _atts[_st].w["positions"].copy_(_pos)
                 _atts[_st].w["window_loc"][:T].copy_(torch.tensor(_loc, dtype=torch.int32, device=dev))
                 _atts[_st].w["window_rows"][:T].copy_(torch.tensor(_rows, dtype=torch.int32, device=dev).view(T, _W_TAB))
+            if os.environ.get("DSV41_E2E_DBBIND", "0") != "0" and RANK == 0:
+                # (13.ar.344) the x-binding probe: is the graph tensor "x" really reading the launch s x?
+                _a0 = _atts[0]
+                log("[db-bind] x bind ptr %s  x_c ptr %s  w[x] ptr %s  absent %s" % (
+                    hex(_a0.binds.get("x", 0)), hex(x_c.data_ptr()), hex(_a0.w["x"].data_ptr()),
+                    sorted(getattr(_a0, "absent", set()))))
             if os.environ.get("DSV41_E2E_DBDUMP", "0") != "0" and RANK == 0:
                 log("[db] x absmean %.5f pos %s R absmean %.5f" % (
                     float(x_c.float().abs().mean()), _pos[:4].tolist(), float(_R.float().abs().mean())))
@@ -1189,6 +1201,7 @@ for L in range(a.layers):
                 if _DSYNC:
                     torch.cuda.synchronize(dev)
                     dist.barrier(GROUP)
+                _draft_reset(_atts[_st])
                 _atts[_st].run(x_c, _pos, _R)
                 _wait(_atts[_st], "draft attn %d" % _st)
                 if _DSYNC:
@@ -1208,6 +1221,7 @@ for L in range(a.layers):
                 _as = _atts[_st].w.get("streams_out")
                 _ain = _ax.view(T, HID) if _ax is not None else None
                 _aR = _as.view(T, HC, HID).contiguous() if _as is not None else _R
+                _draft_reset(_moes[_st])
                 m_c = _moes[_st].run(_ain, _aR)
                 _wait(_moes[_st], "draft moe %d" % _st)
                 _sync()
@@ -2974,6 +2988,19 @@ def step():
         _sublayer(i)
 
 
+def _draft_reset(mod):
+    """(13.ar.344) THE PER-LAUNCH RESET the main chain s step() does for every module. The serving build resets
+    only 3 of its buffers in-kernel; the rest are the caller s (13.ar.242/248). Without this, a draft module s
+    second launch reuses the first launch s counters/scratch: measured via the KV (non-rope columns frozen at
+    the seed s main_x even with x scaled 100x)."""
+    if getattr(mod, "sk", None) is not None:
+        # mode 2: counters + 0xFF slots only, no exchange region -- the main chain resets the exchange with a
+        # rendezvous after it; a bare per-launch exchange reset deadlocked (measured, first attempt).
+        mod.sk.reset_state_mode(torch.cuda.current_stream().cuda_stream, 2)
+        if WORLD > 1:
+            dist.barrier()
+
+
 def _sync():
     """The ranks back in lockstep. A static layer's sum_store collects every rank's part through the exchange regions,
     so all ranks must run the same kernel: their streams are independent, so without this they drift apart.
@@ -4083,6 +4110,7 @@ if _GEN_N > 0:
                     DRAFT[_st].tables_shared = True
                     DRAFT[_st].w["positions"].copy_(_posw)
                     DRAFT[_st].w["window_loc"][:T].copy_(torch.tensor(_locw, dtype=torch.int32, device=dev))
+                    _draft_reset(DRAFT[_st])
                     DRAFT[_st].run(_xf, _posw, None)
                     _wait(DRAFT[_st], "draft warm %d" % _st)
                     _sync()
@@ -4139,9 +4167,11 @@ if _GEN_N > 0:
                     # the drafter is off, the emitted tokens unchanged. The correctness proof for the DSpark path.
                     # (13.ar.333) THE OFFICIAL PROPOSAL (SGLang sample_from_anchor, model.py forward_spec): the
                     # draft's row 0 predicts the token at _p0+1 = _P, which the target ALREADY knows (the bonus):
-                    # the block's row 0 is that bonus, so the proposals verified are _dt[1:] (4 of them with the
-                    # checkpoint's block_size = 5 = gamma; verify stride = gamma + 1 = 6 rows).
-                    _draft = _dt[1:]
+                    # the block's row 0 is that bonus, so the proposals verified are _dt[1:] (4 of them with the                    # (13.ar.344) THE ALIGNMENT MEASURED RIGHT (with the per-launch reset below): the drafter's
+                    # slot j predicts the block's row-(1+j) token -- _dt[0] is the golden draft at _P+1 (38783 at
+                    # 27994) and three of five are exact. The verified proposals are _dt itself: the block's rows
+                    # are [_emitted[-1]] + _dt (6 rows = the anchor/bonus plus the 5 drafts).
+                    _draft = _dt[:]
             _slog_dbg = globals().pop("_STEP_LOGITS", None)
             _t0 = time.perf_counter()
             # (13.ar.333) rows = [the bonus at _P] + the proposals + a pad row to _NB (the golden drafter has 5

@@ -20518,3 +20518,25 @@ correctly. The monotone row pattern therefore is NOT a KV race: with the same KV
 from the q side (per-row rope/position) or from the o_q buffer's row mapping. Next: dump the q for two rows and
 compare their magnitudes; and check the o_q buffer's row order against the query order (the buffer is the
 sparse_attn node's output, [T][H D] -- confirm the token index's stride).
+
+### 13.ar.344 THE DSPARK DRAFTER WORKS IN THE LOOP: accepted 3/5, drafts [38783, 33251, 1698, 17596, 1374]
+### against golden [38783, 33251, 1698, 7709, 81118] -- THE MISSING PER-LAUNCH reset_state WAS THE ROOT CAUSE
+
+Two defects, both proven by controls:
+1. THE FROZEN wkv: the serving build (-DSTATIC_RESET_IN_KERNEL) resets only 3 buffers in-kernel; the rest are the
+   caller s (13.ar.242/248), and the main chain s step() resets every module once per step. Our draft launches
+   never did, so the wkv GEMM ran on the first (seed) launch only: the staged KV rows non-rope columns were
+   invariant (cos 1.0000) across main_x, token 361, the noise rows AND x scaled by 100 (DSV41_E2E_DRAFT_XSCALE
+   probe; binding verified: binds["x"] set, absent empty). Fix: _draft_reset(mod) = reset_state_mode(stream, 2)
+   (counters + 0xFF slots, no exchange region) + a rank barrier, before EVERY draft seed/stage launch. With it
+   the same probe changes the KV (row128 vs main_x cos 0.186 at x100) and the drafts become the golden ones.
+2. THE PROPOSAL ALIGNMENT: with the fix, slot j predicts the block s row-(1+j) token -- _dt = [38783, 33251,
+   1698, ...] are the tokens at 27994.. (the golden drafts), so the verified proposals are _dt itself and the
+   block rows are [_emitted[-1]] + _dt (6 rows). An earlier shift (_dt[1:]) was measured wrong and reverted.
+
+Measured block 0 (anchor 361@27993, DSV41_E2E_SPEC=1, DSpark drafts):
+  [draft] markov drafts [38783, 33251, 1698, 17596, 1374]   golden [38783, 33251, 1698, 7709, 81118]
+  [spec] accepted 3/5, emitted [38783, 33251, 1698], next 7709 (launch 8.8 ms)
+  [spec] emitted 5 tokens [361, 38783, 33251, 1698, 7709] (golden prefix: OK)
+The drafter s first three proposals are exact and the verify accepts them; the verify still guarantees the emitted
+trajectory. Next: multi-block acceptance-rate measurement and the confidence/rejection-sampling path.
