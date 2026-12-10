@@ -19644,3 +19644,32 @@ expert queue are all in; `TOPK_SM_EXCL` and the three index-layer flags are meas
 The step is what the dependency chain makes it: 4.02 ms at T = 1, 5.2 ms at T = 8 (the weights read once for eight
 rows). With six rows verified and five accepted that is ~1.1 ms a token; 2500 tok/s needs the step at 2.4 ms, which
 is exactly the ~2 ms of dependency serialization (stage E in HANDOFF_mtp.md).
+
+### 13.ar.270 the verify forward needs a SHARED ring and a cross-row wait: T = 8 as it stands is eight independent sequences
+
+T = 8 runs today, but only row 0 is real: `window_tables` builds each row's list from **its own** ring block,
+`loc = t*W + p_t % W`, so a T = 8 build is eight independent sequences sharing one launch. A speculative verify is the
+opposite: six consecutive positions of **one** sequence, which must see each other's KV (row t's attention covers
+positions p..p+t, including the rows written by rows 0..t-1 of the same launch).
+
+Feeding the six golden tokens at positions 27992..27997 (`DSV41_E2E_VERIFY_TOK`, added here) **hangs the launch at
+100 pct GPU**. The reason is structural, not a bug in the harness:
+
+1. the window table is per row (`t*W + ...`), so each row writes and reads its own private ring -- row 1 never sees
+   row 0's KV, i.e. the verify would attend to a one-token history;
+2. even with a shared table (`loc = p_t % W`, `rows = (p_t - j) % W` for every t), `sparse_attn` waits only for
+   **its own token's** `kv_post` (`cnt_wait(kv_cnt + t, 1)`), so row t could read the ring before rows < t have written
+   theirs -- the launch's ordering does not cover it, and the waits then never resolve the way the plan expects (the
+   observed hang).
+
+So the speculative loop's verify requires two kernel changes, in this order:
+
+* **a shared ring for the verify**: the tables take the row index out of the address (`loc = p % W`, `rows =
+  (p - j) % W`), so p..p+5 write six distinct slots of one ring, and the "six sequences" layout stays for any batched
+  use of the same build;
+* **a cross-row dependency**: `sparse_attn` waits for every row's `kv_post` of the launch (a wait on the count of all
+  T tokens, or on `kv_cnt[T-1]` when the rows are ordered) before it reads the ring.
+
+With those two, the verify forward is one launch; acceptance and the KV advance are then pure harness bookkeeping
+(row t's KV is at slot (p+t) % W, and a rejected draft's slot is beyond the accepted position, so it is overwritten
+by the next step's writes before a reader could look at it -- no rollback needed).

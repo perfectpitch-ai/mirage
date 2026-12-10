@@ -3580,6 +3580,42 @@ if _GEN_N > 0:
     log(f"[gen] {_GEN_N} tokens from position {_POS_CUR[0]}, greedy; embedding table on {dev} "
         f"({_emb_dev.numel() * 2 / 2**30:.1f} GiB)")
     _GEN_LOGITS = moe[-1].w["logits"]
+    # (rebuild 2026-12-10, spec decoding) DSV41_E2E_VERIFY_TOK=a,b,c,...: feed those tokens as rows 0..n-1 at
+    # positions POS, POS+1, ...; run one step; dump every row's logits (gen_logits_row{t}.npy). This is the verify
+    # forward of the speculative loop: row t's logits must equal what a single-token step at POS+t would produce
+    # (they are the same forward, just batched).
+    _VT = [int(t) for t in os.environ.get("DSV41_E2E_VERIFY_TOK", "").split(",") if t.strip()]
+    if _VT:
+        assert len(_VT) <= T, f"VERIFY_TOK: {len(_VT)} tokens for T={T}"
+        import numpy as _npv
+        _base = int(positions[0].item())
+        for _t, _tok in enumerate(_VT):
+            _ev = _emb_dev[_tok].float()
+            _xr = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0_dev).to(dtype=torch.bfloat16)
+            x[_t].copy_(_xr)
+            zeros_R[_t].copy_(_emb_dev[_tok].expand(HC, HID))
+            if "x" in attn[0].w:
+                attn[0].w["x"].view(T, HID)[_t].copy_(_xr)
+            for _nm in ("streams", "R"):
+                if _nm in attn[0].w:
+                    _tb = attn[0].w[_nm]
+                    if _tb.numel() == T * HC * HID:
+                        _tb.view(T, HC, HID)[_t].copy_(_emb_dev[_tok].expand(HC, HID))
+            positions[_t] = _base + _t
+        if _HP_TAB_PIN is not None:
+            _w = _W_TAB
+            _loc = [t * _w + ((_base + t) % _w) for t in range(T)]
+            _rows = [t * _w + (((_base + t) - j) % _w) for t in range(T) for j in range(_w)]
+            _HP_TAB_PIN.copy_(torch.tensor(_loc + _rows, dtype=torch.int32))
+        torch.cuda.synchronize(dev)
+        step()
+        torch.cuda.synchronize(dev)
+        for _t in range(len(_VT)):
+            _npv.save(os.path.join(a.out, "gen_logits_row%d.npy" % _t),
+                      _GEN_LOGITS.reshape(-1, _GEN_LOGITS.shape[-1])[_t].float().cpu().numpy())
+        if RANK == 0:
+            log("[vtok] verify forward over %d rows at %d..%d done" % (len(_VT), _base, _base + len(_VT) - 1))
+        raise SystemExit(0)
     # (rebuild 2026-12-10) the per-step reset (see step()): every module of the step, so the counters and the 0xFF
     # slots of all 40 layers are reset once before the step s launches instead of the serving build never doing it.
     if EG_ON:
