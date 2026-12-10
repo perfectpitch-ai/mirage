@@ -1010,7 +1010,9 @@ for L in range(a.layers):
             # cache hit: the same build as attn[0]) -- the draft chain runs stage0 = it (the same code path, the
             # main s own weights) to tell a code-path problem from a weights/config-path problem.
             _t_c = time.perf_counter()
-            DRAFT_CTL = Lm.StaticAttn(0, a.checkpoint, RANK, WORLD, dev, _dout, pos + 8, _dsources, bool(a.pdl),
+            _cdir = os.path.join(a.out, "draft_ctl")
+            os.makedirs(_cdir, exist_ok=True)
+            DRAFT_CTL = Lm.StaticAttn(0, a.checkpoint, RANK, WORLD, dev, _cdir, pos + 8, _dsources, bool(a.pdl),
                                       _dpool, None, mhc=MHC, stats=False, name_prefix="layers.0")
             _ph("DraftCtl", _t_c)
             if RANK == 0:
