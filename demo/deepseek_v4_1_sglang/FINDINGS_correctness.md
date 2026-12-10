@@ -20026,3 +20026,27 @@ topk/compressed reads off by one position -- a ~0.048 logits drift per block tha
 second row's argmax. The fix: the block sets the positions explicitly and does NOT set _GEN_PENDING (the verify
 block's convention). Off-by-one measurement notes: the gen's gen_logits_i corresponds to position 27992+i (i=0 is
 the eager step).
+
+### 13.ar.289 THE DSPARK DRAFTER'S SHAPES PINNED (safe_open on the checkpoint) + the layering it needs
+
+| tensor | shape | note |
+|---|---|---|
+| mtp.0.main_proj.weight | [5120, 15360] F8_E4M3 | 15360 = 3 x 5120: the LAST 3 target layers' hidden concatenated |
+| mtp.0.main_norm.weight | [5120] | after the projection |
+| mtp.{0,1,2}.attn.wq_a / wkv | [1280,5120] / [512,5120] | same as the main layers |
+| mtp.{0,1,2}.attn.wo_b | [5120, 8192] | **16 heads** (main: 8) -- the draft attention needs its own layer build |
+| mtp.{0,1,2}.ffn.gate | [128, 5120] | 128 experts, same as the main |
+| mtp.2.markov_head.embed/head | [129280, 256] BF16 | the markov walk's token embedding / output |
+| mtp.2.confidence_head.proj | [1, 5376] | features = hidden 5120 + markov embed 256 |
+| mtp.2.norm | [5120] | the final norm before the LM head |
+| head.weight | [129280, 5120] | the main model's LM head (shared) |
+
+So the drafter strip = main_proj(cat of the last 3 layers' hidden) -> main_norm -> 3 chained V4.1 layers (16-head
+attention, KV = the projected target hidden) -> the last stage's norm -> the shared LM head; the draft tokens come
+from the markov walk over base_logits (gamma steps: logits = base + head(embed(prev draft token))) and the
+confidence head scores them for the acceptance. Harness work: the draft layers are built with the draft config
+(heads 16) and the mtp weights; the "hidden" input needs the last 3 layers' outputs per position (the harness has
+them per step); the KV = wkv(main_norm(main_proj(cat))) rows per committed position, stored per draft stage.
+
+Implementation of the drafter + the true chain-rejection acceptance is the remaining correctness work
+(13.ar.287/289), then the perf phase.
