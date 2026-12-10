@@ -3742,6 +3742,24 @@ if _GEN_N > 0:
         torch.cuda.synchronize(dev)
         step()
         torch.cuda.synchronize(dev)
+        # (fix 13.ar.281) THE POST-STEP DUMP of the compressed path. The bufd block above runs BEFORE step(), so
+        # its tensors are the EAGER step s leftovers -- every batch-vs-sequential comparison of them read the
+        # wrong phase (13.ar.280 s contradiction: tasks all run, yet the ring looked untouched). Dump after the
+        # sync instead (_p suffix) to see what the verify launch actually wrote.
+        if os.environ.get("DSV41_E2E_BUFD"):
+            import numpy as _npp
+            _bdd = os.path.join(a.out, "bufd")
+            os.makedirs(_bdd, exist_ok=True)
+            for _L2 in (2, 20):
+                for _nm in ("compress_cache", "compress_idx", "compress_lengths", "index_k", "cmp_state"):
+                    _t2 = attn[_L2].w.get(_nm)
+                    if _t2 is not None:
+                        _npp.save(os.path.join(_bdd, "L%d_%s_p.npy" % (_L2, _nm)),
+                                  _t2.detach().float().cpu().numpy())
+            if RANK == 0:
+                _rsp = attn[2].w.get("req_slots")
+                if _rsp is not None:
+                    print("[req_slots post]", _rsp.cpu().numpy().tolist(), flush=True)
         # (rebuild 2026-12-10, structure-verify) THE LAYER-BY-LAYER FORK POINT: for every layer dump the streams
         # the layer returns (20480, the tensor the reference table maps to the fixture L{LL}_st) and the MoE
         # sublayer's x_out (5120, L{LL}_mpost_x), per row. Row t at position 27992+t must equal fixture step t+1.
