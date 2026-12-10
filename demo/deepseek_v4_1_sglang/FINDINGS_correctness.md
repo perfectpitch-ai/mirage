@@ -20167,3 +20167,19 @@ own greedy AcceptGreedy (the argmax chain match) plus the sampled chain rejectio
 reusable kernels to adopt next (sgl_nvidia_mega): spec_step.ops.tree_speculative_sampling_target_only for the
 sampled accept, sm103/markov.py ShardedMarkov for the walk's speed, draft_step.DraftDecode/draft_stage0 for the
 megakernel draft conventions and draft.py's NUMERICS (draft_markov tokens max_abs 0.0) as the validation bars.
+
+### 13.ar.299 dw6: 20 blocks with the DSpark drafts -- the spec path's correctness holds end to end (0/5 every block,
+### the emitted tokens = the golden trajectory, then the model's own continuation); the draft QUALITY is still wrong
+### even with a 20-row filled prefix, so the draft forward's convention (not only the empty window) is the cause
+
+SPEC=20 with DSV41_E2E_SPEC_DSPARK: every block accepted 0/5 while the emitted tokens followed the golden list
+through 28008 and then the model's own greedy continuation (295, 12947, ...) -- 20 blocks, the verify/accept/
+commit path exactly right whatever the drafter. The drafts (the DSpark walk's tokens) stayed wrong even as the
+prefix KV rings filled (20 rows by the last block), which rules out "empty window" as the sole cause: the draft
+forward's conventions differ from the checkpoint's DSpark. Per sgl_nvidia_mega's megakernel draft (the reference
+for the exact semantics): the draft's stage-0 KV comes from the TOKEN IDS' own chain (embedding -> the stage's
+input norm -> q/K/V kernels; draft_stage0.rows_fn), the draft's query input likewise from the token ids, and the
+last stage's collapsed hidden goes through the shared LM head; the markov walk then adds
+markov_w2(markov_w1[prev]) per slot. Our current forward feeds the normed anchor embedding with the main_x-based
+prefix rows -- the wrong chain for stage 0. Next: port the megakernel draft conventions (draft_step.DraftDecode /
+draft_stage0 / sm103/markov.py), or integrate those modules directly (the user's reuse suggestion).
