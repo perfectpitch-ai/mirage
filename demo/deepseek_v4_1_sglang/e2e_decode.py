@@ -1136,6 +1136,10 @@ for L in range(a.layers):
                 _xs = _moes[_st].w.get("x_out")
                 if _xs is not None:
                     m_c = _xs.view(T, HID)
+            if os.environ.get("DSV41_E2E_DLDUMP") and _moes[2].w.get("x_out") is not None:
+                import numpy as _npr4
+                _npr4.save(os.path.join(a.out, "dl_hidden.npy"),
+                           _moes[2].w["x_out"].view(-1, HID).float().cpu().numpy())
                 _wait(DRAFT_MOE[_st], "draft moe %d" % _st)
                 _sync()
                 x_c = m_c
