@@ -20283,3 +20283,15 @@ A clean version would copy only the weight blocks (wq_a/wq_b/wkv/wo_a/wo_b/freqs
 leave the state/binding tensors alone, and it would still need the draft s plan to be unaffected (the hang says a
 counter wait was touched). The next session s control: build a FOURTH StaticAttn with the L0 tensors from the
 start (a fresh layer), not by mutating a built draft.
+
+### 13.ar.324 THE CONTROL S VERDICT: with the MAIN L0 s OWN weights in a freshly built draft stage-0 (and the main
+### L0 s moe), the drafts are STILL wrong ([775, 48837, ...] against the model s [528, 3452, ...]) -- the draft
+### forward s calling convention / state passing is the defect, not the draft weights or config path
+
+The clean control (13.ar.323c: the control layer in its own out dir, stage0 = the layers.0-built layer, its moe =
+the main L0 s) ran to the blocks and rejected every draft. Same class, same weights, same positions -> wrong
+output means the draft chain s INPUT PLUMBING differs from the main s step loop: the prime suspects are the
+streams R the draft hands its layers (the embed expand vs the main chain s hc state), the positions/tables the
+per-layer run is given, and the y/x chaining between attn and moe (the main s step reuses the module s own bound
+streams; the draft rebuilds them per call). The next session s first comparison: run the SAME control layer
+through the MAIN s own step loop (_hop or ai.run with the main s tables) on the same rows and diff the y.
