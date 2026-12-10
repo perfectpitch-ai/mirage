@@ -20445,3 +20445,19 @@ Original fix direction (kept for reference): give the draft attention the same a
 through the hop helpers (AllReduceMHC + PDL), or run each stage's attention per rank and all-reduce its output
 (the MoE's input) on the host before the MoE launch. Correctness first: a host all-reduce per draft stage is
 acceptable. Re-measure stage 0 against /tmp/ref_st0_opre.npy (the official's post-wo_b o, 5120-dim, row 0).
+
+### 13.ar.338 THE DRAFT ATTENTION S o_pre IS PRESENT AND RIGHT-SIGNED IN OUR KERNEL (90.8% sign agreement with the
+### official o at the same anchor); the stage-2-o dump confusion and the o_q buffer layout were the blockers
+
+The DSparkAttention.forward reimplementation (draft_ref, dumps gated to the first call = stage 0) gives the official
+o_pre at anchor 361@27992: absmean 0.1078 (the earlier 0.0145 dumps were STAGE 2's attention overwriting the
+file). Searching our draft attention's o_q node buffer (49152 bytes) for the official group-0 row's sign pattern
+finds a 4096-byte window at offset 7680 with 90.8% agreement -- our o_pre content matches; what is unresolved is
+the buffer's exact row layout (the window stride / where the scale chunks sit: a naive per-32 e8m0 read of the
+tail gives inf, so the scales are not at data_end + row*128).
+
+So the 1/8 s gap is NOT a content-corrupt attention output; the remaining suspects are (a) the o_q -> wo_a group
+arithmetic/layout and (b) the o_q scale-chunk location, i.e. exactly the E4M3 wo_a path (model.py's official keeps
+wo_a in bf16 and never quantizes o). Next: pin the o_q layout from the plan's out_buffer (static_megakernel
+sparse_attn_layer's o_q [T][H D] + scale chunks) and dequantize it; or build the draft attention with the bf16
+path (DSV41_WO_A_BF16=1, which sets wo_a_bf16 and skips o's act_quant entirely, exactly the official).

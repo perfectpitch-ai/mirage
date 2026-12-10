@@ -294,6 +294,57 @@ if _os2.environ.get("DSV41_REF_DBG", "0") != "0":
         return r
     torch.einsum = _ei_dbg
     print("[ref] debug wrappers installed", flush=True)
+    # (13.ar.338) the ATTENTION-INTERNAL fork points the forward hides: o_pre (post sparse_attn, pre act_quant),
+    # o after the act_quant round trip, and the wo_a einsum's output. Reimplements DSparkAttention.forward.
+    _dsa_orig = model.DSparkAttention.forward
+
+    def _dsa_dbg(self, x, start_pos, main_x):
+        _dsa_dbg.n = getattr(_dsa_dbg, "n", 0) + 1
+        _FIRST = _dsa_dbg.n == 1   # (13.ar.338) the stage-0 attention of the first draft() call
+        bsz, seqlen, _ = main_x.size()
+        win = self.window_size
+        rd = self.rope_head_dim
+        main_freqs_cis = self.freqs_cis[start_pos:start_pos + seqlen]
+        main_kv = self.kv_norm(self.wkv(main_x))
+        model.apply_rotary_emb(main_kv[..., -rd:], main_freqs_cis)
+        model.act_quant(main_kv, model.fp8_block_size, model.scale_fmt, model.scale_dtype, True)
+        if start_pos == 0:
+            raise RuntimeError("dbg: start_pos 0 unsupported")
+        bsz, block_size, _ = x.size()
+        freqs_cis = self.freqs_cis[start_pos + seqlen:start_pos + seqlen + block_size]
+        qr = self.q_norm(self.wq_a(x))
+        q = self.wq_b(qr).unflatten(-1, (self.n_local_heads, self.head_dim))
+        model.apply_rotary_emb(q[..., -rd:], freqs_cis)
+        kv = self.kv_norm(self.wkv(x))
+        model.apply_rotary_emb(kv[..., -rd:], freqs_cis)
+        model.act_quant(kv, model.fp8_block_size, model.scale_fmt, model.scale_dtype, True)
+        topk_idxs = model.get_dspark_topk_idxs(win, bsz, block_size, start_pos)
+        self.window_kv_cache[:bsz, start_pos % win] = main_kv.squeeze(1)
+        kv_cat = torch.cat([self.window_kv_cache[:bsz], kv], dim=1)
+        o = model.sparse_attn(q, kv_cat, self.attn_sink, topk_idxs, self.softmax_scale)
+        import numpy as _npz
+        _FIRST and _npz.save("/tmp/ref_attn_opre.npy", o.float().cpu().numpy())
+        _FIRST and _npz.save("/tmp/ref_attn_q.npy", q.float().cpu().numpy())
+        model.apply_rotary_emb(o[..., -rd:], freqs_cis, True)
+        o = o.view(bsz, block_size, self.n_local_groups, -1)
+        model.act_quant(o, model.fp8_block_size, model.scale_fmt, model.scale_dtype, True)
+        _FIRST and _npz.save("/tmp/ref_attn_opre_q.npy", o.float().cpu().numpy())
+        _g = self.n_local_groups
+        _wv = self.wo_a.weight.view(_g, self.o_lora_rank, -1)
+        _sco = getattr(self.wo_a, "scale", None)
+        if _sco is not None:
+            _sc = _sco.float().view(_g, self.o_lora_rank // 32, -1)
+            _wv = _wv.float()
+            _r, _c = _wv.shape[-2], _wv.shape[-1]
+            wo_a = (_wv.view(_g, _r // 32, 32, _c // 32, 32) * _sc[:, :, None, :, None]).reshape(_g, _r, _c)
+        else:
+            wo_a = _wv
+        _oa = torch.einsum("bsgd,grd->bsgr", o, wo_a)
+        _FIRST and _npz.save("/tmp/ref_attn_oa.npy", _oa.float().cpu().numpy())
+        _FIRST and _npz.save("/tmp/ref_attn_woa.npy", wo_a.float().cpu().numpy())
+        return self.wo_b(_oa.flatten(2))
+
+    model.DSparkAttention.forward = _dsa_dbg
 
 if __name__ == "__main__":
     # (13.ar.333) THE OFFICIAL INPUT (model.py Transformer.forward):
