@@ -3839,7 +3839,7 @@ if _GEN_N > 0:
             # (13.ar.302) THE MEGAKERNEL'S KV SOURCE: the prefix rows' KV via the TOKEN ids' own chain (embedding ->
             # the stages' norms -> q/K/V; sgl_nvidia_mega draft_stage0.rows_fn), NOT the main_x projection. The
             # prefix tokens are the emitted trajectory.
-            _ptok = torch.tensor(_emitted[_hpos0 - _p0:_hpos0 - _p0 + _nh], dtype=torch.long, device=dev)
+            _ptok = torch.tensor(_emitted[_hpos0 - 27993:_hpos0 - 27993 + _nh], dtype=torch.long, device=dev)
             for _c0 in range(0, _nh, T):
                 _rows = list(range(_c0, min(_c0 + T, _nh)))
                 _xf = _emb_dev[_ptok[_rows]].contiguous()
