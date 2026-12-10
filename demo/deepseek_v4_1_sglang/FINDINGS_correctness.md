@@ -19397,3 +19397,22 @@ against the step's launches on every rank (a device-side gate, the same gap as 1
 
 Reverted: the tree is back to 13.ar.256 (dumps off the hot path, Engram rows preloaded), which is the state to keep:
 **device step 4.32 ms, TPOT 6.44 ms (155.3 tok/s), top-1 exact on every golden step**, with the host loop.
+
+### 13.ar.258 where the TPOT wall actually goes, and one hypothesis killed (the precomputed x0 table)
+
+A per-step phase instrument (\`DSV41_E2E_PHASE_TIME=1\`) on the host path (serving plan, shared reset, dumps off),
+steps 3-7:
+
+    [phase] pre 1 | step-enqueue 259 | step 内部等待 5732 | argmax+item 84 | writes 178 | sync 17 us
+
+So the wall is **the step's own drain**: ~5.7 ms waiting for the previous replay and the input writes, ~0.55 ms of
+real host work (argmax 85, writes 190, enqueue 270, sync 20). The "2 ms of host overhead" this session was chasing
+does not exist -- the gap between the 4.32 ms device step and the 6.44 ms TPOT is the per-token round trip a host
+loop must pay.
+
+Two candidate micro-optimisations were tried:
+* the two drains are already cheap (the post-write sync is 17 us; the pre-step one is the device drain itself);
+* **precomputing the whole normalised embedding table** (x0 = embed*rsqrt*gamma for every token, so a step is one
+  gather): **regressed catastrophically** -- device step 4.32 -> 174 ms, TPOT 214 ms (4.7 tok/s), reverted. The
+  extra 1.2 GiB table sitting in front of the embedding rows evidently wrecks the step's memory behaviour; not worth
+  chasing further.

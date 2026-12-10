@@ -3797,8 +3797,13 @@ if _GEN_N > 0:
             torch.cuda.synchronize(dev)
             if RANK == 0:
                 log("[recap] re-captured graphs AFTER this step's inputs, before step %d" % _i)
+        _ph_t = [time.perf_counter()] if (RANK == 0 and os.environ.get("DSV41_E2E_PHASE_TIME")) else None
         _GEN_PENDING[0] = _i > 0    # step 0 runs at the fixture's position; later steps advance
+        if _ph_t:
+            _ph_t.append(time.perf_counter())
         step()                      # runs the 40 layers at the current position, writes logits
+        if _ph_t:
+            _ph_t.append(time.perf_counter())
         _GEN_PENDING[0] = False
         _e1.record()
         if RANK == 0 and int(os.environ.get("DSV41_E2E_ZERO_ROW", "0")) == -2 and _i == 1:
@@ -3888,7 +3893,11 @@ if _GEN_N > 0:
                 if RANK == 0 and int(os.environ.get("DSV41_E2E_ZERO_ROW", "0")) == -2:
                     _ck = float(attn[0].w["window_cache"].view(torch.uint8).float().sum())
                     log("[kvck] after wipe, L0 cache byte-sum = %.1f" % _ck)
+        if _ph_t:
+            _ph_t.append(time.perf_counter())
         _tok = int(torch.argmax(_GEN_LOGITS[0]).item())          # greedy sample (drains the step)
+        if _ph_t:
+            _ph_t.append(time.perf_counter())
         _force = os.environ.get("DSV41_E2E_GEN_FORCE")
         # GEN_FORCE may be a comma list: the token fed into step _i+1 is entry _i. That lets a run follow
         # the golden trajectory exactly (201, 361, 38783, ...) and compare each step's logits with the
@@ -3919,7 +3928,15 @@ if _GEN_N > 0:
                 _t = attn[0].w[_nm]
                 if _t.numel() == T * HC * HID:
                     _t.view(T, HC, HID)[0].copy_(_emb_dev[_tok].expand(HC, HID))
+        if _ph_t:
+            _ph_t.append(time.perf_counter())
         torch.cuda.synchronize(dev)
+        if _ph_t:
+            _ph_t.append(time.perf_counter())
+        if RANK == 0 and _ph_t:
+            _d = [(b - a) * 1e6 for a, b in zip(_ph_t, _ph_t[1:])]
+            log("[phase] step %d: pre %.0f | step-enqueue %.0f | step-sync %.0f | argmax+item %.0f | writes %.0f | sync %.0f us"
+                % (_i, _d[0], _d[1], _d[2], _d[3], _d[4], _d[5]))
         if RANK == 0 and _DUMPS:
             import numpy as _npx
             _npx.save(os.path.join(a.out, f"xin_{_i}.npy"),
