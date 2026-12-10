@@ -19312,3 +19312,14 @@ The reset is now 12-18 us enqueue + 30-45 us fill; what remains between this (4.
 serving" 2.6 ms is the dependency waits themselves plus the cross-rank rendezvous (150-270 us, with occasional
 multi-ms spikes that show as step jitter). The waits are the correctness; the spikes are the next target (a lighter
 rendezvous, or tolerating skew by moving the reset one step ahead).
+
+### 13.ar.254 eight-step golden run: 7 of 7 comparable steps top-1 exact; 4.51-4.79 ms a step
+
+\`DSV41_E2E_GEN=8\` over the golden trajectory (serving plan, shared per-step reset). Step time settles at
+**4.51-4.79 ms** (was 4.79 at step 0), TPOT (wall, all 80 launches queued back to back) **6.92 ms median = 144.5
+tok/s** -- the wall figure carries the input writes, the per-step reset rendezvous and the host head.
+
+Golden top-k, step i against the golden prediction for that step: **top-1 exact on every comparable step (0-6)** and
+top-5 **5/5 at steps 1-6** (step 0 is 4/5: rank 5 is a tie the golden file lists differently, top-1 exact).
+
+This is the state of the performance line before MTP: one token a step, 40 layers, TP8, correct end to end.
