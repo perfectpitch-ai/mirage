@@ -20502,3 +20502,12 @@ non-causal block every query sees 5 draft rows + the window; our monotone decay 
 read of the same tables would produce. Next: verify whether the sparse_attn task applies a position mask to the
 listed rows (window_rows) and, if so, which condition; then align the row set per query with the official's
 topk list and re-measure the o row pattern.
+
+KERNEL POINTER (next session): sparse_attn.cuh has NO causal test on the listed rows -- it reads whatever
+window_rows lists -- so the new non-causal tables are read as intended. The risk is the KV WAIT, not the mask:
+the comment at 13.ar.278 (lines 1498-1520) says the wait added for verify blocks covers the rows a query reads
+through wr[1..] as "earlier launches' rows" because a decode step's only same-launch row is wr[0]. Our block
+tables make row t read PEER-STAGED rows BOTH earlier and LATER in the block (wr[1..] = W+j for j > t too), so the
+wait's coverage must be checked for l > t: a future row's kv_post may not have run, and the read would take the
+0xFF/zero slot. That would degrade exactly the later/earlier rows differently -- the monotone shape measured
+here. Verify the wait's row range (it must cover every staged row the table lists, not just l < t).
