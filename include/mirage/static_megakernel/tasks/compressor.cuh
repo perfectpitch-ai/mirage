@@ -105,6 +105,16 @@ __device__ __forceinline__ void compressor_task(float const *part,
       // the framework's ring: row (request slot) R + p % R holds kv | score
       float *const st0 = state + (size_t)req[t] * R * 2 * D;
       float kv_o[8], sc_o[8]; // the other slot (an earlier launch wrote it)
+#ifdef SA_SHARED_RING
+      // (rebuild 2026-12-10, 13.ar.275) A VERIFY'S ROWS ARE CONSECUTIVE POSITIONS OF ONE REQUEST: the firing row's
+      // pooling reads the slot the row BEFORE it wrote, in an earlier task of THIS launch. The ring KV only needed
+      // the write to be visible; a compressed latent is a pooled, order-dependent value, so the row must also be
+      // complete. The node's counter counts finished tasks and is added at the end of each, so waiting for `t`
+      // orders rows 0..t-1 ahead of row t. Task 0 never waits, so there is no cycle.
+      if (fires && t > 0) {
+        cnt_wait(done_cnt, (uint32_t)t);
+      }
+#endif
       if (fires) {
         float4 const *a =
             reinterpret_cast<float4 const *>(st0 + (1 - slot) * 2 * D + c);

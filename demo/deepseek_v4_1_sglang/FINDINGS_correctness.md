@@ -19774,3 +19774,28 @@ So step 1 of the landing order is a kernel feature, not harness bookkeeping: mak
 (group state machine across the T rows, the reference's `Compressor.forward`), and add the compressed cache's
 cross-row wait next to the `kv_post` one (both under `SA_SHARED_RING`). Row 0 being exact today is the proof that
 the ring/attention half is already right; the compressed half is what the batch still misses.
+
+### 13.ar.275 ordering the compressor's chunk pooling is not the row >= 1 error; the indexer's cross-row dependency is
+
+Two changes tested on the six-row verify (one launch, `-DSA_SHARED_RING`):
+
+| | row0 | row1 | row2 |
+|---|---|---|---|
+| before | 0.00000 | 0.30033 | 1.57185 |
+| compressor chunk ordering added (`cnt_wait(done_cnt, t)` before the pool reads the other slot) | 0.00000 | **0.28642** | **1.57185** |
+
+The compressor's ordering moves row 1 by 0.014 and leaves row 2 untouched, so the pooled latent's ordering is not
+what the later rows trip on. What is left is the **indexer**: `index_k` is written per position (by `index_k_post`)
+and the indexer's score for row t runs over **every position up to p_t**, i.e. it reads the `index_k` rows that rows
+< t wrote in the same launch, with no cross-row wait. A wrong top-k then makes the compressed attention of that row
+attend the wrong candidates -- a small effect at row 1 (the new row is one of many candidates) and a large one at
+row 2 (two new rows, and the ranking is what picks the 512 of thousands).
+
+So the next change is the same pattern as `kv_post`, in the indexer: before scoring, wait for the rows before this
+one's `index_k_post` (and the same for `compress_idx`'s producer if it lags). That is the last dependency in the
+verify path that is ordered by something other than the ring.
+
+Also recorded here for the record: the compressed KV write and the ring write are different in kind -- the ring is one
+row a position, position-indexed, stateless; the compressed latent is one row a GROUP, order-dependent (softmax over
+the group's R slots, a state ring `[slots][R][2][D]`), and it is consumed through `compress_cache` + `index_k` +
+`compress_idx`. Both must be made per-row-ordered for the batched verify, and the compressor one is now in.
