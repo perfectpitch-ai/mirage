@@ -1100,6 +1100,10 @@ for L in range(a.layers):
             # (13.ar.296) the trailing rows repeat the LAST accepted row: their kv_post rewrites the same ring row
             # with the same value (a duplicate, harmless), where zeros at future positions would clobber it.
             _pad_x = _mx[len(_rows) - 1]
+            if os.environ.get("DSV41_E2E_DRAFT_FILLZERO", "0") not in ("0", ""):
+                # (13.ar.349) a DIRECTIONAL probe: kv_norm is scale-invariant, so x100 was blind; zeros make the
+                # fill s KV zero. If the next draft is unaffected, the fill does not reach its window.
+                _mx = torch.zeros_like(_mx)
             if os.environ.get("DSV41_E2E_DRAFT_FILLX", "0") not in ("0", ""):
                 # (13.ar.348) THE PREFIX-FILL PROBE: scaling the fill s main_x by 100 must change the ring rows
                 # the fill writes. If the next block s drafter is unaffected, the fill s writes are not reaching

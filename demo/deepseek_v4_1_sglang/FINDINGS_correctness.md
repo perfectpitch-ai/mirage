@@ -20586,3 +20586,15 @@ main_hidden for some rows (the verify launch s row-to-position mapping), and the
 ### were 1/5, 0/5, 3/5, 0/5 -- indistinguishable from the unprobed variance, and the row dump was gated on the
 ### wrong env name (DBDUMP; the prefix dump now uses DLDUMP). Next: rerun with DSV41_E2E_DLDUMP=1 and FILLX=100
 ### and read dl_prefix_st0_wc.npy rows 91..96 (which rows the fill writes, and whether their bytes move with x100).
+
+### 13.ar.349 THE PREFIX FILL REACHES THE DRAFTER (zero-filling its main_x changes the drafts and drops every
+### accept), AND kv_norm IS SCALE-INVARIANT SO THE x100 PROBE WAS BLIND -- the one-block lag is in the CONTENT the
+### fill writes or in the draft s per-block state, not in the fill s reach
+
+- FILLZERO (fill main_x = 0): accepts 0/5 everywhere and the drafts change to [438, 223, 19, 72, 19789] /
+  [72, 3174, 12743, ...] -- so the fill s writes are read by the next draft. (The x100 probe was blind because
+  kv_post applies kv_norm, an RMSNorm: scaling x leaves the normed KV unchanged; only direction changes matter.)
+- Baseline (no probe): accepts vary 0-4/5 and blocks 2+ often repeat the previous block s token run.
+Next: compare the CONTENT the fill writes for a known position against an independent computation (e.g. run
+the draft forward with that position as a staging row and diff the bytes), and dump the draft s ring rows the
+next block s table lists (p%W for the anchor and the previous 4) to see which row carries stale content.
