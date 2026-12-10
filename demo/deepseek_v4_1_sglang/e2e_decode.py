@@ -3814,18 +3814,42 @@ if _GEN_N > 0:
                         globals()["_MW2"] = _h.get_slice("mtp.2.markov_head.head.weight")[:].to(dev).float()
                 _prev = int(_emitted[-1])
                 _dt = []
+                _slog = []
                 for _j in range(_NB - 1):
                     _lg = _dl[_j].float() + torch.mv(globals()["_MW2"], globals()["_MW1"][_prev])
+                    _slog.append(_lg)
                     _prev = int(torch.argmax(_lg).item())
                     _dt.append(_prev)
+                globals()["_STEP_LOGITS"] = _slog
                 if RANK == 0:
                     log("[draft] block %d markov drafts at %d: %s (golden drafts %s)" % (_s, _P, _dt, _draft))
+            _slog_dbg = globals().pop("_STEP_LOGITS", None)
             _t0 = time.perf_counter()
             _out = _block_launch([_emitted[-1]] + _draft, _P)
             _k = 0
-            while _k < _BLK and _out[_k] == _draft[_k]:
-                _k += 1
-            _bonus = _out[_k]
+            _TEMP = float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0"))
+            if _TEMP > 0 and _slog_dbg is not None:
+                # (13.ar.297) THE CHAIN REJECTION SAMPLING (the reference s AcceptSampling): accept draft j with
+                # probability min(1, p_target(t_j)/p_draft(t_j)); on the first rejection, the replacement comes from
+                # the normalized residual (p_target - p_draft)+. Temperature T on both distributions.
+                _vl = _GEN_LOGITS
+                while _k < _BLK:
+                    _pd = torch.softmax(_slog_dbg[_k] / _TEMP, -1)
+                    _pt = torch.softmax(_vl[_k].float() / _TEMP, -1)
+                    _tj = int(_draft[_k])
+                    _u = float(torch.rand(()))
+                    if _u < min(1.0, float(_pt[_tj] / _pd[_tj].clamp_min(1e-9))):
+                        _k += 1
+                        continue
+                    _res = (_pt - _pd).clamp_min(0)
+                    _bonus = int(torch.multinomial(_res / _res.sum().clamp_min(1e-30), 1))
+                    break
+                else:
+                    _bonus = int(torch.argmax(_vl[_k].float()))
+            else:
+                while _k < _BLK and _out[_k] == _draft[_k]:
+                    _k += 1
+                _bonus = _out[_k]
             _t1 = time.perf_counter()
             if os.environ.get("DSV41_E2E_DUMPS"):
                 _db = os.path.join(a.out, "spec")
