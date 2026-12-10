@@ -1050,7 +1050,9 @@ for L in range(a.layers):
             three stages of attn -> moe chained through the modules' y; the last stage's moe carries the shared head.
             Returns its [T][V] logits. The prefix KV rows (wkv(main_x)) are NOT yet filled -- the first blocks' draft
             windows are empty, a degraded drafter; the loop's correctness is unaffected."""
-            _pos = torch.arange(_P, _P + T, dtype=torch.int32, device=dev)
+            # (13.ar.311) THE OFFICIAL S QUERY OFFSET: the draft rows sit at start_pos+1 .. start_pos+block (the MTP
+            # convention: the row at a position predicts the token at that position), one ahead of our block s first row.
+            _pos = torch.arange(_P + 1, _P + 1 + T, dtype=torch.int32, device=dev)
             # (13.ar.300) the reference's forward_embed: the RAW token embedding (the stage's attn_norm normalizes
             # inside; pre-norming here double-normalizes)
             # (13.ar.305) THE OFFICIAL DRAFT INPUT (model.py forward_embed): draft_input_ids[:, 0] = the anchor,
