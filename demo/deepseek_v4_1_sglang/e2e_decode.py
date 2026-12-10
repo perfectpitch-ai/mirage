@@ -1114,6 +1114,9 @@ for L in range(a.layers):
                 _atts[_st].w["positions"].copy_(_pos)
                 _atts[_st].w["window_loc"][:T].copy_(torch.tensor(_loc, dtype=torch.int32, device=dev))
                 _atts[_st].w["window_rows"][:T].copy_(torch.tensor(_rows, dtype=torch.int32, device=dev).view(T, _W_TAB))
+            if os.environ.get("DSV41_E2E_DBDUMP", "0") != "0" and RANK == 0:
+                log("[db] x absmean %.5f pos %s R absmean %.5f" % (
+                    float(x_c.float().abs().mean()), _pos[:4].tolist(), float(_R.float().abs().mean())))
             for _st in range(3):
                 y_c = _atts[_st].run(x_c, _pos, _R)
                 _wait(_atts[_st], "draft attn %d" % _st)
