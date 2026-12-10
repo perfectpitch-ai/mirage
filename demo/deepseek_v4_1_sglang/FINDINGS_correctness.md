@@ -20482,3 +20482,8 @@ the 127/133 zero rows scales the output by roughly peak-mass over uniform-mass, 
 preserved. So the defect is the attention's SCORE SHARPNESS -- q and/or kv magnitude or the score scale -- not
 wo_a/wo_b, whose weights, e8m0 scales and bf16 path are all verified. Next: compare the official q
 (/tmp/ref_attn_q.npy, absmean 2.142) with ours (the wq_b_part / qr_q buffers) and inspect the score and sink path.
+
+### 13.ar.341 THE q MAGNITUDE IS NOT THE 22x: our wq_b_part absmean 1.889 vs the official post-rope q 2.650 (a/b
+### 0.61, cos 0.17 -- the buffer is PRE-rope, so the direction is not comparable); a 0.6x score scale cannot
+### flatten a ~14-score softmax 22x. The remaining suspects are the kv rows the queries actually read and the
+### score/sink epilogue, not q.

@@ -1230,7 +1230,7 @@ for L in range(a.layers):
                                         _nm, tuple(_f.shape), [round(float(x), 4) for x in _f.flatten()[:16]]))
                                 except Exception as _e2:
                                     log("[hid-dbg] attn0 %s view failed %s" % (_nm, _e2))
-                        for _nm in ("wo_a_part", "wo_b_part", "oa_q"):
+                        for _nm in ("wo_a_part", "wo_b_part", "oa_q", "wq_b_part", "qr_q"):
                             _b = _atts[_st].bufs[0].get(_nm)
                             if torch.is_tensor(_b):
                                 import numpy as _npa
