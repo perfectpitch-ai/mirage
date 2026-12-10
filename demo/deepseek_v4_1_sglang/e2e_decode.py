@@ -4240,15 +4240,13 @@ if _GEN_N > 0:
                           _st.view(-1, HC * HID).float().cpu().numpy())
             if _L < len(moe):
                 _mo = moe[_L].w.get("x_out")
+                _mxo_src = _mo
                 if _mo is not None:
                     _npv.save(os.path.join(a.out, "gen_mo%02d.npy" % _L),
                               _mo.view(-1, HID).float().cpu().numpy())
-                _mx = moe[_L].w.get("x_out")
-            if _L in (37, 38, 39):
-                _mxo = moe[_L].w.get("x_out")
-                if _mxo is not None:
+                if _L in (37, 38, 39) and _mxo_src is not None:
                     _npv.save(os.path.join(a.out, "gen_mox%02d.npy" % _L),
-                              _mxo.view(-1, HID).float().cpu().numpy())
+                              _mxo_src.view(-1, HID).float().cpu().numpy())
         for _t in range(len(_VT)):
             _npv.save(os.path.join(a.out, "gen_logits_row%d.npy" % _t),
                       _GEN_LOGITS.reshape(-1, _GEN_LOGITS.shape[-1])[_t].float().cpu().numpy())
