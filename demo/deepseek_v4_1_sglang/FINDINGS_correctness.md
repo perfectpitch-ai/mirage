@@ -22945,3 +22945,28 @@ the sync used to take. No net gain, slightly worse median, plus a new implicit r
 ("no host read of draft outputs") - reverted, not shipped.
 Verdict: negative result. Do not remove that synchronize without also removing the
 host read.
+
+
+### 13.ar.458 NEGATIVE: THE MARKOV WALK IS LATENCY-BOUND, NOT BANDWIDTH-BOUND (BF16 HEAD REVERTED)
+
+The head is `[129280, 256]`, loaded with `.float()` = **132.4 MB of FP32**, read five
+times per block (662 MB) although the checkpoint stores BF16 and bf16->fp32 is exact.
+A Triton matvec reading the BF16 table (66 MB, fp32 accumulate, switchable via
+`DSV41_MARKOV_KERNEL`) was added and measured on single arm
+`e2e40_markovkern.huKPoy`:
+
+| | FP32 torch.mv | BF16 kernel |
+|---|---:|---:|
+|markov span|0.526 ms|0.545 ms|
+|bytes per block|662 MB|331 MB|
+|effective bandwidth|1.25 TB/s|0.61 TB/s|
+|block median|10.54|10.58|
+
+The gate stayed green (557/557 IDs, 130 records) - the different reduction order
+flipped nothing - but halving the bytes changed nothing, which proves the 0.53 ms is
+**five dependent kernel launches (~0.1 ms each), not memory traffic**. Reverted: it
+is a numerics change for no gain.
+
+What would actually move it: ONE persistent kernel doing the five steps with an
+grid-wide barrier between them (cooperative launch). Triton has no grid sync, so that
+is a small CUDA kernel, worth ~0.3 ms. Recorded as the only remaining option there.
