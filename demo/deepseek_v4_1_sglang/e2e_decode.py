@@ -1132,11 +1132,28 @@ for L in range(a.layers):
             if len(_DHIST) > 256:
                 del _DHIST[:len(_DHIST) - 256]
 
+        _draft_ring_initialized = [False]
+        _draft_refill_mode = os.environ.get("DSV41_DRAFT_REFILL_MODE", "full")
+        assert _draft_refill_mode in ("full", "audit", "incremental")
+        _draft_ring_audits = []
+
         def _draft_refill():
-            """Rewrite the draft stages' whole window ring from the history (chunks of T rows; the pad rows repeat
-            the newest position, which rewrites the same slot with the same value)."""
+            """Full-rebuild oracle, or initialized accepted-prefix incremental ring.
+
+            Draft forward writes only staging rows W+t. The accepted-prefix writer
+            updates ring positions p%W. Initialize once from all128 real prompt/
+            processed rows before ever skipping a rebuild. Audit remains the old
+            full-rebuild execution after byte-checking the incremental state.
+            """
             if not _DHIST:
                 return
+            _audit_before = None
+            if _draft_ring_initialized[0]:
+                if _draft_refill_mode == "incremental":
+                    return
+                if _draft_refill_mode == "audit":
+                    torch.cuda.synchronize(dev)
+                    _audit_before = [d.w["window_cache"].reshape(-1,d.w["window_cache"].shape[-1])[:_W_TAB].clone() for d in DRAFT]
             _h = _DHIST[-128:]
             for _c0 in range(0, len(_h), T):
                 _ch = _h[_c0:_c0 + T]
@@ -1158,6 +1175,31 @@ for L in range(a.layers):
                     _dsect()
                     _wait(DRAFT[_st], "draft refill %d" % _st)
                     _sync()
+            _draft_ring_initialized[0] = True
+            if _audit_before is not None:
+                _rec = dict(newest_position=int(_h[-1][0]),rank=RANK,stages=[])
+                for _st, _old_ring in enumerate(_audit_before):
+                    _ring = DRAFT[_st].w["window_cache"].reshape(-1,DRAFT[_st].w["window_cache"].shape[-1])[:_W_TAB]
+                    _bad = (_ring != _old_ring).reshape(_W_TAB,-1).any(1).nonzero().flatten().cpu().tolist()
+                    _rec["stages"].append(dict(stage=_st,bit_equal=not _bad,mismatch_rows=_bad,mismatched_bytes=int((_ring!=_old_ring).sum())))
+                _all = [None]*WORLD
+                dist.all_gather_object(_all,_rec,group=GROUP)
+                _draft_ring_audits.append(_all)
+                if RANK == 0:
+                    with open(os.path.join(a.out,"draft_incremental_ring_audit.json"),"w") as _f:
+                        json.dump(_draft_ring_audits,_f,indent=2)
+                assert all(v["bit_equal"] for rec in _all for v in rec["stages"]), "incremental draft ring differs from full-rebuild oracle: %s" % _all
+
+        _draft_kv_mode = os.environ.get("DSV41_DRAFT_KV_WRITER", "full")
+        assert _draft_kv_mode in ("full", "audit", "writer")
+        _DRAFT_KV_WRITERS = []
+        _draft_kv_audits = []
+        if _draft_kv_mode != "full":
+            from draft_kv_writer import DraftKvWriter
+            for _st, _d in enumerate(DRAFT):
+                _DRAFT_KV_WRITERS.append(DraftKvWriter(_d, os.path.join(a.out,"draft_kv_writer","rank%d" % RANK,"stage%d" % _st), dev))
+            if RANK == 0:
+                log("[draft-kv-writer] exact projection grids %s" % [w.grid_contract for w in _DRAFT_KV_WRITERS])
 
         def _draft_prefix_kv(_P, _rows):
             """(13.ar.296) the accepted rows' prefix KV: main_x from the target layers' INPUT streams, fed through
@@ -1197,11 +1239,34 @@ for L in range(a.layers):
                 if "draft_rows" in DRAFT[_st].w:
                     DRAFT[_st].w["draft_rows"].fill_(-1)
                     DRAFT[_st].w["draft_history_len"].zero_()
-                _draft_reset(DRAFT[_st])
-                DRAFT[_st].run(_xf, _pos, None)
-                _dsect()
-                _wait(DRAFT[_st], "draft prefix %d" % _st)
-                _sync()
+                if _draft_kv_mode == "full":
+                    _draft_reset(DRAFT[_st])
+                    DRAFT[_st].run(_xf, _pos, None)
+                    _dsect()
+                    _wait(DRAFT[_st], "draft prefix %d" % _st)
+                    _sync()
+                else:
+                    _original = None
+                    if _draft_kv_mode == "audit":
+                        _draft_reset(DRAFT[_st])
+                        DRAFT[_st].run(_xf, _pos, None)
+                        _dsect()
+                        _wait(DRAFT[_st], "draft prefix original %d" % _st)
+                        _sync()
+                        _original = DRAFT[_st].w["window_cache"].clone()
+                    _writer = _DRAFT_KV_WRITERS[_st]
+                    _writer.sk.reset_state_mode(torch.cuda.current_stream().cuda_stream, 0)
+                    _writer.run(_xf, _pos)
+                    torch.cuda.synchronize(dev)
+                    if _original is not None:
+                        _cache = DRAFT[_st].w["window_cache"]
+                        _local = dict(stage=_st,rank=RANK,position=int(_P),rows=list(_rows),bit_equal=torch.equal(_original,_cache),mismatched_bytes=int((_original!=_cache).sum()))
+                        _all = [None]*WORLD
+                        dist.all_gather_object(_all,_local,group=GROUP)
+                        _draft_kv_audits.append(_all)
+                        if RANK == 0:
+                            with open(os.path.join(a.out,"draft_kv_writer_audit.json"),"w") as _f:json.dump(_draft_kv_audits,_f,indent=2)
+                        assert all(v["bit_equal"] for v in _all), "KV-only writer differs from original projection/store: %s" % _all
             if os.environ.get("DSV41_E2E_DLDUMP") and RANK == 0:
                 import numpy as _npf
                 for _st in range(3):
@@ -4221,6 +4286,20 @@ if _GEN_N > 0:
             torch.cuda.synchronize(dev)
             step()
             torch.cuda.synchronize(dev)
+            if os.environ.get("DSV41_NCU_MOE_OPERANDS") and int(_P) in (27997,28001):
+                _dir = os.environ["DSV41_NCU_MOE_OPERANDS"]
+                os.makedirs(_dir,exist_ok=True)
+                for _li in (0,13,20,39):
+                    # This validated path binds MoE x to the attention's x_out.
+                    # Check the live pointer rather than trusting named stand-ins.
+                    _input = attn[_li].w["x_out"]
+                    assert int(moe[_li].sk.get_binding("x")) == _input.data_ptr(), (_li,"MoEinputbindingchanged")
+                    _dst = os.path.join(_dir,"P%d_L%d_rank%d.pt" % (_P,_li,RANK))
+                    if not os.path.exists(_dst):
+                        torch.save(dict(x=_input.detach().cpu(),positions=positions.detach().cpu(),layer=_li,rank=RANK,
+                                        flags=moe[_li].flags,
+                                        environment={k:v for k,v in os.environ.items() if k.startswith(("DSV41_MOE_","DSV41_MEGA_","STATIC_RING_"))},
+                                        routed_rows=moe[_li].sk.read(0,"buf:routed_rows")),_dst)
             return [int(torch.argmax(_GEN_LOGITS[_t]).item()) for _t in range(_NB)]
 
         def _valid_index_rows(_tensor, _valid):
@@ -4264,8 +4343,13 @@ if _GEN_N > 0:
         _spec_eg = None
         if EG_ON and _SPEC_DYNAMIC_EG:
             from spec_engram_inputs import SpecEngramInputs
+            _engram_impl = os.environ.get("DSV41_SPEC_ENGRAM_IMPL", "scalar")
+            assert _engram_impl in ("scalar", "batched_mmap", "audit")
+            if _engram_impl != "scalar":
+                from spec_engram_inputs_fast import BatchedSpecEngramInputs
             assert len(ids) == pos, "spec Engram prompt must match the prefill dump's token count"
-            _spec_eg = SpecEngramInputs(a.checkpoint, tok, dev)
+            _spec_eg = (SpecEngramInputs if _engram_impl == "scalar" else BatchedSpecEngramInputs)(a.checkpoint, tok, dev)
+            _spec_eg_oracle = SpecEngramInputs(a.checkpoint, tok, "cpu") if _engram_impl == "audit" else None
             _eg_gate = _spec_eg.assert_fixture(ids, dec_tok, {
                 host: os.path.join(PRE, "layers", "step1", "L%02d_eg_emb.f32" % layer)
                 for host, layer in EG_HOST.items() if layer < a.layers})
@@ -4284,6 +4368,10 @@ if _GEN_N > 0:
             # never enter the next call's history.
             _prefix = list(ids) + [int(dec_tok)] + list(_emitted[:-1])
             _eg_rows_now = _spec_eg.rows_for(_prefix, _toks)
+            if _spec_eg_oracle is not None:
+                _expected_rows = _spec_eg_oracle.rows_for(_prefix, _toks)
+                for _host, _values in _eg_rows_now.items():
+                    assert torch.equal(_values.cpu(), _expected_rows[_host]), "batched Engram differs from scalar actual-history oracle at host%d" % _host
             for _host, _values in _eg_rows_now.items():
                 if _host in EG_EMB and _host < a.layers:
                     EG_EMB[_host][:len(_toks)].copy_(_values)
@@ -4470,350 +4558,379 @@ if _GEN_N > 0:
             assert [int(dec_tok)] + _emitted == _stock_teacher_ids[:len(_emitted)+1]
             _SPEC_N = len(_stock_teacher_blocks)
             if RANK == 0:log("[stock-teacher] DIAGNOSTIC_ONLY %d blocks from P%d; target predictions recorded, stock tokens forced for next prefix" % (_SPEC_N,_p0+1))
-        for _s in range(_SPEC_N):
-            _P = _p0 + 1                                      # the block's first row position
-            _off = _P - 27991                                 # _GOLD[_off] = the token at _P + 1
-            _draft = [_GOLD[_off + j] if 0 <= _off + j < len(_GOLD) else _tok0 for j in range(_BLK)]
-            if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
-                # (13.ar.295) THE DSPARK DRAFT: the draft forward over the anchor repeated (the MTP-style query), then
-                # the Markov walk -- logits_j = base_j + markov_w2(markov_w1[prev]) -- greedily, the reference's
-                # VanillaMarkov step (13.ar.294/295 findings). The prefix KV rings are still empty, so the drafts are
-                # degraded; the walk and the accept/commit bookkeeping are what this run validates.
-                # (13.ar.333) start_pos = _p0, the last PROCESSED position (model.py forward_spec): the draft's
-                # rows sit at _p0+1.. (row 0 = the bonus token at _P), whose main_x KV was just seeded. The old
-                # argument _P put every row one position too far and read an unseeded anchor row.
-                _dl = _draft_forward([_emitted[-1]] * T, _p0)
-                if "_MW1" not in globals():
-                    from safetensors import safe_open as _so
-                    globals()["_MW1"] = None
-                if globals()["_MW1"] is None:
-                    with safe_open(os.path.join(a.checkpoint, idx["mtp.2.markov_head.embed.weight"]), "pt") as _h:
-                        globals()["_MW1"] = _h.get_slice("mtp.2.markov_head.embed.weight")[:].to(dev).float()
-                    with safe_open(os.path.join(a.checkpoint, idx["mtp.2.markov_head.head.weight"]), "pt") as _h:
-                        globals()["_MW2"] = _h.get_slice("mtp.2.markov_head.head.weight")[:].to(dev).float()
-                _prev = int(_emitted[-1])
-                _dt = []
-                _slog = []
-                for _j in range(_NB - 1):
-                    _lg = _dl[_j].float() + torch.mv(globals()["_MW2"], globals()["_MW1"][_prev])
-                    _slog.append(_lg)
-                    _prev = int(torch.argmax(_lg).item())
-                    _dt.append(_prev)
-                globals()["_STEP_LOGITS"] = _slog
-                if RANK == 0:
-                    log("[draft] block %d markov drafts at %d: %s (golden drafts %s)" % (_s, _P, _dt, _draft))
-                if os.environ.get("DSV41_E2E_DLDUMP"):
-                    import numpy as _npr3
-                    # (13.ar.333) the BASE logits of every draft row (the hidden dump lives in _draft_forward,
-                    # where its tensors are in scope) and the final per-slot logits after the markov bias.
-                    for _jj in range(min(5, _dl.shape[0])):
-                        _npr3.save(os.path.join(a.out, "dl_s%d_r%d.npy" % (_s, _jj)), _dl[_jj].float().cpu().numpy())
-                    for _jj in range(len(_slog)):
-                        _npr3.save(os.path.join(a.out, "dl_l%d.npy" % _jj), _slog[_jj].float().cpu().numpy())
-                if os.environ.get("DSV41_E2E_SPEC_DSPARK", "0") != "0":
-                    # (13.ar.298) THE DSPARK DRAFTS AS THE BLOCK S DRAFTS: the verify + accept must still emit the
-                    # golden trajectory (spec decoding s correctness is drafter-independent) -- fewer accepts when
-                    # the drafter is off, the emitted tokens unchanged. The correctness proof for the DSpark path.
-                    # sample_from_anchor=True uses all gamma query outputs rows0..4.
-                    # Verify candidates=[outstanding bonus]+five Markov proposals.
-                    _draft = _dt[:]
-            _slog_dbg = globals().pop("_STEP_LOGITS", None)
-            _t0 = time.perf_counter()
-            # Six semantic verify rows: outstanding bonus at P plus gamma=5 proposals.
-            _bt = ([_emitted[-1]] + list(_draft) + [list(_draft)[-1]] * _NB)[:_NB]
-            if _stock_teacher_blocks is not None:
-                _sb = _stock_teacher_blocks[_s]
-                assert _P == int(_sb["anchor_pos"])
-                assert int(_bt[0]) == int(_sb["anchor_token"])
-                _teacher_idx = _P - pos
-                assert [int(dec_tok)] + _emitted == _stock_teacher_ids[:_teacher_idx+1]
-                _teacher_saved = []
-                _teacher_seen = set()
-                for _sa in attn:
-                    for _nm in ("window_cache","compress_cache","compress_cache_data","index_k","cmp_state","candidates","compress_idx","compress_pages","req_slots","state_prev"):
-                        _ten = _sa.w.get(_nm)
-                        if torch.is_tensor(_ten) and _ten.data_ptr() not in _teacher_seen:
-                            _teacher_seen.add(_ten.data_ptr()); _teacher_saved.append((_ten,_ten.clone()))
-                _out = _block_launch(_bt, _P)
-                _teacher_k = 0
-                while _teacher_k < _BLK and _draft[_teacher_k] == _out[_teacher_k]:_teacher_k += 1
-                _teacher_rec = dict(stock_block=_sb["block"],anchor_pos=_P,anchor_token=int(_bt[0]),
-                                    local_drafts=list(_draft),stock_drafts=_sb["draft_tokens"],
-                                    candidates_equal=list(_draft)==_sb["draft_tokens"],
-                                    local_accepted=_teacher_k,stock_accepted=_sb["correct_drafts"],
-                                    local_bonus=int(_out[_teacher_k]),stock_bonus=_sb["bonus_token"],
-                                    target_predict=list(_out),teacher_target_steps=[])
-                for _ten,_old in _teacher_saved:_ten.copy_(_old)
-                _spec_cache_mapping(False)
-                positions.fill_(_P - 1); _POS_CUR[0] = _P - 1
-                for _j in range(int(_sb["correct_drafts"])+1):
-                    _q = _P + _j
-                    _idx = _q - pos
-                    _input = int(_stock_teacher_ids[_idx])
-                    _next = int(_stock_teacher_ids[_idx+1]) if _idx+1 < len(_stock_teacher_ids) else int(_sb["bonus_token"])
-                    assert _emitted[-1] == _input
-                    _pred = _seq_step(_input)
-                    _vv,_ii = torch.topk(_GEN_LOGITS[0].float(),2)
-                    _teacher_rec["teacher_target_steps"].append(dict(position=_q,input_token=_input,local_prediction=int(_pred),stock_next=_next,equal=int(_pred)==_next,top2=list(zip(_ii.cpu().tolist(),_vv.cpu().tolist()))))
-                    _draft_prefix_kv(_q,[0])
-                    _emitted.append(_next)
-                _p0 = int(_sb["next_anchor_pos"]) - 1
-                assert int(positions[0].item()) == _p0
-                assert _emitted[-1] == int(_sb["bonus_token"])
-                _spec_cache_mapping(True)
-                _stock_teacher_trace.append(_teacher_rec)
-                if RANK == 0:
-                    with open(os.path.join(a.out,"stock_teacher_blocks.json"),"w") as _tf:json.dump(_stock_teacher_trace,_tf,indent=2)
-                    log("[stock-teacher] stockblock=%d P=%d drafts_equal=%s local_k=%d stock_k=%d target_matches=%d/%d" % (_sb["block"],_P,_teacher_rec["candidates_equal"],_teacher_k,_sb["correct_drafts"],sum(x["equal"] for x in _teacher_rec["teacher_target_steps"]),len(_teacher_rec["teacher_target_steps"])))
-                continue
-            _branch_mode = int(os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1"))
-            _snapshot_branch = _branch_mode == _s or _branch_mode in (-2, -3)
-            _audit_branch = _snapshot_branch
-            if _snapshot_branch:
-                torch.cuda.synchronize(dev)
-                _branch_snap = []
-                _seen_state = set()
-                _state_names = ("window_cache", "compress_cache", "compress_cache_data", "index_k", "cmp_state", "candidates", "compress_idx", "compress_pages", "req_slots", "state_prev")
-                for _lay in attn:
-                    for _name in _state_names:
-                        _tensor = _lay.w.get(_name)
-                        if torch.is_tensor(_tensor) and _tensor.data_ptr() not in _seen_state:
-                            _seen_state.add(_tensor.data_ptr())
-                            _branch_snap.append((_tensor, _tensor.clone()))
-                _branch_x = x.clone()
-                _branch_R = zeros_R.clone()
-                _branch_emitted = list(_emitted)
-                globals()["_BRANCH_CAPTURE_INPUTS"] = {}
-                _branch_input_snapshot = {"positions": positions.detach().cpu()}
-                _branch_input_snapshot["compressor_state0"] = {str(_li): _sa.w["cmp_state"][0].detach().cpu() for _li,_sa in enumerate(attn) if "cmp_state" in _sa.w}
-            _out = _block_launch(_bt, _P)
-            if _branch_mode == -2:
-                _probe_k = 0
-                while _probe_k < len(_draft) and _out[_probe_k] == _draft[_probe_k]:
-                    _probe_k += 1
-                _would_emit = [int(dec_tok)] + list(_emitted) + list(_draft[:_probe_k]) + [int(_out[_probe_k])]
-                assert _spec_ref_ids is not None, "automatic first-fork branch needs independent reference"
-                _audit_branch = _would_emit != _spec_ref_ids[:len(_would_emit)]
-            if _audit_branch:
-                _batch_logits = _GEN_LOGITS[:_NB].clone()
-                _batch_bound_inputs = globals()["_BRANCH_CAPTURE_INPUTS"]
-                _batch_engram = {k:v.clone() for k,v in EG_EMB.items()}
-                _batch_layers = []
-                for _li, (_aa, _mm) in enumerate(zip(attn, moe)):
-                    for _kind, _lay in (("attn", _aa), ("moe", _mm)):
-                        for _name in ("streams_out", "streams_eg", "x_out"):
-                            if _name in _lay.w:
-                                _batch_layers.append((_li, _kind, _name, _lay.w[_name][: _NB].clone()))
-                if _branch_mode == -3:
-                    # Preserve the actual post-verify trajectory before diagnostic
-                    # commit/serial replay. Restore it before normal acceptance.
-                    _branch_batch_resume = [(_t, _t.clone()) for _t, _old in _branch_snap]
-                    _branch_resume_extra = []
-                    _resume_seen = set()
-                    for _t in [positions, x, zeros_R, _GEN_LOGITS, STEP_GEN, _HP_TAB_PIN, _HP_TAB_BUF] + list(EG_EMB.values()):
-                        if torch.is_tensor(_t) and _t.data_ptr() not in _resume_seen:
-                            _resume_seen.add(_t.data_ptr())
-                            _branch_resume_extra.append((_t, _t.clone()))
-                    _branch_cur_pos = _POS_CUR[0]
-                _batch_moe_audit = {}
-                if os.environ.get("DSV41_BRANCH_MOE_AUDIT", "0") == "1":
-                    for _li, _mm in enumerate(moe):
-                        _batch_moe_audit[_li] = {"w_"+k:v.detach().clone() for k,v in _mm.w.items() if torch.is_tensor(v) and k in ("x", "streams", "streams_out", "x_out", "h_pre")}
-                        for _name, _tensor in _mm.bufs[0].items():
-                            if torch.is_tensor(_tensor):
-                                _batch_moe_audit[_li]["buf_"+_name] = _tensor.detach().clone()
-                        for _name in ("pairs", "routed_rows"):
-                            _bytes = _mm.sk.read(0, "buf:" + _name)
-                            _batch_moe_audit[_li]["buf_"+_name] = torch.frombuffer(bytearray(_bytes), dtype=torch.uint8).clone()
-                _branch_k = 0
-                while _branch_k < len(_draft) and _out[_branch_k] == _draft[_branch_k]:
-                    _branch_k += 1
-                _commit(_P, _branch_k)
-                _branch_committed = []
-                _seen_commit = set()
-                for _li, _sa in enumerate(attn):
-                    for _name in ("window_cache", "compress_cache", "index_k", "cmp_state"):
-                        _ten = _sa.w.get(_name)
-                        if not torch.is_tensor(_ten) or _ten.data_ptr() in _seen_commit:
-                            continue
-                        _seen_commit.add(_ten.data_ptr())
-                        if _name == "window_cache":
-                            _val = _ten.view(-1, _ten.shape[-1])[:_W_TAB]
-                        elif _name == "cmp_state":
-                            _val = _ten[0]
-                        else:
-                            _cap = _ten.shape[1]
-                            _valid = (_P + _branch_k + 1) // max(1, _sa.ratio)
-                            _val = (_valid_index_rows(_ten, _valid) if _name == "index_k" else
-                                    _ten.reshape(-1, _ten.shape[-1])[:min(_valid, _cap)])
-                        _branch_committed.append((_li, _name, _val.clone()))
-                for _tensor, _saved in _branch_snap:
-                    _tensor.copy_(_saved)
-                x.copy_(_branch_x)
-                zeros_R.copy_(_branch_R)
-                _spec_cache_mapping(False)
-                positions.fill_(_P - 1)
-                _POS_CUR[0] = _P - 1
-                _branch_report = []
-                for _row, _candidate in enumerate(_bt):
+        _decode_prof = None
+        if os.environ.get("DSV41_DECODE_PROFILE", "0") == "1":
+            assert _stock_teacher_blocks is None, "measure free-running spec, not teacher-prefix replay"
+            from decode_profile import DecodeProfile
+            _decode_prof = DecodeProfile(a.out, RANK, WORLD, _SPEC_N)
+            _draft_refill = _decode_prof.wrap("draft_refill", _draft_refill)
+            _draft_forward = _decode_prof.wrap("draft_forward_including_refill", _draft_forward)
+            _draft_prefix_kv = _decode_prof.wrap("accepted_prefix_kv", _draft_prefix_kv)
+            _block_launch = _decode_prof.wrap("target_verify", _block_launch)
+            _commit = _decode_prof.wrap("target_commit", _commit)
+            _main_x = _decode_prof.wrap("main_x_projection", _main_x)
+            globals()["_draft_reset"] = _decode_prof.wrap("draft_reset", _draft_reset)
+            globals()["_reset_step_modules"] = _decode_prof.wrap("target_reset", _reset_step_modules)
+            if _spec_eg is not None:
+                _spec_engram_candidates = _decode_prof.wrap("actual_history_engram", _spec_engram_candidates)
+        try:
+            for _s in range(_SPEC_N):
+                if _decode_prof is not None:
+                    _decode_prof.begin_block(_s)
+                _P = _p0 + 1                                      # the block's first row position
+                _off = _P - 27991                                 # _GOLD[_off] = the token at _P + 1
+                _draft = [_GOLD[_off + j] if 0 <= _off + j < len(_GOLD) else _tok0 for j in range(_BLK)]
+                if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
+                    # (13.ar.295) THE DSPARK DRAFT: the draft forward over the anchor repeated (the MTP-style query), then
+                    # the Markov walk -- logits_j = base_j + markov_w2(markov_w1[prev]) -- greedily, the reference's
+                    # VanillaMarkov step (13.ar.294/295 findings). The prefix KV rings are still empty, so the drafts are
+                    # degraded; the walk and the accept/commit bookkeeping are what this run validates.
+                    # (13.ar.333) start_pos = _p0, the last PROCESSED position (model.py forward_spec): the draft's
+                    # rows sit at _p0+1.. (row 0 = the bonus token at _P), whose main_x KV was just seeded. The old
+                    # argument _P put every row one position too far and read an unseeded anchor row.
+                    _dl = _draft_forward([_emitted[-1]] * T, _p0)
+                    if "_MW1" not in globals():
+                        from safetensors import safe_open as _so
+                        globals()["_MW1"] = None
+                    if globals()["_MW1"] is None:
+                        with safe_open(os.path.join(a.checkpoint, idx["mtp.2.markov_head.embed.weight"]), "pt") as _h:
+                            globals()["_MW1"] = _h.get_slice("mtp.2.markov_head.embed.weight")[:].to(dev).float()
+                        with safe_open(os.path.join(a.checkpoint, idx["mtp.2.markov_head.head.weight"]), "pt") as _h:
+                            globals()["_MW2"] = _h.get_slice("mtp.2.markov_head.head.weight")[:].to(dev).float()
+                    _prev = int(_emitted[-1])
+                    _dt = []
+                    _slog = []
+                    if _decode_prof is not None:
+                        _markov_range = _decode_prof.span("markov")
+                    else:
+                        from contextlib import nullcontext
+                        _markov_range = nullcontext()
+                    with _markov_range:
+                        for _j in range(_NB - 1):
+                            _lg = _dl[_j].float() + torch.mv(globals()["_MW2"], globals()["_MW1"][_prev])
+                            _slog.append(_lg)
+                            _prev = int(torch.argmax(_lg).item())
+                            _dt.append(_prev)
+                    globals()["_STEP_LOGITS"] = _slog
+                    if RANK == 0:
+                        log("[draft] block %d markov drafts at %d: %s (golden drafts %s)" % (_s, _P, _dt, _draft))
+                    if os.environ.get("DSV41_E2E_DLDUMP"):
+                        import numpy as _npr3
+                        # (13.ar.333) the BASE logits of every draft row (the hidden dump lives in _draft_forward,
+                        # where its tensors are in scope) and the final per-slot logits after the markov bias.
+                        for _jj in range(min(5, _dl.shape[0])):
+                            _npr3.save(os.path.join(a.out, "dl_s%d_r%d.npy" % (_s, _jj)), _dl[_jj].float().cpu().numpy())
+                        for _jj in range(len(_slog)):
+                            _npr3.save(os.path.join(a.out, "dl_l%d.npy" % _jj), _slog[_jj].float().cpu().numpy())
+                    if os.environ.get("DSV41_E2E_SPEC_DSPARK", "0") != "0":
+                        # (13.ar.298) THE DSPARK DRAFTS AS THE BLOCK S DRAFTS: the verify + accept must still emit the
+                        # golden trajectory (spec decoding s correctness is drafter-independent) -- fewer accepts when
+                        # the drafter is off, the emitted tokens unchanged. The correctness proof for the DSpark path.
+                        # sample_from_anchor=True uses all gamma query outputs rows0..4.
+                        # Verify candidates=[outstanding bonus]+five Markov proposals.
+                        _draft = _dt[:]
+                _slog_dbg = globals().pop("_STEP_LOGITS", None)
+                _t0 = time.perf_counter()
+                # Six semantic verify rows: outstanding bonus at P plus gamma=5 proposals.
+                _bt = ([_emitted[-1]] + list(_draft) + [list(_draft)[-1]] * _NB)[:_NB]
+                if _stock_teacher_blocks is not None:
+                    _sb = _stock_teacher_blocks[_s]
+                    assert _P == int(_sb["anchor_pos"])
+                    assert int(_bt[0]) == int(_sb["anchor_token"])
+                    _teacher_idx = _P - pos
+                    assert [int(dec_tok)] + _emitted == _stock_teacher_ids[:_teacher_idx+1]
+                    _teacher_saved = []
+                    _teacher_seen = set()
+                    for _sa in attn:
+                        for _nm in ("window_cache","compress_cache","compress_cache_data","index_k","cmp_state","candidates","compress_idx","compress_pages","req_slots","state_prev"):
+                            _ten = _sa.w.get(_nm)
+                            if torch.is_tensor(_ten) and _ten.data_ptr() not in _teacher_seen:
+                                _teacher_seen.add(_ten.data_ptr()); _teacher_saved.append((_ten,_ten.clone()))
+                    _out = _block_launch(_bt, _P)
+                    _teacher_k = 0
+                    while _teacher_k < _BLK and _draft[_teacher_k] == _out[_teacher_k]:_teacher_k += 1
+                    _teacher_rec = dict(stock_block=_sb["block"],anchor_pos=_P,anchor_token=int(_bt[0]),
+                                        local_drafts=list(_draft),stock_drafts=_sb["draft_tokens"],
+                                        candidates_equal=list(_draft)==_sb["draft_tokens"],
+                                        local_accepted=_teacher_k,stock_accepted=_sb["correct_drafts"],
+                                        local_bonus=int(_out[_teacher_k]),stock_bonus=_sb["bonus_token"],
+                                        target_predict=list(_out),teacher_target_steps=[])
+                    for _ten,_old in _teacher_saved:_ten.copy_(_old)
+                    _spec_cache_mapping(False)
+                    positions.fill_(_P - 1); _POS_CUR[0] = _P - 1
+                    for _j in range(int(_sb["correct_drafts"])+1):
+                        _q = _P + _j
+                        _idx = _q - pos
+                        _input = int(_stock_teacher_ids[_idx])
+                        _next = int(_stock_teacher_ids[_idx+1]) if _idx+1 < len(_stock_teacher_ids) else int(_sb["bonus_token"])
+                        assert _emitted[-1] == _input
+                        _pred = _seq_step(_input)
+                        _vv,_ii = torch.topk(_GEN_LOGITS[0].float(),2)
+                        _teacher_rec["teacher_target_steps"].append(dict(position=_q,input_token=_input,local_prediction=int(_pred),stock_next=_next,equal=int(_pred)==_next,top2=list(zip(_ii.cpu().tolist(),_vv.cpu().tolist()))))
+                        _draft_prefix_kv(_q,[0])
+                        _emitted.append(_next)
+                    _p0 = int(_sb["next_anchor_pos"]) - 1
+                    assert int(positions[0].item()) == _p0
+                    assert _emitted[-1] == int(_sb["bonus_token"])
+                    _spec_cache_mapping(True)
+                    _stock_teacher_trace.append(_teacher_rec)
+                    if RANK == 0:
+                        with open(os.path.join(a.out,"stock_teacher_blocks.json"),"w") as _tf:json.dump(_stock_teacher_trace,_tf,indent=2)
+                        log("[stock-teacher] stockblock=%d P=%d drafts_equal=%s local_k=%d stock_k=%d target_matches=%d/%d" % (_sb["block"],_P,_teacher_rec["candidates_equal"],_teacher_k,_sb["correct_drafts"],sum(x["equal"] for x in _teacher_rec["teacher_target_steps"]),len(_teacher_rec["teacher_target_steps"])))
+                    continue
+                _branch_mode = int(os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1"))
+                _snapshot_branch = _branch_mode == _s or _branch_mode in (-2, -3)
+                _audit_branch = _snapshot_branch
+                if _snapshot_branch:
+                    torch.cuda.synchronize(dev)
+                    _branch_snap = []
+                    _seen_state = set()
+                    _state_names = ("window_cache", "compress_cache", "compress_cache_data", "index_k", "cmp_state", "candidates", "compress_idx", "compress_pages", "req_slots", "state_prev")
+                    for _lay in attn:
+                        for _name in _state_names:
+                            _tensor = _lay.w.get(_name)
+                            if torch.is_tensor(_tensor) and _tensor.data_ptr() not in _seen_state:
+                                _seen_state.add(_tensor.data_ptr())
+                                _branch_snap.append((_tensor, _tensor.clone()))
+                    _branch_x = x.clone()
+                    _branch_R = zeros_R.clone()
+                    _branch_emitted = list(_emitted)
                     globals()["_BRANCH_CAPTURE_INPUTS"] = {}
-                    _serial_pred = _seq_step(int(_candidate))
-                    _serial_bound_inputs = globals()["_BRANCH_CAPTURE_INPUTS"]
-                    _bound_report = []
-                    for _li in sorted(_batch_bound_inputs):
-                        for _name in ("x","R"):
-                            _bb = _batch_bound_inputs[_li][_name][_row].float()
-                            _ss = _serial_bound_inputs[_li][_name][0].float()
-                            _bound_report.append(dict(layer=_li,tensor=_name,bit_equal=torch.equal(_bb,_ss),rel_rms=float((_bb-_ss).norm()/_bb.norm().clamp_min(1e-30))))
-                    _eg_equal = {str(_host):torch.equal(_b[_row],EG_EMB[_host][0]) for _host,_b in _batch_engram.items()}
-                    _al = _GEN_LOGITS[0].float()
-                    _bl = _batch_logits[_row].float()
-                    _delta = _al - _bl
-                    _forks = []
-                    for _li, _kind, _name, _saved in _batch_layers:
-                        _live = (attn if _kind == "attn" else moe)[_li].w[_name][0].float().reshape(-1)
-                        _reference = _saved[_row].float().reshape(-1)
-                        if not torch.equal(_live, _reference):
-                            _forks.append(dict(layer=_li,kind=_kind,tensor=_name,rel_rms=float((_live-_reference).norm()/_reference.norm().clamp_min(1e-30)),max_abs=float((_live-_reference).abs().max())))
-                    if _forks and _batch_moe_audit:
-                        _first = _forks[0]
-                        if _first["kind"] == "moe":
-                            _li = _first["layer"]
-                            _mm = moe[_li]
-                            _moe_fork_dir = os.path.join(a.out, "moe_fork")
-                            os.makedirs(_moe_fork_dir, exist_ok=True)
-                            _live_audit = {"w_"+k:v.detach().cpu() for k,v in _mm.w.items() if torch.is_tensor(v) and k in ("x", "streams", "streams_out", "x_out", "h_pre")}
-                            for _name,_tensor in _mm.bufs[0].items():
-                                if torch.is_tensor(_tensor):_live_audit["buf_"+_name]=_tensor.detach().cpu()
+                    _branch_input_snapshot = {"positions": positions.detach().cpu()}
+                    _branch_input_snapshot["compressor_state0"] = {str(_li): _sa.w["cmp_state"][0].detach().cpu() for _li,_sa in enumerate(attn) if "cmp_state" in _sa.w}
+                _out = _block_launch(_bt, _P)
+                if _branch_mode == -2:
+                    _probe_k = 0
+                    while _probe_k < len(_draft) and _out[_probe_k] == _draft[_probe_k]:
+                        _probe_k += 1
+                    _would_emit = [int(dec_tok)] + list(_emitted) + list(_draft[:_probe_k]) + [int(_out[_probe_k])]
+                    assert _spec_ref_ids is not None, "automatic first-fork branch needs independent reference"
+                    _audit_branch = _would_emit != _spec_ref_ids[:len(_would_emit)]
+                if _audit_branch:
+                    _batch_logits = _GEN_LOGITS[:_NB].clone()
+                    _batch_bound_inputs = globals()["_BRANCH_CAPTURE_INPUTS"]
+                    _batch_engram = {k:v.clone() for k,v in EG_EMB.items()}
+                    _batch_layers = []
+                    for _li, (_aa, _mm) in enumerate(zip(attn, moe)):
+                        for _kind, _lay in (("attn", _aa), ("moe", _mm)):
+                            for _name in ("streams_out", "streams_eg", "x_out"):
+                                if _name in _lay.w:
+                                    _batch_layers.append((_li, _kind, _name, _lay.w[_name][: _NB].clone()))
+                    if _branch_mode == -3:
+                        # Preserve the actual post-verify trajectory before diagnostic
+                        # commit/serial replay. Restore it before normal acceptance.
+                        _branch_batch_resume = [(_t, _t.clone()) for _t, _old in _branch_snap]
+                        _branch_resume_extra = []
+                        _resume_seen = set()
+                        for _t in [positions, x, zeros_R, _GEN_LOGITS, STEP_GEN, _HP_TAB_PIN, _HP_TAB_BUF] + list(EG_EMB.values()):
+                            if torch.is_tensor(_t) and _t.data_ptr() not in _resume_seen:
+                                _resume_seen.add(_t.data_ptr())
+                                _branch_resume_extra.append((_t, _t.clone()))
+                        _branch_cur_pos = _POS_CUR[0]
+                    _batch_moe_audit = {}
+                    if os.environ.get("DSV41_BRANCH_MOE_AUDIT", "0") == "1":
+                        for _li, _mm in enumerate(moe):
+                            _batch_moe_audit[_li] = {"w_"+k:v.detach().clone() for k,v in _mm.w.items() if torch.is_tensor(v) and k in ("x", "streams", "streams_out", "x_out", "h_pre")}
+                            for _name, _tensor in _mm.bufs[0].items():
+                                if torch.is_tensor(_tensor):
+                                    _batch_moe_audit[_li]["buf_"+_name] = _tensor.detach().clone()
                             for _name in ("pairs", "routed_rows"):
                                 _bytes = _mm.sk.read(0, "buf:" + _name)
-                                _live_audit["buf_"+_name] = torch.frombuffer(bytearray(_bytes),dtype=torch.uint8).clone()
-                            torch.save(dict(block=_s,position=_P,row=_row,layer=_li,batch={k:v.cpu() for k,v in _batch_moe_audit[_li].items()},serial=_live_audit),
-                                       os.path.join(_moe_fork_dir,"b%d_L%d_row%d_rank%d.pt" % (_s,_li,_row,RANK)))
-                    _topv, _topi = torch.topk(_al, 8)
-                    _rec = dict(engram_input_equal=_eg_equal,bound_inputs=_bound_report,row=_row,position=_P+_row,input_token=int(_candidate),batch_argmax=int(_out[_row]),serial_argmax=int(_serial_pred),logits_bit_equal=torch.equal(_al,_bl),logits_rel_rms=float(_delta.norm()/_bl.norm().clamp_min(1e-30)),logits_max_abs=float(_delta.abs().max()),first_forks=_forks[:12],serial_top8=list(zip(_topi.cpu().tolist(),_topv.cpu().tolist())))
-                    if _row == _branch_k:
-                        _state_report = []
-                        for _li, _name, _saved in _branch_committed:
-                            _ten = attn[_li].w[_name]
+                                _batch_moe_audit[_li]["buf_"+_name] = torch.frombuffer(bytearray(_bytes), dtype=torch.uint8).clone()
+                    _branch_k = 0
+                    while _branch_k < len(_draft) and _out[_branch_k] == _draft[_branch_k]:
+                        _branch_k += 1
+                    _commit(_P, _branch_k)
+                    _branch_committed = []
+                    _seen_commit = set()
+                    for _li, _sa in enumerate(attn):
+                        for _name in ("window_cache", "compress_cache", "index_k", "cmp_state"):
+                            _ten = _sa.w.get(_name)
+                            if not torch.is_tensor(_ten) or _ten.data_ptr() in _seen_commit:
+                                continue
+                            _seen_commit.add(_ten.data_ptr())
                             if _name == "window_cache":
-                                _live = _ten.view(-1, _ten.shape[-1])[:_W_TAB]
+                                _val = _ten.view(-1, _ten.shape[-1])[:_W_TAB]
                             elif _name == "cmp_state":
-                                _live = _ten[0]
+                                _val = _ten[0]
                             else:
-                                _live = (_valid_index_rows(_ten, _saved.shape[0]) if _name == "index_k" else
-                                         _ten.reshape(-1, _ten.shape[-1])[:_saved.shape[0]])
-                            _delta_state = _live.float() - _saved.float()
-                            _unequal_rows = (_live != _saved).reshape(_saved.shape[0], -1).any(1).nonzero().reshape(-1).cpu().tolist()
-                            _state_report.append(dict(layer=_li,tensor=_name,bit_equal=torch.equal(_live,_saved),mismatch_rows=_unequal_rows[:20],mismatched_count=int((_live!=_saved).sum()),max_abs=float(_delta_state.abs().max()) if _delta_state.numel() else 0.0))
-                        _rec["commit_vs_serial"] = _state_report
-                    _branch_report.append(_rec)
+                                _cap = _ten.shape[1]
+                                _valid = (_P + _branch_k + 1) // max(1, _sa.ratio)
+                                _val = (_valid_index_rows(_ten, _valid) if _name == "index_k" else
+                                        _ten.reshape(-1, _ten.shape[-1])[:min(_valid, _cap)])
+                            _branch_committed.append((_li, _name, _val.clone()))
+                    for _tensor, _saved in _branch_snap:
+                        _tensor.copy_(_saved)
+                    x.copy_(_branch_x)
+                    zeros_R.copy_(_branch_R)
+                    _spec_cache_mapping(False)
+                    positions.fill_(_P - 1)
+                    _POS_CUR[0] = _P - 1
+                    _branch_report = []
+                    for _row, _candidate in enumerate(_bt):
+                        globals()["_BRANCH_CAPTURE_INPUTS"] = {}
+                        _serial_pred = _seq_step(int(_candidate))
+                        _serial_bound_inputs = globals()["_BRANCH_CAPTURE_INPUTS"]
+                        _bound_report = []
+                        for _li in sorted(_batch_bound_inputs):
+                            for _name in ("x","R"):
+                                _bb = _batch_bound_inputs[_li][_name][_row].float()
+                                _ss = _serial_bound_inputs[_li][_name][0].float()
+                                _bound_report.append(dict(layer=_li,tensor=_name,bit_equal=torch.equal(_bb,_ss),rel_rms=float((_bb-_ss).norm()/_bb.norm().clamp_min(1e-30))))
+                        _eg_equal = {str(_host):torch.equal(_b[_row],EG_EMB[_host][0]) for _host,_b in _batch_engram.items()}
+                        _al = _GEN_LOGITS[0].float()
+                        _bl = _batch_logits[_row].float()
+                        _delta = _al - _bl
+                        _forks = []
+                        for _li, _kind, _name, _saved in _batch_layers:
+                            _live = (attn if _kind == "attn" else moe)[_li].w[_name][0].float().reshape(-1)
+                            _reference = _saved[_row].float().reshape(-1)
+                            if not torch.equal(_live, _reference):
+                                _forks.append(dict(layer=_li,kind=_kind,tensor=_name,rel_rms=float((_live-_reference).norm()/_reference.norm().clamp_min(1e-30)),max_abs=float((_live-_reference).abs().max())))
+                        if _forks and _batch_moe_audit:
+                            _first = _forks[0]
+                            if _first["kind"] == "moe":
+                                _li = _first["layer"]
+                                _mm = moe[_li]
+                                _moe_fork_dir = os.path.join(a.out, "moe_fork")
+                                os.makedirs(_moe_fork_dir, exist_ok=True)
+                                _live_audit = {"w_"+k:v.detach().cpu() for k,v in _mm.w.items() if torch.is_tensor(v) and k in ("x", "streams", "streams_out", "x_out", "h_pre")}
+                                for _name,_tensor in _mm.bufs[0].items():
+                                    if torch.is_tensor(_tensor):_live_audit["buf_"+_name]=_tensor.detach().cpu()
+                                for _name in ("pairs", "routed_rows"):
+                                    _bytes = _mm.sk.read(0, "buf:" + _name)
+                                    _live_audit["buf_"+_name] = torch.frombuffer(bytearray(_bytes),dtype=torch.uint8).clone()
+                                torch.save(dict(block=_s,position=_P,row=_row,layer=_li,batch={k:v.cpu() for k,v in _batch_moe_audit[_li].items()},serial=_live_audit),
+                                           os.path.join(_moe_fork_dir,"b%d_L%d_row%d_rank%d.pt" % (_s,_li,_row,RANK)))
+                        _topv, _topi = torch.topk(_al, 8)
+                        _rec = dict(engram_input_equal=_eg_equal,bound_inputs=_bound_report,row=_row,position=_P+_row,input_token=int(_candidate),batch_argmax=int(_out[_row]),serial_argmax=int(_serial_pred),logits_bit_equal=torch.equal(_al,_bl),logits_rel_rms=float(_delta.norm()/_bl.norm().clamp_min(1e-30)),logits_max_abs=float(_delta.abs().max()),first_forks=_forks[:12],serial_top8=list(zip(_topi.cpu().tolist(),_topv.cpu().tolist())))
+                        if _row == _branch_k:
+                            _state_report = []
+                            for _li, _name, _saved in _branch_committed:
+                                _ten = attn[_li].w[_name]
+                                if _name == "window_cache":
+                                    _live = _ten.view(-1, _ten.shape[-1])[:_W_TAB]
+                                elif _name == "cmp_state":
+                                    _live = _ten[0]
+                                else:
+                                    _live = (_valid_index_rows(_ten, _saved.shape[0]) if _name == "index_k" else
+                                             _ten.reshape(-1, _ten.shape[-1])[:_saved.shape[0]])
+                                _delta_state = _live.float() - _saved.float()
+                                _unequal_rows = (_live != _saved).reshape(_saved.shape[0], -1).any(1).nonzero().reshape(-1).cpu().tolist()
+                                _state_report.append(dict(layer=_li,tensor=_name,bit_equal=torch.equal(_live,_saved),mismatch_rows=_unequal_rows[:20],mismatched_count=int((_live!=_saved).sum()),max_abs=float(_delta_state.abs().max()) if _delta_state.numel() else 0.0))
+                            _rec["commit_vs_serial"] = _state_report
+                        _branch_report.append(_rec)
+                        if RANK == 0:
+                            log("[verify-branch] %s" % _rec)
+                        if _row + 1 < len(_bt):
+                            _emitted.append(int(_bt[_row+1]))
                     if RANK == 0:
-                        log("[verify-branch] %s" % _rec)
-                    if _row + 1 < len(_bt):
-                        _emitted.append(int(_bt[_row+1]))
-                if RANK == 0:
-                    with open(os.path.join(a.out,"verify_branch_audit.json"),"w") as _bf:
-                        json.dump(_branch_report,_bf,indent=2)
-                torch.cuda.synchronize(dev)
-                dist.barrier(GROUP)
-                if _branch_mode != -3:
-                    raise SystemExit(0)
-                _local_branch_ok = (len(_branch_report) == _NB and
-                                    all(_r["logits_bit_equal"] and not _r["first_forks"] for _r in _branch_report) and
-                                    all(_st["bit_equal"] for _r in _branch_report for _st in _r.get("commit_vs_serial", [])))
-                _all_ok = [None] * WORLD
-                dist.all_gather_object(_all_ok, bool(_local_branch_ok), group=GROUP)
-                if RANK == 0:
-                    with open(os.path.join(a.out,"verify_blocks_audit.jsonl"),"a") as _bf:
-                        _bf.write(json.dumps(dict(block=_s,position=_P,all_ranks_ok=_all_ok,rows=_branch_report)) + "\n")
-                    log("[verify-all-blocks] block=%d P=%d all_ranks_bit_exact=%s" % (_s,_P,_all_ok))
-                if not all(_all_ok):
-                    raise RuntimeError("same-state batched verify/commit differs from serial at block %d; ranks=%s" % (_s,_all_ok))
-                for _t, _saved in _branch_batch_resume:
-                    _t.copy_(_saved)
-                for _t, _saved in _branch_resume_extra:
-                    _t.copy_(_saved)
-                for _li, _kind, _name, _saved in _batch_layers:
-                    (attn if _kind == "attn" else moe)[_li].w[_name][:_NB].copy_(_saved)
-                _emitted[:] = _branch_emitted
-                _POS_CUR[0] = _branch_cur_pos
-                _GEN_PENDING[0] = False
-                globals()["_BRANCH_CAPTURE_INPUTS"] = None
-                torch.cuda.synchronize(dev)
-                dist.barrier(GROUP)
+                        with open(os.path.join(a.out,"verify_branch_audit.json"),"w") as _bf:
+                            json.dump(_branch_report,_bf,indent=2)
+                    torch.cuda.synchronize(dev)
+                    dist.barrier(GROUP)
+                    if _branch_mode != -3:
+                        raise SystemExit(0)
+                    _local_branch_ok = (len(_branch_report) == _NB and
+                                        all(_r["logits_bit_equal"] and not _r["first_forks"] for _r in _branch_report) and
+                                        all(_st["bit_equal"] for _r in _branch_report for _st in _r.get("commit_vs_serial", [])))
+                    _all_ok = [None] * WORLD
+                    dist.all_gather_object(_all_ok, bool(_local_branch_ok), group=GROUP)
+                    if RANK == 0:
+                        with open(os.path.join(a.out,"verify_blocks_audit.jsonl"),"a") as _bf:
+                            _bf.write(json.dumps(dict(block=_s,position=_P,all_ranks_ok=_all_ok,rows=_branch_report)) + "\n")
+                        log("[verify-all-blocks] block=%d P=%d all_ranks_bit_exact=%s" % (_s,_P,_all_ok))
+                    if not all(_all_ok):
+                        raise RuntimeError("same-state batched verify/commit differs from serial at block %d; ranks=%s" % (_s,_all_ok))
+                    for _t, _saved in _branch_batch_resume:
+                        _t.copy_(_saved)
+                    for _t, _saved in _branch_resume_extra:
+                        _t.copy_(_saved)
+                    for _li, _kind, _name, _saved in _batch_layers:
+                        (attn if _kind == "attn" else moe)[_li].w[_name][:_NB].copy_(_saved)
+                    _emitted[:] = _branch_emitted
+                    _POS_CUR[0] = _branch_cur_pos
+                    _GEN_PENDING[0] = False
+                    globals()["_BRANCH_CAPTURE_INPUTS"] = None
+                    torch.cuda.synchronize(dev)
+                    dist.barrier(GROUP)
 
-            _row_topk = []
-            if _spec_ref_ids is not None or os.environ.get("DSV41_SPEC_LOGIT_AUDIT"):
-                for _r in range(_NB):
-                    _values, _indices = torch.topk(_GEN_LOGITS[_r].float(), 8)
-                    _row_topk.append(list(zip(_indices.cpu().tolist(), _values.cpu().tolist())))
-            _k = 0
-            _TEMP = float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0"))
-            if _TEMP > 0 and _slog_dbg is not None:
-                # (13.ar.297) THE CHAIN REJECTION SAMPLING (the reference s AcceptSampling): accept draft j with
-                # probability min(1, p_target(t_j)/p_draft(t_j)); on the first rejection, the replacement comes from
-                # the normalized residual (p_target - p_draft)+. Temperature T on both distributions.
-                _vl = _GEN_LOGITS
-                while _k < _BLK:
-                    _pd = torch.softmax(_slog_dbg[_k] / _TEMP, -1)
-                    _pt = torch.softmax(_vl[_k].float() / _TEMP, -1)
-                    _tj = int(_draft[_k])
-                    _u = float(torch.rand(()))
-                    if _u < min(1.0, float(_pt[_tj] / _pd[_tj].clamp_min(1e-9))):
-                        _k += 1
-                        continue
-                    _res = (_pt - _pd).clamp_min(0)
-                    _bonus = int(torch.multinomial(_res / _res.sum().clamp_min(1e-30), 1))
-                    break
+                _row_topk = []
+                if _spec_ref_ids is not None or os.environ.get("DSV41_SPEC_LOGIT_AUDIT"):
+                    for _r in range(_NB):
+                        _values, _indices = torch.topk(_GEN_LOGITS[_r].float(), 8)
+                        _row_topk.append(list(zip(_indices.cpu().tolist(), _values.cpu().tolist())))
+                _k = 0
+                _TEMP = float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0"))
+                if _TEMP > 0 and _slog_dbg is not None:
+                    # (13.ar.297) THE CHAIN REJECTION SAMPLING (the reference s AcceptSampling): accept draft j with
+                    # probability min(1, p_target(t_j)/p_draft(t_j)); on the first rejection, the replacement comes from
+                    # the normalized residual (p_target - p_draft)+. Temperature T on both distributions.
+                    _vl = _GEN_LOGITS
+                    while _k < _BLK:
+                        _pd = torch.softmax(_slog_dbg[_k] / _TEMP, -1)
+                        _pt = torch.softmax(_vl[_k].float() / _TEMP, -1)
+                        _tj = int(_draft[_k])
+                        _u = float(torch.rand(()))
+                        if _u < min(1.0, float(_pt[_tj] / _pd[_tj].clamp_min(1e-9))):
+                            _k += 1
+                            continue
+                        _res = (_pt - _pd).clamp_min(0)
+                        _bonus = int(torch.multinomial(_res / _res.sum().clamp_min(1e-30), 1))
+                        break
+                    else:
+                        _bonus = int(torch.argmax(_vl[_k].float()))
                 else:
-                    _bonus = int(torch.argmax(_vl[_k].float()))
-            else:
-                while _k < len(_draft) and _out[_k] == _draft[_k]:
-                    _k += 1
-                _bonus = _out[_k]
-            _t1 = time.perf_counter()
-            if os.environ.get("DSV41_E2E_DUMPS"):
-                _db = os.path.join(a.out, "spec")
-                os.makedirs(_db, exist_ok=True)
-                for _t in range(_NB):
-                    np.save(os.path.join(_db, "b%d_p%d_row%d_logits.npy" % (_s, _P + _t, _t)),
-                            _GEN_LOGITS[_t].float().cpu().numpy())
-                # (13.ar.288) the block s caches/state, for the byte comparison against the sequential run
-                for _L2 in (2, 20):
-                    for _nm in ("compress_cache", "compress_idx", "cmp_state", "window_cache"):
-                        _t2 = attn[_L2].w.get(_nm)
-                        if _t2 is not None:
-                            np.save(os.path.join(_db, "b%d_L%d_%s.npy" % (_s, _L2, _nm)),
-                                    _t2.view(torch.uint8).cpu().numpy())
-            _commit(_P, _k)
-            if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
-                _draft_prefix_kv(_P, list(range(_k + 1)))
-            _t2 = time.perf_counter()
-            _PERF.append((_t1 - _t0, _t2 - _t1))
-            if RANK == 0 and os.environ.get("DSV41_E2E_SENT"):
-                _mq = attn[2].w["cmp_state"]
-                print("[sent] post-block copy means:", [round(float(_mq[c].abs().mean()), 4) for c in range(8)])
-            if RANK == 0:
-                log("[spec] block %d at pos %d: accepted %d/%d, emitted %s, next %d (launch %.1f ms, commit %.1f ms)"
-                    % (_s, _P, _k, len(_draft), _draft[:_k], _bonus, 1e3 * (_t1 - _t0), 1e3 * (_t2 - _t1)))
-            _emitted.extend(_draft[:_k])
-            _emitted.append(_bonus)
-            _block_trace.append(dict(block=_s, anchor_pos=_P, anchor_token=int(_bt[0]), draft_tokens=list(_draft),
-                                     target_predict=list(_out), target_topk=_row_topk,
-                                     correct_drafts=_k, bonus_token=_bonus, accept_len=_k+1))
-            if RANK == 0:
-                with open(os.path.join(a.out, "spec_blocks.json"), "w") as _trace_f:
-                    json.dump(_block_trace, _trace_f, indent=2)
-                with open(os.path.join(a.out, "spec_output_ids.json"), "w") as _trace_f:
-                    json.dump([int(dec_tok)] + list(_emitted), _trace_f)
-            if _spec_ref_ids is not None:
-                _actual_prefix = [int(dec_tok)] + list(_emitted)
-                _expected_prefix = _spec_ref_ids[:len(_actual_prefix)]
-                if _actual_prefix != _expected_prefix:
-                    _mismatch = next((i for i, (x, y) in enumerate(zip(_actual_prefix, _expected_prefix)) if x != y), min(len(_actual_prefix), len(_expected_prefix)))
-                    raise RuntimeError("reference spec mismatch after block %d at generated offset %d; topk=%s" % (_s, _mismatch, _row_topk[_k]))
-            _p0 = _P + _k                                     # the last consumed position
+                    while _k < len(_draft) and _out[_k] == _draft[_k]:
+                        _k += 1
+                    _bonus = _out[_k]
+                _t1 = time.perf_counter()
+                if os.environ.get("DSV41_E2E_DUMPS"):
+                    _db = os.path.join(a.out, "spec")
+                    os.makedirs(_db, exist_ok=True)
+                    for _t in range(_NB):
+                        np.save(os.path.join(_db, "b%d_p%d_row%d_logits.npy" % (_s, _P + _t, _t)),
+                                _GEN_LOGITS[_t].float().cpu().numpy())
+                    # (13.ar.288) the block s caches/state, for the byte comparison against the sequential run
+                    for _L2 in (2, 20):
+                        for _nm in ("compress_cache", "compress_idx", "cmp_state", "window_cache"):
+                            _t2 = attn[_L2].w.get(_nm)
+                            if _t2 is not None:
+                                np.save(os.path.join(_db, "b%d_L%d_%s.npy" % (_s, _L2, _nm)),
+                                        _t2.view(torch.uint8).cpu().numpy())
+                _commit(_P, _k)
+                if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
+                    _draft_prefix_kv(_P, list(range(_k + 1)))
+                _t2 = time.perf_counter()
+                _PERF.append((_t1 - _t0, _t2 - _t1))
+                if RANK == 0 and os.environ.get("DSV41_E2E_SENT"):
+                    _mq = attn[2].w["cmp_state"]
+                    print("[sent] post-block copy means:", [round(float(_mq[c].abs().mean()), 4) for c in range(8)])
+                if RANK == 0:
+                    log("[spec] block %d at pos %d: accepted %d/%d, emitted %s, next %d (launch %.1f ms, commit %.1f ms)"
+                        % (_s, _P, _k, len(_draft), _draft[:_k], _bonus, 1e3 * (_t1 - _t0), 1e3 * (_t2 - _t1)))
+                _emitted.extend(_draft[:_k])
+                _emitted.append(_bonus)
+                _block_trace.append(dict(block=_s, anchor_pos=_P, anchor_token=int(_bt[0]), draft_tokens=list(_draft),
+                                         target_predict=list(_out), target_topk=_row_topk,
+                                         correct_drafts=_k, bonus_token=_bonus, accept_len=_k+1))
+                if RANK == 0:
+                    with open(os.path.join(a.out, "spec_blocks.json"), "w") as _trace_f:
+                        json.dump(_block_trace, _trace_f, indent=2)
+                    with open(os.path.join(a.out, "spec_output_ids.json"), "w") as _trace_f:
+                        json.dump([int(dec_tok)] + list(_emitted), _trace_f)
+                if _spec_ref_ids is not None:
+                    _actual_prefix = [int(dec_tok)] + list(_emitted)
+                    _expected_prefix = _spec_ref_ids[:len(_actual_prefix)]
+                    if _actual_prefix != _expected_prefix:
+                        _mismatch = next((i for i, (x, y) in enumerate(zip(_actual_prefix, _expected_prefix)) if x != y), min(len(_actual_prefix), len(_expected_prefix)))
+                        raise RuntimeError("reference spec mismatch after block %d at generated offset %d; topk=%s" % (_s, _mismatch, _row_topk[_k]))
+                _p0 = _P + _k                                     # the last consumed position
+                if _decode_prof is not None:
+                    _decode_prof.end_block(_k + 1)
+        finally:
+            if _decode_prof is not None:
+                _decode_prof.finish(completed=False)
         if _stock_teacher_blocks is not None:
             if RANK == 0:
                 _matches = sum(b["candidates_equal"] for b in _stock_teacher_trace)

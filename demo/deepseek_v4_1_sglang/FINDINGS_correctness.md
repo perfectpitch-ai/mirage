@@ -21934,3 +21934,168 @@ shortacceptance5.1vsfull4.238,hostlogtimestampresolution5ms;donotclaimdedicatedT
 Currentdraftrefills128historyby22chunksx3stagefullattentionlaunchesperblockplusreset/barriers;
 CPUdynamicEngramgathersanddebugsyncsremain.Cannotapplytheoretical4.238xgainwithoutdraftcost.
 READMEpublicthroughputunchanged;onlyappendexplicitcoarseestimateinexperimentlog.
+
+
+### 13.ar.408 DECODEONLYPROFILEGATE8PASS;NSYS4BLOCKS ALL8GPU CAPTUREPASS,TEARDOWNFAILED;FULLREFILLPRIMARYHOSTCOST
+
+Newdefaultoffdecode_profile.pywrapsactualdraft/refill/Markov/verify/commit/prefix/hostloop,start2or4,4blocks,
+finallybalancedNVTX/cudaProfilerStop. CPUfakeCUDA range/exceptiontestsPASS. Actualprofile_gate8.xIuIcd
+independentprefix8blocksPASS/all8rankprofilescomplete. Nsysreport runs/nsys_decode_20261211_080259/
+decode.nsys-rep,decode.sqlite,combined_stats.csv;actualdecode e2e40_nsys_decode12.b0k2GJ 12blocksINDEPENDENT_OK.
+
+| Quantity | Measured |
+|---|---|
+|Instrumented(noNSYS)profilewindow |4blocks22tokens0.261275s=84.20tok/snotdedicatedbenchmark |
+|Draft/refillperblockhostspan |34.20 /32.00ms(nested) |
+|Targetverify/actualhistoryEngram |21.15 /12.17ms(nested) |
+|AcceptedprefixKV /targetcommit |5.41 /2.15ms |
+|Nsystotalcapturedevices |8(each3080ordinarykernels) |
+|Nsyssteadycapturewindow |453.51ms(4blocksallranks) |
+|Rank0actualtargetgraph4events |[5.6105,5.5735,5.5249,5.4981]msmean5.5517 |
+|75draftlaunches/blockresetcount |2400=4blocks*8ranks*75 |
+|Processcompletion |FAILEDpostcaptureteardown,owncompletedworkersSIGTERM |
+
+Verdict: progress(validcorrecttraceNOTcleanprocessexit). Nsyscontainsnegative-timecachedgraphactivityoutside
+range;filteredgraphstart/endwithinNVTXdecodewindowfor5.55msclaim. Sumofkerneldurationsnotcriticalpath.
+NCCL/barriernodesdominateaggregatebutwaittime/skewnotusefulbandwidth;requiresdependencysafeoptimization.
+Nsysreportgeneratedbeforeownworkerstopped;notlabelworkerSIGTERMascleanexit. profileteardown.jsonand
+decode_profile_first_result.jsonrecordseparatelycapturePASS/processexitFAILED.
+UserexplicitlyallowskillingsaboxuinterferingGPUjobs;ownershipinspectionfoundnoneexceptthisrun,
+otherGPU0skyhappyservicepreserved. PriorGPU1/2busyjobshadalreadyexitedbeforecapture.
+Nextauditincrementalringvsfullrebuildbyteexactall8ranksthenskipfullrefill;noreset/synchronizationchanged.
+2500tok/sneeds1.695msfullblock,currenttargetgraphalone5.55msprofiled:notreachablebyonlyremovinghostcost.
+
+
+### 13.ar.409 INCREMENTALREFILL SHORTGATE:23x8x3RINGSBYTEEXACT,24BLOCKDRAFT/ACCEPTEXACT;151TOK/SINITIALNOTFORMAL
+
+Artifacts e2e40_inc_audit24.9hN0LG and e2e40_inc_gate24.qHk2YA,incremental_draft_first_result.json.
+Incrementalmodeinitializesonceviafull128rowrebuildthenusesaccepted-prefixwrites;stageforwardonlystaging.
+Noresetmode/barrierremoved. Auditcompares128ringrowsall3stages/all8ranksbeforeoldfullrebuildeveryblock.
+
+| Gate | Measured |
+|---|---|
+|Incrementalringvsfull |23blocks*8ranks*3stagesbyteexact |
+|Proposal/target/accept/bonusvsfull |24/24blocksexact |
+|Independentserialprefix |PASS |
+|Initialincrementalwindow |16blocks78tokens0.517278s=150.79tok/s |
+|Initialdraft/refillhost |2.371ms/0.00259msperblock |
+|Oldauditdraft/refill |39.83ms/37.33ms(includesauditoverhead) |
+
+Verdict: progress(noformalratio,longstrict80and557IDgatepending). ABBAchainrunningbutfirstAmeasurement
+overlapCPUEngramoracle(1152tokenlayerrowsbitexact);formalperformanceseriesINVALID,repeatafterCPUwork.
+DoNOTpublishinitial151vsold84ascontrolledspeedup. AnalysisCPUworkmuststayoffboardduringfinaltiming.
+Defaultfullrefillunchangeduntilalllonggatesgreen.KV-onlywriterpreparedbutnotenableduntilafterlonggate.
+
+
+### 13.ar.410 INCREMENTALREFILLSTRICT80PASS;FIRSTABBAAPPROX2xBUTCPUCONFOUND INVALIDATESFORMALRATIO;ENGRAMMMAP576ROWEXACT
+
+Artifact runs/e2e40_incremental_strict80.nTu4ab/verify_blocks_audit.jsonl:80/80blocksall8rank
+6fullvocab/all40layers/acceptedcache-statebitexact. Separateincremental_spec130nextpending.
+
+| FirstABBA | Measuredtokens/s |
+|---|---:|
+|A1fullrefill(CPUanalysisoverlap) |70.7391 |
+|B1incremental |145.1277 |
+|B2incremental |149.5279 |
+|A2fullrefill |74.5825 |
+|Rawmeanratio(notformal) |2.0276 |
+
+| EngramCPUactualcandidateoracle | Result |
+|---|---|
+|Memorymappedbatchedvsscalar |576token-layerrowsbitexact |
+|InterleavedCPUcallsmean |scalar9.774ms,batch2.954ms |
+|GPUintegrationgate |PENDING |
+
+Verdict: progress. RawABBAmeansarediagnostic,NOTpublishable2xclaim:CPUonlyEngramoracleoverlappedA1.
+refill_abba_confounds.jsonmarksinvalid;cleanABBAplannedafterCPUtests. Graph/incrementalnumericsgatePASS;
+noreset/barrierdeletion. Memorymapusesdeclaredsafetensorsbyteoffsetsdtypes,read-only,noGPUtablecopy;
+scalarrowgatherretainedoracle. CPUvalidityisnotpermissiontoskipGPUstrict/independentlonggate.
+
+
+### 13.ar.411 INCREMENTALREFILL FULLCORRECTNESSPASS:STRICT80ALLRANKS+557IDs/PROPOSALSUNCHANGED;DEFAULTSTILLFULL
+
+Artifact refill_abba_result.json(statusPASSwithperfconfoundseparatelyflagged). Strict
+e2e40_incremental_strict80.nTu4ab:80/80fullvocab/all40layers/committedstateall8rankbitexact.
+Independent e2e40_incremental_spec130.vQoO0W:557/557IDs equalpriorindependentT6serial800prefix,
+alsoexactlyequaloldfullrefill557IDs. Short24blockproposals/target/accept/bonusallmatched.
+
+| Gate | Result |
+|---|---|
+|Incrementalringsvsfull |23x8x3byteexact |
+|Strict80 |PASS |
+|Separateindependent557ID |PASS |
+|InitialBtimingrepeat |145.13/149.53tok/s(notformalratio) |
+|2500target |NOTMET |
+
+Verdict: fixed(redundantfullrefillcanbeskippedwithouttestednumericalchange). Featureopt-in
+DSV41_DRAFT_REFILL_MODE=incremental;fullremainsoracle/defaultuntilperformance/recoveryworkcomplete.
+DedicatedKV-onlywriterbyteauditnext,thenCPUvectorizedEngramintegration. Neitherunverifiedpathpromoted.
+NCUhotspotmetricsstillpending;nsyscapturedall8ranksteadyrangeandprovenhostlaunch/syncbottlenecks.
+
+
+### 13.ar.412 KV-ONLYWRITERFIRSTBUILD FAILED: ALL8RANKS RACEDONSHARED.SOPATH;PER-RANKBUILDDIRFIX
+
+Artifact e2e40_kvwriter_audit24.TlcmOx/run.log. Firstwriterconstructorbuiltstage0atshared
+a.out/draft_kv_writer/stage0 inall8processes. ActualImportError:filetoo shortonsame.so,notCUDAarithmetic.
+Verdict: negative result(numericalgatenotreached). FixedbuilddirrankR/stageS,nomodelchange;freshv2
+byteauditmustpassbeforeclaimingKV-onlywriterworks. Noformat/flagsworkaroundintroduced.
+
+
+### 13.ar.413 KVONLYBYTEAUDITV2FAILED2640BYTES: OMITTEDKVP_LOC_FROM_POS0,NOTNUMERICALERROR
+
+Artifact e2e40_kvwriter_audit24_v2.0ts9sh/draft_kv_writer_audit.json. All8ranksstage0firstprefix
+p27996rows[0]2640bytesmismatch=5*528. NewwritercopiedonlySTATICflags,droppedKVP_LOC_FROM_POS0.
+kv_post.cuhdefaults1=>t*W+p%W;correctfullpathusesloc[t]=p%Wforallpaddedduplicaterows.
+Verdict: negative result(numericalgatenotpass). Addedexplicit-DKVP_LOC_FROM_POS=0tominimalwriter,
+retainingactquant/splitK/norm/RoPEunchanged. Freshv3allstage/allrankbyteauditisrequired.
+
+
+### 13.ar.414 KVONLYv3BYTEAUDITPASS75RECORDS*8RANKS;ACTUALWRITEROUTPUTGATERUNNING
+
+Command /tmp/draft_kv_writer_v3_chain.py;artifact e2e40_kvwriter_audit24_v3.317YXm/
+draft_kv_writer_audit.json. All75stage/positionrecords×8ranks fullcachebytesexact (initialseed+24blocks,3stages).
+IndependentprefixINDEPENDENT_OK. FixwasexplicitKVP_LOC_FROM_POS0after413,andperrankbuilddirafter412.
+Verdict: progress(croppedact_quant→wkvGEMM→kv_postmathematicallybyteexactsofar;actualwriter-onlygate
+kvwriter_gate24_v3.zoTnYcstillrunning,strict80/557IDlonggatepending). NoFPformat/orderchange;
+originalsplitKgridsreplicated. Featuredefaultfull,nopromotedthroughputclaim.
+
+
+### 13.ar.415 THREECOMBINEDOPTIMIZATIONSSTRICT80PASS;SHORT201TOK/SNOTFORMALFINAL,557IDLONGNEXT
+
+Artifactse2e40_engram_mmap_audit24.jtHjkg (scalaroracleallcandidatehistories),
+e2e40_engram_mmap_gate24.Xw14cV(shortnooracle),e2e40_optimized_strict80.2WRHvh.
+Newpathincrementalring+KV-onlyacceptedprefix+read-onlymmapbatchedEngram,defaultsstillfull/scalar.
+
+| Gate | Measured |
+|---|---|
+|Engram576CPUtokenlayerrows |bitexact |
+|KVonly75records*8rank |fullcachebyteexact |
+|Short24blockproposal/target/accept/bonus |bitexactoracle/defaultcomparison |
+|Combinedstrict80 |80/80all8rank6fullvocab/all40layers/commitstatebitexact |
+|Combinedshortscope |16blocks78tokens0.387382s=201.3518tok/s(singleuncontrolledestimate) |
+|ActualhistoryEngram |3.9445ms/block(previousscalar11.7ms) |
+|AcceptedprefixKV |1.4028ms/block |
+|Independent557IDcombinedgate |NEXT,pending |
+
+Verdict: progress(not2500target,noformal201tok/sbenchmarkclaim). Per-stagehostspansnestednotGPUcriticalsum.
+Newpathdoesnotalterweights/precision/hash/tokens/position/reset0protocol. NCUactualMoEoperandexport
+nextafter557IDgate,thencommunication-freeTP8shardreplicamustmatchroutedrowbytesbeforefullNCUcollection.
+
+
+### 13.ar.416 THREEOPTIMIZEDPATHLONGPASS:557/557INDEPENDENTIDs,130/130DRAFT/ACCEPTEXACT,STRICT80ALLRANKSPASS
+
+Artifact e2e40_optimized_spec130.6R3hev +e2e40_optimized_strict80.2WRHvh. Incrementalrefill,
+KV-onlyprefixwriterandbatchedmemorymappedEngramjointlyactive.
+
+| Gate | Result |
+|---|---|
+|Strictsame-state6row/fullvocab/40layers/acceptedstate |80/80all8ranksbitexact |
+|Independentserial800prefix |557/557IDsexact |
+|OriginalT6fullpathdraft/target/accept/bonus |130/130blocksexact |
+|Accepted/proposed |421/650unchanged |
+|Shortfullblockestimate |201.35tok/s—notformalABBAwinner |
+|2500tok/sgoal |NOTMET |
+
+Verdict: fixed(losslessreplacementofthreehost-heavymaintenancepathsinthetestedtrajectory).
+Defaultsstillconservative;newflagsopt-in,needcleanABBAmeasurebeforebestconfigclaim.NCUoperand
+export2blocksnextthenexactlocalMoEreplica;draftgraph/resetconsolidationqueuedafterprofilerstops.

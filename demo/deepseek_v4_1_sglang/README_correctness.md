@@ -147,6 +147,44 @@ Under `/opt/dlami/nvme/saboxu/runs/`:
 No speed claim is made from the logged audit times. Throughput comparisons need
 separate interleaved, repeated A/B measurement with correctness gates still green.
 
+## Profiling and incremental draft-cache experiment
+
+`DSV41_DECODE_PROFILE=1` enables default-off complete-block timing; use
+`DSV41_DECODE_PROFILE_START` and `DSV41_DECODE_PROFILE_BLOCKS` to bound the steady
+interval. `DSV41_DECODE_NSYS=1` brackets it with cudaProfilerStart/Stop and NVTX.
+The scope includes draft/refill/Markov, target verify/accept/commit and required
+host work; nested host spans are not additive GPU durations. The first nsys
+capture covered all eight devices and passed output checks but stalled in process
+teardown; capture success and non-clean process exit are recorded separately.
+
+`DSV41_DRAFT_REFILL_MODE=incremental` initializes the full history once, then
+uses accepted-prefix updates. `audit` compares the live ring byte-for-byte against
+full rebuild. Measured: 23 blocks × 8 ranks × 3 stages exact; strict80 gate and
+557-ID independent prefix gate pass; proposal/acceptance sequence unchanged.
+Default remains `full`. Initial 145–150tok/s readings are **not a formal speedup
+claim**: the first ABBA baseline overlapped CPU analysis and is explicitly
+invalidated. No 2500tok/s claim is made. See FINDINGS 13.ar.408–411.
+
+## Qualified maintenance-path optimizations
+
+The following opt-in combination passed strict80 (all eight ranks, six full
+logits rows, all40 layers and valid committed state) and a separate130-block
+557-ID independent-serial-prefix gate. All130 draft/proposal/accept/bonus records
+also equal the validated original T6 trajectory (421/650 acceptance unchanged):
+
+- `DSV41_DRAFT_REFILL_MODE=incremental`: initialize once, then preserve the
+  accepted-prefix ring; `audit` compares it against full rebuild.
+- `DSV41_DRAFT_KV_WRITER=writer`: crop the existing exact `act_quant → wkv GEMM
+  → kv_post` path for accepted history updates; `audit` compares fullcache bytes.
+- `DSV41_SPEC_ENGRAM_IMPL=batched_mmap`: read declared safetensors byte ranges
+  through read-only memory maps, batch identical dequantization; `audit` compares
+  actual-history candidate rows against the scalar oracle.
+
+Default paths remain full/scalar for recovery. No precision/weight/sampling change
+is included. Artifacts: `e2e40_optimized_strict80.2WRHvh`,
+`e2e40_optimized_spec130.6R3hev`, plus FINDINGS13.ar.411–416. A short estimate near
+201tok/s is not a formal interleaved winner or a2500tok/s result.
+
 ## Branch
 
 User instruction on 2026-12-11: all ongoing changes and pushes use **ds41_mega**.
