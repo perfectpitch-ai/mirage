@@ -1236,6 +1236,11 @@ for L in range(a.layers):
             _xf[:len(_rows)] = _mx
             _pos = torch.full((T,), int(_P + len(_rows) - 1), dtype=torch.int32, device=dev)
             _pos[:len(_rows)] = torch.arange(_P, _P + len(_rows), dtype=torch.int32, device=dev)
+            # (13.ar.453) the three stages take identical tables; compute once.
+            _hoist = os.environ.get("DSV41_PREFIX_HOIST", "1") == "1"
+            if _hoist:
+                _pref_loc = (_pos % _W_TAB).to(torch.int32)
+                _pref_rows = ((_pos[:, None] - torch.arange(_W_TAB, device=dev)) % _W_TAB)
             for _st in range(3):
                 # (13.ar.346) THE PREFIX FILL MUST REBUILD THE TABLES: _draft_forward sets tables_shared and the
                 # staging window_loc, and a prefix fill that inherits that state writes the anchor s KV into the
@@ -1245,8 +1250,12 @@ for L in range(a.layers):
                 # uses t*W+p%W, which is wrong for multi-row prefix commits.
                 DRAFT[_st].tables_shared = True
                 DRAFT[_st].w["positions"].copy_(_pos)
-                DRAFT[_st].w["window_loc"].copy_((_pos % _W_TAB).to(torch.int32))
-                DRAFT[_st].w["window_rows"].copy_((_pos[:, None] - torch.arange(_W_TAB, device=dev)) % _W_TAB)
+                if _hoist:
+                    DRAFT[_st].w["window_loc"].copy_(_pref_loc)
+                    DRAFT[_st].w["window_rows"].copy_(_pref_rows)
+                else:
+                    DRAFT[_st].w["window_loc"].copy_((_pos % _W_TAB).to(torch.int32))
+                    DRAFT[_st].w["window_rows"].copy_((_pos[:, None] - torch.arange(_W_TAB, device=dev)) % _W_TAB)
                 if "draft_rows" in DRAFT[_st].w:
                     DRAFT[_st].w["draft_rows"].fill_(-1)
                     DRAFT[_st].w["draft_history_len"].zero_()
@@ -4772,11 +4781,26 @@ if _GEN_N > 0:
                         from contextlib import nullcontext
                         _markov_range = nullcontext()
                     with _markov_range:
-                        for _j in range(_NB - 1):
-                            _lg = _dl[_j].float() + torch.mv(globals()["_MW2"], globals()["_MW1"][_prev])
-                            _slog.append(_lg)
-                            _prev = int(torch.argmax(_lg).item())
-                            _dt.append(_prev)
+                        # (13.ar.454) the walk is sequential but its five argmax
+                        # results only need to reach the host once, at the end.
+                        if os.environ.get("DSV41_MARKOV_DEV", "1") == "1":
+                            _prev_t = torch.tensor([int(_prev)], dtype=torch.long, device=dev)
+                            _dt_t = torch.empty(_NB - 1, dtype=torch.long, device=dev)
+                            for _j in range(_NB - 1):
+                                _lg = _dl[_j].float() + torch.mv(
+                                    globals()["_MW2"],
+                                    globals()["_MW1"].index_select(0, _prev_t).squeeze(0))
+                                _slog.append(_lg)
+                                _dt_t[_j] = torch.argmax(_lg)
+                                _prev_t = _dt_t[_j:_j + 1]
+                            _dt = [int(_x) for _x in _dt_t.tolist()]
+                            _prev = _dt[-1]
+                        else:
+                            for _j in range(_NB - 1):
+                                _lg = _dl[_j].float() + torch.mv(globals()["_MW2"], globals()["_MW1"][_prev])
+                                _slog.append(_lg)
+                                _prev = int(torch.argmax(_lg).item())
+                                _dt.append(_prev)
                     globals()["_STEP_LOGITS"] = _slog
                     if RANK == 0:
                         log("[draft] block %d markov drafts at %d: %s (golden drafts %s)" % (_s, _P, _dt, _draft))

@@ -22859,3 +22859,35 @@ registers and 226 KB dynamic smem (13.ar.449) occupancy cannot rise, so the only
 remaining structural lever inside the graph is fewer launches (attention+MoE
 fusion), which needs the V4/native-KV attention port (13.ar.442/445/446).
 Verdict: diagnosis; this is the budget any future kernel work must move.
+
+
+### 13.ar.453 PREFIX-KV TABLE HOIST (DEFAULT): SPAN 1.332->1.264 ms, THROUGHPUT +2.0% INSIDE NOISE
+
+The three draft stages' prefix-KV tables (positions / window_loc / window_rows) are
+identical; stages 2 and 3 recomputed them every block. Computed once now
+(`DSV41_PREFIX_HOIST=0` restores the old path for an A/B).
+
+Interleaved A/B/A/B, 96 blocks/arm, every arm 557/557 IDs and all 130 records:
+
+| arm | tok/s | prefix-KV span | block median |
+|---|---:|---:|---:|
+|off1|319.57|1.338|11.19|
+|on1|328.01|1.230|11.03|
+|off2|317.76|1.325|11.13|
+|on2|322.13|1.298|11.28|
+|mean|318.67/325.07|1.332/1.264|11.16/11.16|
+
+Verdict: kept (fewer kernels, identical values) but NOT a speed win: +2.0% sits in
+the run-to-run spread and the block median does not move.
+
+### 13.ar.454 DEVICE-SIDE MARKOV WALK (DEFAULT): FIVE SYNCS -> ONE, SPAN 0.569->0.527 ms
+
+The five-step walk did `int(torch.argmax(lg).item())` per step. It now writes each
+argmax into a device vector and reads all five back in one transfer
+(`DSV41_MARKOV_DEV=0` restores the old loop). Same ops, same order, same tie-break.
+
+Single-arm run `e2e40_markovB.Vtqc4w` (130 blocks, 96 profiled, all gates green):
+markov span 0.569 -> 0.527 ms, block median 11.16 -> 11.05 ms, 329.85 tok/s.
+Verdict: kept, small positive. The five syncs each waited only their own step's
+kernels, so the theoretical 0.3-0.4 ms did not materialise - recorded so nobody
+re-derives the wrong expectation.
