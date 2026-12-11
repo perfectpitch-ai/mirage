@@ -23207,3 +23207,41 @@ Two conclusions, both measured:
 
 So the remaining cost is GPU work: the verify graph 5.08 ms plus draft/prefix/Engram
 about 1.3 ms. Host-side and synchronisation work on the draft is exhausted.
+
+
+### 13.ar.468 MXFP8 EPILOGUE PORT: THE ACCUMULATOR ALREADY HOLDS ALL T TOKENS - exact edit list
+
+Reading `tasks/gemm_tile.cuh` and `static_megakernel.py` for the T>1 port (no edits made):
+
+1. **The accumulator needs no change.** `drain_acc<ROWS>(tb, a, par, v)` fills `v[TW]`
+   with TW columns, and those columns ARE the T tokens of the tile (T=6 in TW=8,
+   the same padding the swiglu expert stride already accounts for). The epilogue only
+   ever uses `v[0]`.
+2. **The active branch is `MX_CLUSTER`**: `static_megakernel.py:454` sets
+   `mx_cluster = staged_rotated or (output_mxfp8 and DSV41_WOA_CLUSTER == "1")`, and
+   `e2e_decode.py:283` defaults `DSV41_WOA_CLUSTER` to "1". The plain `MX` branch at
+   :316 is not what this harness builds.
+3. **Counter scaling is exact and cheap**: `woa_quant_tile` arrives with
+   `atom.add(cnt + 1 + row0/128, 1)` and tests `old + 1 == splits`. With T tokens each
+   split owns T independent sums, so add T and test `old + T == splits*T`; at T == 1
+   this is identical. `cnt_add(cnt, splits)` becomes `cnt_add(cnt, splits*T)`.
+4. **Partials**: `_scratch("woa_mx_parts", lambda n: n.grid[1] * N * 4)` becomes
+   `... * T * 4`, and the index `parts[split*N + col]` becomes
+   `parts[(split*T + t)*N + col]`.
+5. **Cluster reduction**: `cluster_partial` (one float) and `cluster_parts[row]`
+   (128 floats in shared memory) become per token: `float cluster_partial[TW]` and
+   `cluster_parts[(row*T) + t]`, 128*6*4 = 3 KB of the dynamic shared budget; the peer
+   loop over `mapa`/`ld.shared::cluster` runs once per t.
+6. **Store**: `woa_store_quant(out, N, row0, row, sum)` is called per t with
+   `out + t*N`.
+7. Then relax the static_asserts at `gemm_tile.cuh:349/508/611` and the builder twins
+   at `static_megakernel.py:406` and `deepseek_v4_1_csa2/demo.py:310` behind the opt-in
+   flags already written.
+
+Gate order after the edit: build the V4 fused config -> strict80 (self-consistent) ->
+V4 serial 800-step reference -> re-pin 557 IDs -> only then throughput against the 528
+baseline (13.ar.461: fused is BF16 wo_a + V4, so the 528 numbers cannot certify it).
+
+Not started: a cluster-split-K kernel with a hand-written arrival protocol is exactly
+where a rushed edit deadlocks, and this session had already run its budget. The edit
+list above is the whole job.
