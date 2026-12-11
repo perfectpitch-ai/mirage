@@ -23270,3 +23270,33 @@ exact recipe (13.ar.468); all experimental edits were reverted so the shipped 52
 path stays untouched.
 Verdict: scope corrected by measurement. This is a graph-builder project, not a
 kernel-assert project.
+
+
+### 13.ar.470 CORRECTION TO 13.ar.469: B=1 IS NOT T=1, AND V4 AT T=6 BUILDS FINE; THE WALL IS THE FUSED wo_a CHAIN
+
+13.ar.469 said "the fused path is B=1 end to end". That wording was wrong and the
+user corrected it: B=1 is one request, T is the verify tile, and this project is
+B=1 with T=6 by design. Re-tested by isolating the variable:
+
+| probe | result |
+|---|---|
+|`NKV=1` (V4), `FUSE=0`, T=6 | **39 main attention layers built cleanly**; stops later only because the *draft* stages need the window-only e4m3 KV |
+|`NKV=1`, `FUSE=1` | stops in the main attention build |
+
+So the V4/native-KV attention is **not** inherently T==1: it builds at T=6. The wall is
+specific to the fused configuration, and it is a chain of coupled requirements, not
+one assert:
+
+1. `demo.py:310` the mxfp8 wo_a epilogue (T == 1).
+2. `demo.py:318` `assert not rope_in_woa or wo_a_mx` - the inverse-RoPE wo_a and the
+   mxfp8 epilogue are paired, so "just use the legacy FP8 epilogue" is not available
+   (`DSV41_FORCE_LEGACY_WOA` was tried and stops here).
+3. Dropping both would change wo_a's arithmetic (no inverse RoPE inside wo_a), i.e. a
+   third numerical baseline.
+4. With the epilogue ported instead (`13.ar.468` recipe), the next wall is
+   `gemm_fp8_tile.cuh:1114` `x_q: ... its tasks counted` - the fused act_quant node
+   does not have T token blocks.
+
+Verdict: fusion at T=6 requires porting the whole fused wo_a chain (mxfp8 epilogue,
+inverse-RoPE placement, act_quant grid) to T>1 and re-baselining on V4. All
+experimental edits reverted; the shipped 528 path is untouched.
