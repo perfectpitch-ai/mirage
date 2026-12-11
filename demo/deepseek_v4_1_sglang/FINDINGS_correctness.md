@@ -23017,3 +23017,26 @@ output (13.ar.445): the existing 557-ID reference is 528-layout and cannot certi
 V4 build. The self-consistent gate still applies once a V4 serial trace exists.
 Verdict: feasibility recorded; the kernel epilogue port is the gate to any fusion
 benefit and was not started.
+
+
+### 13.ar.461 THE FUSED PATH IS A DIFFERENT NUMERICAL CONFIGURATION, NOT A DROP-IN: wo_a BF16 + mxfp8, not FP8
+
+Build-time probe of the wo_a decision in `deepseek_v4_1_csa2/demo.py`:
+
+| config | wo_a_mx | DSV41_WO_A_MX_EPILOGUE | wo_a_bf16 | G |
+|---|---|---|---|---|
+|validated NKV=0|False|unset|**False**|1|
+|fused NKV=1|True|'1'|**True**|1|
+
+The mega/fused path deliberately enables BF16 wo_a and the mxfp8 epilogue; the
+validated two-kernel path runs FP8 wo_a (`gemm_fp8_tile`). Scoping the epilogue flag
+away from the fused build (tried) does not work because the fused build re-enters
+this code for the *main* attention layers, which already run with the mega env.
+
+So fusion at T=6 needs (1) the mxfp8 wo_a epilogue ported from single-row publishing
+to T rows in `tasks/gemm_tile.cuh` (its static_asserts at 349/508/611 pin T == 1),
+and (2) a new numerical baseline: BF16 wo_a + V4 (584) KV, neither of which the
+528/FP8 557-ID reference can certify. Estimating the fusion benefit from the older
+T=1 mega measurements is therefore not justified for this configuration.
+Verdict: feasibility closed with evidence. All experimental patches reverted; the
+shipped 528 path is untouched at 352.4 tok/s.
