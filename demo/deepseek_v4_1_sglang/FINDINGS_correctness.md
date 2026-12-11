@@ -23525,3 +23525,27 @@ a build whose drafter numerics predate 13.ar.475. `draft_tokens` and `target_pre
 drafter, so that comparison measures a build difference, not a contract breach. `run_b.py` now reports the
 count of differing blocks and keeps the invariants as the gate: 130 blocks,
 `out == serial[:len(out)]`, `len(out) >= 557`, accepted >= 650.
+
+### 13.ar.480 the generated layer.cu cannot be recompiled outside the builder: the register-cap experiment is blocked by tooling
+
+The decisive experiment for the only remaining lever -- cap the layer kernel at <= 128 registers and read the
+spill that buys 2 CTAs a SM -- is one nvcc call on a generated layer:
+`nvcc -arch=sm_103a -c layer.cu -Xptxas -v -maxrregcount=128`. It does not run, and not for a kernel reason.
+
+`runs/<run>/rank0/<layer>/build/layer.cu` is only half self-contained: it carries the graph and the task
+tables, but its compile-time contract lives in defines the builder passes and does not record. Reconstructing
+them by hand gets as far as
+
+    layer.cu(62): error: static assertion failed with "the Python copies of the kernel's sizes
+    (static_schedule.py, static_megakernel.py)"
+
+with `STATIC_MAX_BUFS=34 STATIC_MAX_MAPS=32 STATIC_NODE_COUNTER_LINES=16` and the EXTRA flags supplied.
+`MAX_TASKS_PER_SM` is a hard 64 and is not the mismatch, and the assert has further clauses that were not
+identified before the attempt was stopped. The build directory holds only `layer.cu` and `layer.*.so` -- no
+flags file, no compile command.
+
+Also: `nvcc` needs `-I<uv python>/include/python3.12` for `Python.h`; the venv include directory is not it.
+
+**Fix, one line in the builder: write the exact define set next to layer.cu.** Until then every register or
+occupancy question costs a full 20-minute rebuild instead of a 2-minute compile, which is why the occupancy
+redesign has not been scoped with numbers.
