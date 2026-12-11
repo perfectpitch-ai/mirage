@@ -21709,3 +21709,92 @@ withpre/postEngramandFP8/BF16numbersfromactualreports,noharmlessroundingclaim.Ro
 MPKclaimsunchanged,nozhmirror/docsyncscriptpresent.NoCPU/GPUtimingclaims.Addedprecision_attributionJSON.
 ChangedPythonASTPASSandgitdiffcheckclean;newinputcopiesdefaultoff,latestobservedFP8one-stepreferencePASS.
 Verdict: progress;remaining1.59%unexplained,physicalT6notyetimplemented. Commitimmediatelypushds41_mega.
+
+
+### 13.ar.398 ACTIVE STOCKKVFORMAT VERIFIEDV4 vsLOCAL528V41: SECONDSTRUCTURALPRECISIONMISMATCH
+
+Artifact runs/stock_projection_20261211/p27993_rank0..7.pt observerreadsactualpool.kv_layout,uniform_fp8,
+actualQdtype,actualwo_a.weightdtype aftertargetforward;identityp27993input361clonedbeforeforward.
+Stocksourcepoolselect/environdefaultconfirmedandliveruntimevaluesoverrideanygenericdefaultassumption.
+
+| Actualoperandcontract | Stock | LocaltestedNKV0 |
+|---|---|---|
+|MainKVlayout |KVLayout.V4,uniform_fp8=False |528Blegacy(V41numericalencoding) |
+|NonRoPE448 |E4M3,UE8M0per64 |E4M3,UE8M0per32 |
+|RoPE64 |BF16 |E4M3,UE8M0per32 |
+|Norm→RoPE |normalizedFP32→RoPE→BF16 |norm→BF16→RoPE→BF16→E4M3 |
+|ActualQ |BF16(localheads8,padded64) |BF16local8 |
+|wo_aweight |BF16 |testeddefaultFP8;counterfactualBF16 |
+
+Verdict: progress(provenconfiguration/quantizationdifferences,notplainsame-pathroundoff). Cannotclaimsizeof
+KVcontributionuntilsameoperandattentionoracle/counterfactual.NKV0legacynotstockV4;earliergenericV41
+sameencodingpossibilitydoesNOTapplytothisactualstocklaunch. NoRoPEpositionmismatchinthismeasurement.
+RemainingattentionO/wo_aprojectionpaircurrentlycapturing;onlythatminimalexperimentqueued,noperftuning.
+
+
+### 13.ar.399 ATTENTION OPERAND BRACKET: QEXACTNONROPE; OALREADY1.14..2.12%;BF16GEMMOWNINPUT≤0.0052%,LOCALATTNOWNINPUT≤0.0561%
+
+Actualoperandsstock_projection_20261211/p27993_rank0..7.pt vs local_projection_bf16/p27993_rank0..7.pt.
+Bothidentity27993token361. StockprojectionchaincopiesQandO/actualweightdtype/liveruntimepooloutsidePython
+capturestaleness;local1warmstepnexttoken38783andfulloperandfinitechecks. Reports
+attention_operand_comparison_20261211.json,attention_own_operand_oracle_20261211.json.
+
+| Gate over8ranks | Result |
+|---|---|
+|QnonRoPE448 |8/8bit-exact |
+|FullQincludingRoPE |relativeRMS0..6.99018e-5 |
+|CrossimplementationinverseRoPEO |relativeRMS0.0114334..0.0212159 |
+|LocalBF16wo_ausingownOvsCPU |relativeRMS0..9.31517e-7 |
+|StockBF16wo_ausingownOvsCPU |relativeRMS0..5.14983e-5 |
+|LocalattentionownQ/KVvsFP32softmax |relativeRMS0.0008209..0.0023034 |
+|LocalattentionownQ/KVvsonline64BF16P |relativeRMS0..0.000560907 |
+
+Verdict: progress(remainingcrossdifferencealreadyinattentionO,not2%projectionGEMMdefect). ActuallocalQ/KV
+CPUonline64pathreproduceskernelwithin0.0561%;thisboundsarithmeticdifferenceinthissamplebutnotunseenbugs.
+ActualKVprecisioncontractsV4vsV41remainunmatched13.ar.398,notclaimingallremainingerrormustbethat.
+NextsinglevariablestockSGLANG_DSV4_KV_LAYOUT=v41_newcounterfactualcomparesagainstexistinglocalBF16dump;
+notchangingdefaultbaselineorcountingthisasfree-runninggate. Noexploratorytuning/speednumbers.
+
+
+### 13.ar.400 USERACCEPTANCECRITERION: SAMEFORMATREGRESSION,NOTBITEXACTCROSSFORMATSTOCKIDENTITY
+
+User2026-12-11explicitlyacceptssmallcrossformatprecisiondifferenceprovidedmatchedformatregressionagrees.
+ActualqueuedcounterfactualstockSGLANG_DSV4_KV_LAYOUT=v41_new,stockBF16wo_a vsalreadymeasuredlocalBF16wo_a/
+528KV,p27993token361,firstblockbeforetrajectoryfork. Noresultsclaimedbeforecaptureandcomparisoncomplete.
+
+| Requiredunchangedgate | State |
+|---|---|
+|Localbatchedverify/commitvsserial |strict80all8ranksbitexactalreadyPASS |
+|Localfree-runningvsexternalserialprocess |557/557IDs130blocksPASS |
+|Acceptance/blockalignment |sameprefix124blocks61.29vs61.77%,gamma5verify6semantic |
+|Newprecisiongate |sameactualquantformat,inputpositiontokenandhistory;PENDING |
+
+Verdict: progress(clarifiedcriterion). Userdoesnotrequireidenticaltop1underoriginaldifferentKVformat;
+thisisnotpermissiontosilencetensorerrorsorsubstituteteacherforcedprefixforfree-runningcorrectness.
+PhysicalT8vs6semanticstillreportedtruthfully;MMAwidthpaddingnotapositionmismatch.
+
+
+### 13.ar.401 MATCHEDFORMAT L0REGRESSION: O0.031..0.099% vsV4CROSSFORMAT1.14..2.12%;wo_a0.087..0.231%
+
+SinglevariablecounterfactualstockSGLANG_DSV4_KV_LAYOUT=v41_new;stockBF16wo_a,existinglocalBF16wo_a528cache.
+Command /tmp/stock_projection_v41_chain.py and /tmp/compare_attention_operands_v41.py. Artifacts
+stock_projection_v41_20261211/p27993_rank0..7.pt, attention_operand_comparison_v41_20261211.json;
+localoperanddumpunchangedlocal_projection_bf16/p27993_rank0..7.pt. Identityposition27993token361firstblock.
+
+| Over8ranks | Matchedformatresult |
+|---|---|
+|QnonRoPE448 |8/8bit-exact |
+|Actualstockpoolandwo_a |V41_NEW/BF16validatedall8 |
+|InverseRoPEattentionOrelRMS |0.000306593..0.000992644(0.030659..0.099264%) |
+|wo_aoutputrelRMS |0.000868130..0.002314918(0.086813..0.231492%) |
+|Localwo_aownOvsCPU |0..9.31517e-7 |
+|Stockwo_aownOvsCPU |0..2.47908e-6 |
+|PriorV4vsV41attentionOrelRMS |0.0114334..0.0212159 |
+
+Verdict: progress(sameformatrepresentativeL0regressionwellbelowprior2%gap,useracceptssmallformatdifferences).
+ThisisNOTbit-exactcrossimplementationequalitynorall40layerprecisiongate.Usercriterionallowsnumerical
+precisiontoleranceaftermatchingformat;reportexactresidualratherthanclaimzero. BF16Omostelementswithin1ULP
+(3954..4071/4096perrank);cancellation/nearzeromaxULPcanbelarge4472,soNOTassertallelementwise1ULP.
+Existingstrict80blockfullvocab/stateand557IDindependentfree-runninggatesstayPASS;newBF16armnotfull
+longgate. ActualprecisionpathmismatchnowcausallysupportedbyKVsinglevariablecounterfactual;Engramgate
+notprimarysourceincontrolledsample. PhysicalT6stillnotimplemented;neverequatehardwareMMApadwithtokenpos.

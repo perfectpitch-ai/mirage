@@ -4382,6 +4382,13 @@ if _GEN_N > 0:
                         _target_payload["moe0"] = dict(x=_v["x"][0].detach().cpu(),R=_v["R"][0].detach().cpu())
                         _m0 = moe[0]
                         _target_payload["engram1"] = dict(pre=_m0.w["streams_out"][0].detach().cpu(),post=_m0.w["streams_eg"][0].detach().cpu(),embedding=EG_EMB[0][0].detach().cpu(),kv_all=_v["eg_kv"].detach().cpu(),step_gen=_v["step_gen"].detach().cpu())
+                    if os.environ.get("DSV41_L0_PROJECTION_EXPORT"):
+                        _target_payload["attn0_buffers"] = {k:v.detach().cpu() for k,v in attn[0].bufs[0].items() if torch.is_tensor(v)}
+                        _target_payload["attn0_cache"] = attn[0].w["window_cache"].detach().cpu()
+                        _target_payload["attn0_sink"] = attn[0].w["attn_sink"].detach().cpu()
+                        _target_payload["wo_a_dtype"] = str(attn[0].w["wo_a_weight"].dtype)
+                        os.makedirs(_target_export,exist_ok=True)
+                        torch.save(_target_payload,os.path.join(_target_export,"p%d_rank%d.pt" % (_target_position,RANK)))
                     if RANK == 0:
                         os.makedirs(_target_export,exist_ok=True)
                         torch.save(_target_payload,os.path.join(_target_export,"p%d.pt" % _target_position))

@@ -1,0 +1,316 @@
+{
+  "own_projection_and_cross_O": [
+    {
+      "rank": 0,
+      "stock_layout": "KVLayout.V4",
+      "stock_uniform": false,
+      "stock_wo_a": "torch.bfloat16",
+      "local_wo_a": "torch.bfloat16",
+      "inverse_rope_O": {
+        "bit_equal": false,
+        "rel_rms": 0.01927662268280983,
+        "max_abs": 0.048828125
+      },
+      "wo_a_result": {
+        "bit_equal": false,
+        "rel_rms": 0.025374209508299828,
+        "max_abs": 0.0181732177734375
+      },
+      "local_wo_a_owninput_cpu": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      },
+      "stock_wo_a_owninput_cpu": {
+        "bit_equal": false,
+        "rel_rms": 3.1771044461947895e-08,
+        "max_abs": 1.862645149230957e-07
+      },
+      "Q_nonrope448": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      }
+    },
+    {
+      "rank": 1,
+      "stock_layout": "KVLayout.V4",
+      "stock_uniform": false,
+      "stock_wo_a": "torch.bfloat16",
+      "local_wo_a": "torch.bfloat16",
+      "inverse_rope_O": {
+        "bit_equal": false,
+        "rel_rms": 0.016733918339014053,
+        "max_abs": 0.0546875
+      },
+      "wo_a_result": {
+        "bit_equal": false,
+        "rel_rms": 0.025786176323890686,
+        "max_abs": 0.01220703125
+      },
+      "local_wo_a_owninput_cpu": {
+        "bit_equal": false,
+        "rel_rms": 9.315173201684956e-07,
+        "max_abs": 3.814697265625e-06
+      },
+      "stock_wo_a_owninput_cpu": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      },
+      "Q_nonrope448": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      }
+    },
+    {
+      "rank": 2,
+      "stock_layout": "KVLayout.V4",
+      "stock_uniform": false,
+      "stock_wo_a": "torch.bfloat16",
+      "local_wo_a": "torch.bfloat16",
+      "inverse_rope_O": {
+        "bit_equal": false,
+        "rel_rms": 0.01796737313270569,
+        "max_abs": 0.05078125
+      },
+      "wo_a_result": {
+        "bit_equal": false,
+        "rel_rms": 0.02871726267039776,
+        "max_abs": 0.01953125
+      },
+      "local_wo_a_owninput_cpu": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      },
+      "stock_wo_a_owninput_cpu": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      },
+      "Q_nonrope448": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      }
+    },
+    {
+      "rank": 3,
+      "stock_layout": "KVLayout.V4",
+      "stock_uniform": false,
+      "stock_wo_a": "torch.bfloat16",
+      "local_wo_a": "torch.bfloat16",
+      "inverse_rope_O": {
+        "bit_equal": false,
+        "rel_rms": 0.016616210341453552,
+        "max_abs": 0.05078125
+      },
+      "wo_a_result": {
+        "bit_equal": false,
+        "rel_rms": 0.02056892216205597,
+        "max_abs": 0.01513671875
+      },
+      "local_wo_a_owninput_cpu": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      },
+      "stock_wo_a_owninput_cpu": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      },
+      "Q_nonrope448": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      }
+    },
+    {
+      "rank": 4,
+      "stock_layout": "KVLayout.V4",
+      "stock_uniform": false,
+      "stock_wo_a": "torch.bfloat16",
+      "local_wo_a": "torch.bfloat16",
+      "inverse_rope_O": {
+        "bit_equal": false,
+        "rel_rms": 0.017896633595228195,
+        "max_abs": 0.0390625
+      },
+      "wo_a_result": {
+        "bit_equal": false,
+        "rel_rms": 0.02955724112689495,
+        "max_abs": 0.01824951171875
+      },
+      "local_wo_a_owninput_cpu": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      },
+      "stock_wo_a_owninput_cpu": {
+        "bit_equal": false,
+        "rel_rms": 5.149829667061567e-05,
+        "max_abs": 0.000244140625
+      },
+      "Q_nonrope448": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      }
+    },
+    {
+      "rank": 5,
+      "stock_layout": "KVLayout.V4",
+      "stock_uniform": false,
+      "stock_wo_a": "torch.bfloat16",
+      "local_wo_a": "torch.bfloat16",
+      "inverse_rope_O": {
+        "bit_equal": false,
+        "rel_rms": 0.021215932443737984,
+        "max_abs": 0.0546875
+      },
+      "wo_a_result": {
+        "bit_equal": false,
+        "rel_rms": 0.02019435726106167,
+        "max_abs": 0.015625
+      },
+      "local_wo_a_owninput_cpu": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      },
+      "stock_wo_a_owninput_cpu": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      },
+      "Q_nonrope448": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      }
+    },
+    {
+      "rank": 6,
+      "stock_layout": "KVLayout.V4",
+      "stock_uniform": false,
+      "stock_wo_a": "torch.bfloat16",
+      "local_wo_a": "torch.bfloat16",
+      "inverse_rope_O": {
+        "bit_equal": false,
+        "rel_rms": 0.015459852293133736,
+        "max_abs": 0.046875
+      },
+      "wo_a_result": {
+        "bit_equal": false,
+        "rel_rms": 0.021878791972994804,
+        "max_abs": 0.0126953125
+      },
+      "local_wo_a_owninput_cpu": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      },
+      "stock_wo_a_owninput_cpu": {
+        "bit_equal": false,
+        "rel_rms": 1.9801043890765868e-05,
+        "max_abs": 0.0001220703125
+      },
+      "Q_nonrope448": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      }
+    },
+    {
+      "rank": 7,
+      "stock_layout": "KVLayout.V4",
+      "stock_uniform": false,
+      "stock_wo_a": "torch.bfloat16",
+      "local_wo_a": "torch.bfloat16",
+      "inverse_rope_O": {
+        "bit_equal": false,
+        "rel_rms": 0.011433398351073265,
+        "max_abs": 0.03515625
+      },
+      "wo_a_result": {
+        "bit_equal": false,
+        "rel_rms": 0.013264868408441544,
+        "max_abs": 0.00830078125
+      },
+      "local_wo_a_owninput_cpu": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      },
+      "stock_wo_a_owninput_cpu": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      },
+      "Q_nonrope448": {
+        "bit_equal": true,
+        "rel_rms": 0.0,
+        "max_abs": 0.0
+      }
+    }
+  ],
+  "own_attention_and_cross_Q": [
+    {
+      "rank": 0,
+      "Qall_rel": 1.2625367162399925e-05,
+      "own_attention_math_rel": 0.0011049711611121893,
+      "own_attention_online64_rel": 8.64259636728093e-05
+    },
+    {
+      "rank": 1,
+      "Qall_rel": 0.0,
+      "own_attention_math_rel": 0.00230343546718359,
+      "own_attention_online64_rel": 0.00011008243018295616
+    },
+    {
+      "rank": 2,
+      "Qall_rel": 1.657087341300212e-05,
+      "own_attention_math_rel": 0.0020442078821361065,
+      "own_attention_online64_rel": 6.45184627501294e-05
+    },
+    {
+      "rank": 3,
+      "Qall_rel": 0.0,
+      "own_attention_math_rel": 0.0008209023508243263,
+      "own_attention_online64_rel": 0.0
+    },
+    {
+      "rank": 4,
+      "Qall_rel": 9.052296263689641e-06,
+      "own_attention_math_rel": 0.0010489370906725526,
+      "own_attention_online64_rel": 0.00010471999848959967
+    },
+    {
+      "rank": 5,
+      "Qall_rel": 7.491223641409306e-07,
+      "own_attention_math_rel": 0.0013218647800385952,
+      "own_attention_online64_rel": 3.96396208088845e-05
+    },
+    {
+      "rank": 6,
+      "Qall_rel": 0.0,
+      "own_attention_math_rel": 0.000827163690701127,
+      "own_attention_online64_rel": 2.6812293071998283e-05
+    },
+    {
+      "rank": 7,
+      "Qall_rel": 6.990182737354189e-05,
+      "own_attention_math_rel": 0.0010074792662635446,
+      "own_attention_online64_rel": 0.0005609074141830206
+    }
+  ],
+  "limits": [
+    "same first-blockp27993token361",
+    "stockv4/localV41KVnotmatchedyet",
+    "CPUonline64notabitexacttensorcoreemulator",
+    "Noquantizationcounterfactualresultyet"
+  ]
+}

@@ -57,6 +57,26 @@ precision-path contribution, **not** that the remaining error is harmless roundi
 The BF16 arm has only a one-step diagnostic gate, not the full long-run validation;
 the tested default precision is unchanged. See FINDINGS 13.ar.395–396.
 
+An additional live check confirmed stock uses `KVLayout.V4` (non-RoPE scales
+per64, BF16 RoPE) while the tested local 528-byte cache quantizes all512 values
+per32. Thus this is not merely final-bit rounding of identical operands. Across
+eight ranks, Q non-RoPE values are bit-exact; inverse-RoPE attention O already
+differs by 1.14–2.12%. Each BF16 `wo_a` agrees with a CPU projection on its own O
+to at most 0.0052% relative RMS. Local attention on its own Q/KV agrees with an
+online64/BF16-probability CPU diagnostic to at most 0.0561%. This narrows the gap
+to attention/cache precision without proving its entire cause; see 13.ar.398–399.
+
+**Same-format L0 regression:** changing only stock KV to `v41_new`, with BF16
+`wo_a` on both sides, reduces attention-O relative RMS from 1.14–2.12% to
+**0.031–0.099%** over all eight ranks at position27993/input361. The projected
+`wo_a` output differs by **0.087–0.231%**; each implementation's projection on its
+own input agrees with CPU to at most 2.48e-6 relative RMS. Q non-RoPE is bit-exact.
+The user explicitly accepts cross-format differences if same-format numerical
+regression agrees; this representative test supports tolerance-based precision
+acceptance, **not zero error, all-layer bit identity or an elementwise ULP bound**.
+The existing independent verify/spec correctness gates remain mandatory. See
+13.ar.400–401 and `correctness/matched_format_20261211.json`.
+
 ## Reproduction
 
 Use existing real prompt/cache fixture and observed prompt-tail target-hidden
