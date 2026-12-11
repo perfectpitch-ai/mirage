@@ -22303,3 +22303,29 @@ Verdict: fixed(losslesshostcontrol/copycommitqualification). DefaultflagsOFF;cle
 CPUanalysisonboardmustfinishbeforeformalperformanceclaim. Precision/weights/formats/samplingunchanged,
 failuresstillreporttop8ondemandandreferenceprefixassertremains. Target2500NOTMET.
 READMEscopeauditedfromsame-sessionartifacts,norootMPKnumberschanged,nomirror/docsyncscriptpresent.
+
+
+### 13.ar.428 USERREQUESTEDGPUCLEAN BABA RETEST: B238.29/243.05 vsA152.68/146.70TOK/S,96BLOCKWINDOWS,ALLTAILSKEPT
+
+Command python3 -I /tmp/retest_after_cleanup.py;artifacts decode_retest_clean_20261211_093616/
+result.json,progress.json,perarmtelemetry;decode_postclean_result.json. Ownerchecked stopped own
+devicehistory_chainPID3180913 and8loadingrankPIDs3195392..99+launcher3195302,confirmednosaboxuGPU
+contexts/all8util0beforemeasurement. OtheruserGPU0context~1GBpreserved. Devicehistoryfastgate
+interruptedbyusercleanup,NOTclaimedfailureorqualified.Samecode/validatedT6fixtureandserialreference.
+
+| BABAarm | 96block403tokenfullwalltok/s | Median/P90/maxblockms |
+|---|---:|---|
+|B1batchargmax/deferdebugtopk/GPUcommit |238.2942 |15.552/26.749/36.224 |
+|A1graphmaintenancecontrol |152.6793 |26.022/38.151/52.311 |
+|B2 |243.0456 |15.487/25.840/37.266 |
+|A2 |146.6969 |27.124/(seeartifact)/54.700 |
+|MeanB /MeanA /ratio |240.6699 /149.6881 /1.60781 |alltailsretained |
+
+Verdict: progress(repeatedlongwindowBbeatsbothneighborAcontrols,NOT2500goal). Full130blockperrun
+557IDindependentprefixandproposal/acceptsequenceequalityPASS;96blockwindow16..111counts403tokens.
+NSYS/NVTXOFFduringtiming,persecondtelemetryconsistentbotharms,noCPUanalysis/GPUsidequests.
+Earlier180Bhad98msverify+90msdraftlongtails;ranktimesagree,notcountbug. NewBno>50msblocks,
+DO NOTdeletehistorical180orclaimrootcauseproven.GPUclocks2032MHzduringlastsamples,nothermal
+issueobserved.Cgroupquotaunlimited/nr_throttled0;short160mswindowsnotadequateforlongtail.
+Adeclineswithdifferentacceptanceblocks/debugtopkallocations;formalratioonlywithinthisBABAseries,
+notcomparedtoshort20block220/245numbers.Prefill/load/compileexcluded,allrequireddecodeworkincluded.

@@ -219,6 +219,26 @@ A short full-scope estimate was245.35tok/s; no formal result is claimed until th
 clean repeated ABBA finishes. No weight/quantization/sampling change. Defaults
 remain off; see FINDINGS13.ar.423–427.
 
+## Decode timing after GPU cleanup
+
+After owner-checked cleanup of `saboxu` GPU jobs, the qualified T6 path was
+remeasured B/A/B/A with96 steady blocks and403 emitted tokens per interval.
+All130-block557-ID output-prefix and proposal/acceptance checks remained active.
+Prefill/loading/compile are excluded; draft, verify, commit and required host
+work are included. All latency tails are retained; profiler/NVTX are off.
+
+| Path | Two full-wall samples (tok/s) | Mean |
+|---|---|---:|
+| B: qualified graph+maintenance+batched greedy/deferred debugtopk/GPUcommit |238.29,243.05 |240.67 |
+| A: graph+maintenance control |152.68,146.70 |149.69 |
+
+Within this controlled series B/A is1.608×. This is **not a2500tok/s result** or
+a comparison with earlier short-window numbers. The former180tok/s repeat had
+two90–98ms tails and remains recorded; cleanup retests did not reproduce them,
+but their cause is not established. Other-user idleGPU0context~1GB remained and
+was not stopped. Artifacts: `decode_retest_clean_20261211_093616/result.json` and
+FINDINGS13.ar.428. No GPU power/clock/system configuration was changed.
+
 ## Branch
 
 User instruction on 2026-12-11: all ongoing changes and pushes use **ds41_mega**.

@@ -1,0 +1,9 @@
+{
+  "status": "PASS_CORRECTNESS_MEASUREMENT_COMPLETE",
+  "run_dir": "/opt/dlami/nvme/saboxu/runs/decode_retest_clean_20261211_093616",
+  "control_mean_tok_s": 149.68811555902596,
+  "candidate_mean_tok_s": 240.66992018551548,
+  "ratio": 1.6078091389333644,
+  "scope": "decodeonlyalltailskept,draftverifycommitrequiredhostincluded,prefill/buildexcluded",
+  "note": "GPU0otheruseridlecontextpreserved;noexternalCPU/GPUanalysisduringtiming"
+}
