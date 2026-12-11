@@ -23357,3 +23357,25 @@ is not independent of the mega MoE's mailbox scheme, which is the next thing to 
 mxfp8 epilogue ported).
 
 All experimental edits reverted; the shipped 528 path is untouched at 369.0 tok/s.
+
+
+### 13.ar.473 ROUTE B FIRST: the fused plan DOES carry the TP exchange; the spin is a counter mismatch
+
+User's call: keep the plain TP8 MoE (route B) before touching the balanced-EP (TP8 x 2
+EP groups, K=6, T==1) route. First check of route B's hypothesis - that the fused plan
+was laid out for balanced-EP, which stores all experts on both groups and needs no
+cross-rank exchange:
+
+`e2e40_fusev4.jeKCXx/rank1/fused24/schedules/schedule_gpu0.json` has 29 nodes and
+contains **`sum_store` x2 and `hc_post_combine` x2**, i.e. the TP reduction and the mHC
+post ARE in the fused plan. So fusion is not silently dropping the exchange; the spin is
+a producer/consumer counter mismatch somewhere else in the same protocol.
+
+Next diagnostic for route B (one run): reproduce the hang with the per-SM stage stamps
+enabled (`DSV41_STATIC_PROF`, `DSV41_STATIC_PROF_TASKS=1`) and, at hang time, dump which
+`cnt_wait` counter never reaches its value - the same method that localised the MoE
+queue earlier. That names the exact producer, and the fix is then in the fused plan's
+dependency edges.
+
+Still true and not re-litigated: fusion builds 40/40 at T=6 (13.ar.472); balanced-EP is
+the TP8 x 2 group scheme and is T==1 today; the 528 path ships at 369.0 tok/s.
