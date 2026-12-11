@@ -22763,3 +22763,30 @@ occupancy design point (1 CTA/SM, 8 warps, 190 regs, 231,424 B smem at the cap).
 That is the remaining critical path; host work is no longer the majority.
 Verdict: diagnosis. Next levers are the 256->512-thread kernel port or the
 V4/native-KV attention port that would allow fusion (40 launches instead of 80).
+
+
+### 13.ar.449 STRUCTURAL LIMIT: layer_kernel USES 255 REGISTERS (THE PER-THREAD MAX) - 1 CTA/SM IS NOT A KNOB
+
+Build-only run with `-Xptxas -v` in EXTRA (`e2e40_ptxasprobe.03tefb`, 40 layers built):
+all twelve compiled `layer_kernel` entries report
+
+```
+Used 255 registers, used 7 barriers, 1024 bytes smem (static; the ~226 KB is dynamic)
+```
+
+255 x 256 threads = 65,280 of the SM's 65,536 registers, and the dynamic shared
+memory is already at the 227 KB cap. Consequences, as an owner-level decision:
+
+- 2 CTAs/SM needs <=128 registers/thread; the kernel is at 255. Not reachable by a
+  launch-bounds hint without forcing heavy spills.
+- 512 threads/CTA at 1 CTA/SM also needs <=128 registers/thread: same wall.
+- The 226 KB dynamic smem leaves no room for more pipeline stages either.
+
+So the measured ~7x gap to the ~12 us/layer HBM roofline (13.ar.448) is a property of
+this kernel's design (registers + shared memory both exhausted), not of a missing
+toggle. Closing it requires a design that trades register residency for shared
+memory or smaller tiles - which changes the tiling and therefore the arithmetic
+order, and needs a full re-validation campaign rather than an A/B.
+Verdict: diagnosis (hard limit). The affordable levers left are the V4/native-KV
+attention port (fusion, 40 launches instead of 80) and further host work, not
+occupancy tuning of the current kernel.
