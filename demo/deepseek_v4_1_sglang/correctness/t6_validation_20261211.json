@@ -1,0 +1,42 @@
+{
+  "status": "PASS",
+  "T6long": {
+    "status": "PASS",
+    "physical_rows": 6,
+    "hardware_MMA_columns": 8,
+    "proposal_rows": 5,
+    "verify_rows": 6,
+    "strict_blocks": 80,
+    "strict_run": "/opt/dlami/nvme/saboxu/runs/e2e40_t6_strict80.pLWHeI",
+    "serial": "/opt/dlami/nvme/saboxu/runs/e2e40_t6_serial800.Cwp6jW",
+    "spec": "/opt/dlami/nvme/saboxu/runs/e2e40_t6_spec130.tFfxWZ",
+    "blocks": 130,
+    "output_ids_checked": 557,
+    "accepted": 421,
+    "proposed": 650,
+    "acceptance": 0.6476923076923077,
+    "position_audit_errors": [],
+    "T6_vs_T8_serial_firstfork": null
+  },
+  "T6stock": {
+    "run": "/opt/dlami/nvme/saboxu/runs/e2e40_t6_stock_teacher124.hrjVxO",
+    "summary": {
+      "mode": "teacher_prefix_diagnostic_NOT_free_running",
+      "blocks": 124,
+      "same_candidates_blocks": 91,
+      "same_candidate_tokens": 559,
+      "proposed": 620,
+      "local_accepted": 380,
+      "stock_accepted": 383,
+      "local_acceptance": 0.6129032258064516,
+      "stock_acceptance": 0.617741935483871,
+      "teacher_target_matches": 497,
+      "teacher_target_steps": 507
+    }
+  },
+  "T8_postchange": {
+    "run": "/opt/dlami/nvme/saboxu/runs/e2e40_t8_postt6_gate2.qiCHeA",
+    "strict_blocks": 2,
+    "all_ranks_exact": true
+  }
+}

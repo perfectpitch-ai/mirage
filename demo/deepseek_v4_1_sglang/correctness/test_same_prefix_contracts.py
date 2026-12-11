@@ -87,7 +87,41 @@ def test_history_keys():
     return cases
 
 
+def test_six_row_scale_and_expert_tiles():
+    cases = 0
+    for tokens in (1,2,4,6,8,16,32):
+        owners = [0]*32
+        for t in range(tokens):
+            for j in range((32+tokens-1)//tokens):
+                if t+tokens*j < 32:
+                    owners[t+tokens*j] += 1
+        assert owners == [1]*32
+        width = max(8,tokens)
+        for slot in range(tokens*6):
+            assert slot*width % 8 == 0
+            assert slot*width + width <= tokens*6*width
+        cases += 1
+    return cases
+
+
+def test_verify_positions():
+    cases = 0
+    for P in (128,129,255,256,27997,28001,28500):
+        for t in range(6):
+            # Actual table generation: new rows at128+t; prior history inring.
+            staged = [128+j for j in range(t,-1,-1)]
+            history = [(P-1-j)%128 for j in range(128-t-1)]
+            table = staged+history
+            assert len(table)==128
+            decoded = [P+(i-128) if i>=128 else (P-1-((P-1-i)%128)) for i in table]
+            assert decoded == list(range(P+t,P+t-128,-1))
+            for k in range(6):
+                assert (P+k+1)-1 == P+k
+            cases += 1
+    return cases
+
+
 if __name__ == '__main__':
     print(json.dumps({'commit_parity_cases':test_commit(), 'index_page_cases':test_index_page(),
                       'scale_layout_cases':test_scale_layout(), 'history_key_cases':test_history_keys(),
-                      'status':'PASS'}, indent=2))
+                      'six_row_scale_and_expert_cases':test_six_row_scale_and_expert_tiles(), 'verify_position_cases':test_verify_positions(), 'status':'PASS'}, indent=2))

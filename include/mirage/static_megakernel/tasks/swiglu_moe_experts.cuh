@@ -429,10 +429,10 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
         uint32_t const hsf_dst = base + Smem<RES>::OFF_HSF + st * 2 * SF_CHUNK;
         if (na == 2) {
           tma3(&maps.m[RES::HQ_KT], full, dst + W_STAGE,
-               0, slot * T, 2 * s, EVICT_LAST);
+               0, slot * TW, 2 * s, EVICT_LAST);
         } else {
           tma2(&maps.m[RES::HQ_A8], full, dst + W_STAGE,
-               2 * s * 128, slot * T, EVICT_LAST);
+               2 * s * 128, slot * TW, EVICT_LAST);
         }
         tma3(&maps.m[na == 2 ? RES::HQ_SF2 : RES::HQ_SF],
              full, hsf_dst, 0, 0, slot * KT2 + 2 * s, EVICT_LAST);
@@ -981,7 +981,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
               uint32_t const sf = (uint32_t)(ex + 127);
               float const scaled = h[t] * __uint_as_float((uint32_t)(127 - ex) << 23);
 #endif
-              buf_at<uint8_t>(g, RES::HQ)[((size_t)slot * T + tt) * IRP + f] =
+              buf_at<uint8_t>(g, RES::HQ)[((size_t)slot * TW + tt) * IRP + f] =
                   cvt_e4m3_nv(scaled);
               if (lane == 0) { // row tt of the chunk: byte 16 (tt % 32) + 4 (tt
                                // / 32) + kb

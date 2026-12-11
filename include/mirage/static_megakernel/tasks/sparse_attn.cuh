@@ -2729,13 +2729,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       SA_MARK(5)
       // the scale chunks of heads [HL g, HL g + HL) (a tile row past them: its line is not this token's)
       if constexpr (!BF16O) {
-        if ((tid >> 2) < lnb && (XQ_LINES == 4 || (tid & 3) < XQ_LINES)) {
+        if ((tid >> 2) < lnb) {
           int const lc = lb0 + (tid >> 2); // head lc / 4, its 128-column block
                                            // lc % 4
           if (lc < NBL) {
             uint32_t const s4 = *reinterpret_cast<uint32_t const *>(
                 es + (lc >> 2) * 16 + (lc & 3) * 4);
-            xq_scale_line(out, N, g * (HL * D / 128) + lc, t, tid & 3, s4);
+            for (int j = tid & 3; j < XQ_LINES; j += 4)
+              xq_scale_line(out, N, g * (HL * D / 128) + lc, t, j, s4);
           }
         }
       }

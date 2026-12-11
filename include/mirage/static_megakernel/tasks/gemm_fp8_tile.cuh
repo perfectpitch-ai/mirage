@@ -609,7 +609,7 @@ __device__ __noinline__ void
         }
       }
     } else if constexpr (TW <= 32) {
-      if (jl < XQ_LINES) { // line t + T jl of the scale chunk (xq_scale_line)
+      if (jl < XQ_LINES && t + T * jl < 32) { // T=6: partial final scale-line stripe
         asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};" ::"r"(
                          chunk + (t + T * jl) * 16),
                      "r"(jl == 0 ? s4 : 0u),

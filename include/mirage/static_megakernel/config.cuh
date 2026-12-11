@@ -39,11 +39,11 @@ constexpr int NSM = STATIC_SMS; // CTAs of the launch, one per SM
 // ticks (columns 0 .. 191 and 320 .. 511: 4 would be 256 and run into the
 // scale chunks at 232 .. 263); T = 64 two, all 512 columns (its FP8 MMAs
 // run unscaled: no scale chunk in TMEM, runtime.cuh mma_f8).
-static_assert(T == 1 || T == 2 || T == 4 || T == 8 || T == 16 || T == 32 ||
+static_assert(T == 1 || T == 2 || T == 4 || T == 6 || T == 8 || T == 16 || T == 32 ||
                   T == 64,
               "the GEMM ring (runtime.cuh) is written for 8, 16, 32 or 64 "
               "tokens (MMA N = T, T accumulator columns per issuer) and for "
-              "1, 2 or 4 (N = 8)");
+              "1, 2, 4 or 6 (N = 8)");
 constexpr int ACC_STAGES = T <= 16   ? 4
                            : T == 32 ? 3
                                      : 2; // TMEM accumulator

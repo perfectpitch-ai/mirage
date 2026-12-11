@@ -13,6 +13,7 @@ def main():
     ap.add_argument('--out',required=True,type=Path)
     ap.add_argument('--pos',type=int,default=27992)
     ap.add_argument('--token',type=int,default=201)
+    ap.add_argument('--tokens',type=int,choices=(6,8),default=6,help='Physical graph rows; tensor-core MMA uses at least eight columns')
     ap.add_argument('--blocks',type=int,default=130)
     ap.add_argument('--serial-steps',type=int,default=800)
     ap.add_argument('--strict-blocks',type=int,default=80)
@@ -28,7 +29,7 @@ def main():
     for k in list(base):
         if k.startswith(('DSV41_E2E_','DSV41_SPEC_','DSV41_VERIFY_','DSV41_BRANCH_','DSV41_STOCK_','DSV41_TARGET_LAYER_')) or k == 'DSV41_DRAFT_AUDIT':
             base.pop(k)
-    base.update(GSLOTS='0',NKV='0',STATIC_TOKENS='8',JOBS='8',POS=str(args.pos),INPUTS=str(args.inputs.resolve()),
+    base.update(GSLOTS='0',NKV='0',STATIC_TOKENS=str(args.tokens),JOBS='8',POS=str(args.pos),INPUTS=str(args.inputs.resolve()),
                 EXTRA='-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0',GRAPH='1',LAYERS='40',REPS='1',WARMUP='0',
                 DSV41_E2E_GEN='1',DSV41_E2E_DRAFT='1',DSV41_E2E_SPEC_DSPARK='1',DSV41_E2E_SPEC_DYNAMIC_EG='1',
                 DSV41_E2E_STEP_BARRIER='1',DSV41_DRAFT_FULL_CONTEXT='1',
@@ -65,7 +66,7 @@ def main():
     result=dict(status='PASS',serial=str(serial),spec=str(spec),blocks=len(blocks),checked_ids=len(output),
                 accepted=accepted,proposed=5*len(blocks),draft_acceptance=accepted/(5*len(blocks)),
                 mean_raw_accept_length=1+accepted/len(blocks),strict_blocks=args.strict_blocks,
-                physical_rows=8,verify_rows=6,proposal_rows=5)
+                physical_rows=args.tokens,verify_rows=6,proposal_rows=5)
     (args.out/'result.json').write_text(json.dumps(result,indent=2));print(json.dumps(result,indent=2))
 
 

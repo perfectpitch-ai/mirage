@@ -21798,3 +21798,111 @@ precisiontoleranceaftermatchingformat;reportexactresidualratherthanclaimzero. BF
 Existingstrict80blockfullvocab/stateand557IDindependentfree-runninggatesstayPASS;newBF16armnotfull
 longgate. ActualprecisionpathmismatchnowcausallysupportedbyKVsinglevariablecounterfactual;Engramgate
 notprimarysourceincontrolledsample. PhysicalT6stillnotimplemented;neverequatehardwareMMApadwithtokenpos.
+
+
+### 13.ar.402 TRUE T6 SHORTGATE PASSES2/2BLOCKS ALL8RANKS; SCALELINESTRIPESAND EXPERTMMAPADDINGFIXED
+
+Command bash /tmp/t6_gate2.sh;artifact runs/e2e40_t6_gate2.Knq3vx/verify_blocks_audit.jsonl.
+CompiledSTATIC_TOKENS6,targetroute/attention/hcgrids6,notT8semantic-onlylaunch. HardwareMMA Nremains8.
+
+| Gate | Result |
+|---|---|
+|Strictsame-stateblocks |2/2all8ranksPASS |
+|Eachblock |6fullvocablogits,all40layers,acceptedstatebitexact |
+|Generatedprefix |11tokens,shortfixtureinsufficient;notanindependentlonggate |
+|Scale-linewriterCPUenumeration |T1/2/4/6/8/16/32all32linesexactlyonewriter |
+|Expert h_qphysicalslotstride |TW8vsgraphT6;MMApadcolumnsisolatedperexpert |
+
+Verdict: progress(T6shortcorrectnessPASS,longgatepending). T6requiresceil(32/T)scale-linesandboundscheck,
+sparseattentionwritersloopstripedby4threads;genericgemmsharedscalewriterboundchecked. ExpertHqTMA
+startsatoriginalslotTW,notunalignedslotT,allocatesNSLOT*TW;twoMMApadcolumnsnolongerroutenextslot.
+ChangesT8unchangedwhentokencountdivides32;needlongT6andpostchangeT8gatesbeforepromotingdefault.
+Nextt6_strict80plusseparateT6serial800/spec130chain;actualpositionrowsandcachemappingauditedfromlogs.
+
+
+### 13.ar.403 TRUE T6 STRICT80PASS / ACTUAL480POSITIONROWS EXACT;OUTPUT355/355 MATCH VALIDATEDT8
+
+Command bash /tmp/t6_strict80.sh;artifact runs/e2e40_t6_strict80.pLWHeI. Everyblock restoreand
+serialsamecandidates comparefullvocab/all40layers/acceptedpersistentstateonall8ranks.
+
+| Gate | Result |
+|---|---|
+|Strictblocks |80/80all8ranksbitexact |
+|Actualpositionrows |480/480==P+[0..5] |
+|Actualcandidateinputs |480/480==anchor+5drafts |
+|Nextanchorpositions |79/79==P+accepted+1 |
+|OutputvsT8strict80 |355/355equal |
+|Accepted/proposed |269/400=67.25% |
+|IndependentT6serial800/spec130 |running,nopassclaimed |
+
+Verdict: progress(T6strictlongPASS,independentfree-runninggatepending). Generatedtargetgrids/positions6;
+MMAinternal8columnsnotroutedtokens. Draftexecutes6physicalrowsbutonly5queries/proposalssemantic;
+6thunuseddraftkeymasked. Positionsmatchactualtokensnotonlyconfigurationclaims.
+
+
+### 13.ar.404 TRUE T6 INDEPENDENTLONGPASS:130BLOCKS557/557IDs,421/650=64.77%,POSITIONERRORS0;SERIAL802/802MATCHT8
+
+Command python3 -I /tmp/t6_long_chain.py afterstrict80;artifacts runs/e2e40_t6_serial800.Cwp6jW,
+e2e40_t6_spec130.tFfxWZ,t6_long_result.json. Alltargetgrapharrays/route/taskrows6,hardwareMMAcols8.
+
+| Gate | Result |
+|---|---|
+|StrictT6fullvocab/all40layers/validcommitstate |80/80blocksall8ranksbitexact |
+|IndependentT6serial |800steps/802IDscomplete |
+|RealT6DSparkspec |130blocks557/557outputIDsexactserialprefix |
+|Acceptance |421/650=64.76923077% |
+|Actualstrictrowpositions |480/480==P+[0..5] |
+|Specanchor/bonus/acceptslice/nextpositionaudit |0errors |
+|T6serialvsT8serial |802/802IDsequal |
+|T6strict80vsT8strict80 |355/355IDsequal |
+
+Verdict: fixed(trueT6verify/commit/free-runningcorrectnessandpositionalignmenttested). Sameprefixstock124
+acceptanceandpostchangeT8strict2compatgatequeuedafterthis;notyetclaimingtheirnewresults. DefaultscriptT8
+notautomaticallypromoteduntilallcompatgatesdone;newreproducerexposes--tokens6/8anddefaults6.
+PhysicalMMApad8isnotanextraverifyrow;T6expertHqscratchisolatespaddingperslot,all6tokensvalid.
+No speedconclusionfrominstrumentedloops.Noproposal/bonussubstitutioninindependentfreerun.
+
+
+### 13.ar.405 T6 SAMEPREFIX SGLANGPARITY UNCHANGED:380/62061.29%vs383/62061.77%,WIDTH5/6ANDPOSITIONSMATCH
+
+Command bash /tmp/t6_stock_teacher124.sh;artifact e2e40_t6_stock_teacher124.hrjVxO/stock_teacher_summary.json.
+RealT6graphnotT8;teacherprefixdiagnosticnotfreerunningtokenproof. Realprefixbasedonstockoriginalrequest,
+P=27997first(anchor7709),124stockblocks1..124,gamma5verify6.
+
+| Quantity | T6result |
+|---|---|
+|Proposalwidth/verifywidth |5/6 |
+|Localaccepted/proposed |380/620=61.2903% |
+|Stockaccepted/proposed |383/620=61.7742% |
+|Gap |0.4839percentagepoints |
+|CandidateIDsexact |559/620 |
+|All5proposalsexactblocks |91/124 |
+|ResultvspriorT8sameprefix |sameallreportedstatistics |
+
+Verdict: fixed(blocksize/positions/localcorrectnessalignment);acceptanceclosewithquantformatdifferences
+acceptedbyuser,notexactacceptcountidentity.DefaultstockKVv4vslocalV41remainactualprecisiondifference,
+matchedformatL0oracle13.ar.401supportsuserprecisioncriterion. T8postchangecompatgatenextrunning.
+
+
+### 13.ar.406 FINAL T6 ALIGNMENTPASS;POSTCHANGET8STRICT2PASS;READMEAUDITANDREPROCHECK
+
+Finalartifact runs/t6_final_alignment_result.json;T8compat e2e40_t8_postt6_gate2.qiCHeA.
+Command python3 -I /tmp/t6_final_alignment_chain.py pluscorrectness/check_spec_alignment.py
+e2e40_t6_spec130.tFfxWZ --prompt-tokens27992 --referenceT6serial800/serial_output_ids.json.
+
+| Gate | Result |
+|---|---|
+|T6strict / independentlong |80blocksall8rankexact /130blocks557IDsexact |
+|Position/candidate/bonus/firstrejectionchecks |130blocks0errors |
+|T6stock sameprefix |380/62061.2903%vs383/62061.7742%,gap0.4839pp |
+|Post-changeT8strictcompat |2/2blocksall8ranksfullvocab/layers/stateexact |
+|CPUcontrols |48parity+9index+16scale+390history+7T6tile+42positionPASS |
+|ChangedPythonAST/help |PASS |
+|RootREADME/mirrors |genericMPKunaffected;nomirror/docsyncscriptpresent |
+|ScopedREADME |updatedphysicalT6,actualartifactpaths,limits;nospeedclaims |
+
+Verdict: fixed(T6verify/commit/anchorandblockwidthtested). Acceptanceclosenessnotexactstatisticalidentity;
+precisioncriterionisuserapprovedsameformatnumericaltolerance13.ar.400-401. Strictlocalserialgateis
+bitexactandindependentfreerunnotteacherforced. Physicalgraph6;MMA8internalpaddingnotextratokens.
+Defaultgeneralrun_e2e40remainsT8,explicitSTATIC_TOKENS6andnewreproducerdefault6available.
+NootherGPUchainpending;commitimmediatepushuserbranchds41_mega,noforce/historyrewrite.

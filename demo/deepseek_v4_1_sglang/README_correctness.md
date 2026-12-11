@@ -2,19 +2,22 @@
 
 This is a **correctness report, not a throughput benchmark**. Tested on the real
 bench32 code sample id 0: 27,992 prompt tokens, temperature 0, TP8, 40 target
-layers, DeepSeek-V4.1-Flash-1017. The current build has **eight physical rows,
-six semantic verify rows and five DSpark proposal rows**; this is not a claim
-that physical T=6 is implemented.
+layers, DeepSeek-V4.1-Flash-1017. **Physical graph T=6 is now supported and
+validated:** six verify rows and five DSpark proposals, without two extra graph
+rows. Tensor-core MMA instructions retain their hardware minimum of eight
+columns; padding lives only inside the MMA tile/scratch. T=8 remains supported.
 
 ## Verified results
 
 | Gate | Observed result |
 |---|---|
-| Same-state batched verify vs sequential | 80/80 blocks, all 8 ranks |
+| Physical T=6 batched verify vs sequential | 80/80 blocks, all 8 ranks |
 | Compared at every block | All six full-vocabulary logits, all 40 layers, valid committed KV/index/compressor state: bit-exact |
-| Separate-process free-running regression | 800 serial steps; 130 real DSpark blocks; 557/557 output IDs equal the independent serial prefix |
+| Separate-process T=6 free-running regression | 800 serial steps; 130 real DSpark blocks; 557/557 output IDs equal the independent serial prefix |
+| Position/anchor/bonus alignment | All 480 audited verify rows at P+[0..5]; zero anchor/bonus/next-position errors over 130 blocks |
+| T=6 vs previous T=8 serial output | All 802 output IDs equal |
 | Free-running acceptance | 421/650 = 64.7692%; raw mean accept length including bonus 4.23846 |
-| Original SGLang same-token-prefix comparison | 124 blocks; local 380/620 = 61.2903%, stock 383/620 = 61.7742% |
+| Physical T=6 vs original SGLang same-token-prefix comparison | 124 blocks; local 380/620 = 61.2903%, stock 383/620 = 61.7742% |
 | Absolute same-prefix acceptance gap | 0.4839 percentage points |
 | Draft proposal equality on that prefix | 559/620 token IDs; all five proposals equal in 91/124 blocks |
 
@@ -23,6 +26,11 @@ computes actual local proposals and local verification. It is **not** a
 free-running correctness proof; the separate 557-ID test supplies that proof.
 The first stock block was skipped because four serial warm steps put both
 implementations at stock block 1, position 27997.
+
+After the T=6 changes, the T=8 compatibility gate also passed two strict blocks
+on all eight ranks. The full validation manifest is
+`correctness/t6_validation_20261211.json`. The generic launcher retains its T=8
+default; set `STATIC_TOKENS=6` or use the reproduction runner (default six).
 
 ## Fixes and remaining limits
 
@@ -89,13 +97,25 @@ python3 demo/deepseek_v4_1_sglang/run_spec_correctness.py \
   --out /opt/dlami/nvme/saboxu/runs/spec_correctness_reproduction
 ```
 
-The runner defaults to the measured sequence: strict 80-block state audit,
+The runner defaults to physical `--tokens 6` (`--tokens 8` restores the prior
+graph width) and the measured sequence: strict 80-block state audit,
 800-step independent serial baseline, then 130-block free-running spec. It uses
 bounded subprocesses and only terminates its own process group on timeout.
 The wrapper's syntax/help and CPU controls were tested; the measured GPU runs
-used equivalent retained worker scripts `/tmp/verify80_scale_fix.sh` and
-`/tmp/scale_fix_full512_chain.py`, not a fresh full execution of this wrapper.
+used equivalent retained worker scripts `/tmp/t6_strict80.sh` and
+`/tmp/t6_long_chain.py`, not a fresh full execution of this wrapper.
 Serialize your own GPU runs; never stop another tenant's process.
+
+Audit the actual generated token/anchor positions using the retained T=6 run:
+
+```bash
+python3 -I demo/deepseek_v4_1_sglang/correctness/check_spec_alignment.py \
+  /opt/dlami/nvme/saboxu/runs/e2e40_t6_spec130.tFfxWZ \
+  --prompt-tokens 27992 \
+  --reference /opt/dlami/nvme/saboxu/runs/e2e40_t6_serial800.Cwp6jW/serial_output_ids.json
+```
+
+Measured: 130 blocks, 557 output IDs, proposal width5 / verify width6, zero errors.
 
 CPU-only algebra/layout controls:
 
@@ -103,19 +123,24 @@ CPU-only algebra/layout controls:
 python3 -I demo/deepseek_v4_1_sglang/correctness/test_same_prefix_contracts.py
 ```
 
-Measured: 48 parity-commit, 9 index-page, 16 scale-layout and 390 history-key cases
-pass. These controls are independent small models of invariants, not substitutes
+Measured: 48 parity-commit, 9 index-page, 16 scale-layout, 390 history-key,
+7 six-row scale/expert-tile and 42 verify-position cases pass. These controls are independent small models of invariants, not substitutes
 for source linkage or GPU regression.
 
 ## Artifact paths
 
 Under `/opt/dlami/nvme/saboxu/runs/`:
 
-- `e2e40_verify80_scale_fix.plgNqI/verify_blocks_audit.jsonl`
+- T=6 strict: `e2e40_t6_strict80.pLWHeI/verify_blocks_audit.jsonl`
+- T=6 independent serial: `e2e40_t6_serial800.Cwp6jW/serial_output_ids.json`
+- T=6 independent spec: `e2e40_t6_spec130.tFfxWZ/spec_blocks.json` and `spec_output_ids.json`
+- `t6_long_result.json`
+- Previous T=8 strict: `e2e40_verify80_scale_fix.plgNqI/verify_blocks_audit.jsonl`
 - `e2e40_serial800_scale_fix.9CI6pN/serial_output_ids.json`
 - `e2e40_spec130_scale_fix.SpeYuD/spec_blocks.json` and `spec_output_ids.json`
 - `scale_fix_full512_result.json`
-- `e2e40_stock_teacher124.Kon9Tw/stock_teacher_summary.json` and `stock_teacher_blocks.json`
+- T=6 stock comparison: `e2e40_t6_stock_teacher124.hrjVxO/stock_teacher_summary.json` and `stock_teacher_blocks.json`
+- Previous T=8 stock comparison: `e2e40_stock_teacher124.Kon9Tw/stock_teacher_summary.json`
 - Original baseline: `sgl_dspark_b1_20261211_040145/bench32_row0`
 - Stock live logits: `stock_live_verify_logits_20261211/verify_p28003.pt`
 

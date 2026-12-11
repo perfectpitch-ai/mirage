@@ -1728,7 +1728,8 @@ class StaticMegakernel(PersistentKernel):
                              f"(score_func 'sqrtsoftplus') over the {E} experts of w13")
         if mega_w2_pack and T > 8:
             raise ValueError("FlashInfer W2 requires at most eight token columns")
-        hq = self._scratch("swiglu_moe_experts.h_q", NSLOT * T * IRP)              # zeroed once: columns [I, IRP) stay 0
+        hq_rows = NSLOT * max(8, T)  # per-expert MMA tile padding; six graph rows remain six.
+        hq = self._scratch("swiglu_moe_experts.h_q", hq_rows * IRP)              # zeroed once: columns [I, IRP) stay 0
         hsf = self._scratch("swiglu_moe_experts.h_q_scales", NSLOT * KT2 * SF_CHUNK)   # the chunks' unused bytes stay 0
         maps = []
         for down, (weight, scales) in enumerate(((w13, w13_scales), (w2, w2_scales))):
@@ -1740,8 +1741,8 @@ class StaticMegakernel(PersistentKernel):
             maps += [self._map("sf", ("t", scales), (pieces, n)) for n in (1, 2)]
         maps += [self._map("act8", ("t", x_q), (L, T)), self._map("act8kt", ("t", x_q), (L, T, 2)),
                  self._map("sf", ("b", xq.info["buf"], T * L), (KT_L, KT_L)),
-                 self._map("act8kt", ("b", hq, 0), (IRP, NSLOT * T, 2)), self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 1)),
-                 self._map("act8", ("b", hq, 0), (IRP, NSLOT * T)), self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 2))]
+                 self._map("act8kt", ("b", hq, 0), (IRP, hq_rows, 2)), self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 1)),
+                 self._map("act8", ("b", hq, 0), (IRP, hq_rows)), self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 2))]
         tensors = [x_q, pairs, w13, w2, output]
         # (DSV41_MOE_SLOT) the node's own launch: grid = the plan's entry upper bound, min(E, T K) experts x (MT13 + OT2)
         # entries -- a bound from the routing's shape, as Mega's max_ctas is, not from the SM count. Without the flag the
