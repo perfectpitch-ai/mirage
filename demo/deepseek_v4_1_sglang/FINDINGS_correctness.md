@@ -22670,3 +22670,45 @@ Reproduces the earlier 243.17 -> 305.33 (+25.6%) within run noise. Current
 formally measured level: **~305-310 tok/s**, from the 240.67 baseline, with the
 same emitted tokens and the same accepted records.
 Verdict: fixed(the two defaults ship and the gain reproduces).
+
+
+### 13.ar.445 THE REAL FUSION BLOCKER IS THE KV LAYOUT, NOT HEAD COUNT OR T: v4 == window_cache.dim(2) == 584
+
+A diagnostic build reported every conjunct of the raw-BF16 wo_a gate:
+
+```
+output_bf16=True t_ok=True T=6 H=8 HL=4 v4=False window_cache=(6, 128, 528) dsm=False inv=1
+```
+
+So with T>1 allowed, the only failing term is `v4`: `StaticFusedLayer`'s attention
+needs the stock 584-byte V4 window row (448 non-RoPE e4m3 values + scales + 64
+RoPE bf16 values), while this harness's whole validated baseline uses the
+528-byte NKV0 row (512 e4m3 + 16 e8m0 scales). That is what the "native KV"
+condition in the entry guard actually means.
+
+Consequence: attention+MoE fusion is reachable only by moving the decode path to
+the V4 KV layout, which changes the numeric baseline for every layer. The gate
+the harness uses is self-consistent (batched vs serial of the same build), so a
+V4 run can still be certified against its own serial oracle - but its outputs are
+NOT comparable to the 557-ID 528-layout reference, and the 240.67/305-310 tok/s
+figures are 528-layout figures.
+Verdict: diagnosis (not a defect). Decided by measurement of the V4 build next.
+
+
+### 13.ar.446 NEGATIVE: THE NATIVE-KV (V4) ATTENTION PATH IS ALSO T==1; FUSION AT T6 NEEDS A PORT, NOT A FLAG
+
+Moving the probe to the V4 layout reaches the next restriction, in
+`deepseek_v4_1_csa2/demo.py:102` (`state_tensors`):
+
+`assert W == 128 and (mega_dsm or T == 1)`
+
+So the 584-byte native-KV attention state tensors are single-token unless the DSM
+variant is used. Together with 13.ar.442/445 the fused path at T=6 needs three
+things at once: the V4 row layout, native-KV state tensors at T>1 (today only the
+DSM variant has them) and raw-BF16 wo_a at T>1. That is a port of the V4 attention
+body, not a configuration change.
+Artifacts `e2e40_fusetank.lcJywX`(N.B. `e2e40_fusetany.lcJywX`) and
+`e2e40_v4fuse_build.IQfmb2`. The experimental builder switch was reverted after the
+negative result; no unused flag is left in the tree.
+Verdict: negative result, line closed for this session. Fusion stays out of scope
+until someone ports the V4 attention to T>1.
