@@ -22993,3 +22993,27 @@ removing launches does not help. Reverted.
 
 Only an algorithmic change (fewer passes) or a single persistent kernel that removes
 the inter-pass gaps - worth <=0.1 ms - could move it. Option closed.
+
+
+### 13.ar.460 FUSION PORT RECON: TWO T==1 GATES ARE BUILDER-LEVEL, THE THIRD IS THE MXFP8 wo_a EPILOGUE IN THE KERNEL
+
+Probing the mega (V4, 584-byte KV) + fused path at T=6, `FUSE=1 NKV=1
+DSV41_E2E_T_ALLOW=1`, walked the restrictions in order:
+
+1. `deepseek_v4_1_csa2/demo.py:102` `assert W == 128 and (mega_dsm or T == 1)` in
+   `state_tensors` - relaxed opt-in (`DSV41_MEGA_KV_TANY`), build proceeds.
+2. `python/mirage/mpk/static_megakernel.py:1019` raw-BF16 wo_a `T == 1` - relaxed
+   opt-in (`DSV41_WOA_RAW_BF16_TANY`), build proceeds.
+3. `deepseek_v4_1_csa2/demo.py:310` `assert T == 1 and heads == 8 and wo_a_bf16 and
+   not WO_B_LL` guards the **mxfp8 wo_a epilogue** (`gemm_tile_layer(output_mxfp8=...)`,
+   whose own builder assert is at `static_megakernel.py:406`). This is NOT reachable by
+   configuration: `e2e_decode.py:327` hardcodes `DSV41_WO_A_MX_EPILOGUE=1`, so the
+   fused path always takes it. Porting it means changing the last-K-part epilogue in
+   `tasks/gemm_tile.cuh` from a single published row to T rows - kernel work.
+
+So the fusion port is one builder-level relaxation pair (done, reverted as unused)
+plus a real epilogue port, and it lands on the V4 layout, which re-baselines every
+output (13.ar.445): the existing 557-ID reference is 528-layout and cannot certify a
+V4 build. The self-consistent gate still applies once a V4 serial trace exists.
+Verdict: feasibility recorded; the kernel epilogue port is the gate to any fusion
+benefit and was not started.
