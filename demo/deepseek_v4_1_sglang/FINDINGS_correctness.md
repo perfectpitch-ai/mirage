@@ -23327,3 +23327,33 @@ build -> strict80 on the V4 fused config -> V4 serial 800-step reference -> re-p
 557 IDs -> only then throughput.
 
 Tree is clean at this commit; no experimental edit is left behind.
+
+
+### 13.ar.472 FUSION BUILDS 40/40 AT T=6 FOR THE FIRST TIME - AND THEN SPINS AT RUNTIME
+
+By keeping the *structure* of fusion and removing every mega-only numerical feature, the
+fused config finally builds completely. Working combination
+(`e2e40_fusev4.jeKCXx`, then `.DndmFS`):
+
+| change | effect |
+|---|---|
+|`DSV41_FORCE_LEGACY_WOA=1` also `discard`s `DSV41_MOE_BALANCED_EP` and `DSV41_WOA_INVERSE_ROPE` from `_mega_defines`|the fused build uses the validated FP8 wo_a and the plain TP8 MoE (the -D defines, not the env vars, are what select them)|
+|draft stages scoped to `DSV41_SA_MEGA_NATIVE_KV=0`|the draft keeps its 528-byte ring while the target runs V4 - the two rings are independent|
+|exchange pool `3*layers+8` slots, 10 MiB each|the head layer needs 8.7 MiB (measured by `DSV41_E2E_POOLDBG`), and 121 takes|
+|`gemm_fp8_tile.cuh` x_q relaxed for `ACT::x == 1`|passes; that assert was not the real blocker|
+
+Result: **40 attention layers and 40 fused layers built**, no assertion failure - the
+first complete fused build at T=6.
+
+Execution then **hangs**: after `[srst] shared reset list: 120 modules` the run makes no
+further log line for ~5 minutes with all eight ranks at 100% CPU and the GPUs at 100%,
+256 MB of free memory unchanged - a spin, not compute. Killed by exact PID.
+
+Most likely cause, stated as a hypothesis: the fused kernel's in-kernel
+publish/consume protocol was built around the mega MoE chain; with the balanced-EP MoE
+swapped out, a producer counter it waits on is never published. In other words fusion
+is not independent of the mega MoE's mailbox scheme, which is the next thing to verify
+(a per-SM stamp dump at hang time, or the same build with balanced-EP restored and the
+mxfp8 epilogue ported).
+
+All experimental edits reverted; the shipped 528 path is untouched at 369.0 tok/s.
