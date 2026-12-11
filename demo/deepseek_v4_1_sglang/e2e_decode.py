@@ -4309,6 +4309,12 @@ if _GEN_N > 0:
                                         flags=moe[_li].flags,
                                         environment={k:v for k,v in os.environ.items() if k.startswith(("DSV41_MOE_","DSV41_MEGA_","STATIC_RING_"))},
                                         routed_rows=moe[_li].sk.read(0,"buf:routed_rows")),_dst)
+            if os.environ.get("DSV41_SPEC_BATCH_ARGMAX", "0") == "1":
+                _predictions = torch.argmax(_GEN_LOGITS[:_NB], dim=1).cpu().tolist()
+                if os.environ.get("DSV41_SPEC_ARGMAX_AUDIT", "0") == "1":
+                    _old = [int(torch.argmax(_GEN_LOGITS[_t]).item()) for _t in range(_NB)]
+                    assert _predictions == _old, "batched argmax differs from per-row greedy tie break"
+                return [int(v) for v in _predictions]
             return [int(torch.argmax(_GEN_LOGITS[_t]).item()) for _t in range(_NB)]
 
         def _valid_index_rows(_tensor, _valid):
@@ -4321,7 +4327,14 @@ if _GEN_N > 0:
             _scale = _pages[:, 128*64:].reshape(-1, 4)[:_valid]
             return torch.cat((_data, _scale), dim=1)
 
-        def _commit(_P, _k):
+        _gpu_commit_mode = os.environ.get("DSV41_SPEC_GPU_COMMIT", "0")
+        assert _gpu_commit_mode in ("0", "audit", "1")
+        _gpu_commit = None
+        if _gpu_commit_mode != "0":
+            from target_commit_gpu import TargetCommit
+            _gpu_commit = TargetCommit(attn, dev)
+
+        def _commit_host(_P, _k):
             """The accepted rows 0.._k: the state copy _k becomes the ring (copy 0); their window staging rows go
             to the ring at position % W. The compressed chains need no commit: they are position-addressed, and the
             next block re-verifies the same positions and overwrites the rejected groups' rows (its cc waits cover
@@ -4342,6 +4355,28 @@ if _GEN_N > 0:
                     for _j in range(_k + 1):
                         _flat[(_P + _j) % _W_TAB].copy_(_flat[_W_TAB + _j])
             torch.cuda.synchronize(dev)
+
+        def _commit(_P, _k):
+            if _gpu_commit is None:
+                return _commit_host(_P, _k)
+            _expected = []
+            if _gpu_commit_mode == "audit":
+                _commit_host(_P, _k)
+                # Idempotentcopies:GPUimplementationmustpreserveentireeffective
+                # tensors,notjustthenewrows.Noarithmetic/toleranceshere.
+                _seen = set()
+                for _sa in attn:
+                    for _name in ("window_cache", "cmp_state"):
+                        _ten = _sa.w.get(_name)
+                        if torch.is_tensor(_ten) and _ten.data_ptr() not in _seen:
+                            _seen.add(_ten.data_ptr()); _expected.append((_ten,_ten.clone()))
+            _gpu_commit(_P, _k)
+            torch.cuda.synchronize(dev)
+            if _expected:
+                _ok = all(torch.equal(_live,_old) for _live,_old in _expected)
+                _all = [None]*WORLD
+                dist.all_gather_object(_all,_ok,group=GROUP)
+                assert all(_all), "GPUcopycommitdiffersfromhostoracle"
 
         _p0 = int(positions[0].item())                        # the eager step's position (27992)
         _tok0 = int(torch.argmax(_GEN_LOGITS[0]).item())      # the token after the eager step
@@ -4865,7 +4900,8 @@ if _GEN_N > 0:
                     dist.barrier(GROUP)
 
                 _row_topk = []
-                if _spec_ref_ids is not None or os.environ.get("DSV41_SPEC_LOGIT_AUDIT"):
+                if (os.environ.get("DSV41_SPEC_LOGIT_AUDIT") or _spec_ref_ids is not None and
+                        os.environ.get("DSV41_SPEC_DEFER_TOPK", "0") != "1"):
                     for _r in range(_NB):
                         _values, _indices = torch.topk(_GEN_LOGITS[_r].float(), 8)
                         _row_topk.append(list(zip(_indices.cpu().tolist(), _values.cpu().tolist())))
@@ -4933,6 +4969,10 @@ if _GEN_N > 0:
                     _expected_prefix = _spec_ref_ids[:len(_actual_prefix)]
                     if _actual_prefix != _expected_prefix:
                         _mismatch = next((i for i, (x, y) in enumerate(zip(_actual_prefix, _expected_prefix)) if x != y), min(len(_actual_prefix), len(_expected_prefix)))
+                        if not _row_topk:
+                            _values,_indices = torch.topk(_GEN_LOGITS[_k].float(),8)
+                            _row_topk = [[] for _ in range(_NB)]
+                            _row_topk[_k] = list(zip(_indices.cpu().tolist(),_values.cpu().tolist()))
                         raise RuntimeError("reference spec mismatch after block %d at generated offset %d; topk=%s" % (_s, _mismatch, _row_topk[_k]))
                 _p0 = _P + _k                                     # the last consumed position
                 if _decode_prof is not None:

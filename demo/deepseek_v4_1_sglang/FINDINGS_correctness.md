@@ -22206,3 +22206,100 @@ Verdict: fixed(losslessdraftgraph/resetaggregationqualified). Currentlivehostarg
 andhasnotfullqualifiedyet,notclaimingitsperformance.Graphmode0resetpreserved,notunsafe2.Newdocnumbers
 fromthissession,norootREADMEclaimsaffected,nomirrors/docsyncscriptpresent. Commitgraphcoreseparately
 frompendingGPUcopycommitmodule;defaultstaysconservativeuntilcleanperformanceABBA.
+
+
+### 13.ar.423 BATCHGREEDYARGMAX/DEFERDEBUGTOPK SHORT24PASS;COPYCOMMITUNIT42PASS;MODELGATEPENDING
+
+Artifacts e2e40_hostops_audit24.Zc4IAf and e2e40_hostops_gate24.sEI3v1. Opt-inBATCH_ARGMAXcomputes
+all6rowargmaxthenoneD2Htolist;auditorcomparesoriginal6argmax.itemtie-breakexact. DEFER_TOPKavoids
+normalreference-pathdebugtop8,retainingon-demandfailuretop8andindependentprefixassert.
+
+| Gate | Result |
+|---|---|
+|Audit/liveactual24blockargmax |sameIDsvsper-roworiginal |
+|24proposal/target/accept/bonus |allmatch |
+|Fullscopeshortsinglewindow |235.40tok/sNOTformalABBA |
+|Copy-onlycommitCPUaddresscases |84PASS |
+|Copy-onlyTritonunitcases |42PASSentirewindowandparitystates |
+|GPUcommitrealmodelbyteaudit |RUNNING |
+
+Verdict: progress(hostopsnotyetfullstrict/longqualified). GPUcommitnopipecounter/formatmath,only
+copyuniquephysicalwindowringsandlastacceptedstatewriterperparity. Unitstestduplicatealiasdedup,
+ringwrap0..5acceptance,ratios1/2. OneGPUlaunchreplacesperrow/perlayercopykernelsbutneedmodelgate.
+Kernelmicro-mbarrierhintwaitinguntilthisGPUgate;noCPUprofileworkduringformalperformanceintervals.
+
+
+### 13.ar.424 GPUCOPYCOMMIT MODELHOSTORACLE24PASS;T6ARGMAXBATCH/DEBUGDEFER SHORTPASS;PURECOPYNEXT
+
+Artifact e2e40_gpucommit_audit24.uZjpD8:24blockindependentprefixPASSandGPUcopycommitidempotent
+whole-window/whole-cmpstatecomparedwithhostcopyoracleoneachblock/all8ranks. PureGPUcopyfast24next.
+
+| Exactgate | Result |
+|---|---|
+|Copykernelunitcases |42(allparity1/2,k0..5,ringwrap,dedupaliases)PASS |
+|Actual24blockpost-hostGPUcopy |allstate/windowstensorsbitexact |
+|Purefast24modelgate |RUNNING |
+|Combinedgraph+hostops+copystrict80/557 |queuedafterisolatedmbarrierexperiment |
+
+Verdict: progress(noarithmetic/precisionchange). Hostoraclemodeidempotencealonemightmaskwrongsource
+version;purefastunit/randomstateandindependentmodelgatearealsorequired. Kernelplainload/store
+FP32cmpvaluesanduint8cachepayloads,noapproximation. Firstk+1rowsprocessed,bonusstillpending.
+Purefastnextnotautomaticallypromoted. Noformal2500tok/sclaim.
+
+
+### 13.ar.425 MBARRIER SUSPENDHINT NEGATIVERESULT:54.272usA vs54.272..54.304usB,FEATURE REMOVED
+
+Command /tmp/mbar_suspend_micro_chain.py;artifact mbar_suspend_micro_result.json;actualT6L20rank0
+localTP8shard737280routedbytesexactineacharm. Onlytry_waitparityhint0x1000changed,nocount/phase/fence.
+
+| ABBAarm | Median60CUDAsamplesus |
+|---|---:|
+|A1 |54.2720 |
+|B1 |54.3040 |
+|B2 |54.2720 |
+|A2 |54.2720 |
+
+Verdict: negative result(noise-neutral). NCUwait-loophotspotdoesnotimplywait-hintremovescause;
+removedunhelpfulDSV41_MBAR_SUSPENDvariantfromruntime,originaldefaultPTXrestored;noending2500goal.
+Nextwholemodelgraph+argmax/topk+GPUcommitlonggatealreadyrunningwithfeatureOFF.
+
+
+### 13.ar.426 GRAPH+BATCHGREEDY/DEFERDEBUGTOPK+GPUCOMMIT STRICT80PASS;COPYFAST24PASS,557IDNEXT
+
+Artifacts controlcommit_strict80.Esk8Me andgpucommit_gate24.Kvjfpw;unit target_commit_unit_result.json.
+GPUcopycommitreplaceshundredsofperlayer/rowtorch.copywithoneTritonlaunchcoveringuniquewindows/states;
+stateparitykeepslastacceptedwriter.TritonversionmeasureddeviceSM103,copiesFP32/uint8withoutmath.
+
+| Gate | Result |
+|---|---|
+|Randomcopystate/ringwrapunit |42casesPASS |
+|ActualhostvsGPUcopyaudit24 |all8rankentirewindow/statebitequal |
+|PureGPUcopy24proposal/target/accept/bonus |match |
+|Shortfullblockestimate |245.35tok/sNOTformalABBA |
+|Targetcommitspan |0.1425ms/block(previoushost2.1ms) |
+|Combinedstrict80 |80/80all8rank6fullvocab/all40layer/acceptedstatebitexact |
+|Independent557IDscombined |NEXTpending |
+
+Verdict: progress(strictpass,fullqualificationpending). Independentassertionsremainon,debugtop8only
+computedonfailurewhenDEFER_TOPK1;batchedargmaxIDvs6per-rowauditmatched.Noacceptance/draftershortcut.
+CleanperformanceABBAqueuedonlyafterlonggate,analysisCPUjobswaituntiltimingdone;defaultfeatureflagsOFF.
+
+
+### 13.ar.427 BATCHGREEDY/DEFERDEBUGTOPK/GPUCOMMIT FULLQUALIFICATION:STRICT80+557IDsEXACT;CLEANABBAINPROGRESS
+
+Artifact controlcommit_long_result.json:strict e2e40_controlcommit_strict80.Esk8Me,independent
+e2e40_controlcommit_spec130.4EVlk7. Includesqualifiedmaintenanceanddraftgraph.
+
+| Gate | Result |
+|---|---|
+|Strict80fullvocab/all40layers/acceptedstate |all8ranksbitexact |
+|Independentserial800prefix |557/557IDsexact |
+|Original130blockproposal/target/accept/bonus |allmatch |
+|Acceptance |421/650unchanged |
+|Shortendtoend245.35tok/s |estimateonly,cleanABBAqueued |
+|GPUcommitspan |0.1425ms/blockvspriorhost2.1msnotformalratio |
+
+Verdict: fixed(losslesshostcontrol/copycommitqualification). DefaultflagsOFF;cleanABBAwithnocurrent
+CPUanalysisonboardmustfinishbeforeformalperformanceclaim. Precision/weights/formats/samplingunchanged,
+failuresstillreporttop8ondemandandreferenceprefixassertremains. Target2500NOTMET.
+READMEscopeauditedfromsame-sessionartifacts,norootMPKnumberschanged,nomirror/docsyncscriptpresent.

@@ -199,6 +199,26 @@ acceptance records match the original. Artifacts:
 A single short graph/control pair read216.93/204.96tok/s; this is **not** a formal
 ABBA speedup claim. Default remains graph-off. See FINDINGS13.ar.419–422.
 
+## Qualified greedy-control and GPU-copy commit
+
+With the maintenance and draft-graph flags above, the following opt-in paths
+passed strict80 across all eight ranks/full logits/all40 layers/committed state,
+then557/557 independent-serial output IDs and all130 proposal/accept/bonus records:
+
+- `DSV41_SPEC_BATCH_ARGMAX=1`: six exact greedy argmax rows, one result transfer;
+  `DSV41_SPEC_ARGMAX_AUDIT=1` compares the original per-row tie-breaking path.
+- `DSV41_SPEC_DEFER_TOPK=1`: compute diagnostic top8 only on reference failure;
+  output-prefix assertions remain active.
+- `DSV41_SPEC_GPU_COMMIT=1`: a copy-only GPU kernel updates unique window rings
+  and last accepted compressor parity writers. `audit` checks the host oracle.
+
+The copy kernel passed42 random-state/ring-wrap/alias unit cases and24 real-model
+host-oracle blocks before the long gate. Artifacts:
+`e2e40_controlcommit_strict80.Esk8Me`, `e2e40_controlcommit_spec130.4EVlk7`.
+A short full-scope estimate was245.35tok/s; no formal result is claimed until the
+clean repeated ABBA finishes. No weight/quantization/sampling change. Defaults
+remain off; see FINDINGS13.ar.423–427.
+
 ## Branch
 
 User instruction on 2026-12-11: all ongoing changes and pushes use **ds41_mega**.
