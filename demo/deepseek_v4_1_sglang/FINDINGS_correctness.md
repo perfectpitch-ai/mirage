@@ -22830,3 +22830,32 @@ Rule adopted (skill `serialized-gpu-measurement`, memory `serialize-one-gpu-job`
 before and after every arm, require zero GPU processes owned by me (`nvidia-smi`
 plus `/proc/<pid>` uid), hold a global `flock`, and only clean my own residue by tag.
 Any series started while such a zombie is resident is discarded, not reported.
+
+
+### 13.ar.452 VERIFY BUDGET SPLIT: THE GRAPH ITSELF IS 5.08 ms OF THE 10.7 ms BLOCK
+
+Sub-spans inside `_block_launch` (decode-profile only; the diagnostic patch was
+reverted after the run), 16 measured blocks, `e2e40_vsub.yGUN42`:
+
+| item | ms/block |
+|---|---:|
+|`v_sync2` (wait for the target graph replay) |**5.083** |
+|`v_engram` |0.643 |
+|`v_sync1` |0.033 |
+|`target_verify` total |6.825 |
+|`draft_forward` |2.600 |
+|`accepted_prefix_kv` |1.415 |
+|`markov` |0.569 |
+|`main_x_projection` |0.326 |
+|`target_commit`+`target_reset` |0.343 |
+|block median |10.715 |
+
+So the target graph is 5.08 ms - 47% of the block - and the whole host side is now
+about 5.3 ms. My earlier "~3.0 ms graph" figure came from subtracting the COARSE
+sweep deltas and is superseded by this direct measurement.
+
+80 launches in 5.08 ms is ~63 us per layer kernel. With `layer_kernel` at 255
+registers and 226 KB dynamic smem (13.ar.449) occupancy cannot rise, so the only
+remaining structural lever inside the graph is fewer launches (attention+MoE
+fusion), which needs the V4/native-KV attention port (13.ar.442/445/446).
+Verdict: diagnosis; this is the budget any future kernel work must move.
