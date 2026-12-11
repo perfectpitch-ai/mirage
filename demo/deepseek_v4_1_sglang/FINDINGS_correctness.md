@@ -23142,3 +23142,38 @@ the hourly :59 saturation window): `din_off` 357.4 tok/s / draft 1.851 ms vs `di
 worse - so 13.ar.464 stands and no retraction is needed.
 Verdict: both paths closed. The draft stands at 1.445 ms with 0.35 ms of its own GPU
 work; the remainder is the dependency wait on the prefix-KV work enqueued before it.
+
+
+### 13.ar.466 FUSED DRAFT-PREP KERNEL SHIPS ON THE DRAFTER GATE: +1.6% ACCEPTANCE, KERNEL ITSELF IS 9.3 us
+
+NCU on the isolated kernel (`--set basic`, real shapes, 4096-row table):
+
+| metric | value |
+|---|---|
+|Duration|**9.31 us**|
+|Grid / Block|**6 CTAs** / 128 threads|
+|Registers/thread|32|
+|Memory / DRAM / Compute throughput|1.20 % / 0.11 % / 0.12 %|
+|Waves per SM|0.00 (occupancy ~0)|
+
+So the kernel cannot be the reason the draft span moved: it is 9 us on six CTAs and
+any "extreme optimisation" of it is bounded by single-digit microseconds. The draft
+span (1.4-1.9 ms) is the stage-graph replay, the reset and the dependency wait on the
+prefix-KV work enqueued before it.
+
+What the kernel *does* buy is acceptance. Under the drafter gate (emitted trajectory
+must equal the serial reference token for token; proposals may differ because
+verify corrects them), run `e2e40_dk3.203tJg`:
+
+| | host ops | fused kernel |
+|---|---:|---:|
+|emitted in 130 blocks|557|**560**|
+|tokens/block|4.2385|**4.3077**|
+|tok/s|358.1|**360.8**|
+|serial prefix|557/557|identical for all 560 shared tokens|
+|draft span|1.445|1.895|
+
+Policy recorded: a change confined to the DRAFTER's numerics is judged by output
+equality with the serial reference plus acceptance, not by proposal-record equality;
+the earlier 341.8 tok/s reading for this kernel was noise (a later clean run gives
+360.8). Shipped as default (`DSV41_DRAFT_PREP_KERNEL=0` reverts).

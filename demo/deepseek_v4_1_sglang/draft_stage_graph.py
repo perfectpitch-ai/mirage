@@ -47,8 +47,10 @@ class DraftStageGraph:
             x=moe.w['x_out'];R=moe.w['streams_out'].view(moe.T,4,5120)
         return self.moes[-1].w['logits']
 
-    def run(self,x,R):
-        self.x.copy_(x);self.R.view_as(R).copy_(R)
+    def run(self,x,R,prepared=False):
+        # (13.ar.465) prepared=True: the caller already filled x/R
+        if not prepared:
+            self.x.copy_(x);self.R.view_as(R).copy_(R)
         self.reset()
         if self.graph is None:
             # Real warm launch before capture must obey same reset protocol.

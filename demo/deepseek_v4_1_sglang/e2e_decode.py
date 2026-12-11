@@ -1415,6 +1415,20 @@ for L in range(a.layers):
                     _atts[_st].w["draft_history_len"].fill_(_history_len)
             if _draft_graph_mode:
                 assert _full_context and not os.environ.get("DSV41_DRAFT_AUDIT"), "draft graph expects validated full context and no eager buffer audit"
+                if os.environ.get("DSV41_DRAFT_PREP_KERNEL", "1") == "1":
+                    # (13.ar.465) embed -> R -> normed x in ONE kernel, straight into
+                    # the draft graph buffers; the host ops below are skipped.
+                    if _draft_graph[0] is None:
+                        from draft_stage_graph import DraftStageGraph
+                        _draft_graph[0] = DraftStageGraph(_atts, _moes, dev)
+                    _pk = globals().get("__DRAFT_PREP_K")
+                    if _pk is None:
+                        from draft_prep_kernel import DraftPrep
+                        _pk = DraftPrep(_emb_dev, AN0_W, cfg["norm_eps"],
+                                        _draft_graph[0].x, _draft_graph[0].R, dev, T, HC, HID)
+                        globals()["__DRAFT_PREP_K"] = _pk
+                    _pk.run(_ids)
+                    return _draft_graph[0].run(None, None, prepared=True)
                 if _draft_graph[0] is None:
                     from draft_stage_graph import DraftStageGraph
                     _draft_graph[0] = DraftStageGraph(_atts, _moes, dev)
