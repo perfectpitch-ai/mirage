@@ -23091,3 +23091,26 @@ Target for this stage is the 0.3 ms reported by sgl-nvidia-mega; the draft's own
 work here is already 0.35 ms, so the remainder is host preparation and the wait for
 the async prefix-KV work enqueued just before it.
 Verdict: fixed.
+
+
+### 13.ar.464 NEGATIVE: A SEPARATE DRAFT-INPUT GRAPH IS SLOWER THAN THE HOST OPS (REVERTED)
+
+The draft input preparation is ten small ops (index_select over the embedding table,
+float, square/mean(-1), rsqrt, gamma, bfloat16, contiguous, HC repeat, two copies).
+Capturing them in their own replay and feeding the stage graph from that buffer
+(`DSV41_DRAFT_INPUT_GRAPH=1`, `run(prepared=True)`) measured on single arm
+`e2e40_draftinput.luV1QY`, all gates green:
+
+| | host ops | prep graph |
+|---|---:|---:|
+|draft_forward span|**1.445 ms**|2.001 ms|
+|block median|10.30|10.38|
+|tok/s|358.1|359.2|
+
+Two graph replays in sequence cost more than the ten host-dispatched kernels they
+replace, so dispatch was not the cost here. Reverted.
+
+State of this stage: the draft's own GPU work is 0.35 ms (sgl-nvidia-mega's 0.3 ms
+figure is the same order); the span is now 1.445 ms and the remainder is the wait for
+the async prefix-KV work enqueued immediately before it, which is a dependency, not
+overhead.
