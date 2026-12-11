@@ -1,0 +1,151 @@
+{
+  "configuration": {
+    "position": 27993,
+    "input_token": 361,
+    "mode": "first_block_diagnostic_NOT_longrun"
+  },
+  "comparison": {
+    "fp8": {
+      "attn0": {
+        "x": {
+          "bit_equal": true,
+          "rel_rms": 0.0,
+          "max_abs": 0.0
+        },
+        "R": {
+          "bit_equal": true,
+          "rel_rms": 0.0,
+          "max_abs": 0.0
+        }
+      },
+      "moe0": {
+        "x": {
+          "bit_equal": false,
+          "rel_rms": 0.04448139667510986,
+          "max_abs": 0.02117919921875
+        },
+        "R": {
+          "bit_equal": false,
+          "rel_rms": 0.025915319100022316,
+          "max_abs": 0.007568359375
+        }
+      },
+      "attn1": {
+        "x": {
+          "bit_equal": false,
+          "rel_rms": 0.026242829859256744,
+          "max_abs": 0.001953125
+        },
+        "R": {
+          "bit_equal": false,
+          "rel_rms": 0.021495508030056953,
+          "max_abs": 0.01171875
+        }
+      },
+      "engram_pre": {
+        "rel_rms": 0.021951114758849144,
+        "bit_equal": false
+      },
+      "engram_post": {
+        "rel_rms": 0.021495508030056953,
+        "bit_equal": false
+      }
+    },
+    "bf16": {
+      "attn0": {
+        "x": {
+          "bit_equal": true,
+          "rel_rms": 0.0,
+          "max_abs": 0.0
+        },
+        "R": {
+          "bit_equal": true,
+          "rel_rms": 0.0,
+          "max_abs": 0.0
+        }
+      },
+      "moe0": {
+        "x": {
+          "bit_equal": false,
+          "rel_rms": 0.029635097831487656,
+          "max_abs": 0.017578125
+        },
+        "R": {
+          "bit_equal": false,
+          "rel_rms": 0.01723034679889679,
+          "max_abs": 0.00537109375
+        }
+      },
+      "attn1": {
+        "x": {
+          "bit_equal": false,
+          "rel_rms": 0.02193310298025608,
+          "max_abs": 0.001800537109375
+        },
+        "R": {
+          "bit_equal": false,
+          "rel_rms": 0.01594914309680462,
+          "max_abs": 0.0078125
+        }
+      },
+      "engram_pre": {
+        "rel_rms": 0.0163219403475523,
+        "bit_equal": false
+      },
+      "engram_post": {
+        "rel_rms": 0.01594914309680462,
+        "bit_equal": false
+      }
+    }
+  },
+  "engram": {
+    "gen": 0,
+    "local_pre_vs_stock": {
+      "bit_equal": false,
+      "rel_rms": 0.021951114758849144,
+      "max_abs": 0.01171875
+    },
+    "local_kv_vs_stock": {
+      "bit_equal": false,
+      "rel_rms": 3.478636187992379e-07,
+      "max_abs": 6.103515625e-05
+    },
+    "local_post_vs_stock": {
+      "bit_equal": false,
+      "rel_rms": 0.021495508030056953,
+      "max_abs": 0.01171875
+    },
+    "stock_gate_vs_cpu": {
+      "bit_equal": false,
+      "rel_rms": 1.6235358657468169e-07,
+      "max_abs": 9.5367431640625e-07
+    },
+    "local_gate_vs_cpu": {
+      "bit_equal": true,
+      "rel_rms": 0.0,
+      "max_abs": 0.0
+    },
+    "stock_gate_values": [
+      0.0039231181144714355,
+      0.017575137317180634,
+      5.125060852151364e-06,
+      1.4360465456775273e-06
+    ],
+    "local_gate_values": [
+      0.0038777568843215704,
+      0.017403947189450264,
+      5.126707947056275e-06,
+      1.4176428067003144e-06
+    ],
+    "local_post_vs_localL1R": {
+      "bit_equal": true,
+      "rel_rms": 0.0,
+      "max_abs": 0.0
+    }
+  },
+  "limits": [
+    "Stock layer observer changes later trajectory; sample is before first divergence",
+    "Same-input gate checks do not rule out other attention precision/operand differences",
+    "BF16counterfactualhasone-steponly;defaultunchanged"
+  ]
+}

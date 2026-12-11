@@ -21597,3 +21597,115 @@ skilltarget. CurrentHEADbeforecommitb2915e18e902e4097474c97a032bbfa704d53c95.
 
 Verdict: progress(savedverifiedfixes;stocknumericalidentitystillopen). Commitmustimmediatelypushsamebranch,
 nohistoryrewrites/forcepush;stageonlylistedsource/docs/testfiles,nosecrets/generatedmodelartifacts.
+
+
+### 13.ar.392 ENGRAМ BOUNDARY CORRECTION; L0SPLITPROBE SELF-CHECK FAILS BEFORE INTERPRETATION
+
+UserpointedoutEngramatL1/L14. Source e2e_decode EG_LAYERS=[1,14],EG_HOST={0:1,13:14};
+MoE0/13fusegateafterFFNpost. Thus measuredL1attentionx/RarePOST-Engram,notplainL0output.
+
+| Newcheck | Result |
+|---|---|
+|NarrowstockL0splitobserverpositionself-check |FAIL:28007notinonecachedpointpositiontensor |
+|Artifact |sgl_dspark_b1_20261211_065146/server.log |
+|Interpretation |none;doNOTattributeL0attention/MoEyet |
+
+Verdict: retracted(excludingEngramfromtheL0-to-L1errorbracket). Existingcorrectnessgatesunchanged.
+Probeaddedexplicitkey+actualpositionsdiagnostic;nextfixmustensurelivegraphbuffersfortheactualreplay,
+notastalegraphfromcapture.Initial512requestnotcountedaspassafterobserverraises.
+
+
+### 13.ar.393 PRECISIONPATHMISMATCH CONFIRMED; TARGET/DRAFT PROBEIDENTITYBUGFIXED,NOTYETATTRIBUTED
+
+Actual e2e40_local_target_layers.dH2BoI/rank0/attn0/build/layer.cu case31run_gemm_fp8_tile andmapsw8kt:wo_a_weight,
+act8kt:o_q confirm FP8wo_a+quantizedattentionO. StockloadinglogexplicitFinishedstreamingdequantfp8wo_a;
+stockwo_a_fp8_gemm_enabled returnsfalseforcheckpoint32x32scales,ordinaryBF16groupedmatmul.
+
+| Checkedfact | Result |
+|---|---|
+|Measuredlocalwo_a |FP8+Oquantization |
+|StockCUDAwo_a |dequantBF16,unquantizedBF16O |
+|Narrowprobev2failure |moe0captured5draftrowswithtarget6rowpositions |
+|Correctedprobe |filtertarget6rows,actualattnpositions,Engrampost==L1Ridentity |
+
+Verdict: progress(structuralprecisiondifferenceproven;2.x%causenotyetquantified). Singlevariable
+DSV41_WO_A_BF16=1counterfactualqueuedafterlocalL0split,notanindependentfree-runningcorrectnessgate.
+CPUgateoraclewillcomparelocalEngramgivenitsownpre/KVvsstockgivenitsownpre/KV,notmixdifferentoperands.
+
+
+### 13.ar.394 REJECT SECOND MISMATCHED PROBE: p28007 TOKEN285vs362; MATCH INITIALp27993TOKEN361 BEFOREALLFORKS
+
+Stocknarrowprobev3snapshotstock_l0_split_20261211/p28007.pt passedshape/positionchecksbutrecordedinput285,
+wherepreviouslocalcomparisonexpected362. Itsobservedrequestalreadyforkedatstockblock2(accept0vs1).
+Thecapturedverify_inputtokenbufferisalsomutatedbyepilogue;wrappernowclonesIDs/positionsBEFOREforward.
+
+| Probe | Result |
+|---|---|
+|p28007stockinput |285(not362),comparisonINVALID |
+|Newprobeanchor |p27993input361,firststockblockrow1 |
+|Newguard |token361assert,pre-forwardIDs/positionssnapshot,Engramgatepost==attn1R |
+|Counterfactual |sameinitialprefill/history,localFP8vsBF16wo_aonly,1serialstep |
+
+Verdict: retracted(usingp28007differenttrajectoryprobeaserrorattribution). Switchtoearliestidenticalprefix,
+noextrapolationfrom2.x%withoutactualsameinputmeasurement. Stoppedonlyownstaledependentwaiters;
+newinitial_precision_chainwaitsstockinitialthenrunslocalFP8/BF16seriallyandCPUgateoracle.
+
+
+### 13.ar.395 SAMEINITIALTOKENCONTROL RULESOUTENGRAMGATE AS2.x% SOURCE: PRE2.195%,POST2.150%;OWNGATECPUEXACT
+
+Artifacts stock_l0_initial_20261211/p27993.pt,local_l0_initial_fp8/p27993.pt,
+engram_initial_attribution_20261211.json. Identity p27993input361assertedinboth,stockIDsclonedBEFOREforward;
+firststockblockprefixbeforeanyobservedtrajectoryfork. Local1sequentialstepreferenceprefixPASS.
+
+| Sameposition/sametoken quantity | Measured |
+|---|---|
+|L0attninputx/R |bothbit-exact |
+|L0MoEinputnormalizedxrelRMS |0.04448140 |
+|L0MoEinputresidualrelRMS |0.02591532 |
+|Engram1pre-gateresidualrelRMS |0.02195111 |
+|Engram1gatheredKVrelRMS |3.478636e-7,max6.103516e-5 |
+|Engram1post-gateresidualrelRMS |0.02149551 |
+|Localgateusingownpre/KVvsCPUformula |BITEXACT |
+|Stockgateusingownpre/KVvsCPUformula |rel1.623536e-7,max9.536743e-7 |
+|LocalEngrampostvsactualL1R |BITEXACT |
+
+Verdict: progress(Engramgatenotthesourceof2.x%inthiscontrolledsample). DifferencealreadyattheMoEinput,
+i.e.L0attention/mHCprior toEngram. KVverycloserulesoutmasswronghistoryrowinthissample;notglobalproof.
+Stockobserverfree-runningoutputforksat10andtracecountsdisagree,soitsacceptancestatsNOTused;initialsample
+occursbeforethatfork. BothgateoutputscheckedagainsttheirOWNoperands,notcross-fedincorrectreferences.
+BF16wo_acounterfactualnowrunning,exactactualFP8vsBF16pathdifferencepreviouslyproven13.ar.393.
+
+
+### 13.ar.396 SINGLEPRECISIONCOUNTERFACTUAL: BF16wo_a REDUCESPREMOER2.59%TO1.72%,L1R2.15%TO1.59%;NOTALLERRORRESOLVED
+
+Command python3 -I /tmp/initial_precision_chain.py;artifacts runs/initial_precision_ab_20261211.json,
+stock_l0_initial_20261211/p27993.pt,local_l0_initial_fp8/p27993.pt,local_l0_initial_bf16/p27993.pt.
+Worker arms e2e40_local_l0_initial_fp8.SbSZ76,e2e40_local_l0_initial_bf16.lVggTC,onewarmstep,nohistoricalfork.
+Bothp27993token361,firstgeneratedstepaftereager201. ActualBF16CUDAcase30run_gemm_tilevsFP8run_gemm_fp8_tile.
+
+| Quantity localvsobservedstockrelRMS | FP8wo_a | BF16wo_a |
+|---|---:|---:|
+|L0attentioninputx/R |0 /0 |0 /0 |
+|L0MoEinputnormalizedx |0.04448140 |0.02963510 |
+|L0MoEinputresidualR |0.02591532 |0.01723035 |
+|EngrampreR |0.02195111 |0.01632194 |
+|Engrampost/L1R |0.02149551 |0.01594914 |
+|L1normalizedx |0.02624283 |0.02193310 |
+|Nextpredictedtoken |38783 |38783 |
+
+Verdict: progress(provenprecisioncontribution,notpure-roundingrootcauseclosure). Engramgategivenownoperands
+CPUbitequality13.ar.395rulesoutgateformulaasthe2.x%sourceinthissample;projectionKVrelative3.48e-7.
+MatchingstockBF16wo_a removesoneknownstructuralprecisiondifferenceandreduceserror,butremaining1.59%
+isnotidentified:couldbeearlierattentionoperands/cache,softmax/GEMM/reductionorotherimplementationdifferences.
+DoNOTlabelallremainingerrorbenignFProunding. Stockgraphobserverperturbsoutputafteroffset10;onlyfirstblock
+identicalprefixusedhereandnotitsacceptance. BF16armone-stepgateisnotnew130blockcorrectnessproof.
+DefaultFP8notchangeduntilprecisionchoicepassesindependentlonggate;existing3bb0095longgateclaimsunchanged.
+
+
+### 13.ar.397 PRECOMMITDOCGATE: ENGRAMORACLE ANDPRECISIONCOUNTERFACTUAL STORED;DEFAULTUNCHANGED
+
+Measuredone-stepFP8referencePASSandBF16prediction38783,393..396attribution;README_correctnessupdated
+withpre/postEngramandFP8/BF16numbersfromactualreports,noharmlessroundingclaim.RootREADMEunrelated
+MPKclaimsunchanged,nozhmirror/docsyncscriptpresent.NoCPU/GPUtimingclaims.Addedprecision_attributionJSON.
+ChangedPythonASTPASSandgitdiffcheckclean;newinputcopiesdefaultoff,latestobservedFP8one-stepreferencePASS.
+Verdict: progress;remaining1.59%unexplained,physicalT6notyetimplemented. Commitimmediatelypushds41_mega.

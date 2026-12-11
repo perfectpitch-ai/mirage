@@ -2148,6 +2148,8 @@ def _sublayer(i: int) -> None:
     if i == 0 and PIN_MOE0 is not None:
         xx, R = PIN_MOE0
     _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
+    if os.environ.get("DSV41_TARGET_LAYER_EXPORT") and i == 0:
+        globals()["_TARGET_MOE0_WRITE"] = dict(x=xx.detach().clone(),R=R.detach().clone(),positions=p.detach().clone(),eg_kv=EG_KV[0][1][0].detach().clone(),step_gen=STEP_GEN.detach().clone())
     mi.run(xx, R, emb=(None if ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else EG_EMB.get(i)))
     if not _CAP:
         _wait(mi, f"moe L{i}")
@@ -4374,6 +4376,12 @@ if _GEN_N > 0:
                         assert int(_pp[0]) == _target_position, (_li,_pp.tolist(),_target_position)
                         _target_payload["layers"][_li] = dict(x=_v["x"][0].detach().cpu(),R=_v["R"][0].detach().cpu(),position=int(_pp[0]))
                     assert len(_target_payload["layers"]) == a.layers
+                    if "_TARGET_MOE0_WRITE" in globals():
+                        _v = globals()["_TARGET_MOE0_WRITE"]
+                        assert int(_v["positions"][0]) == _target_position
+                        _target_payload["moe0"] = dict(x=_v["x"][0].detach().cpu(),R=_v["R"][0].detach().cpu())
+                        _m0 = moe[0]
+                        _target_payload["engram1"] = dict(pre=_m0.w["streams_out"][0].detach().cpu(),post=_m0.w["streams_eg"][0].detach().cpu(),embedding=EG_EMB[0][0].detach().cpu(),kv_all=_v["eg_kv"].detach().cpu(),step_gen=_v["step_gen"].detach().cpu())
                     if RANK == 0:
                         os.makedirs(_target_export,exist_ok=True)
                         torch.save(_target_payload,os.path.join(_target_export,"p%d.pt" % _target_position))

@@ -44,6 +44,19 @@ measures the gap but does not prove its source or dismiss it as harmless roundin
 A later graph-copy layer observer changed stock outputs and failed trace-count
 reconciliation; its artifacts are diagnostic only (FINDINGS 13.ar.389).
 
+Controlled first-block attribution at position 27993/input 361 (before any token
+trajectory fork) shows the 2.x% gap already exists before Engram: pre-gate residual
+relative RMS is 2.1951%, post-gate 2.1496%. Local Engram gate is bit-exact with an
+independent CPU formula on its own inputs/KV; the stock gate's relative difference
+from that formula is 1.62e-7. Thus this sample does not implicate the gate formula.
+Actual local `wo_a` uses FP8 weights/quantized O, whereas stock uses dequantized
+BF16 weights/unquantized BF16 O. A single `DSV41_WO_A_BF16=1` counterfactual reduces
+L0 pre-MoE residual error from 2.5915% to 1.7230%, and L1 post-Engram residual
+error from 2.1496% to 1.5949%. Both arms predict token 38783. This establishes a
+precision-path contribution, **not** that the remaining error is harmless rounding.
+The BF16 arm has only a one-step diagnostic gate, not the full long-run validation;
+the tested default precision is unchanged. See FINDINGS 13.ar.395–396.
+
 ## Reproduction
 
 Use existing real prompt/cache fixture and observed prompt-tail target-hidden
