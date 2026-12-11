@@ -22891,3 +22891,22 @@ markov span 0.569 -> 0.527 ms, block median 11.16 -> 11.05 ms, 329.85 tok/s.
 Verdict: kept, small positive. The five syncs each waited only their own step's
 kernels, so the theoretical 0.3-0.4 ms did not materialise - recorded so nobody
 re-derives the wrong expectation.
+
+
+### 13.ar.455 PREFIX-KV WRITERS IN ONE GRAPH: SPAN 1.246->1.172 ms; HOST OPTIMISATION IS NOW DIMINISHING
+
+The three KV-only writers' reset+launch (six dispatches per block) are captured in
+one graph (`prefix_kv_graph.py`, `DSV41_PREFIX_KV_GRAPH=0` restores the per-stage
+path; the table writes stay outside, the `full`/`audit` modes keep their old path).
+
+Single-arm `e2e40_pkvgraph.nwKMXF`, 130 blocks, 96 profiled, all gates green:
+`accepted_prefix_kv` 1.246 -> 1.172 ms, block median 11.05 -> 11.06 ms (flat),
+p90 21.3 -> 19.9, max 29.8 -> 27.0, 335.4 tok/s.
+
+Only -6% of a span that is 1.17 ms, which corrects the expectation set in
+13.ar.452: that span is NOT dominated by launch cost but by `_main_x`'s GPU work,
+twelve table copies and the device waits. With this, every remaining host item is
+below ~0.5 ms (verify prep ~1.4, draft 2.2 of which most is waiting for the async
+KV, main_x 0.33, markov 0.54, prefix 1.17) - the host has gone from 12 ms to ~5.5 ms
+and further gains need the whole block in one graph, not more local captures.
+Verdict: kept (fewer launches, same values, slightly better tail), no speed claim.

@@ -1241,6 +1241,15 @@ for L in range(a.layers):
             if _hoist:
                 _pref_loc = (_pos % _W_TAB).to(torch.int32)
                 _pref_rows = ((_pos[:, None] - torch.arange(_W_TAB, device=dev)) % _W_TAB)
+            # (13.ar.455) one graph drives the three writers when no audit is asked
+            # for; the tables below stay outside it (they write the stages' tensors).
+            _pkv_graph = None
+            if os.environ.get("DSV41_PREFIX_KV_GRAPH", "1") == "1" and _draft_kv_mode not in ("full", "audit"):
+                _pkv_graph = globals().get("_PKV_GRAPH_OBJ")
+                if _pkv_graph is None:
+                    from prefix_kv_graph import PrefixKvGraph
+                    _pkv_graph = PrefixKvGraph(_DRAFT_KV_WRITERS, _xf, _pos, dev)
+                    globals()["_PKV_GRAPH_OBJ"] = _pkv_graph
             for _st in range(3):
                 # (13.ar.346) THE PREFIX FILL MUST REBUILD THE TABLES: _draft_forward sets tables_shared and the
                 # staging window_loc, and a prefix fill that inherits that state writes the anchor s KV into the
@@ -1259,13 +1268,17 @@ for L in range(a.layers):
                 if "draft_rows" in DRAFT[_st].w:
                     DRAFT[_st].w["draft_rows"].fill_(-1)
                     DRAFT[_st].w["draft_history_len"].zero_()
-                if _draft_kv_mode == "full":
+            if _draft_kv_mode == "full":
+                for _st in range(3):
                     _draft_reset(DRAFT[_st])
                     DRAFT[_st].run(_xf, _pos, None)
                     _dsect()
                     _wait(DRAFT[_st], "draft prefix %d" % _st)
                     _sync()
-                else:
+            elif _pkv_graph is not None:
+                _pkv_graph.run(_xf, _pos)
+            else:
+                for _st in range(3):
                     _original = None
                     if _draft_kv_mode == "audit":
                         _draft_reset(DRAFT[_st])
