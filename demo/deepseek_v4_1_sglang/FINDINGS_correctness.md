@@ -22552,3 +22552,69 @@ Cost: 25.0 GiB/rank of device memory for the two 98.3 GB tables, loaded once at
 startup in bounded chunks. The CPU path (`scalar`/`batched_mmap`) stays the
 default and the oracle.
 Verdict: progress. Throughput not claimed here - measured in the combined arm.
+
+
+### 13.ar.439 NEGATIVE: STATIC_SWIGLU_COARSE>=12 IS UNSAFE; C8 REPRODUCES AND IS THE WINNER
+
+| value | outcome |
+|---|---|
+|4|351.09tok/s(20-blockwindow),verifymean9.96ms |
+|8|**376.76/377.04tok/s across two independent runs**,verifymean9.39..10.06ms,first40bit-identical |
+|12|builds and completes blocks0-1,then every rank dies (torchrun reports 8/8 exitcode1); no `spec_blocks.json` |
+|16,24|not run - c12 already bounds the safe range |
+
+Verdict: negative result for CB>=12 (do not use), and c8 confirmed by two independent
+builds/runs. c8 is only a candidate: its strict80 has not been run yet, and the
+combined 130-block measurement decides whether it ships.
+
+
+### 13.ar.440 COMBINED GPU ENGRAM + COARSE=8 ON A CLEARED BOX: 243.17 -> 305.33 tok/s (+25.6%)
+
+Interleaved A/B/A/B, `runs/measure_combined_*`, 96 measured blocks / 403 tokens per
+arm, 130 spec blocks, NVTX off, all tails kept. A = the config measured at 245.46
+tok/s earlier today (batched-mmap Engram, default queue). B = A + sharded GPU
+Engram + `-DSTATIC_SWIGLU_COARSE=8`. Every arm asserts 557/557 independent IDs and
+the full 130-block proposal/target/accept/bonus record set.
+
+| arm | tok/s | block median | p90 | max | >50ms |
+|---|---:|---:|---:|---:|---:|
+|A1|238.09|14.94|28.32|53.5|1|
+|B1|301.74|11.85|23.50|38.6|0|
+|A2|248.25|14.82|26.50|38.1|0|
+|B2|308.92|11.80|17.16|41.3|0|
+|mean A/B|243.17/305.33|**ratio1.256**| | | |
+
+Rank-0 stage means over 96 blocks (ms):
+
+| span | A | B |
+|---|---:|---:|
+|target_verify|11.015|8.452|
+|actual_history_engram|3.663|**1.139**(GPU)|
+|draft_forward|2.637|2.009|
+|accepted_prefix_kv|1.462|1.316|
+|markov|0.561|0.567|
+|main_x_projection|0.479|0.315|
+|target_reset/commit|0.226|0.233|
+|block wall (mean)|16.91|13.59|
+
+Of B's 8.452 ms verify, ~1.14 is GPU Engram and ~3.0 the graph with COARSE=8, so
+~4.3 ms is still host preparation/drain inside verify - the next target.
+Verdict: progress. COARSE=8 still needs its own strict80 before it ships; the
+combined strict80 is running.
+
+
+### 13.ar.441 COARSE=8 PROMOTED TO THE DEFAULT BUILD; DEFAULT-PATH STRICT80 PASSES
+
+`run_e2e40.sh` now composes `-DSTATIC_SWIGLU_COARSE=${SWIGLU_COARSE:-8}` into
+`DSV41_STATIC_FLAGS` (an explicit `EXTRA` entry still wins, `SWIGLU_COARSE=0`
+disables it), and `e2e_decode.py` appends the same for direct invocations when
+no `-DSTATIC_SWIGLU_*` is present - the pattern already used for `SA_HEAD_TASK`.
+
+Gate: strict80 with the GPU-Engram config and **no coarse flag anywhere in
+EXTRA** -> `e2e40_promostrict80.kPhNe1`, 80/80 audits, every rank ok on the full
+six-row vocabulary, all 40 layers and the committed state.
+
+Earlier combined strict80 (`e2e40_cmbstrict80.aHMFrH`, explicit flag) also passed
+80/80, so the value is gated both as an override and as the default.
+Verdict: fixed(default changed, same-path correctness kept). The remaining
+question is throughput on the promoted path, measured separately.

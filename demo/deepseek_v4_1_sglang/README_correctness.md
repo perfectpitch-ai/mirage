@@ -298,6 +298,20 @@ oracle, 24-block and 130-block proposal/target/accept equality, strict80 across
 all ranks/full vocab/all 40 layers/committed state, and 557/557 independent IDs.
 The CPU implementations remain the default and the oracle.
 
+## Default MoE claim granularity
+
+`run_e2e40.sh` now builds with `-DSTATIC_SWIGLU_COARSE=${SWIGLU_COARSE:-8}` (an
+explicit `EXTRA` entry wins; `SWIGLU_COARSE=0` disables it), and `e2e_decode.py`
+mirrors that for direct invocations. The knob only cuts the W2 tile queue into
+coarser claims - same tiles, same per-slot order - and it removed 20.6% of the
+verify GPU time.
+
+Gates: the first-40 proposal/target/accept records are bit-identical across 1, 4
+and 8; `COARSE>=12` crashes and is recorded as unsafe; strict80 passes both with
+the explicit flag (`e2e40_cmbstrict80.aHMFrH`) and on the promoted default with
+no flag anywhere in EXTRA (`e2e40_promostrict80.kPhNe1`), 80/80 across all ranks,
+full vocabulary, all 40 layers and committed state.
+
 ## Branch
 
 User instruction on 2026-12-11: all ongoing changes and pushes use **ds41_mega**.

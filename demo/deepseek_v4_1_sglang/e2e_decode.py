@@ -262,10 +262,11 @@ if MEGA_PROJECTION_SLOTS and (not MEGA_GRAPH_SLOTS or a.pdl):
     raise SystemExit("Mega projection slots require Mega Graph slots and --pdl 0; use DSV41_GRAPH_PDL for captured edges")
 if MEGA_GRAPH_SLOTS and (FUSE or MEGA_FUSE_CHAIN or SA_MEGA_DSM):
     raise SystemExit("Mega Graph slots require DSV41_E2E_FUSE=0, DSV41_MEGA_FUSE_CHAIN=0 and DSV41_SA_MEGA_DSM=0")
+_FUSE_LEGACY_KV = os.environ.get("DSV41_FUSE_ALLOW_LEGACY_KV", "0") == "1"
 if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS or FUSE:   # (13.ar.109) the fused launch runs the shipped arithmetic
     if not ((FUSE or MEGA_GRAPH_SLOTS) and GRAPH and MHC and WORLD == 8
             and (int(os.environ["STATIC_TOKENS"]) == 1 or _T_ALLOW)
-            and SA_MEGA_NATIVE_KV and not HOP_ON and not WO_B_LL
+            and (SA_MEGA_NATIVE_KV or (_FUSE_LEGACY_KV and not MEGA_GRAPH_SLOTS)) and not HOP_ON and not WO_B_LL
             and not NO_MOE_POST and os.environ.get("DSV41_NO_ATTN_POST", "0") == "0"
             and os.environ.get("DSV41_WO_B_NOP", "0") == "0"):
         raise SystemExit("Mega decode chain requires native KV, B=1 TP8, CUDA Graph and in-kernel mHC")
@@ -304,6 +305,10 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS or FUSE:   # (13.ar.109) the fused launch
     if not any(_t.startswith("-DSA_HEAD_TASK=") for _t in os.environ.get("DSV41_STATIC_FLAGS", "").split()):
         os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + f" -DSA_HEAD_TASK={_ht}").strip()
     _ht_small = str(int(_ht < 8))
+    # (13.ar.437/440) same tiles/order, coarser claims; override with DSV41_SWIGLU_COARSE
+    _swg = os.environ.get("DSV41_SWIGLU_COARSE", "8")
+    if _swg != "0" and not any(_t.startswith("-DSTATIC_SWIGLU_") for _t in os.environ.get("DSV41_STATIC_FLAGS", "").split()):
+        os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + f" -DSTATIC_SWIGLU_COARSE={_swg}").strip()
     os.environ.update({
         "STATIC_FREE_SMS_ATTN": str(sm_count - sms),
         "DSV41_SA_LOCAL_SOFTMAX": "1",
@@ -4266,8 +4271,16 @@ if _GEN_N > 0:
         assert _spec_input_mode in ("0", "audit", "1")
         _spec_norm_rows = {}
 
+        _VEVENTS = os.environ.get("DSV41_VERIFY_GPU_EVENTS", "0") == "1"
+        _vev = {}
+        if _VEVENTS:
+            _vev["start"] = torch.cuda.Event(enable_timing=True)
+            _vev["stop"] = torch.cuda.Event(enable_timing=True)
+            _vev["log"] = open("/tmp/verify_events_rank%d.jsonl" % RANK, "w")
+
         def _block_launch(_toks, _P):
             """One launch verifying _toks (rows 0.._NB-1) at positions _P..: returns the rows' argmax."""
+            _pre_t = time.perf_counter()
             assert len(_toks) == _NB
             assert _P + T <= attn[0].w["freqs_cis"].shape[0], "RoPE capacity exhausted before verify block"
             # (fix 13.ar.288) DO NOT set _GEN_PENDING: step() then runs positions.add_(1) (the gen loop's own
@@ -4352,11 +4365,26 @@ if _GEN_N > 0:
                 raise RuntimeError("spec verify requires actual-history Engram inputs; fixture-by-position is invalid after rejected drafts")
             torch.cuda.synchronize(dev)
             globals()["_SPEC_GPU_TABLES_ACTIVE"] = _gpu_verify_tables is not None
+            _syn_t = time.perf_counter()
+            _wait_t = 0.0
             try:
-                step()
+                if _VEVENTS:
+                    _pre_host = (_syn_t - _pre_t) * 1e3
+                    _vev["start"].record()
+                    step()
+                    _vev["stop"].record()
+                else:
+                    step()
             finally:
                 globals()["_SPEC_GPU_TABLES_ACTIVE"] = False
+            if _VEVENTS:
+                _drain_t = time.perf_counter()
             torch.cuda.synchronize(dev)
+            if _VEVENTS:
+                _gpu_ms = _vev["start"].elapsed_time(_vev["stop"])
+                _vev["log"].write('{"block":%d,"prep_ms":%.3f,"gpu_ms":%.3f,"drain_ms":%.3f}\n'
+                                  % (_P, _pre_host, _gpu_ms, (time.perf_counter() - _drain_t) * 1e3))
+                _vev["log"].flush()
             if os.environ.get("DSV41_NCU_MOE_OPERANDS") and int(_P) in (27997,28001):
                 _dir = os.environ["DSV41_NCU_MOE_OPERANDS"]
                 os.makedirs(_dir,exist_ok=True)
