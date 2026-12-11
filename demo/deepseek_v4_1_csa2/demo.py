@@ -99,7 +99,8 @@ def state_tensors(variant: str, ratio: int, csrc: bool, cap: int, dev) -> dict:
     mega_dsm = mega_dsm_enabled()
     mega_kv = mega_dsm or os.environ.get("DSV41_SA_MEGA_NATIVE_KV", "0") == "1"
     if mega_kv:
-        assert W == 128 and (mega_dsm or T == 1)
+        # (13.ar.476) T > 1: one window slice per row, the same 584-byte page at every T
+        assert W == 128 and (mega_dsm or T == 1 or os.environ.get("DSV41_E2E_T_ALLOW", "0") != "0")
         s["window_cache"] = torch.zeros(T, W, 584, dtype=torch.uint8, device=dev)
     if variant != "swa":
         if mega_dsm:
@@ -307,7 +308,7 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
                               output=o_q, window_rows=a("window_rows"), output_bf16=wo_a_bf16, **cx)   # q from wq_b's K parts (its RoPE done there)
         wo_a_mx = mega_dsm or os.environ.get("DSV41_WO_A_MX_EPILOGUE", "0") == "1"
         if wo_a_mx:
-            assert T == 1 and heads == 8 and wo_a_bf16 and not WO_B_LL
+            assert (T == 1 or (os.environ.get("DSV41_MXA_TANY", "0") == "1" and T <= 16)) and heads == 8 and wo_a_bf16 and not WO_B_LL
             if not mega_dsm:
                 mpk.max_bufs = getattr(mpk, "max_bufs", MAX_BUFS) + 1
         wo_a_part = nt((T, G * OL), uint8 if wo_a_mx else float32, "wo_a_part")

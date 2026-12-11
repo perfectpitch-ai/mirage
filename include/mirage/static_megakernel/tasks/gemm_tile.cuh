@@ -186,7 +186,10 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
   // After the CTA drains TMEM, the first ring tile can hold the DSM partials.
   // Reusing it keeps the reduction inside the task's dynamic shared-memory budget.
   auto *const cluster_parts = reinterpret_cast<float *>(sm);
-  float cluster_partial = 0.0f;
+  // MXT_T: one partial per token of the tile (T == 1 is the old scalar)
+  float cluster_partial[TW];
+#pragma unroll
+  for (int _t = 0; _t < TW; ++_t) cluster_partial[_t] = 0.0f;
   int cluster_row = -1;
   if constexpr (MX_CLUSTER) {
     if (warp == 0 && lane == 0) {
@@ -315,7 +318,8 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
     int const row = drain_acc<ROWS>(tb, a, par, v);
     if constexpr (MX_CLUSTER) {
       cluster_row = row;
-      cluster_partial = v[0];
+#pragma unroll
+      for (int _t = 0; _t < T; ++_t) cluster_partial[_t] = v[_t];
     } else if constexpr (MX) {
       static_assert(ROWS == 128);
       woa_quant_tile<MX_READY>(static_cast<unsigned char *>(out), mx_parts, cnt, N,
@@ -346,29 +350,38 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
     }
   }
   if constexpr (MX_CLUSTER) {
-    static_assert(ROWS == 128 && T == 1 && MX && (SHARE_READY != MX_STAGED));
+    static_assert(ROWS == 128 && T >= 1 && T <= TW && MX && (SHARE_READY != MX_STAGED));
     // CTA rank is the split-K coordinate. Each output warp reduces one
     // 32-column quantization group in the original K-part order.
     __syncthreads();
-    if (cluster_row >= 0) cluster_parts[cluster_row] = cluster_partial;
+    if (cluster_row >= 0) {
+#pragma unroll
+      for (int _t = 0; _t < T; ++_t)
+        cluster_parts[cluster_row * T + _t] = cluster_partial[_t];
+    }
     __syncthreads();
     woa_cluster_sync();
     if (split == 0) {
       int const row = threadIdx.x;
       if (row < 128) {
-        uint32_t const addr = su32(cluster_parts + row);
-        float sum = cluster_parts[row];
 #pragma unroll
-        for (uint32_t p = 1; p < 8; ++p) {
-          uint32_t remote;
-          float v;
-          asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
-                       : "=r"(remote) : "r"(addr), "r"(p));
-          asm volatile("ld.shared::cluster.f32 %0, [%1];"
-                       : "=f"(v) : "r"(remote) : "memory");
-          sum = __fadd_rn(sum, v);
+        for (int _t = 0; _t < T; ++_t) {
+          int const _idx = row * T + _t;
+          uint32_t const _addr = su32(cluster_parts + _idx);
+          float _sum = cluster_parts[_idx];
+#pragma unroll
+          for (uint32_t p = 1; p < 8; ++p) {
+            uint32_t remote;
+            float pv;
+            asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                         : "=r"(remote) : "r"(_addr), "r"(p));
+            asm volatile("ld.shared::cluster.f32 %0, [%1];"
+                         : "=f"(pv) : "r"(remote) : "memory");
+            _sum = __fadd_rn(_sum, pv);
+          }
+          woa_store_quant(static_cast<unsigned char *>(out) + (size_t)_t * (size_t)N,
+                          N, row0, row, _sum);
         }
-        woa_store_quant(static_cast<unsigned char *>(out), N, row0, row, sum);
       }
       __syncthreads();
       if (threadIdx.x == 0) {

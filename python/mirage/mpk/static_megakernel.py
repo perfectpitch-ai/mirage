@@ -403,8 +403,9 @@ class StaticMegakernel(PersistentKernel):
         assert output.num_dims == 2 and output.dim(1) == weight.dim(0) and weight.dim(0) % 128 == 0 and weight.dim(1) % 128 == 0
         mode, N, K, T, GPUS = COMBINE[combine], weight.dim(0), weight.dim(1), self._tokens(input.dim(0)), self.num_gpus
         assert inverse_rope is None or (output_mxfp8 and input_polled and K == 4096)
-        assert not output_mxfp8 or (T == 1 and combine == "slots" and input_polled == (inverse_rope is not None)
-                                    and not rows_split_over_gpus and skip_seq is None)
+        assert not output_mxfp8 or (((T == 1 or (os.environ.get("DSV41_MXA_TANY", "0") == "1" and T <= (32 if T <= 16 else 64)))
+                                     and combine == "slots" and input_polled == (inverse_rope is not None)
+                                     and not rows_split_over_gpus and skip_seq is None))
         if staged_rotated and not (output_mxfp8 and not input_polled and inverse_rope is None
                                    and (GPUS, K, N) == (8, 4096, 1024)):
             raise ValueError("staged rotated wo_a requires TP8 and clustered 1024 x 4096 BF16-to-MXFP8")
@@ -769,6 +770,34 @@ class StaticMegakernel(PersistentKernel):
         mx_epilogue = p is not None and p.name == "gemm_tile" and len(p.params) > 5 and p.params[5] == 1
         fused = (p is not None and p.name in ("gemm_fp8_tile", "gemm_tile")
                  and p.params[0] == COMBINE["slots"] and not mx_epilogue)
+        if os.environ.get("DSV41_G8_DIAG", "0") == "1":
+            # the exact operands of gemm_fp8_tile.cuh's x_q static_assert, evaluated here so
+            # that one build names the failing clause instead of nvcc's line number.
+            def _g8(v):
+                if v is None:
+                    return "graph-input"
+                inf = getattr(v, "info", {}) or {}
+                return ("%s grid=%s params=%s counter=%s buf=%s"
+                        % (v.name, tuple(v.grid), tuple(v.params), inf.get("counter"), inf.get("buf")))
+            _prm = list(p.params) if p is not None else []
+            _p_x = _prm[0] if len(_prm) > 0 else -1
+            _p_y = _prm[1] if len(_prm) > 1 else -1
+            _pc = (p.info or {}).get("counter", -1) if p is not None else -1
+            _pb = (p.info or {}).get("buf", -1) if p is not None else -1
+            _px = p.grid[0] if p is not None else -1
+            _why = []
+            if not fused and p is not None:
+                if _pc is None or _pc < 0:
+                    _why.append("counter<0")
+                if _pb is None or _pb < 0:
+                    _why.append("buf<0")
+                if _px != T:
+                    _why.append("producer_x=%d!=T=%d" % (_px, T))
+                if _p_x != groups * K and _p_x * _p_y != groups * K:
+                    _why.append("width=%d not G*K=%d" % (_p_x, groups * K))
+            print("[g8d] %s N=%d K=%d G=%d T=%d fused=%d producer[%s] %s"
+                  % ("FAIL" if _why else "ok", N, K, groups, T, int(fused),
+                     ",".join(_why) if _why else "clauses-hold", _g8(p)), flush=True)
         self._dtypes("gemm_fp8_tile_layer", input=(input, float32 if fused else uint8), weight=(weight, uint8),
                      weight_scales=(weight_scales, uint8),
                      output=(output, bfloat16 if publish and output.dtype != float32 else int64 if combine == "add" else float32))
@@ -1016,7 +1045,8 @@ class StaticMegakernel(PersistentKernel):
             if any(producer_of(x, graph_nodes(self)) is not None for x in (draft_rows, draft_history_len)):
                 raise ValueError("draft tables must be host-filled graph inputs, ready before the launch")
         raw_share_ready = raw_bf16 and os.environ.get("DSV41_WOA_SHARE_READY", "0") == "1"
-        assert not raw_bf16 or (output_bf16 and T == 1 and H == 8 and v4)
+        _raw_t_ok = T == 1 or os.environ.get("DSV41_WOA_RAW_BF16_TANY", "0") == "1"
+        assert not raw_bf16 or (output_bf16 and _raw_t_ok and H == 8 and v4)
         assert window_cache.num_dims == 3 and (window_cache.dim(0), window_cache.dim(2)) in ((T, D + D // 32), (T, 584))
         assert window_rows.num_dims == 2 and (window_rows.dim(0), window_rows.dim(1)) == (T, W)
         self._dtypes("sparse_attn_layer", window_rows=(window_rows, int32))

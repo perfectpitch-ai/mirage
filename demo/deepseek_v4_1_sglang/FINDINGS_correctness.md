@@ -23403,3 +23403,58 @@ name, `ACT::v[0]`, `ACT::v[1]`, `GR`, `K` in `gemm_fp8_tile_layer`) - it is the 
 compile-time gate before route A can execute.
 
 All experimental edits reverted; tree clean at 07a0fc1; 528 path ships at 369.0 tok/s.
+
+### 13.ar.477 fusion at T=6: the x_q assert holds; the three walls are all "NPAIR/T == 1" shapes
+
+**The x_q assert is not a wall at T=6.** `gemm_fp8_tile.cuh:1114` evaluates four clauses; a build-time
+probe that recomputes them from the graph (`DSV41_G8_DIAG=1`, printed as `[g8d]`) shows every act_quant /
+q_norm producer holding all of them:
+
+| producer | grid[0] (=ACT::x) | params[0] (=ACT::v[0]) | counter | buf |
+| --- | --- | --- | --- | --- |
+| `act_quant` (wq_a in) | 6 == T | 5120 == G*K | 0 | 1 |
+| `act_quant` (wkv in) | 6 == T | 5120 == G*K | 0 | 1 |
+| `act_quant` (wo_b in) | 6 == T | 6144 == G*K | 256 | 29 |
+| `q_norm` (wq_b in) | 6 == T | 1280 == G*K | 32 | 4 |
+
+The one node that fails is the **mxfp8 wo_a `gemm_tile`** (`params = (0, 4096, 1024, 1, 0, 1, 0, 0)`,
+i.e. `params[5] == 1` -> `mx_epilogue`): the C++ admits that producer only through
+
+    MX_ACT = T == 1 && ACT::v[0] == COMBINE_SLOTS && param_or0<ACT,5>() == 1 && param_or0<ACT,2>() == GR*K
+
+and at T=6 `MX_ACT` is false by construction, so it falls to the generic clause `ACT::x == T`, which its
+grid x = 8 cannot satisfy. **The failure is the mxfp8 epilogue's T == 1, not the x_q layout.**
+
+**The three walls for a fused attention+MoE layer at T=6.** Each is a genuine T == 1 shape, not a flag:
+
+| # | site | shape of the T == 1 | size of the port |
+| --- | --- | --- | --- |
+| 1 | `gemm_tile.cuh` MX block (`:508`, `:521`) + `MX_ACT` (`gemm_fp8_tile.cuh:1112`) | the inverse RoPE is **one position for the whole tile**: `rope = buf_at<float2 const>(g, ...) + size_t(*pos) * 32`, then `rope[((c & 511) - 448) / 2 + e]` inside the column loop | pass `int const *pos` and index `pos[t]` per token in two sites (`:217`, `:267`); contained but in the hot path |
+| 2 | `swiglu_moe_experts.cuh:1274` balanced-EP | `static_assert(GPUS == 8 && RES::NPAIR == 6 && RES::K == 6 && RES::I == 576)`, and `NPAIR = T * K` (`moe_experts.cuh:86`) -- 36 at T=6, not 6. The zeroing loop `for i < 3 * VEC; ordinal = 2 * (i / VEC) + (group ^ 1)` covers exactly 6 pairs (3 per EP group); the remaining 30 would stay un-zeroed | correctness-critical cross-rank mailbox: deal 18 pairs per group |
+| 3 | plain TP8 MoE (`balanced_ep=False`) | builds at T=6, then **spins at runtime** (the fused kernel's in-kernel mailbox protocol is wired to the mega MoE's route record) | protocol rewrite |
+
+**Negative result: the legacy-wo_a detour does not avoid wall 2.** `DSV41_FORCE_LEGACY_WOA=1` (build the
+main layers on the pre-mxfp8 `e4m3 o_q + gemm_fp8_tile` wo_a path, which is T-generic) clears wall 1
+completely -- and then stops on wall 2, unchanged: `moe0_t6/build/layer.cu` fails
+`swiglu_moe_experts.cuh:1274`. The MoE wall is independent of the wo_a path, so there is no way to buy a
+fused T=6 layer by giving up the wo_a optimisation; that path only changes the numerics for nothing.
+
+**Gates opened on the way (all opt-in, defaults unchanged).** `demo.py:102` native-KV state tensors
+(`DSV41_E2E_T_ALLOW`), `dsv41_static_layer.py:294` balanced-EP world check (same), `demo.py:310` +
+`static_megakernel.py:406` mxfp8 wo_a builder (`DSV41_MXA_TANY`), `gemm_tile.cuh:349` MX_CLUSTER epilogue
+per-token partial + peer reduce (ported, `TW`), `static_megakernel.py:1048` raw-bf16 attention output
+(`DSV41_WOA_RAW_BF16_TANY`). Also `e2e_decode.py` scopes the three draft stages to the legacy 528-byte
+window KV and the rotated bf16 wo_a epilogue: `static_megakernel.py:1008` admits only that pair for a
+full-context draft, and without the scoping **every** run in this configuration dies before the build
+(the previous `v4nofuse` probe's failure was this, not a fusion problem).
+
+**Harness trap, recorded because it nearly became a false finding.** The first `routeA4` run set no
+`DSV41_FORCE_LEGACY_WOA` at all -- the string replacement that was meant to add it silently matched
+nothing -- so the run repeated wall 1 and looked like a new one. What exposed it was the assertion naming
+`raw_bf16`; a differently-worded assert would have been logged as a wall. **Every runner edit that is a
+`replace` needs its result echoed back before the launch**, which the corrected runner now does.
+
+**Not done, and why.** Fusion's analogue on the T=1 path measured 4.95 -> 4.23 ms (-15% of the verify
+span), i.e. about -0.7 ms of a 10.43 ms block here (+28 tok/s). Walls 1 and 2 together are a multi-hour
+kernel port each. The measured block budget says the loop structure is the cheaper target: the draft's
+1.4-2.0 ms is mostly `d_sync` waiting on the GPU backlog, and the prefix-KV rebuild is 1.13-1.25 ms.

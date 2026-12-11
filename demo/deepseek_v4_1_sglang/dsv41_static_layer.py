@@ -291,7 +291,7 @@ def _routed_weights(read, layer, tp, rank, dev, name_prefix=None, experts=384, b
     # (13.ar.333) the DSpark draft MoE is NOT the balanced-EP kernel (that path is top-6-specific: its expert
     # dealing and static_assert assume K = 6, I = 576): balanced_ep=False gives it the plain TP8 shard layout.
     if ("-DDSV41_MOE_BALANCED_EP=1" in flags) if balanced_ep is None else balanced_ep:
-        if tp != 8 or T != 1:
+        if tp != 8 or (T != 1 and not (os.environ.get("DSV41_E2E_T_ALLOW", "0") != "0")):
             raise ValueError("balanced MoE EP requires world TP8 and B=1")
         # Both EP groups store all experts, with identical TP4 shard layouts.
         # The selected experts are dealt between groups in the CUDA task.

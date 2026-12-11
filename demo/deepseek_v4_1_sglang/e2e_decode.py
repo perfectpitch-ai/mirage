@@ -341,10 +341,17 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS or FUSE:   # (13.ar.109) the fused launch
         "DSV41_ATTN_HOP_EPILOGUE": "1",
         "DSV41_MOE_FP32_MAILBOX": "1",
     })
+    # (13.ar.477) the fused T=6 build on the pre-mxfp8 wo_a path: see the switch's note
+    _legacy_woa = os.environ.get("DSV41_FORCE_LEGACY_WOA", "0") == "1"
+    if _legacy_woa:
+        os.environ.pop("DSV41_WO_A_MX_EPILOGUE", None)
+        os.environ.pop("DSV41_WOA_INVERSE_ROPE", None)
     _mega_defines = {
         "DSV41_SA_V4_SWAPAB_TILE", "DSV41_SA_V4_SWAPAB_PV", "DSV41_SA_V4_TILE_SOFTMAX",
         "DSV41_WOA_INVERSE_ROPE", "DSV41_MOE_BALANCED_EP",
     }
+    if _legacy_woa:
+        _mega_defines.discard("DSV41_WOA_INVERSE_ROPE")
     # The warp PV path has validated accuracy with native KV and tiled QK.
     # Preserve opt-in access to the TC PV implementation for numerical diagnosis.
     pv_mode = os.environ.get("DSV41_MEGA_PV_MODE", "warp" if MEGA_PROJECTION_SLOTS else "tile")
@@ -867,7 +874,7 @@ log(f"decode token {dec_tok}{' (golden ids[0])' if dec_tok != ids[-1] else ''}; 
     f"x0 norm {X0.float().norm():.3f} (normed), stream0 norm {emb.float().norm():.3f}")
 
 # one region per layer kernel (attention, MoE) that has an exchange; the first take sets the slot size
-pool = Lm.ExchangePool(GROUP, dev, 2 * a.layers + 4 + (a.layers + 2 if FUSE else 0) + (a.layers if (WO_B_LL and WO_B_POST) else 0) + (a.layers if (WO_B_LL and WO_B_FUSE_POST) else 0) + (a.layers if SA_FLASHMLA_OQ else 0))
+pool = Lm.ExchangePool(GROUP, dev, 2 * a.layers + 4 + (3 * a.layers + 8 if FUSE else 0) + (a.layers if (WO_B_LL and WO_B_POST) else 0) + (a.layers if (WO_B_LL and WO_B_FUSE_POST) else 0) + (a.layers if SA_FLASHMLA_OQ else 0), slot_bytes=(10 << 20) if FUSE else 0)
 pool.take(int(a.pool_mb * 2**20))
 
 attn, moe = [], []
@@ -1004,6 +1011,11 @@ for L in range(a.layers):
         # (13.ar.339) THE OFFICIAL S wo_a ARITHMETIC: model.py keeps wo_a in bf16 (the loader folds the fp8
         # scales in) and never act_quants o; DSV41_WO_A_BF16 gives the kernel that path (o written bf16, gemm_tile
         # instead of the e4m3 o_q + gemm_fp8_tile). Scoped to the draft builds (the main layers are built already).
+        # (13.ar.475) the draft stages keep the legacy 528-byte window KV and the ROTATED
+        # bf16 wo_a epilogue even when the target layers run V4 KV and the raw inverse-RoPE
+        # one: static_megakernel.py:1008 admits only that pair for a full-context draft.
+        _nkv_saved = os.environ.pop("DSV41_SA_MEGA_NATIVE_KV", None)
+        _rope_saved = os.environ.pop("DSV41_WOA_INVERSE_ROPE", None)
         _woa_bf16_old = os.environ.get("DSV41_WO_A_BF16")
         if os.environ.get("DSV41_E2E_DRAFT_WOA_BF16", "1") != "0":
             os.environ["DSV41_WO_A_BF16"] = "1"
@@ -1046,6 +1058,14 @@ for L in range(a.layers):
             os.environ.pop("DSV41_WO_A_BF16", None)
         else:
             os.environ["DSV41_WO_A_BF16"] = _woa_bf16_old
+        if _nkv_saved is None:
+            os.environ.pop("DSV41_SA_MEGA_NATIVE_KV", None)
+        else:
+            os.environ["DSV41_SA_MEGA_NATIVE_KV"] = _nkv_saved
+        if _rope_saved is None:
+            os.environ.pop("DSV41_WOA_INVERSE_ROPE", None)
+        else:
+            os.environ["DSV41_WOA_INVERSE_ROPE"] = _rope_saved
         if os.environ.get("DSV41_E2E_DRAFT_CTL", "0") != "0":
             # (13.ar.323) THE CLEAN CONTROL: a FOURTH attention built from the main L0 s tensors from the start (a
             # cache hit: the same build as attn[0]) -- the draft chain runs stage0 = it (the same code path, the
