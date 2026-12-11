@@ -23114,3 +23114,31 @@ State of this stage: the draft's own GPU work is 0.35 ms (sgl-nvidia-mega's 0.3 
 figure is the same order); the span is now 1.445 ms and the remainder is the wait for
 the async prefix-KV work enqueued immediately before it, which is a dependency, not
 overhead.
+
+
+### 13.ar.465 NEGATIVE: A FUSED DRAFT-PREP KERNEL IS SLOWER AND CHANGES THE DRAFTER (REVERTED)
+
+One Triton kernel replacing the ten host ops (embed gather, fp32 sum of squares,
+rsqrt(mean+eps), gamma, bf16, x store, HC broadcast into R) was wired at the graph
+scope (`DSV41_DRAFT_PREP_KERNEL`, artifact `e2e40_draftkern2.*`):
+
+| | host ops | fused kernel |
+|---|---:|---:|
+|draft_forward span|**1.445 ms**|2.247 ms|
+|block median|10.30|10.47|
+|tok/s|358.1|341.8|
+|emitted IDs vs serial|557/557|**identical for the 557 shared**|
+|130-block proposal records|reference|**differ**|
+
+Two independent reasons to reject: slower, and the reduction order of the norm
+changes the draft proposals (acceptance rose slightly - 560 emitted in 130 blocks
+instead of 557 - while the emitted trajectory stayed identical, which is the
+drafter-independence property, not a pass). The project contract is "same proposals,
+same acceptance" for an optimisation; this breaks it.
+
+Also re-tested the **draft-input graph** on a clean box (the first reading was inside
+the hourly :59 saturation window): `din_off` 357.4 tok/s / draft 1.851 ms vs `din_on`
+345.5 / 2.331 ms. Clean numbers agree with the contaminated ones - the graph is
+worse - so 13.ar.464 stands and no retraction is needed.
+Verdict: both paths closed. The draft stands at 1.445 ms with 0.35 ms of its own GPU
+work; the remainder is the dependency wait on the prefix-KV work enqueued before it.
