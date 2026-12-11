@@ -23651,3 +23651,29 @@ ring, carry the bytes.
 
 Together with 13.ar.481 (255 registers are declared by `__launch_bounds__(256, 1)`; `(256, 2)` fits 128 at
 1624 B spill stores / 2268 B spill loads) the occupancy redesign is now fully scoped in both halves.
+
+### 13.ar.485 the verify runs at ~5 pct of HBM peak: the 2500 gap is occupancy, not bandwidth
+
+Arithmetic on the measured block, not a new measurement:
+
+| | value | source |
+| --- | --- | --- |
+| weight bytes a card streams per block (6 rows) | ~4.25 GB | the 6-row verify figure already in use |
+| block median | 10.379 ms | `e2e40_spanbase` |
+| **achieved HBM bandwidth** | **~409 GB/s** | 4.25 GB / 10.379 ms |
+| B300 peak | ~8 TB/s | datasheet |
+| **share of peak** | **~5 pct** | |
+| what 2500 tok/s needs (1.72 ms a block, same bytes) | ~2.47 TB/s | |
+| **share of peak at the target** | **~31 pct** | |
+
+**This reframes the whole effort.** The kernel is not short of bandwidth -- it is at one twentieth of it --
+so the 6x is a latency and occupancy gap, which is exactly what 13.ar.481-484 measured: one CTA a SM,
+declared by `__launch_bounds__(256, 1)`, holding 220 KiB of shared memory. A memory-bound kernel at 5 pct
+of peak with one resident CTA is the textbook signature of insufficient memory-level parallelism: not enough
+independent loads in flight, and every "overlap" idea dies because there is no second CTA to overlap with
+(13.ar.479's negative result is the same fact seen from the other side).
+
+The target sits at 31 pct of peak, which is an ordinary number for a well-occupied streaming kernel. So the
+goal is not physically implausible; it is blocked entirely by residency, and residency is the two measured
+halves: 255 -> <=128 registers (1624 B spill stores) and 225,280 -> <=113,664 B of shared memory, which
+needs the `sparse_attn` and large `gemm_fp8_tile` tile budgets re-cut (13.ar.484).
