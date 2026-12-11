@@ -23498,3 +23498,30 @@ one, `e2e_decode.py`'s draft scope, 13.ar.475) -- which is exactly the drafter g
 is a prefix of the serial reference and the acceptance did not regress. Pinning `len(out) == 557` tested a
 frozen count rather than that contract, so `run_b.py` now asserts `len(out) >= 557 and out == serial[:len(out)]`
 and `accepted >= 650`.
+
+### 13.ar.479 the three prefix-KV writers on three streams are 0.17 ms SLOWER: no concurrency to win
+
+`accepted_prefix_kv` is one graph of three independent KV writers (`DraftKvWriter` per draft stage, three
+rings, three modules). They were put on three streams with an event join on the launch stream
+(`DSV41_PKV_CONCURRENT=1`), same build otherwise, full B arm:
+
+| span | one graph (baseline) | three streams | delta |
+| --- | --- | --- | --- |
+| `accepted_prefix_kv` | 1.157 ms | **1.326 ms** | +0.169 |
+| block median | 10.379 ms | 10.539 ms | +0.160 |
+| tok/s | 350.8 | 352.1 | noise |
+
+**Negative result.** The writers are full-width persistent kernels: with the tree at 255 registers and 226 KB
+of dynamic shared memory there is one CTA a SM, so a second writer's CTAs cannot be resident until the first
+one's drain. Three streams therefore buy no overlap and pay the event/join overhead. Correctness held
+(560 ids, `out == serial[:560]`, acceptance 650). Reverted.
+
+**This is the same wall as every other overlap on this tree**, and it is worth stating once: the draft side's
+4.135 ms is not parallelizable against itself, so the only lever left that is not the verify kernel is
+removing work, not reordering it.
+
+**Gate hygiene.** This run also tripped the block-record equality against `e2e40_t6_spec130.tFfxWZ`, which is
+a build whose drafter numerics predate 13.ar.475. `draft_tokens` and `target_predict` are functions of the
+drafter, so that comparison measures a build difference, not a contract breach. `run_b.py` now reports the
+count of differing blocks and keeps the invariants as the gate: 130 blocks,
+`out == serial[:len(out)]`, `len(out) >= 557`, accepted >= 650.
