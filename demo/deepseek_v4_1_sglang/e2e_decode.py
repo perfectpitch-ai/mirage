@@ -4261,6 +4261,10 @@ if _GEN_N > 0:
             from spec_verify_tables_gpu import VerifyTables
             _gpu_verify_tables = VerifyTables(attn,positions,_HP_TAB_BUF,dev)
 
+        _spec_input_mode = os.environ.get("DSV41_SPEC_INPUT_CACHE", "0")
+        assert _spec_input_mode in ("0", "audit", "1")
+        _spec_norm_rows = {}
+
         def _block_launch(_toks, _P):
             """One launch verifying _toks (rows 0.._NB-1) at positions _P..: returns the rows' argmax."""
             assert len(_toks) == _NB
@@ -4268,20 +4272,49 @@ if _GEN_N > 0:
             # (fix 13.ar.288) DO NOT set _GEN_PENDING: step() then runs positions.add_(1) (the gen loop's own
             # advance), and the rows would be verified at p+1 -- the measured symptom was the row 0 of a block
             # reading an even position (no ckv fire, an empty group row, the state slots parity-flipped).
-            for _t, _tok in enumerate(_toks):
-                _ev = _emb_dev[_tok].float()
-                _xn = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0v).to(dtype=torch.bfloat16)
-                x[_t].copy_(_xn)
-                zeros_R[_t].copy_(_emb_dev[_tok].expand(HC, HID))
-                if "x" in attn[0].w:
-                    attn[0].w["x"].view(T, HID)[_t].copy_(_xn)
-                for _nm in ("streams", "R"):
-                    if _nm in attn[0].w:
-                        _tb = attn[0].w[_nm]
-                        if _tb.numel() == T * HC * HID:
-                            _tb.view(T, HC, HID)[_t].copy_(_emb_dev[_tok].expand(HC, HID))
-                if _gpu_verify_tables_mode != "1":
-                    positions[_t] = _P + _t
+            _cached_input = None
+            if _spec_input_mode != "0":
+                for _tok in _toks:
+                    if int(_tok) not in _spec_norm_rows:
+                        _ev = _emb_dev[_tok].float()
+                        _norm = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0v).to(dtype=torch.bfloat16)
+                        _spec_norm_rows[int(_tok)] = _norm.detach().clone()
+                _normed = torch.stack([_spec_norm_rows[int(_tok)] for _tok in _toks])
+                _token_ids = torch.tensor(_toks,dtype=torch.int64,device=dev)
+                _raw = torch.index_select(_emb_dev,0,_token_ids)
+                _streams = _raw[:,None,:].expand(_NB,HC,HID)
+                if _spec_input_mode == "audit":
+                    _cached_input = (_normed.clone(),_streams.clone())
+                else:
+                    x[:_NB].copy_(_normed)
+                    zeros_R[:_NB].view(_NB,HC,HID).copy_(_streams)
+                    if "x" in attn[0].w:
+                        attn[0].w["x"].view(T,HID)[:_NB].copy_(_normed)
+                    for _nm in ("streams","R"):
+                        if _nm in attn[0].w:
+                            _tb = attn[0].w[_nm]
+                            if _tb.numel()==T*HC*HID:
+                                _tb.view(T,HC,HID)[:_NB].copy_(_streams)
+            if _spec_input_mode != "1":
+                for _t, _tok in enumerate(_toks):
+                    _ev = _emb_dev[_tok].float()
+                    _xn = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0v).to(dtype=torch.bfloat16)
+                    x[_t].copy_(_xn)
+                    zeros_R[_t].copy_(_emb_dev[_tok].expand(HC, HID))
+                    if "x" in attn[0].w:
+                        attn[0].w["x"].view(T, HID)[_t].copy_(_xn)
+                    for _nm in ("streams", "R"):
+                        if _nm in attn[0].w:
+                            _tb = attn[0].w[_nm]
+                            if _tb.numel() == T * HC * HID:
+                                _tb.view(T, HC, HID)[_t].copy_(_emb_dev[_tok].expand(HC, HID))
+                    if _gpu_verify_tables_mode != "1":
+                        positions[_t] = _P + _t
+            elif _gpu_verify_tables_mode != "1":
+                positions[:_NB].copy_(torch.arange(_P,_P+_NB,dtype=positions.dtype,device=dev))
+            if _cached_input is not None:
+                assert torch.equal(x[:_NB],_cached_input[0]), "cached scalar norm differs from original formula"
+                assert torch.equal(zeros_R[:_NB].view(_NB,HC,HID),_cached_input[1]), "cached embedding streams differ"
             if _gpu_verify_tables_mode != "1":
                 for _sa in attn:
                     Lm.attn_demo.compress_lengths(_sa.w, _sa.ratio)

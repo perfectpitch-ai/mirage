@@ -254,6 +254,22 @@ Artifacts: `e2e40_verifytables_strict80.UxcuO0`,
 `e2e40_verifytables_spec130.kNYLlV`. Performance is not yet qualified against the
 240.67tok/s cleared-GPU baseline. Defaults remain off.
 
+## Qualified exact input cache and device-ordered draft reset
+
+`DSV41_SPEC_INPUT_CACHE=1` memoizes each token's L0 norm row using the **original
+single-row formula**, then stacks/gathers and copies the same values. `audit`
+compares all L0 inputs and HC streams with the original row loop.
+`DSV41_DRAFT_DEVICE_RESET=1` retains the complete six-module mode0 reset and
+orders it before a current-stream allreduce rendezvous and draft graph replay;
+no reset entry, mailbox generation or precision boundary is removed.
+
+The combination passed short24 oracle/control blocks, strict80 across all eight
+ranks/full logits/all40 layers/committed state, and557/557 independent-serial IDs.
+All130 proposal/target/accept/bonus records equal the original. Artifacts:
+`e2e40_devicereset_strict80.1Xoqra`, `e2e40_devicereset_spec130.dBcrRx`.
+Performance has not been qualified against the240.67tok/s cleared-GPU baseline.
+Defaults remain off; see FINDINGS13.ar.431–432.
+
 ## Branch
 
 User instruction on 2026-12-11: all ongoing changes and pushes use **ds41_mega**.

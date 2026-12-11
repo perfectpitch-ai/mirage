@@ -4,6 +4,7 @@ by an explicit rank rendezvous. A captured graph simply removes stage-by-stage
 host submissions/synchronization; no precision or producer/consumer math changes.
 """
 from pathlib import Path
+import os
 import torch
 import torch.distributed as dist
 
@@ -25,8 +26,16 @@ class DraftStageGraph:
         self.reset_owner.sk.reset_fire(torch.cuda.current_stream(self.device).cuda_stream)
         # Conservative first experiment. Device collective can replace this pair
         # only after independent long gate proves exactness.
-        torch.cuda.synchronize(self.device)
-        if dist.is_initialized():dist.barrier()
+        if os.environ.get("DSV41_DRAFT_DEVICE_RESET", "0") == "1":
+            # Reset fill completes before this rank contributes. Completion of
+            # the allreduce onthecurrentstreammeansallranksresetbeforereplay.
+            if dist.is_initialized():
+                dist.all_reduce(self.reset_rendezvous,op=dist.ReduceOp.SUM)
+            else:
+                torch.cuda.current_stream(self.device).synchronize()
+        else:
+            torch.cuda.synchronize(self.device)
+            if dist.is_initialized():dist.barrier()
 
     def _launch(self):
         stream=torch.cuda.current_stream(self.device).cuda_stream

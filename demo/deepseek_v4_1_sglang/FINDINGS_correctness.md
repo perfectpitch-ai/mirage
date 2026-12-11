@@ -22370,3 +22370,46 @@ e2e40_verifytables_spec130.kNYLlV;short24auditsand7GPUunitcasesprecededlonggate.
 Verdict: fixed(redundantmetadatahostkernelstormcanbereplaced). NoKVpayload/sampling/precisionchange.
 READMEclaimssame-sessionartifactaudited,nounrelatedrootREADMEchanges,nomirror/docsyncpresent.
 Stageonlyqualifiedmetadatahooks;devicehistoryandinputcacheprobesremainunstagedandpending.
+
+
+### 13.ar.431 EXACT SCALAR L0INPUTCACHE SHORT24PASS;DEVICEORDERED_DRAFT_RESETCONTROLNEXT
+
+Artifact inputcache_first_result.json,e2e40_inputcache_audit24.TGNkz9/e2e40_inputcache_gate24.U0YRfb.
+Cacheper-tokenL0normalizedrowcomputedONCEwithoriginalscalarBF16→FP32RMS→BF16formula,notbatched
+reduction. Stack/gather/batchedcopiesupdateactualL0xandHCstreams;auditorcomparesoldper-rowformula.
+
+| Gate | Result |
+|---|---|
+|24blockinputx/Roracle |bitexact |
+|24blockdraft/target/accept/bonus |sameoriginal |
+|Independentprefix |PASS |
+|Shorttiming248.9tok/s |notformalbenchmark |
+|Newhostresetcontrolshort |271.2tok/snotformalbenchmark |
+|Inputcachecombinedstrict80/557 |nextpartofdevice-resetlongqualification |
+
+Verdict: progress(noall-layersprecisionassumption). Newdevice-resetexperimentwillreplacehostdrain+
+barrierwithcurrentstreamreset_fill→allreduce→graphreplay,fullmode0entriespreserved. CPUformulaexact
+mathunchanged;mustpassstrict80+557outputandfullproposalparitybeforepublish/default.PriorGPUmetadata
+qualified3520acb,cleanbaseline240.67tok/sremainsuntilrepeatmeasurement.
+
+
+### 13.ar.432 INPUTCACHE+DEVICEORDERED_DRAFT_RESET FULLPASS:STRICT80+557IDs,ALL130PROPOSAL/ACCEPTUNCHANGED
+
+Artifacts device_reset_long_result.json,e2e40_devicereset_strict80.1Xoqra,
+e2e40_devicereset_spec130.dBcrRx. Inputcachenormalizescachedtokenswithoriginalscalarformulaone
+time,thenstack/gather/copy. Audit24vsoldformulaallL0x/HCstreamsbitexact. Draftfullreset0entries
+areunchanged:currentstreamreset_fire→NCCLallreduce→graphreplaywithstreamdependency,replacing
+hostdevicesync+barrierjoin. Allpeerresetsmustfinishbeforeanygraphpublication.
+
+| Gate | Result |
+|---|---|
+|Inputcachehostformulaaudit24 |bitexact |
+|Device-resetvsoldhostjoinshort24 |allproposal/target/accept/bonusmatch |
+|Strict80 |all8rankfull6vocab/40layer/acceptedstatebitexact |
+|Independent557IDs |exactserialprefix |
+|Original130blockproposal/target/accept/bonus |unchanged |
+|Controlledperformancegain |NOTMEASURED,240.67tok/sbaselineunchanged |
+
+Verdict: fixed(losslessinputprep/resetjoininthetestedtrajectory). Noformats/sampling/precisionchanges;
+unsafe resetmode2notused.Devicehistoryprobeunqualifieddefaultoff,notpartofthisclaim.NextEngramtail
+hashfulloraclecheck+targetfusion/TCindexerexplicitgates. READMEclaimsauditedsame-session,noperfclaim.
