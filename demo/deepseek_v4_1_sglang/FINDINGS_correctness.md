@@ -23379,3 +23379,27 @@ dependency edges.
 
 Still true and not re-litigated: fusion builds 40/40 at T=6 (13.ar.472); balanced-EP is
 the TP8 x 2 group scheme and is T==1 today; the 528 path ships at 369.0 tok/s.
+
+
+### 13.ar.474 ROUTE A: five T==1 sites opened; the build now stops on the x_q WIDTH condition
+
+Route A keeps the mega handshake (balanced-EP + mxfp8), so no spin is expected once it
+executes. Applied, all opt-in: `state_tensors` T>1, raw-BF16 wo_a T>1, the mxfp8
+builder asserts, the `MX_CLUSTER` epilogue port (13.ar.468: per-token partials,
+`cluster_parts[row*T+t]`, store at `out + t*N`), and the balanced-EP `T==1` gate.
+
+Build result (`e2e40_routeA.K2EcR7`): `gemm_tile.cuh:519` passes once its T is opened;
+the build then stops at `gemm_fp8_tile.cuh:1114`:
+
+```
+static_assert(ACT::counter >= 0 && ACT::buf >= 0 &&
+              (MX_ACT || (ACT::x == T && (ACT::v[0] == GR*K || ACT::v[0]*ACT::v[1] == GR*K))));
+```
+
+`DSV41_XQ_X1_OK` was added for the `ACT::x == T` clause and the assert still fires, so
+the failing part is the **width** condition: the activation node feeding that
+`gemm_fp8_tile` does not have width GR*K (4096) at T=6. Name that node next (print its
+name, `ACT::v[0]`, `ACT::v[1]`, `GR`, `K` in `gemm_fp8_tile_layer`) - it is the last
+compile-time gate before route A can execute.
+
+All experimental edits reverted; tree clean at 07a0fc1; 528 path ships at 369.0 tok/s.
