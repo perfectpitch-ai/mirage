@@ -22924,3 +22924,24 @@ Single arm `e2e40_prepgraph.vmrXTe`, 130 blocks, 96 profiled: block median
 11.06 -> 10.54 ms, p90 19.9 -> 14.8 ms, `target_verify` 7.216 -> 6.963 ms,
 352.4 tok/s (+5.1%). 557/557 IDs and all 130 records green.
 Verdict: fixed. The host is now ~5.0 ms of the block and the target graph 5.08 ms.
+
+
+### 13.ar.457 NEGATIVE: DROPPING THE DRAFT GRAPH'S SYNCHRONIZE ONLY MOVES THE WAIT (REVERTED)
+
+With the Markov walk on the device (13.ar.454) nothing on the host reads the draft
+logits, so the trailing `torch.cuda.synchronize` in `DraftStageGraph.run` looked
+removable. Single arm `e2e40_draftnosync.cABMPw` (130 blocks, gates green):
+
+| span | with sync | without |
+|---|---:|---:|
+|draft_forward|2.08|1.02|
+|markov|0.53|1.40|
+|draft+markov|2.61|2.42|
+|block median|10.54|10.64|
+|tok/s|352.4|346.6|
+
+The Markov walk's `tolist()` is the first host read, so it absorbs exactly the wait
+the sync used to take. No net gain, slightly worse median, plus a new implicit rule
+("no host read of draft outputs") - reverted, not shipped.
+Verdict: negative result. Do not remove that synchronize without also removing the
+host read.
