@@ -23627,3 +23627,27 @@ MoE weight stages) is not it -- consistent with 13.ar.482's invariance.
 Next question, and it is a cheap one: name that task by probing the entries of the `static_smem_need({...})`
 initializer in turn (the probe is an incomplete-type instantiation, so each answer is seconds of nvcc on a
 tiny translation unit, not a layer build).
+
+### 13.ar.484 the 219 KiB is sparse_attn AND the big gemm_fp8_tile nodes: both must be halved
+
+Every entry of `static_smem_need({...})` probed in one compile (13 probes, incomplete-type instantiation,
+`nvcc` prints the value). 13 entries; the six largest, out of `smem_launch_bytes`:
+
+| bytes | task |
+| --- | --- |
+| **225,280** | `smem_sparse_attn` -- the max, so this is the layer's `STATIC_SMEM_BYTES` |
+| 222,208 | `smem_gemm_fp8_tile` N=5120 K=1280 (wq_a) |
+| 222,208 | `smem_gemm_fp8_tile` N=1280 K=4096 (wq_b) |
+| 222,208 | `smem_gemm_fp8_tile` N=5120 K=512 (wqkv) |
+| 222,208 | `smem_gemm_fp8_tile` N=4096 K=1024 (wo_a) |
+| 222,208 | `smem_gemm_fp8_tile` N=1024 K=5120 (wo_b) |
+
+**This closes the question of whether the smem half is a parameter tweak: it is not.** Cutting
+`sparse_attn` alone leaves every large GEMM at 222,208 B -- 3 KiB under -- so the layer would still be over
+the 113,664 B that two CTAs a SM allow. Both families have to come down by ~2x, i.e. the ring stages and the
+per-task operand tiles of `sparse_attn` and of every large `gemm_fp8_tile` node are what the occupancy
+redesign actually has to re-cut. `STATIC_RING_STAGES_T16` does not do it (13.ar.482): the tiles, not the
+ring, carry the bytes.
+
+Together with 13.ar.481 (255 registers are declared by `__launch_bounds__(256, 1)`; `(256, 2)` fits 128 at
+1624 B spill stores / 2268 B spill loads) the occupancy redesign is now fully scoped in both halves.
