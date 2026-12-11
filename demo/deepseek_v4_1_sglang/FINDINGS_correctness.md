@@ -22618,3 +22618,55 @@ Earlier combined strict80 (`e2e40_cmbstrict80.aHMFrH`, explicit flag) also passe
 80/80, so the value is gated both as an override and as the default.
 Verdict: fixed(default changed, same-path correctness kept). The remaining
 question is throughput on the promoted path, measured separately.
+
+
+### 13.ar.442 NEGATIVE: ATTENTION+MOE FUSION IS T=1 ONLY ON THIS PATH; NOT AVAILABLE FOR THE T6 GRAPH
+
+Relaxing only the FUSE conjunct (`DSV41_FUSE_ALLOW_LEGACY_KV=1`) plus the guard's
+own `DSV41_E2E_T_ALLOW=1` lets the run reach the fused layer's builder, which then
+asserts on every rank:
+
+`assert not raw_bf16 or (output_bf16 and T == 1 and H == 8 and v4)`
+
+So the existing `StaticFusedLayer` attention path supports raw-BF16 wo_a only at
+T == 1; the physical T=6 verify graph cannot use it as shipped. Artifact
+`e2e40_fusenk2.jPDNxg`; the guard itself no longer fires, so this is a real code
+limit and not a configuration mistake. Making 40 launches/layer available at T=6
+requires porting the fused attention body to T>1 - a separate project, not a flag.
+Verdict: negative result. Do not retry as a configuration change.
+
+### 13.ar.443 VERIFY SPLIT: HOST PREP IS 1.7 ms; THE REST IS GPU/SYNC (PROBE IS INTRUSIVE)
+
+`DSV41_VERIFY_GPU_EVENTS=1` brackets the replay with caller-stream events and times
+the following device synchronize (artifact `e2e40_promoevents.PhLddp`, 20 blocks,
+8 ranks). All ranks agree: prep 1.66..1.76 ms, caller-stream event span 5.44..5.58 ms,
+post-event drain 5.08..5.76 ms.
+
+Caveat, recorded so the numbers are not over-read: `Event.elapsed_time` itself
+forces a synchronize, and the megakernel replays on a separate launch stream, so the
+three values overlap and do not sum to the verify span. What they do establish is
+that host preparation inside verify is only ~1.7 ms - verify is no longer
+host-bound. The remaining pure-host items are draft_forward 2.0 ms (GPU 0.35),
+accepted-prefix KV 1.3 ms (GPU 0.035), markov 0.57 ms and main_x 0.32 ms.
+
+
+### 13.ar.444 CONFIRMATION ON THE PROMOTED CODE: 245.87 -> 310.42 tok/s (+26.3%)
+
+Second independent interleaved A/B/A/B, same protocol (96 measured blocks, 403
+tokens, 130 spec blocks, NVTX off, all tails, 557-ID and 130-record assertions in
+every arm). A disables the two new defaults (`SWIGLU_COARSE=0`, batched-mmap
+Engram); B is the shipped default. Artifacts `e2e40_cfm_*`,
+`runs/confirm_final_result.json`.
+
+| arm | tok/s | block median | p90 | max | >50ms |
+|---|---:|---:|---:|---:|---:|
+|A1|250.04|14.86|26.15|44.4|0|
+|B1|306.56|11.66|23.28|34.6|0|
+|A2|241.69|14.81|29.69|37.3|0|
+|B2|314.28|11.79|14.26|38.2|0|
+|mean A/B|245.87/310.42|**ratio1.263**| | | |
+
+Reproduces the earlier 243.17 -> 305.33 (+25.6%) within run noise. Current
+formally measured level: **~305-310 tok/s**, from the 240.67 baseline, with the
+same emitted tokens and the same accepted records.
+Verdict: fixed(the two defaults ship and the gain reproduces).
