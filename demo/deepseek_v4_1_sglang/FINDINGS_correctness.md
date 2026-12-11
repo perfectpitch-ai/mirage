@@ -23549,3 +23549,47 @@ Also: `nvcc` needs `-I<uv python>/include/python3.12` for `Python.h`; the venv i
 **Fix, one line in the builder: write the exact define set next to layer.cu.** Until then every register or
 occupancy question costs a full 20-minute rebuild instead of a 2-minute compile, which is why the occupancy
 redesign has not been scoped with numbers.
+
+### 13.ar.481 the occupancy wall, quantified: `__launch_bounds__(256, 1)` owns the 255 registers, and 2 CTAs/SM still needs half the shared memory
+
+`layer.cu.argv` (13.ar.480) made the two-minute compile real: the recorded argv is
+
+    -DSTATIC_RESET_IN_KERNEL -DSTATIC_PDL_TRIGGER=1 -DSTATIC_RING_STAGES_T16=6
+    -DSA_HEAD_TASK=4 -DSTATIC_SWIGLU_COARSE=8 -DSTATIC_NO_START_BARRIER
+    -DSA_SHARED_RING -DKVP_LOC_FROM_POS=0
+
+(`-DSA_HEAD_TASK=4`, not the 16 guessed earlier -- that was the `sparse_attn: invalid split grid`).
+
+**1. `-maxrregcount=128` does NOTHING, and the reason is in the generated source:**
+
+    __global__ void __launch_bounds__(256, 1) layer_kernel(...)
+
+The second argument is *minBlocksPerMultiprocessor*. At 1, ptxas is licensed to spend every register
+(255 measured, unchanged by the cap). **The 255 registers are a declaration, not a compiler outcome** --
+which is why every earlier attempt to reason about them by flag was pointless.
+
+**2. Changing it to `(256, 2)` and recompiling, same argv, same source otherwise:**
+
+| | `(256, 1)` | `(256, 2)` |
+| --- | --- | --- |
+| registers | 255 | **128** |
+| stack frame | 8 B | 888 B |
+| spill stores | 0 | **1624 B** |
+| spill loads | 0 | **2268 B** |
+
+So the register half of 2 CTAs/SM is reachable, at a spill cost that is large per thread but goes to
+local memory backed by L1/L2 -- on a kernel whose 6.244 ms is memory-latency dominated, that is a trade
+to measure, not to assume.
+
+**3. The register half is not enough: the shared memory is the other half.** `layer.cu` ends with
+
+    static_assert(STATIC_SMEM_BYTES <= 227 * 1024, "the dynamic shared memory of one SM");
+
+and the measured layer takes 226 KB of dynamic shared memory. Two CTAs a SM need <= 113 KB each, i.e. the
+ring stages and the per-task buffers have to be halved -- which is the actual work of the occupancy
+redesign, and it is independent of the registers.
+
+**What this settles.** The 2500 route is not "tune a flag": it is (a) declare 2 CTAs to ptxas and pay a
+measured ~1.6/2.3 KB spill, and (b) restructure the shared-memory budget from 226 KB to <= 113 KB. Both are
+now scoped with numbers, and neither changes the arithmetic order, so the independent serial-800 reference
+stays the arbiter of accuracy.
