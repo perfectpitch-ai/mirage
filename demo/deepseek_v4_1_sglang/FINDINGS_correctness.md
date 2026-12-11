@@ -23245,3 +23245,28 @@ baseline (13.ar.461: fused is BF16 wo_a + V4, so the 528 numbers cannot certify 
 Not started: a cluster-split-K kernel with a hand-written arrival protocol is exactly
 where a rushed edit deadlocks, and this session had already run its budget. The edit
 list above is the whole job.
+
+
+### 13.ar.469 THE FUSED PATH IS B=1 END TO END: the epilogue port compiles into the next T==1 wall
+
+First real build of the ported epilogue (13.ar.468 edits applied to
+`tasks/gemm_tile.cuh`, builder asserts behind `DSV41_MXA_TANY`, full V4+FUSE config,
+`e2e40_mxport.F0M4m8`):
+
+- `gemm_tile.cuh:519` `static_assert(T == 1 && K == 4096 && ...)` - the third site,
+  relaxed as part of this pass.
+- `gemm_fp8_tile.cuh:1114` `x_q: an act_quant, q_norm or sparse_attn node's output of
+  width G K` - fails because `ACT::x != T`. The fused path's act_quant node is built
+  for **B=1** (`MX_ACT = T == 1 && ...` is its specialisation), so its grid has one
+  token block and cannot feed a T=6 wo_a tile.
+
+So the T==1 assumptions are not a handful of asserts: state_tensors (13.ar.460),
+the raw-BF16 wo_a gate, the mxfp8 epilogue, and now the act_quant node grid all
+specialise to B=1. Porting to T=6 means making the whole mega attention graph
+builder T-generic, then re-validating against a new V4 baseline.
+
+The epilogue edit itself was straightforward and is preserved in this entry as the
+exact recipe (13.ar.468); all experimental edits were reverted so the shipped 528
+path stays untouched.
+Verdict: scope corrected by measurement. This is a graph-builder project, not a
+kernel-assert project.
