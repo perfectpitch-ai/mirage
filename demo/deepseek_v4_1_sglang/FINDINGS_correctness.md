@@ -22329,3 +22329,44 @@ DO NOTdeletehistorical180orclaimrootcauseproven.GPUclocks2032MHzduringlastsample
 issueobserved.Cgroupquotaunlimited/nr_throttled0;short160mswindowsnotadequateforlongtail.
 Adeclineswithdifferentacceptanceblocks/debugtopkallocations;formalratioonlywithinthisBABAseries,
 notcomparedtoshort20block220/245numbers.Prefill/load/compileexcluded,allrequireddecodeworkincluded.
+
+
+### 13.ar.429 OPTIMIZEDNSYSNODETRACE:TARGETGPU5.38..5.50msvsHOST12..13ms;GPU METADATA SHORT24PASS
+
+Artifact nsys_fastpath_nodes_20261211_094733/decode.sqlite,.nsys-rep;target
+e2e40_nsys_fastpath_nodes12.jeW5Ik12blocksINDEPENDENT_OKand8completeprofiles. Postcaptureownworker
+SIGTERMproducedTraceback,wrapperinitiallyfailedbeforefinalsummary;recoveredsummarytruthfullymarks
+capturecorrectnessPASS,postcompletionprocessnonzero.NOuseprofilewallasunprofiledspeed.
+
+| Rank0inside4blockNVTXwindow | Actualprofiledresult |
+|---|---|
+|Target80kernelswallspan |[5.461,5.483,5.496,5.379]ms |
+|Draft6kernelswallspan |[0.356,0.349,0.358,0.358]ms |
+|Targethostspan |[13.453,13.058,13.289,12.255]ms |
+|KV-only3kernelssum /outerprefix |~0.035ms /~2.08ms |
+|CPUhistoryEngramouter |~4.77ms |
+
+Nextsingleintegerkernelcopiespositions=P+t,stagedwindowrows128+tandvalidcompressedlengths;
+T6unit7positions/wrapcasesPASS. Actualaudit verifytables_audit24.tSU1Taallhostmetadatafields
+comparedexactallranks24blocks;pureverifytables_gate24.rJkBB5same24proposal/target/accept/bonus.
+Verdict: progress(shortmetadataPASS,longstrict80/557pending). NoKVpayload/precision/mathchanges;
+scopeflagstopsstepfromoverwritingGPUprefilledtableswithstalehostcopy.Auditusesexistinghostformulas,
+notcircularnewkerneloracle.Short250tok/snotstableperformanceclaimafter240.67qualifiedbaseline.
+
+
+### 13.ar.430 INTEGER GPU VERIFYMETADATA FULLPASS:STRICT80+557IDSEXACT;NO NEWPERFORMANCECLAIM
+
+Artifacts verifytables_long_result.json,e2e40_verifytables_strict80.UxcuO0,
+e2e40_verifytables_spec130.kNYLlV;short24auditsand7GPUunitcasesprecededlonggate.
+
+| Gate | Result |
+|---|---|
+|Pureintegerpositions/windows/lengths |hostformulaexact |
+|Strict80 |all8rankfullvocab/40layer/acceptedstatebitexact |
+|Independent557IDs |exactserialprefix |
+|Original130draft/target/accept/bonus |unchanged |
+|Performance |unqualified,240.67tok/sbaselineunchanged |
+
+Verdict: fixed(redundantmetadatahostkernelstormcanbereplaced). NoKVpayload/sampling/precisionchange.
+READMEclaimssame-sessionartifactaudited,nounrelatedrootREADMEchanges,nomirror/docsyncpresent.
+Stageonlyqualifiedmetadatahooks;devicehistoryandinputcacheprobesremainunstagedandpending.

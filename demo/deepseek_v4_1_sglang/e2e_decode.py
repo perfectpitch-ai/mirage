@@ -2951,7 +2951,9 @@ def step():
         # read our tensor; if the write stays at row 0, they do not.
         TABLES["window_loc"].fill_(int(_floc))
     if TABLES is not None:                   # once for the step: every attention layer reads these
-        if _HP_TAB_BUF is not None:          # (13.ar.163) arm: ONE async H2D copy instead of the device derivation
+        if globals().get("_SPEC_GPU_TABLES_ACTIVE", False):
+            pass  # Verify metadata kernel already filled the exact bounddeviceviews.
+        elif _HP_TAB_BUF is not None:          # (13.ar.163) arm: ONE async H2D copy instead of the device derivation
             _HP_TAB_BUF.copy_(_HP_TAB_PIN, non_blocking=True)
         else:
             Lm.attn_demo.window_tables(TABLES)
@@ -4251,6 +4253,14 @@ if _GEN_N > 0:
             _sap = attn[2].w["state_prev"]
             print("[spec-setup] req final", _sa2.w["req_slots"].tolist(), "prev", _sap.tolist())
 
+        _gpu_verify_tables = None
+        _gpu_verify_tables_mode = os.environ.get("DSV41_SPEC_GPU_TABLES", "0")
+        assert _gpu_verify_tables_mode in ("0", "audit", "1")
+        if _gpu_verify_tables_mode != "0":
+            assert T == 6 and _HP_TAB_BUF is not None and not SA_MEGA_DSM
+            from spec_verify_tables_gpu import VerifyTables
+            _gpu_verify_tables = VerifyTables(attn,positions,_HP_TAB_BUF,dev)
+
         def _block_launch(_toks, _P):
             """One launch verifying _toks (rows 0.._NB-1) at positions _P..: returns the rows' argmax."""
             assert len(_toks) == _NB
@@ -4270,10 +4280,12 @@ if _GEN_N > 0:
                         _tb = attn[0].w[_nm]
                         if _tb.numel() == T * HC * HID:
                             _tb.view(T, HC, HID)[_t].copy_(_emb_dev[_tok].expand(HC, HID))
-                positions[_t] = _P + _t
-            for _sa in attn:
-                Lm.attn_demo.compress_lengths(_sa.w, _sa.ratio)
-            if _HP_TAB_PIN is not None:
+                if _gpu_verify_tables_mode != "1":
+                    positions[_t] = _P + _t
+            if _gpu_verify_tables_mode != "1":
+                for _sa in attn:
+                    Lm.attn_demo.compress_lengths(_sa.w, _sa.ratio)
+            if _HP_TAB_PIN is not None and _gpu_verify_tables_mode != "1":
                 _w = _W_TAB
                 _loc, _rows = [], []
                 for _t in range(T):
@@ -4288,12 +4300,28 @@ if _GEN_N > 0:
                         _loc.append(7 * _w + _t)
                         _rows += [_w + _t] * _w
                 _HP_TAB_PIN.copy_(torch.tensor(_loc + _rows, dtype=torch.int32))
+            if _gpu_verify_tables is not None:
+                _expected_tables = None
+                if _gpu_verify_tables_mode == "audit":
+                    _expected_tables = (positions.clone(),_HP_TAB_PIN.to(dev),
+                                        [(v,v.clone()) for v,_,_ in _gpu_verify_tables.values])
+                _gpu_verify_tables(_P)
+                if _expected_tables is not None:
+                    _ok = torch.equal(positions,_expected_tables[0]) and torch.equal(_HP_TAB_BUF,_expected_tables[1])
+                    _ok = _ok and all(torch.equal(v,old) for v,old in _expected_tables[2])
+                    _all = [None]*WORLD
+                    dist.all_gather_object(_all,_ok,group=GROUP)
+                    assert all(_all), "GPUverifytablesdifferfromexacthostformula"
             if _spec_eg is not None:
                 _spec_engram_candidates(list(_toks))
             elif EG_ON:
                 raise RuntimeError("spec verify requires actual-history Engram inputs; fixture-by-position is invalid after rejected drafts")
             torch.cuda.synchronize(dev)
-            step()
+            globals()["_SPEC_GPU_TABLES_ACTIVE"] = _gpu_verify_tables is not None
+            try:
+                step()
+            finally:
+                globals()["_SPEC_GPU_TABLES_ACTIVE"] = False
             torch.cuda.synchronize(dev)
             if os.environ.get("DSV41_NCU_MOE_OPERANDS") and int(_P) in (27997,28001):
                 _dir = os.environ["DSV41_NCU_MOE_OPERANDS"]

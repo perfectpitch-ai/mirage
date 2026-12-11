@@ -239,6 +239,21 @@ but their cause is not established. Other-user idleGPU0context~1GB remained and
 was not stopped. Artifacts: `decode_retest_clean_20261211_093616/result.json` and
 FINDINGS13.ar.428. No GPU power/clock/system configuration was changed.
 
+## Qualified GPU verify metadata
+
+`DSV41_SPEC_GPU_TABLES=1` fills all six absolute positions, the shared staged
+128-key window tables and unique compressed-length arrays with one integer-only
+GPU launch. `audit` compares every value with the original host formulas on all
+ranks. A scoped flag prevents step() from overwriting these device tables with
+stale pinned-host data; normal serial steps keep the original path.
+
+Measured: seven wrap/position unit cases,24 actual-model oracle/pure-path blocks,
+strict80 across all ranks/full logits/all40 layers/accepted state, then557/557
+independent-serial output IDs. All130 draft and acceptance records remain equal.
+Artifacts: `e2e40_verifytables_strict80.UxcuO0`,
+`e2e40_verifytables_spec130.kNYLlV`. Performance is not yet qualified against the
+240.67tok/s cleared-GPU baseline. Defaults remain off.
+
 ## Branch
 
 User instruction on 2026-12-11: all ongoing changes and pushes use **ds41_mega**.
