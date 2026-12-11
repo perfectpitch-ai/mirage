@@ -270,6 +270,21 @@ All130 proposal/target/accept/bonus records equal the original. Artifacts:
 Performance has not been qualified against the240.67tok/s cleared-GPU baseline.
 Defaults remain off; see FINDINGS13.ar.431–432.
 
+## Qualified exact kernel options (opt-in)
+
+- `DSV41_STATIC_IS_TCGEN05=1` uses the tree's existing equal-bits tensor-core
+  indexer score. Short2, strict80 (all ranks/full vocab/all40 layers/committed
+  state) and 557/557 independent IDs passed; all130 proposal/accept unchanged.
+- `DSV41_DRAFT_KV_ASYNC=1` removes the per-stage host drain around the KV-only
+  history writer. The three writers stay on the caller stream ahead of their
+  next consumer and no reset entry is removed. Control24/short24 agree, strict80
+  and 557/557 IDS pass, all proposal/accept records unchanged.
+
+Neither is speed-qualified: the runs above happened on a cleared box, and no
+timing series has been taken since. `spec_engram_inputs_gpu.py` is a unit-tested
+prototype (8 ranks, hash and row bytes equal the CPU oracle) that is **not**
+integrated into the decode path.
+
 ## Branch
 
 User instruction on 2026-12-11: all ongoing changes and pushes use **ds41_mega**.

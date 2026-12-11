@@ -1257,7 +1257,8 @@ for L in range(a.layers):
                     _writer = _DRAFT_KV_WRITERS[_st]
                     _writer.sk.reset_state_mode(torch.cuda.current_stream().cuda_stream, 0)
                     _writer.run(_xf, _pos)
-                    torch.cuda.synchronize(dev)
+                    if os.environ.get("DSV41_DRAFT_KV_ASYNC", "0") != "1" or _original is not None:
+                        torch.cuda.synchronize(dev)
                     if _original is not None:
                         _cache = DRAFT[_st].w["window_cache"]
                         _local = dict(stage=_st,rank=RANK,position=int(_P),rows=list(_rows),bit_equal=torch.equal(_original,_cache),mismatched_bytes=int((_original!=_cache).sum()))

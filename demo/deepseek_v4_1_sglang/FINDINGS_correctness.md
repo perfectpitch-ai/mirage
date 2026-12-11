@@ -22413,3 +22413,46 @@ hostdevicesync+barrierjoin. Allpeerresetsmustfinishbeforeanygraphpublication.
 Verdict: fixed(losslessinputprep/resetjoininthetestedtrajectory). Noformats/sampling/precisionchanges;
 unsafe resetmode2notused.Devicehistoryprobeunqualifieddefaultoff,notpartofthisclaim.NextEngramtail
 hashfulloraclecheck+targetfusion/TCindexerexplicitgates. READMEclaimsauditedsame-session,noperfclaim.
+
+
+### 13.ar.433 EXISTINGTCINDEXERSCORE FULLPASS:STRICT80+557IDsALLPROPOSAL/ACCEPTUNCHANGED
+
+`-DIS_TCGEN05` (DSV41_STATIC_IS_TCGEN05=1) is the existing same-y-bits tensor-core dot-product path
+for the index layers' scores; nocache/format/math change made by this session. Artifacts:
+e2e40_tcindexer_gate2.4BkfBb (2blocks),e2e40_tcindexer_strict80.jM1doZ (80blocks),
+e2e40_tcindexer_spec130.PJD5vz (130blocks).
+
+| Gate | Result |
+|---|---|
+|Strict80 |80/80all8rankfull6vocab/40layer/acceptedstateexact |
+|Independent557IDs |exactserialprefix |
+|130blockproposal/target/accept/bonus |unchanged |
+|Performance |NOTMEASURED,240.67tok/sbaselineunchanged |
+
+Verdict: progress(available exact kernel option qualified; no default change). Note the qualification runs
+completed 10:21-10:33 before another tenant's GPU1/2 vLLM appeared at~11:03;no timing claim is made from them.
+
+### 13.ar.434 DRAFT-HISTORY KVRING WRITER ASYNC FULLPASS:CONTROL+STRICT80+557IDSEXACT
+
+DSV41_DRAFT_KV_ASYNC=1removestheper-starghostdrainaroundtheKV-onlywriter;thethreewritersstayon
+thecallerstreamandrunbeforethenextconsumer,withthesamebuffers/nomutation,noresetorentryremoved.
+Controlandcandidatebothrunallthreewriterlaunches;onlythehostsynchronizeisremoved.
+
+| Gate | Result |
+|---|---|
+|Control24vscandidate24 |allproposal/target/accept/bonusmatch |
+|Strict80 |all8rankfullvocab/40layer/stateexact |
+|Independent557IDs |exactserialprefix |
+|130blockproposal/accept |unchanged |
+|Performance |NOTMEASUREDunderco-tenancy |
+
+Verdict: progress(losslessinthiscontract).Hostdrainremovalisonlyvalidbecauseeveryconsumerofthose
+windowrowsisthenextwriterorthetargetgraphonthesame-current-stream;documentedasaprecondition.
+
+### 13.ar.435 SHARDEDGPUENGRAMLOOKUP UNITPASS8RANKS;MODELGATEPENDING
+
+spec_engram_inputs_gpu.pyreusesstockEngramHasherand_PeerShards/engram_gather_peer;loadsonlythis
+rank'srowshardinboundedchunks.Unitisolated,noe2eintegration.Artifact run
+gpu_engram_unit_20261211_103447(all8ranksPASS):16blocks×6rows×2layers=192token-layerrowsplus20
+hashcasesincludingstartupPADhistories,GPUrowsandhashbyte-equalCPUoracle.
+Verdict: progress(unitonly). NOTintegrated, NOTspeed-qualified, defaultsabsentfrome2epath.
