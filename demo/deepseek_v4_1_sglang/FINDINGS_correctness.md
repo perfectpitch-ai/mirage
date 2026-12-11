@@ -23458,3 +23458,43 @@ nothing -- so the run repeated wall 1 and looked like a new one. What exposed it
 span), i.e. about -0.7 ms of a 10.43 ms block here (+28 tok/s). Walls 1 and 2 together are a multi-hour
 kernel port each. The measured block budget says the loop structure is the cheaper target: the draft's
 1.4-2.0 ms is mostly `d_sync` waiting on the GPU backlog, and the prefix-KV rebuild is 1.13-1.25 ms.
+
+### 13.ar.478 the shipped config's span table, re-measured: verify is 60 pct, and the draft side caps out at 1.9x
+
+Full B arm on the shipped configuration (`NKV=0 GSLOTS=0 STATIC_TOKENS=6 FUSE=0`, `/tmp/hostcopy_clean_B.sh`),
+`DSV41_DECODE_PROFILE=1`, 96 profiled blocks after warm-up, NVTX off (run_b strips it so the spans are clean):
+
+| span | median ms | share of the 10.379 ms block |
+| --- | --- | --- |
+| `target_verify` | **6.244** | **60.2 pct** |
+| `draft_forward_including_refill` | 1.188 | 11.4 |
+| `accepted_prefix_kv` | 1.157 | 11.1 |
+| `actual_history_engram` | 0.603 | 5.8 |
+| `markov` | 0.539 | 5.2 |
+| `main_x_projection` | 0.308 | 3.0 |
+| `target_reset` | 0.117 | 1.1 |
+| `target_commit` | 0.061 | 0.6 |
+| `draft_refill` | 0.002 | 0.0 |
+| sum of medians | 10.219 | |
+
+**350.8 tok/s, 4.260 tokens a block, 96 blocks.** This is the number every later arm is measured against.
+
+**The ceiling of the draft-side work, computed before doing it.** Everything outside `target_verify` is 4.135 ms.
+Driving all of it to zero would give 4.26 tokens / 6.25 ms = **682 tok/s (1.94x)**; a realistic prefix-KV +
+overlap result of ~0.8 ms gives ~**381 tok/s (1.09x)**. So the draft side cannot be the route to 2500, and the
+budget says so before any of it is built. `target_verify` at 6.244 ms for 4.26 emitted tokens is itself
+1466 tok/s of verify throughput; at 2500 the whole block must be 1.72 ms, i.e. **verify alone is 3.6x over
+budget**.
+
+`draft_refill` is 0.002 ms: the incremental refill landed long ago, and the KV-only `DraftKvWriter` +
+`PrefixKvGraph` path (`13.ar.455`) is what `accepted_prefix_kv`'s 1.157 ms is spent on -- three whole-launch
+KV writers, not wasted attention. That part of the plan is already done; what remains there is the cost of
+three full-width launches doing small work.
+
+**The 557-id assertion was stale and is now the real contract.** The same run emitted **560** output ids:
+`out == serial[:560]` with **0 mismatches**, and acceptance unchanged at 650 drafted / accepted. The drafter's
+numerics did change (the draft stages now build on the rotated bf16 wo_a rather than the raw inverse-RoPE
+one, `e2e_decode.py`'s draft scope, 13.ar.475) -- which is exactly the drafter gate: the emitted trajectory
+is a prefix of the serial reference and the acceptance did not regress. Pinning `len(out) == 557` tested a
+frozen count rather than that contract, so `run_b.py` now asserts `len(out) >= 557 and out == serial[:len(out)]`
+and `accepted >= 650`.
