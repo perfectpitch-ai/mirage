@@ -23040,3 +23040,35 @@ and (2) a new numerical baseline: BF16 wo_a + V4 (584) KV, neither of which the
 T=1 mega measurements is therefore not justified for this configuration.
 Verdict: feasibility closed with evidence. All experimental patches reverted; the
 shipped 528 path is untouched at 352.4 tok/s.
+
+
+### 13.ar.462 PORT PLAN: mxfp8 wo_a epilogue single-token -> T tokens (not started)
+
+Sites read and confirmed (no edits made):
+
+- `tasks/gemm_tile.cuh:248` - the activation staging loop ALREADY iterates all T
+  tokens (`for v < T * j.nst * 16`, `t = v / (j.nst * 16)`), so the input side needs
+  no change.
+- `tasks/gemm_tile.cuh:81` `woa_store_quant(out, N, row0, row, sum)` - writes ONE
+  value at `out[row0 + row]` plus scale bytes at `out + N + (row0/128)*SF_CHUNK`.
+  `out` is `wo_a_part[T][G*OL]`, so the missing piece is the per-token base: for
+  token t the store must target `out + t*G*OL`.
+- `tasks/gemm_tile.cuh:349` (`MX_CLUSTER`), `:508` (`MX`), `:611` (`!MX ||`) - the
+  three `static_assert`s that pin the MX path to T == 1.
+- `python/mirage/mpk/static_megakernel.py:406` and `deepseek_v4_1_csa2/demo.py:310` -
+  the builder-side twins of the same contract.
+
+Required work, in order, each ending in a build + gate:
+1. Give the MX epilogue a token parameter and store to `out + t*G*OL`; keep the T==1
+   path byte-identical.
+2. Run the MMA/accumulator loop per token (the accumulator slot layout is per token;
+   this is the structural part and needs the TMEM map re-derived).
+3. Cluster split-K reduction: the per-row partial buffer and `woa_cluster_sync`
+   currently describe one token's 128 rows.
+4. Relax the two builder gates (13.ar.460) behind the opt-in flags already written.
+5. Gates: build -> strict80 on the V4 fused build (self-consistent batched vs
+   serial) -> generate a V4 serial 800-step reference -> re-pin the 557 IDs -> only
+   then compare throughput against the 528 baseline.
+
+Baseline is BF16 wo_a + V4 584 KV (13.ar.461), so none of the current 528/FP8
+numbers certify it. This is the sequence the next pass should follow.
