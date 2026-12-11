@@ -23072,3 +23072,22 @@ Required work, in order, each ending in a build + gate:
 
 Baseline is BF16 wo_a + V4 584 KV (13.ar.461), so none of the current 528/FP8
 numbers certify it. This is the sequence the next pass should follow.
+
+
+### 13.ar.463 DRAFT STAGE TABLES ON THE DEVICE: DRAFT SPAN 2.08->1.445 ms, 358.1 tok/s
+
+The draft forward rebuilt three constant tables every block in Python: `_one_history`
+was 128 modulo operations, `_rows = _one_history * T` then a fresh `torch.tensor(...)`
+H2D of 768 ints per stage, plus another H2D for `_loc` and one for `draft_rows`.
+All three are functions of P alone, and the history row is identical for every token,
+so they are now one vector op (`(P - arange(W)) % W`) plus broadcast copies of
+per-block device tensors (`DSV41_DRAFT_TABLES_GPU=0` restores the Python path).
+
+Single arm `e2e40_drafttables.bRboOX`, 130 blocks, 96 profiled, all gates green:
+`draft_forward` 2.08 -> **1.445 ms**, block median 10.54 -> **10.30 ms**, p90
+14.8 -> 11.5 ms, 358.1 tok/s (+1.6%).
+
+Target for this stage is the 0.3 ms reported by sgl-nvidia-mega; the draft's own GPU
+work here is already 0.35 ms, so the remainder is host preparation and the wait for
+the async prefix-KV work enqueued just before it.
+Verdict: fixed.

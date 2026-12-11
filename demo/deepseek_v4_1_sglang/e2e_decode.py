@@ -1361,6 +1361,9 @@ for L in range(a.layers):
             # staging rows newest-first plus the SHARED ring (rows 0..W-1, the prefix fill s chain); tables_shared
             # stops run() from rebuilding the per-row default tables.
             _loc = [(_W_TAB + _t_) for _t_ in range(T)]
+            # (13.ar.463) constant tables, built once per block on the device
+            _dloc_t = torch.arange(_W_TAB, _W_TAB + T, dtype=torch.int32, device=dev)
+            _drows_t = torch.arange(_W_TAB, _W_TAB + 5, dtype=torch.int32, device=dev).expand(T, -1)
             # (13.ar.342) THE OFFICIAL BLOCK VISIBILITY: model.py's get_dspark_topk_idxs returns the SAME list
             # for every query row -- the 128 window rows plus ALL 5 block rows (no causal mask inside the
             # block; DSpark denoises the block in parallel). Each query therefore lists the 5 staging rows
@@ -1374,8 +1377,13 @@ for L in range(a.layers):
                 _keep = _hist_positions[-_W_TAB:]
                 assert _keep == list(range(int(_P) - len(_keep) + 1, int(_P) + 1))
                 _history_len = len(_keep)
-                _one_history = [((int(_P) - j) % _W_TAB) for j in range(_W_TAB)]
-                _rows = _one_history * T
+                # (13.ar.463) one vector op instead of 128 Python modulos per block
+                if os.environ.get("DSV41_DRAFT_TABLES_GPU", "1") == "1":
+                    _one_history_t = ((int(_P) - torch.arange(_W_TAB, device=dev)) % _W_TAB).to(torch.int32)
+                    _rows = None
+                else:
+                    _one_history = [((int(_P) - j) % _W_TAB) for j in range(_W_TAB)]
+                    _rows = _one_history * T
             elif os.environ.get("DSV41_E2E_DRAFT_CAUSAL", "0") != "0":
                 _rows = []
                 for _t_ in range(T):
@@ -1396,10 +1404,14 @@ for L in range(a.layers):
             for _st in range(3):
                 _atts[_st].tables_shared = True
                 _atts[_st].w["positions"].copy_(_pos)
-                _atts[_st].w["window_loc"][:T].copy_(torch.tensor(_loc, dtype=torch.int32, device=dev))
-                _atts[_st].w["window_rows"][:T].copy_(torch.tensor(_rows, dtype=torch.int32, device=dev).view(T, _W_TAB))
+                if _rows is None:
+                    _atts[_st].w["window_loc"][:T].copy_(_dloc_t)
+                    _atts[_st].w["window_rows"][:T].copy_(_one_history_t.view(1, _W_TAB))
+                else:
+                    _atts[_st].w["window_loc"][:T].copy_(torch.tensor(_loc, dtype=torch.int32, device=dev))
+                    _atts[_st].w["window_rows"][:T].copy_(torch.tensor(_rows, dtype=torch.int32, device=dev).view(T, _W_TAB))
                 if _full_context:
-                    _atts[_st].w["draft_rows"].copy_(torch.arange(_W_TAB, _W_TAB + 5, dtype=torch.int32, device=dev).expand(T, -1))
+                    _atts[_st].w["draft_rows"].copy_(_drows_t)
                     _atts[_st].w["draft_history_len"].fill_(_history_len)
             if _draft_graph_mode:
                 assert _full_context and not os.environ.get("DSV41_DRAFT_AUDIT"), "draft graph expects validated full context and no eager buffer audit"
