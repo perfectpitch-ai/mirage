@@ -22790,3 +22790,43 @@ order, and needs a full re-validation campaign rather than an A/B.
 Verdict: diagnosis (hard limit). The affordable levers left are the V4/native-KV
 attention port (fusion, 40 launches instead of 80) and further host work, not
 occupancy tuning of the current kernel.
+
+
+### 13.ar.450 SUFFIX-ONLY ENGRAM PREFIX (DEFAULT): ENGRAM SPAN -47%, BLOCK MEDIAN -0.62 ms, STRICT80 PASS
+
+`_spec_engram_candidates` rebuilt `list(ids) + [dec_tok] + list(_emitted[:-1])` - a
+prompt-length Python list - on every block, although the hash reads only the last
+max_ngram_size-1 tokens. The suffix is now taken from the same concatenation order
+in O(1); the full list is still built whenever a CPU oracle is present or
+`DSV41_SPEC_ENGRAM_TAIL=0`, so audit mode is unchanged.
+
+Serialized interleaved A/B/A/B (one GPU job at a time, lock + preflight; the first
+attempt of this series was discarded because a hung `nsys` collector had left eight
+ranks holding 74 GB each - see 13.ar.451):
+
+| arm | tok/s | engram span | block median | p90 |
+|---|---:|---:|---:|---:|
+|full1|313.10|1.097|11.60|21.46|
+|suffix1|321.79|0.587|11.04|22.47|
+|full2|270.22|1.115|11.81|24.93|
+|suffix2|322.90|0.593|11.11|20.26|
+|mean|291.66/322.34|**1.106/0.590**|**11.71/11.07**| |
+
+The span and the median move together in both pairs (span -47%, median -0.62 ms).
+Every arm passed 557/557 independent IDs and all 130 records; strict80 passed 80/80
+on all ranks. The tok/s mean is reported but the second full arm carried a long tail
+(load average ~12 with other users), so the claim rests on the paired span/median.
+Verdict: fixed, default on (`DSV41_SPEC_ENGRAM_TAIL=0` reverts).
+
+### 13.ar.451 MEASUREMENT DISCIPLINE: ZOMBIE RANKS FROM A HUNG nsys COLLECTOR INVALIDATE A SERIES
+
+After `nsys` wrote its report it hung in teardown. Killing the collector did NOT
+reap its eight rank processes: they held 74 GB per GPU for 27 minutes, and the next
+A/B series was started on top of them. That series produced 324 vs 256 tok/s for the
+same change that a clean series measures as 291.7 vs 322.3 - i.e. the contaminated
+result had the wrong sign.
+
+Rule adopted (skill `serialized-gpu-measurement`, memory `serialize-one-gpu-job`):
+before and after every arm, require zero GPU processes owned by me (`nvidia-smi`
+plus `/proc/<pid>` uid), hold a global `flock`, and only clean my own residue by tag.
+Any series started while such a zombie is resident is discarded, not reported.

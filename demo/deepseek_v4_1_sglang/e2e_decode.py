@@ -1122,7 +1122,7 @@ for L in range(a.layers):
             assert _ctx["main_x"].shape == (len(_ctx_pos), HID)
             assert _ctx_pos == list(range(pos - len(_ctx_pos), pos)), "draft context must end before eager token"
             assert len(_ctx_pos) == min(128, pos), "full real prompt tail required"
-            _history_device = dev if os.environ.get("DSV41_DRAFT_DEVICE_HISTORY", "1") == "1" else "cpu"
+            _history_device = dev if os.environ.get("DSV41_DRAFT_DEVICE_HISTORY", "0") == "1" else "cpu"
             _DHIST.extend((int(_p), _m.to(_history_device).float().clone()) for _p, _m in zip(_ctx_pos, _ctx["main_x"]))
             if RANK == 0:
                 log("[draft-context] loaded actual stock main_x positions %d..%d" % (_ctx_pos[0], _ctx_pos[-1]))
@@ -1134,7 +1134,7 @@ for L in range(a.layers):
             while _DHIST and _DHIST[-1][0] >= _p0i:
                 _DHIST.pop()
             for _i in range(_mx.shape[0]):
-                if os.environ.get("DSV41_DRAFT_DEVICE_HISTORY", "1") == "1":
+                if os.environ.get("DSV41_DRAFT_DEVICE_HISTORY", "0") == "1":
                     # Keep exact BF16 values ondevice; clone so a future producer
                     # cannot mutate a retained view. Metadata positions stayhost.
                     _DHIST.append((_p0i + _i, _mx[_i].detach().clone()))
@@ -4512,9 +4512,29 @@ if _GEN_N > 0:
                 return
             # The outstanding bonus is not target-processed yet. Rejected candidates
             # never enter the next call's history.
-            _prefix = list(ids) + [int(dec_tok)] + list(_emitted[:-1])
-            _eg_rows_now = _spec_eg.rows_for(_prefix, _toks)
+            # (13.ar.450) the hash reads only the last n-1 tokens. Building the
+            # whole prompt list per block is O(prompt) Python work for nothing;
+            # the suffix is taken from the same concatenation order instead.
+            _tail_n = _spec_eg.layout.max_ngram_size - 1
+            _tail_on = os.environ.get("DSV41_SPEC_ENGRAM_TAIL", "1") == "1"
+            if _tail_on and _spec_eg_oracle is None:
+                _k, _hash_prefix = _tail_n, []
+                if _k and len(_emitted) > 1:
+                    _take = list(_emitted[-min(_k, len(_emitted) - 1) - 1:-1])
+                    _hash_prefix = _take
+                    _k -= len(_take)
+                if _k:
+                    _hash_prefix = [int(dec_tok)] + _hash_prefix
+                    _k -= 1
+                if _k:
+                    _hash_prefix = list(ids[-_k:]) + _hash_prefix
+                _prefix = None
+            else:
+                _prefix = list(ids) + [int(dec_tok)] + list(_emitted[:-1])
+                _hash_prefix = _prefix[-_tail_n:] if (_tail_n and _tail_on) else _prefix
+            _eg_rows_now = _spec_eg.rows_for(_hash_prefix, _toks)
             if _spec_eg_oracle is not None:
+                assert _prefix is not None, "an oracle needs the full prefix"
                 _expected_rows = _spec_eg_oracle.rows_for(_prefix, _toks)
                 for _host, _values in _eg_rows_now.items():
                     assert torch.equal(_values.cpu(), _expected_rows[_host]), "batched Engram differs from scalar actual-history oracle at host%d" % _host
