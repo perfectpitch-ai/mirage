@@ -21906,3 +21906,31 @@ precisioncriterionisuserapprovedsameformatnumericaltolerance13.ar.400-401. Stric
 bitexactandindependentfreerunnotteacherforced. Physicalgraph6;MMA8internalpaddingnotextratokens.
 Defaultgeneralrun_e2e40remainsT8,explicitSTATIC_TOKENS6andnewreproducerdefault6available.
 NootherGPUchainpending;commitimmediatepushuserbranchds41_mega,noforce/historyrewrite.
+
+
+### 13.ar.407 B1 COARSE END-TO-END WALL ESTIMATE:81.23TOK/S SHAREDLOAD,NOTDEDICATEDPERFORMANCEBENCHMARK
+
+UseraskedroughB1throughputincludingspec. Commandpython3 -I /tmp/measure_b1_spec_wall.py;
+artifact runs/e2e40_t6_wall24.dvvxfh andt6_wall24_result.json. UnchangedT6codeat95ac7db,
+realbench32row0,24blocks;first4excluded,timestampsfromunchangedunbufferedhostmarkers.
+Independentserialprefixassertactive:correctnessPASS. DoesNOTincludeinit/build/prefill.
+
+| Quantity | Coarsesharedloadmeasurement |
+|---|---|
+|Measuredblocks/tokens |20 /102 |
+|Walltime |1.255673s |
+|Observeddecodeoutputrate |81.2313tokens/s |
+|Meanblockwall |62.78365ms |
+|Meanpreverify(draft/refill/Markov/host) |35.69394ms |
+|Meanverify+commit+hostinterval |27.08971ms |
+|Shortsegmentadvance |5.1tokens/block |
+|Longrunadvance |4.2384615tokens/block |
+|Longadvanceatshortlatencyestimate |67.50899tokens/s(APPROX,notsameworkloadmeasurement) |
+|Oldverify+commit-onlyestimate |137.26tokens/s,EXCLUDESdraft,NOTendtoend |
+
+Verdict: progress(roughuserestimate70..80tokens/sforthiscurrentdebugharness,NOTpublishedbenchmark).
+PreflightGPU1/2otherjobs100%,othersidle;neverstoppedothers. Notisolated,norepeatedinterleavedAB,
+shortacceptance5.1vsfull4.238,hostlogtimestampresolution5ms;donotclaimdedicatedTP8speedorspeedup.
+Currentdraftrefills128historyby22chunksx3stagefullattentionlaunchesperblockplusreset/barriers;
+CPUdynamicEngramgathersanddebugsyncsremain.Cannotapplytheoretical4.238xgainwithoutdraftcost.
+READMEpublicthroughputunchanged;onlyappendexplicitcoarseestimateinexperimentlog.
