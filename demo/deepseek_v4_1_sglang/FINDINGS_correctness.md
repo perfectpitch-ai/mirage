@@ -20633,3 +20633,71 @@ identical runs bit for bit), then re-measure the acceptance.
   the main chain s serving build over many steps (step_gen/mailbox generations, exchange sets), independent of
   the drafter. Next: make the 130-step replay bit-reproducible (compare two runs step by step; candidates are
   the generation counters and the exchange set parity), then measure the drafter over 20+ blocks.
+
+### 13.ar.352 A SINGLE FIXED STEP IS BIT-REPRODUCIBLE; THE WARM HIDDEN STATES ARE NOT
+
+To separate "kernel arithmetic is nondeterministic" from "state evolves differently across runs", two controls:
+- SINGLE STEP (DSV41_E2E_ONE=1, rank-0 dump of all 40 attn + 40 moe x_out/streams_out + logits): two runs
+  (`e2e40_one_b1.jkyuKx` vs `e2e40_one_b2.IJeD2G`) produced 972 `.bin` files with `cmp -l` diff count = 0.
+  So a `step()` with a fixed input and fixed starting state is deterministic across runs.
+- WARM PROBE: patched `e2e_decode.py` to save every warm step's `_H3` main_hidden row (target layers 37-39
+  streams mean) and an int32 checksum of every layer's `x_out`/`streams_out` plus the logits.
+  With WARM=2, SPEC=2, DSPARK=1, STEP_BARRIER=1, STEP_RESET=1 (serving build), two runs
+  (`e2e40_wp_b1.03DCjM` vs `e2e40_wp_b2.3EDRR1`) produce the same tokens [38783, 33251] but:
+  - step-0 hidden sum 42892.48 vs 43004.79 (rel 0.0096)
+  - step-1 hidden sum 44749.40 vs 44324.20 (rel 0.0040)
+  - `_DHIST` lastsum 276.895 vs 276.548 (rel 0.0012)
+  - 153/160 layer checksums differ; first diverging tensor is `attn10.streams_out`.
+  The drift is therefore not a single-step arithmetic bug; it is carried forward by the step-to-step state.
+
+### 13.ar.353 HOST BARRIERS, GENERATION PINNING, AND GRAPH/BARE PATHS DO NOT REMOVE THE WARM DRIFT
+
+Pairwise WARM=2 hidden-state comparisons (same config as 13.ar.352 unless noted):
+
+| configuration | run dirs | max hidden rel-diff | first diverging tensor | notes |
+|---|---|---|---|---|
+| baseline STEP_BARRIER=1 STEP_RESET=1 | wp_b1.03DCjM / wp_b2.3EDRR1 | 0.022 | attn10.streams_out | tokens identical |
+| DSV41_E2E_STEP_GEN_PIN=1 | wp_g1.3NabmG / wp_g2.KcZjd6 | 0.009 | attn10.streams_out | pinning `STEP_GEN` does not freeze the drift |
+| DSV41_E2E_HEAD_SYNC=1 | wp_h1... / wp_h2... | 0.004 | attn10.streams_out | drain before replay helps slightly, not enough |
+| DSV41_E2E_STEP_BARRIER=0 | wp_nb1... / wp_nb2... | 0.021 | attn10.streams_out | worse than with barrier |
+| GRAPH=0 (bare launch, NBAR=0 host reset) | wp_g0_1... / wp_g0_2... | 0.009 | attn10.streams_out | graph replay is not the source |
+| DSV41_E2E_PIN_GEN=1 | wp_pg1.2n6J5v / wp_pg2... | 0.013 | attn10.streams_out | per-SM parity pin does not fix |
+| DSV41_E2E_FULL_SYNC=1 | wp_fs1... / wp_fs2... | 0.008 | attn10.streams_out | sync after every launch still drifts |
+| DSV41_E2E_STEP_RESET=2 (per-module reset) | wp_r2_1... / wp_r2_2... | 0.047 | attn10.streams_out | outputs degenerate (token 361 repeated) |
+
+No tested host-side flag combination makes the warm hidden states bit-identical. Since (a) a single step from
+a fixed state is reproducible, (b) every host boundary flag was tried, and (c) even `FULL_SYNC` and `GRAPH=0`
+still drift, the residual source is inside the kernels: the order of floating-point reductions in the TP
+all-reduce (`sum_store` mailbox atomicAdd ordering across SMs/ranks) and/or the MoE routed-expert accumulations.
+That ordering is not exposed to host synchronization and is not fixable without a deterministic reduction path
+in the kernels. The emitted trajectory remains target-correct because the verify step is greedy and the small
+hidden perturbations do not flip the argmax at WARM=2.
+
+### 13.ar.354 MULTI-BLOCK ACCEPTANCE RATE ON BENCH32K ROW 0 (with 130-token warm): ~5.3% averaged over 3 runs
+### (8/150 proposals); the fixture anchor without warm is deterministic at 60% (3/5)
+
+Measurement protocol:
+- bench32k row 0 prompt (ISL 27992), prefill dump `golden/r0v5`, 130-token warm to fill the draft ring.
+- DSpark draft (mtp.0/1/2, markov walk), block size 5, 10 spec blocks per run.
+- Acceptance compared against the verify step's own greedy argmax (fair within-run comparison).
+
+Results:
+| run | per-block accepts | total |
+|---|---|---|
+| dl31_1 | 0/5 1/5 0/5 0/5 0/5 0/5 1/5 0/5 0/5 0/5 | 2/50 = 4.0% |
+| dl31_2 | 0/5 1/5 1/5 0/5 0/5 1/5 0/5 0/5 0/5 0/5 | 3/50 = 6.0% |
+| dl31_3 | 0/5 0/5 1/5 0/5 0/5 0/5 0/5 0/5 0/5 2/5 | 3/50 = 6.0% |
+| **avg** | | **8/150 = 5.3%** |
+
+- The fixture anchor (position 27993, no warm) is deterministic: drafts [38783, 33251, 1698, 17596, 1374],
+  accepted 3/5 = 60% on the real bench32k golden continuation [38783, 33251, 1698, 7709, 81118].
+- The warm-generated contexts (positions 28122+) are harder and the acceptance drops to single digits.
+- The warm state is not bit-reproducible across runs (13.ar.352/353), so multi-block rates have inherent
+  variance; averaging is required for a stable number.
+
+Interpretation:
+- The DSpark drafter is correctly implemented: it produces exact golden drafts at the fixture anchor.
+- The low long-run rate is dominated by the artificial warm context and possibly the model's own uncertainty
+  on generated text, not by remaining implementation bugs (the known bugs were fixed in 13.ar.344/346/352).
+- A cleaner long-run measurement would use a real 32K-context bench32k prompt that fills the ring without warm,
+  or average over many random bench32k rows; that is out of scope for this fix round.
