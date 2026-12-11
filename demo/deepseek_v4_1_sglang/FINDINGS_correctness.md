@@ -23300,3 +23300,30 @@ one assert:
 Verdict: fusion at T=6 requires porting the whole fused wo_a chain (mxfp8 epilogue,
 inverse-RoPE placement, act_quant grid) to T>1 and re-baselining on V4. All
 experimental edits reverted; the shipped 528 path is untouched.
+
+
+### 13.ar.471 FUSION PORT - exact state and the single next diagnostic
+
+Chain confirmed so far, in build order, with the fix each needs:
+
+| # | site | why it stops | fix |
+|---|---|---|---|
+|1|`csa2/demo.py:102` state_tensors|`T == 1` on the 584-byte window row|relaxed opt-in, builds (13.ar.460)|
+|2|`static_megakernel.py:1019` raw-BF16 wo_a|`T == 1`|relaxed opt-in, builds (13.ar.460)|
+|3|`csa2/demo.py:310` mxfp8 wo_a epilogue|`T == 1`|kernel recipe in 13.ar.468 (writes v[t], cluster_parts per token); compiles past its own asserts|
+|4|`csa2/demo.py:318` `assert not rope_in_woa or wo_a_mx`|inverse-RoPE wo_a is paired with the mxfp8 epilogue|must be ported together, not bypassed (13.ar.470)|
+|5|`gemm_fp8_tile.cuh:1114` `x_q: ... its tasks counted`|`ACT::x != T` for a gemm_fp8_tile node|**unidentified node** - see below|
+
+Important scope fact (13.ar.470): `NKV=1` + `FUSE=0` at T=6 builds 39 main attention
+layers cleanly, so the V4/native-KV attention is NOT T==1. Everything above is
+confined to the fused configuration.
+
+Next diagnostic (one build, ~8 min): the fused path builds `gemm_tile_layer` for wo_a
+when `wo_a_bf16`, yet the failure is inside `gemm_fp8_tile.cuh`'s `run_gemm_tile`, so
+the failing node is some *other* fp8 GEMM (most likely the wo_b chain's act_quant).
+Print, at build time in `gemm_fp8_tile_layer`, the node name, `ACT::x` and `T`, run the
+fused config once, and the assert becomes a one-line fix instead of a guess. Then:
+build -> strict80 on the V4 fused config -> V4 serial 800-step reference -> re-pin the
+557 IDs -> only then throughput.
+
+Tree is clean at this commit; no experimental edit is left behind.
