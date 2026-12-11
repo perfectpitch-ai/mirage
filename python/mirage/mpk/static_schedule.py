@@ -1666,10 +1666,20 @@ def compile_command(cu_path: str, so_path: str, extra_flags: Optional[List[str]]
                   "-DDSV41_SA_FLASHMLA_FUSED", "-DFLASH_MLA_IS_BUILD_ON_CUDA",
                   "--expt-relaxed-constexpr", "--expt-extended-lambda", f"-I{root}",
                   f"-I{root}/3rdparty/cutlass/include", f"-I{root}/3rdparty/kerutils/include"]
-    return ([shutil.which("nvcc"), "-O3", "-std=c++20" if flashmla else "-std=c++17", "-gencode", f"arch=compute_{arch},code=sm_{arch}",
+    argv = ([shutil.which("nvcc"), "-O3", "-std=c++20" if flashmla else "-std=c++17", "-gencode",
+             f"arch=compute_{arch},code=sm_{arch}",
              f"-I{include_path}", f"-I{python_include}",
              "-shared", "-Xcompiler=-fPIC", "-lcuda", cu_path, "-o", so_path]
             + flags)
+    # (13.ar.480) the compile-time contract lives in `flags`, which nothing recorded: a
+    # regenerated layer.cu could not be recompiled elsewhere (sizes, arch suffix, serving
+    # mode, sparse_attn grid each surfaced only as the next static_assert). Write it out.
+    try:
+        with open(cu_path + ".argv", "w") as f:
+            f.write("\n".join(argv) + "\n")
+    except OSError:
+        pass
+    return argv
 
 
 # ---- deferred builds --------------------------------------------------------------------------------
