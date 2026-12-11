@@ -185,6 +185,20 @@ is included. Artifacts: `e2e40_optimized_strict80.2WRHvh`,
 `e2e40_optimized_spec130.6R3hev`, plus FINDINGS13.ar.411–416. A short estimate near
 201tok/s is not a formal interleaved winner or a2500tok/s result.
 
+## Qualified draft stage graph
+
+`DSV41_DRAFT_GRAPH=1`, with the qualified maintenance flags above, captures the
+same six draft attention/MoE launches. Stable x/R buffers feed the graph; before
+publication, all six mode0 reset lists are filled and a conservative GPU drain /
+rank rendezvous is retained. No stage math or precision changes.
+
+Measured: strict80 blocks on all eight ranks/full logits/all40 layers/committed
+state bit-exact; independent130-block557-ID prefix matches serial and all draft /
+acceptance records match the original. Artifacts:
+`e2e40_draftgraph_strict80.nsR5Hr`, `e2e40_draftgraph_spec130.6aH3nL`.
+A single short graph/control pair read216.93/204.96tok/s; this is **not** a formal
+ABBA speedup claim. Default remains graph-off. See FINDINGS13.ar.419–422.
+
 ## Branch
 
 User instruction on 2026-12-11: all ongoing changes and pushes use **ds41_mega**.

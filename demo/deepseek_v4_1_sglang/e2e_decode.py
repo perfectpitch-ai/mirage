@@ -1276,6 +1276,9 @@ for L in range(a.layers):
         with safe_open(os.path.join(a.checkpoint, idx["mtp.0.attn_norm.weight"]), "pt") as _h:
             AN0_W = _h.get_slice("mtp.0.attn_norm.weight")[:].float().to(dev)
 
+        _draft_graph = [None]
+        _draft_graph_mode = os.environ.get("DSV41_DRAFT_GRAPH", "0") == "1"
+
         def _draft_forward(_toks, _P):
             """(13.ar.294) THE DSPARK DRAFT FORWARD: x = the per-token normed embed, the streams R = the embed over hc;
             three stages of attn -> moe chained through the modules' y; the last stage's moe carries the shared head.
@@ -1364,6 +1367,12 @@ for L in range(a.layers):
                 if _full_context:
                     _atts[_st].w["draft_rows"].copy_(torch.arange(_W_TAB, _W_TAB + 5, dtype=torch.int32, device=dev).expand(T, -1))
                     _atts[_st].w["draft_history_len"].fill_(_history_len)
+            if _draft_graph_mode:
+                assert _full_context and not os.environ.get("DSV41_DRAFT_AUDIT"), "draft graph expects validated full context and no eager buffer audit"
+                if _draft_graph[0] is None:
+                    from draft_stage_graph import DraftStageGraph
+                    _draft_graph[0] = DraftStageGraph(_atts, _moes, dev)
+                return _draft_graph[0].run(x_c, _R)
             if os.environ.get("DSV41_E2E_DBBIND", "0") != "0" and RANK == 0:
                 # (13.ar.344) the x-binding probe: is the graph tensor "x" really reading the launch s x?
                 _a0 = _atts[0]

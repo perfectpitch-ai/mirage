@@ -22099,3 +22099,110 @@ KV-onlyprefixwriterandbatchedmemorymappedEngramjointlyactive.
 Verdict: fixed(losslessreplacementofthreehost-heavymaintenancepathsinthetestedtrajectory).
 Defaultsstillconservative;newflagsopt-in,needcleanABBAmeasurebeforebestconfigclaim.NCUoperand
 export2blocksnextthenexactlocalMoEreplica;draftgraph/resetconsolidationqueuedafterprofilerstops.
+
+
+### 13.ar.417 NCU LOCALREPLICAGATE FAILED: ENVFLAGSNOTACTUALCOMPILE,REPLICAENABLEDMOE_MEGAMATHABSENTINPRODUCTION
+
+Artifact ncu_moe_T6_L20_rank0_20261211_084735/harness/validation.log;737280routedbytes648075mismatch.
+NoNCUcollectionperformedbecausebytegatefailed. Payloadactualflagsfromncu_real_moe_operands_20261211/
+P27997_L20_rank0.pt containonlySTATIC,SA_SHARED_RING,KVPflags,noDSV41_MOE_MEGA_SWIGLU/FINALIZE.
+Replicaaddedtheseunconditionallybasedonenvnames;actuale2eparitysetupisgatedoffforNKV0,thereforelegacy
+BF16SwiGLU/FP32routeoutputactive.
+Verdict: negative result(profilingreplicawrongarithmetic,notproductionregression). Replicav2copiesactual
+compiledmacrosonly,noconjecturalMegaenabling;freshisolatedbuildandroutebytegatebeforeanyNCUreport.
+
+
+### 13.ar.418 SAFE NCU REPLICAv2 BYTEEXACT737280/737280;SM103FULLREPORT COLLECTIONRUNNING
+
+Artifact runs/ncu_moe_T6_L20_rank0_v2_20261211_084906/replica_validation.json. Inputcapturedactual
+targetT6P27997L20rank0;localTP8shardreplicaexcludedcommunication/mHC,compiledactuallegacyflags
+(-DSTATIC_RING_STAGES_T16=6,STATICRESET,NOBARRIER,PDL0,lineinfo),NOTenvMegaassumptions.
+
+| Gate | Result |
+|---|---|
+|Localreplica routed-rowbytes vsrealTP8capture |737280/737280exact |
+|NCUmode |applicationreplayoncommunication-freereplica |
+|Architecture |SM103aB300actual |
+|Fullset |collecting,nooptimizationmechanismclaimyet |
+|Unavailablemetrics |6ctc_rx/txusermetrics—NOTtreatedaszero |
+
+Verdict: progress(safeprofiletargetvalidated;fullcountersnotyetanalyzed). Modelreproutes19expertsCPU
+estimate,approx52.9MBpaddedexpertweights/318.5MFLOP→AI6.02FLOP/B;notactualHBMtrafficandnotroofline
+ceilinguntilcounters+measuredbandwidthavailable.Draftgraphqueuedafterprofiling,noGPUjoboverlap.
+
+
+### 13.ar.419 DRAFTGRAPHFIRSTGATE FAILEDHOSTSHAPEGUARD,NOTNUMERICS;RSHAPECORRECTEDT6xHC4x5120
+
+Artifact e2e40_draftgraph_gate24.fYUIuh/run.log. _launchpassedattn/MoEstreams_out[T,20480]
+wherebind_streamsrequires[T,4,5120]. Assertioncaughtbeforecapture;nouseroutput/performancepass.
+Verdict: negative result(fixedviewcontract,notkernelorbarrierbug). Explicit3Dviewsatgraphinput/each
+stageboundary;freshv2gatebeforeanybenchmark.Launchprecedingassertcanremaininflight,sonewprocess
+required;otheruserprocessesnotstopped.
+
+
+### 13.ar.420 NCU METRICS/SOURCESTALLS:LOCALMOELATENCYWAITBOUND,NOTHBMSATURATED;DRAFTGRAPHSHORT24PASS
+
+NCUartifact ncu_moe_T6_L20_rank0_v2_20261211_084906/reports/full_moe.ncu-rep,
+analysis/metrics_key_L20T6.json,rules_L20T6.txt,stall_hotspots_L20T6.txt,REPORT.md.
+
+| Counter | Measured |
+|---|---:|
+|Profiledlocalkernelduration |55.808us |
+|Registers/thread /shared/block |190 /231424B |
+|Activewarpspct /eligiblewarpssched |12.44% /0.0611 |
+|Issueslotactive /tensoractiveelapsed |5.62% /0.657% |
+|DRAMthroughputpct /readbandwidth |15.09% /1.143TB/s |
+|DRAMread/write |63.806MB /0.733MB |
+|L2hitrate /localspillld-st |25.56% /0-0 |
+|Longscoreboardsamples /barriersamples |1892/3435 /564/3435 |
+
+Sourcehotspotsruntime78=mbarrier.try_waitpoll(1387longscores),runtime460=acquirecounter(217),
+sum_store64=CTAbarrierafterexpertready,swiglu1393=xscaleTMEMcopywait. Diagnosis:latency/dependency/
+schedulingbottleneckinthisreplica,notpeakHBM.Noapplicationendtoendspeedfrom55.8us;omittedAR/mHC.
+Binarysourcehelperfailedmissingcuobjdump/nvdisasm;embeddedreport-sourcefallbacksuccess,notpermission
+toinstall/changehosttools. SixCTCmetricsunavailabletreatedmissing. Rule-estimated84.9%notpromisedgain.
+
+Draftgraphv2shortartifact e2e40_draftgraph_gate24_v2.ynKmHC vscontrol24_v2.UtyhM2:
+24/24proposal/target/accept/bonusmatch,independentprefixPASS;singlegraphwindow216.93tok/svscontrol204.96,
+NOTcontrolledABBA,strict80and557IDlonggatenowrunning.Defaultgraphoff.
+Verdict: progress;2500NOTMET. Keepfullmode0resetaggregate+hostrendezvousoncebefore6kernelgraph;
+nochangedarrival/parity/fencewithinexpertkernels. Nexthostbatchedargmax/debugtopkdeferandGPUcopycommit
+separategates.ThenprofileoptimizedtargetGPUcriticalpathagainbeforebarrierhintmicroexperiment.
+
+
+### 13.ar.421 DRAFTGRAPHSTRICT80PASS:6STAGELAUNCHES SAMEGRAPH WITH FULLRESET0RENDEZVOUS;LONG557NEXT
+
+Artifact e2e40_draftgraph_strict80.nsR5Hr/verify_blocks_audit.jsonl. Newopt-inDSV41_DRAFT_GRAPH1
+usespersistentinputx/Rbuffers,sixlaunchescaptured;all6modulesreset_export0concatenatedonce+reset_fire
+thenconservativeGPUdrain+rankbarrierbeforepublication. Freshwarm/capture/replayeachobeysresetcontract.
+
+| Gate | Result |
+|---|---|
+|Shortgraph/control24blocks |allproposal/target/accept/bonusmatch |
+|Strict80 |80/80all8rank6fullvocab/all40layer/commitstatebitexact |
+|Shortgraph/controlfullscope |216.93vs204.96tok/s(singlepairNOTformalABBA) |
+|Independent557IDgraphgate |NEXT,pending |
+
+Verdict: progress(hostsubmission/syncaggregationcorrectinthetestedstrictgate). Graphresetdoesnotuseunsafe
+mode2,doesnotremovefullmailboxinvalidations.Newshapeassertfix419validated.NoPDLedgeconversionyetin
+draftgraph,synchronousgraphdependenciespreservedforfirstgate.GPUcopycommitalgebra84CPUcasesPASS
+butkernel/modelgatepending,noenablinguntilhostops-gates.Timegoal2500stillNOTMET.
+
+
+### 13.ar.422 DRAFTGRAPH FULLQUALIFICATIONPASS:557/557IDsAND130DRAFT/ACCEPT EXACT,STRICT80;DOCGATE
+
+Artifacts draftgraph_long_result.json;strict e2e40_draftgraph_strict80.nsR5Hr and
+independent e2e40_draftgraph_spec130.6aH3nL. PhysicalT6/5proposals,unchangedFPformats/hash/math.
+
+| Gate | Result |
+|---|---|
+|All8rankstrict80fullvocab/40layers/commit |PASS |
+|Independentserial800prefix |557/557exact |
+|Original130proposal/target/accept/bonus |allmatch |
+|Acceptance |421/650unchanged |
+|Profiling |NCUlocallybytevalidatedreportcomplete,embeddedsourceanalysisdone |
+
+Verdict: fixed(losslessdraftgraph/resetaggregationqualified). Currentlivehostargmax/topkprobeisdefaultoff
+andhasnotfullqualifiedyet,notclaimingitsperformance.Graphmode0resetpreserved,notunsafe2.Newdocnumbers
+fromthissession,norootREADMEclaimsaffected,nomirrors/docsyncscriptpresent. Commitgraphcoreseparately
+frompendingGPUcopycommitmodule;defaultstaysconservativeuntilcleanperformanceABBA.
