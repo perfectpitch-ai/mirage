@@ -23177,3 +23177,33 @@ Policy recorded: a change confined to the DRAFTER's numerics is judged by output
 equality with the serial reference plus acceptance, not by proposal-record equality;
 the earlier 341.8 tok/s reading for this kernel was noise (a later clean run gives
 360.8). Shipped as default (`DSV41_DRAFT_PREP_KERNEL=0` reverts).
+
+
+### 13.ar.467 DRAFT SPAN IS THE HOST WAITING FOR GPU BACKLOG, NOT DRAFT OVERHEAD
+
+Sub-spans inside `DraftStageGraph` (profiler plumbed through, since removed), run
+`run_bd_dspan2` (130 blocks, emitted 560, serial prefix OK):
+
+| span | ms |
+|---|---:|
+|`draft_forward` total|2.442 |
+|`d_run`|1.763 |
+| - `d_sync` (synchronize after replay)|**1.591** |
+| - `d_rendezvous` (NCCL all-reduce)|0.118 |
+| - `d_reset_fire`|0.028 |
+| - `d_replay`|0.014 |
+|`d_prep` (the kernel)|0.073 |
+
+Two conclusions, both measured:
+
+1. The draft's own GPU work is ~0.35 ms and everything else in its span is the host
+   waiting for the device to catch up: the synchronize absorbs the prefix-KV work
+   enqueued just before it plus the verify tail. This is why removing that sync
+   (13.ar.457) only moved the wait into the markov span.
+2. The all-reduce rendezvous - the candidate for a symmetric-memory device barrier -
+   costs 0.118 ms. Replacing it is worth ~0.1 ms, roughly 1% of the block; the
+   device-side barrier is feasible (the repo already allocates symmetric memory in
+   `_exchange_region`) but is not where the time is.
+
+So the remaining cost is GPU work: the verify graph 5.08 ms plus draft/prefix/Engram
+about 1.3 ms. Host-side and synchronisation work on the draft is exhausted.
