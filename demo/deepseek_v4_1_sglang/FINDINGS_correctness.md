@@ -23593,3 +23593,25 @@ redesign, and it is independent of the registers.
 measured ~1.6/2.3 KB spill, and (b) restructure the shared-memory budget from 226 KB to <= 113 KB. Both are
 now scoped with numbers, and neither changes the arithmetic order, so the independent serial-800 reference
 stays the arbiter of accuracy.
+
+### 13.ar.482 the layer's dynamic shared memory is 225,280 B and is NOT the ring depth
+
+Read out of the generated source with an incomplete-type probe (`SmemProbe<STATIC_SMEM_BYTES>`), so it is
+the compiler's own number, not a runtime guess:
+
+| `STATIC_RING_STAGES_T16` | `STATIC_SMEM_BYTES` |
+| --- | --- |
+| 6 (the shipped value) | **225,280** |
+| 4 | 225,280 |
+| 3 | 225,280 |
+
+225,280 = 220 KiB exactly, and it does not move when the ring depth is halved. So the largest smem consumer
+is not the weight ring: it is either a single task with a fixed tile budget or the launcher's own
+reservation. **Halving the ring depth does not buy the second CTA**; the smem half of 13.ar.481 needs the
+dominant task identified first, which the probe now makes a two-minute question (probe each node's
+`smem_*` instantiation in turn).
+
+For 2 CTAs a SM the budget is <= 113,664 B on a 228 KiB part, i.e. the 220 KiB reservation must be cut
+almost exactly in half. Together with 13.ar.481's measured spill (1624 B stores / 2268 B loads at 128
+registers), that is the complete, quantified shape of the occupancy redesign: **one declaration, one smem
+budget, both now measured, neither yet changed.**
