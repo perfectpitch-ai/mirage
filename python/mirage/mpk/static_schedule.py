@@ -1676,7 +1676,7 @@ def compile_command(cu_path: str, so_path: str, extra_flags: Optional[List[str]]
     # mode, sparse_attn grid each surfaced only as the next static_assert). Write it out.
     try:
         with open(cu_path + ".argv", "w") as f:
-            f.write("\n".join(argv) + "\n")
+            f.write("\n".join(str(a) for a in argv) + "\n")
     except OSError:
         pass
     return argv
