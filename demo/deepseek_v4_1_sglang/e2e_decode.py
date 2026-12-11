@@ -4450,12 +4450,18 @@ if _GEN_N > 0:
         if EG_ON and _SPEC_DYNAMIC_EG:
             from spec_engram_inputs import SpecEngramInputs
             _engram_impl = os.environ.get("DSV41_SPEC_ENGRAM_IMPL", "scalar")
-            assert _engram_impl in ("scalar", "batched_mmap", "audit")
-            if _engram_impl != "scalar":
+            assert _engram_impl in ("scalar", "batched_mmap", "audit", "gpu_sharded")
+            if _engram_impl in ("batched_mmap", "audit"):
                 from spec_engram_inputs_fast import BatchedSpecEngramInputs
+            elif _engram_impl == "gpu_sharded":
+                from spec_engram_inputs_gpu import GpuSpecEngramInputs
             assert len(ids) == pos, "spec Engram prompt must match the prefill dump's token count"
-            _spec_eg = (SpecEngramInputs if _engram_impl == "scalar" else BatchedSpecEngramInputs)(a.checkpoint, tok, dev)
-            _spec_eg_oracle = SpecEngramInputs(a.checkpoint, tok, "cpu") if _engram_impl == "audit" else None
+            if _engram_impl == "gpu_sharded":
+                _spec_eg = GpuSpecEngramInputs(a.checkpoint, tok, dev, GROUP)
+            else:
+                _spec_eg = (SpecEngramInputs if _engram_impl == "scalar" else BatchedSpecEngramInputs)(a.checkpoint, tok, dev)
+            _gpu_eg_audit = _engram_impl == "gpu_sharded" and os.environ.get("DSV41_SPEC_ENGRAM_GPU_AUDIT", "0") == "1"
+            _spec_eg_oracle = SpecEngramInputs(a.checkpoint, tok, "cpu") if (_engram_impl == "audit" or _gpu_eg_audit) else None
             _eg_gate = _spec_eg.assert_fixture(ids, dec_tok, {
                 host: os.path.join(PRE, "layers", "step1", "L%02d_eg_emb.f32" % layer)
                 for host, layer in EG_HOST.items() if layer < a.layers})

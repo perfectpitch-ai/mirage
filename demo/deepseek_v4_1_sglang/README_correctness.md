@@ -285,6 +285,19 @@ timing series has been taken since. `spec_engram_inputs_gpu.py` is a unit-tested
 prototype (8 ranks, hash and row bytes equal the CPU oracle) that is **not**
 integrated into the decode path.
 
+## Qualified sharded GPU Engram lookup
+
+`DSV41_SPEC_ENGRAM_IMPL=gpu_sharded` keeps this rank's Engram row shard in device
+memory (stock peer mapping, stock hasher and gather) and dequantizes rows on the
+GPU. Same hash, same arithmetic, same actual-history prefix; only the table's
+location changes. 25.0 GiB/rank, loaded once at startup in bounded chunks.
+
+Gates passed: isolated 8-rank unit (192 token-layer rows + 20 hash cases
+byte-equal to the CPU oracle), 24-block audit comparing **every row** to the CPU
+oracle, 24-block and 130-block proposal/target/accept equality, strict80 across
+all ranks/full vocab/all 40 layers/committed state, and 557/557 independent IDs.
+The CPU implementations remain the default and the oracle.
+
 ## Branch
 
 User instruction on 2026-12-11: all ongoing changes and pushes use **ds41_mega**.

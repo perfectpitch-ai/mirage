@@ -22456,3 +22456,99 @@ rank'srowshardinboundedchunks.Unitisolated,noe2eintegration.Artifact run
 gpu_engram_unit_20261211_103447(all8ranksPASS):16blocks×6rows×2layers=192token-layerrowsplus20
 hashcasesincludingstartupPADhistories,GPUrowsandhashbyte-equalCPUoracle.
 Verdict: progress(unitonly). NOTintegrated, NOTspeed-qualified, defaultsabsentfrome2epath.
+
+
+### 13.ar.436 CLEARED-BOX A/B/A/B: HOST-PATH BANK IS REAL BUT SMALL (+2.0%); BLOCK COST IS GPU VERIFY, WITH A DATA-DEPENDENT 2.8x TAIL
+
+Run dir `runs/decode_newpaths_20261211_120133` (result `runs/decode_newpaths_result.json`).
+96measuredblocks/403tokens/arm,130specblocksexecuted,NVTXoff,alltailskept,onecomplete
+configurationperprocess,all8GPUs0%utilbeforestart.
+
+A=previouscontrol(`hostcopy_clean_A`: graph+maintenanceonly).B=previousbest
+(`hostcopy_clean_B`: incrementalrefill,KV-onlywriter,batchedmmapEngram,draftgraph,
+batchargmax,deferredtop-k,GPUcommit)PLUSthefournewpaths(GPUverifymetadata,L0
+inputcache,device-ordereddraftreset,asyncKV-ringwriters).Botharmsassert557/557
+independentIDsandall130proposal/target/accept/bonusrecords.
+
+| arm | tok/s | blockp50 | p90 | max | >50ms |
+|---|---:|---:|---:|---:|---:|
+|A1|149.30|27.30|39.23|46.8|0|
+|B1|244.61|14.77|27.23|34.8|0|
+|A2|123.63|25.39|40.14|338.5|5|
+|B2|246.31|14.76|27.53|48.6|0|
+|meanA/B|136.47/245.46|ratio1.7987| | | |
+
+**The1.7987isNOTthegainfromthenewpaths.**Samebox,cleared,same-daypreviousbestwas
+240.6699tok/s;thefournewpathstakeit to245.46,i.e.**+2.0%**,insidetheearlierseries
+spread(238.29..243.05).ThehostworktheyremovewaslargelyoverlappedwiththeGPUgraph.
+
+Wherethetimeactuallyis:per-blockwallbarelydependsonscheduleacceptedlength
+(k=1median14.78ms,k=6median14.80ms),sothecostisfixed per block and lives in
+`target_verify`.Slowblocksshow`target_verify`26..32msagainstfastblocks8.5..9.9ms
+whileEngram(3.8ms),draft(1.3ms)andKVwriters(1.3ms)staynormal;corr(wall,engram)=0.22.
+
+All eight ranks spike together in a slow block (e.g. block39: every rank26.7ms), the
+spikes are notperiodic and movebetweenruns,whichrulesoutasingle-GPUtenantstalland
+pointstotarget-verify'sdata-dependentwork(thenumberofdistinctroutedexpertsseenby
+thesixverifyrows,identicalacrossTP8ranks).Median-only throughputis4.2385/0.01477=
+**287tok/s**;the13%slowblocksarewhatpullthemeanto245.
+
+Verdict: progress(hostbanklanded,same-pathcorrectnesskept)ANDnegativeresult(host
+workisnotthebindingcost;per-blockGPUverifyis).Discardedearlierattemptofthisseries:
+all8GPUsread100%becauseOWN`crontab`fires`saturate_hourly.sh`at:59for120s;the
+runner'spreflightrefusedtocontinueonits`gpu_saturate.py`workers.Thatrunis
+INVALID_TIMING,nottreatedasaresult.
+
+
+### 13.ar.437 MOE QUEUE GRANULARITY: STATIC_SWIGLU_COARSE=8 CUTS VERIFY GPU TIME 20.6% AND THE TAIL; BIT-IDENTICAL
+
+`STATIC_SWIGLU_{FINE,COARSE}` only change how the W2 tile queue is cut into
+claims; the tile set and its per-slot order are unchanged. Sweep: 40 spec
+blocks each, profile window blocks16..35, NVTX off, same build cache, all four
+variants required to reproduce the first40 proposal/target/accept records.
+
+| variant | tok/s(20-block window) | verify median ms | verify mean ms | block median ms | identical40 |
+|---|---:|---:|---:|---:|---|
+|default|331.09|9.89|11.83|13.93|yes|
+|FINE=1|316.45|10.31|11.59|14.40|yes|
+|COARSE=4|351.09|9.36|9.96|13.48|yes|
+|COARSE=8|**377.04**|9.37|**9.39**|13.50|yes|
+
+COARSE=8 lowers the verify mean 11.83->9.39ms (-20.6%) and the throughput rises
+13.9% within the window. It also shrinks the tail (default mean-median gap
+1.94ms,COARSE=8 0.02ms), which supports the earlier reading of the slow blocks:
+part of that tail is the per-expert-completion CTA barrier round trip, not an
+external tenant.
+
+The tok/s column is a 20-block profiled window and is NOT comparable to the
+130-block 245.46tok/s figure; only the within-sweep ratios are meaningful.
+Verdict: progress(waiting on the full strict80 gate for COARSE before it becomes
+a candidate; nothing promoted yet, default unchanged).
+
+
+### 13.ar.438 SHARDED GPU ENGRAM FULLPASS AT MODEL LEVEL: STRICT80+557IDs+ALL130RECORDS; REPLACES 4.77ms/block CPU LOOKUP
+
+`DSV41_SPEC_ENGRAM_IMPL=gpu_sharded` keeps each rank's Engram row shard in device
+memory (stock `_PeerShards` mapping, stock `EngramHasher`, stock
+`engram_gather_peer`) and looks rows up on the GPU. Only where the table lives
+changes; hash, dequantization, actual-history prefix and rejected-candidate
+semantics are untouched. `DSV41_SPEC_ENGRAM_GPU_AUDIT=1` additionally keeps the
+CPU oracle and compares every row.
+
+| Gate | Result |
+|---|---|
+|Isolated unit,8ranks|192token-layerrows+20hashcasesbyte-equalCPUoracle |
+|24blockaudit vsCPUoracle|allrows equal,no assertion |
+|24blockvsreference|allproposal/target/accept/bonusmatch |
+|Strict80|80/80 all8rankfullvocab/40layer/committedstateexact |
+|Independent557IDs|exactserialprefix |
+|130blockrecords|unchanged |
+
+Artifacts:`e2e40_gpuengram_audit24.cREVMl`,`e2e40_gpuengram_gate24.PGr4nG`,
+`e2e40_gpuengram_strict80.xeSbxo`,`e2e40_gpuengram_spec130.CtKqJP`
+(`runs/gpu_engram_long_result.json`).
+
+Cost: 25.0 GiB/rank of device memory for the two 98.3 GB tables, loaded once at
+startup in bounded chunks. The CPU path (`scalar`/`batched_mmap`) stays the
+default and the oracle.
+Verdict: progress. Throughput not claimed here - measured in the combined arm.
