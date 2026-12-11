@@ -1,0 +1,43 @@
+{
+  "date": "2026-12-11",
+  "branch": "ds41_mega",
+  "prompt_tokens": 27992,
+  "physical_rows": 8,
+  "verify_rows": 6,
+  "draft_rows": 5,
+  "strict_gate": {
+    "blocks": 80,
+    "ranks": 8,
+    "fullvocab_rows_per_block": 6,
+    "all_layers": 40,
+    "state_bit_exact": true,
+    "run": "e2e40_verify80_scale_fix.plgNqI"
+  },
+  "independent": {
+    "serial_steps": 800,
+    "spec_blocks": 130,
+    "checked_output_ids": 557,
+    "accepted": 421,
+    "proposed": 650,
+    "serial": "e2e40_serial800_scale_fix.9CI6pN",
+    "spec": "e2e40_spec130_scale_fix.SpeYuD"
+  },
+  "stock_same_prefix": {
+    "blocks": 124,
+    "local_accepted": 380,
+    "stock_accepted": 383,
+    "proposed": 620,
+    "same_candidate_tokens": 559,
+    "same_candidate_blocks": 91,
+    "target_argmax_equal": 497,
+    "target_steps": 507,
+    "mode": "teacher_prefix_diagnostic_NOT_free_running"
+  },
+  "limitations": [
+    "physicalT6notimplemented",
+    "stockexactnumericalidentitynotestablished",
+    "stocklayerobserverperturbsoutput",
+    "noperformanceclaim",
+    "newreproductionwrapperfullGPUexecutionnotperformed"
+  ]
+}

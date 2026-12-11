@@ -20701,3 +20701,899 @@ Interpretation:
   on generated text, not by remaining implementation bugs (the known bugs were fixed in 13.ar.344/346/352).
 - A cleaner long-run measurement would use a real 32K-context bench32k prompt that fills the ring without warm,
   or average over many random bench32k rows; that is out of scope for this fix round.
+
+
+### 13.ar.355 RETRACTED: existing acceptance measurements do not establish SGLang parity or a floating-reduction root cause
+
+Measured artifacts: dl31_1.wkT5JB, dl31_2.xyUCMS, dl31_3.CUfN1d (13.ar.354),
+SGLang failed-start log /tmp/sgl_dspark.log, and actual SGLang source read 2026-12-11.
+
+| Verified quantity | Observation |
+|---|---|
+| Prior local fixture acceptance | 3/5 at one anchor; not an independent DSpark numerical correctness gate |
+| Prior long-run local acceptance | 8/150 under the old harness; NOT a SGLang baseline comparison |
+| Original SGLang completed bench32 requests at time of this entry | 0 |
+| Real bench32 row 0 | id=0, repo=ossf__fuzz-introspector, raw prompt chars=115227, isl=27992, osl=512 |
+| Checkpoint DSpark | gamma=5, query rows=5 with sample_from_anchor, verify rows=6 |
+| Previous stock startup failures | removed disable-cuda-graph flag; num-steps=2 rejected; missing z3 4.15; ninja not on PATH |
+| Previous overbroad graph startup | 51 batch tiers, first capture bs=256; no ready HTTP endpoint observed |
+| Current scoped startup | max-running-requests=1, cuda-graph-bs-decode=1, target verify tokens/request=6 |
+
+Verdict: retracted. Claims in 13.ar.353/354 that atomic floating-point reduction ordering was proved to cause
+warm drift, that low long-run acceptance was a property of model uncertainty, or that a 3/5 accept proves the
+whole DSpark implementation correct were not established. Failed host-level flag experiments do not identify
+an intra-kernel root cause. No report should assert emitted tokens equal the reference without an independent
+same-prefix reference comparison. Likewise, generated decode warm-up context is not inherently invalid or
+harder than prompt context; the unresolved question is whether every state row matches the reference.
+
+Potential confounders: old runs used different forced trajectories; earlier same-position comparisons did not
+establish equal token/cache histories; a subagent audited a local historical patch rather than the actual live
+code. In the live refill, window_loc is explicitly populated before run(), so tables_shared=True alone does
+not prove a stale mapping. False regenerates tables; correctness depends on SA_SHARED_RING and actual slot values.
+
+Next gate is a stock SGLang request on the exact raw bench32 row IDs, no Mirage hook, temperature=0, native
+SGLANG_DSPARK_DEBUG_DUMP=core,reqs, then compare every block's prefix_len/candidates/correct_drafts/bonus and
+final output with the harness. Source-defined greedy rule: candidates[:,1:] == target_predict[:,:-1]
+consecutively; accept_len includes the bonus (=correct_drafts+1). No simulated acceptance knob is enabled.
+
+
+### 13.ar.356 STRUCTURAL MISMATCHES: warm positions off by one; draft key set drops five history rows
+
+Measured by reading the ORIGINAL model.py, SGLang DSpark implementation and live harness (not old patches).
+The stock SGLang server is still doing first-use CUDA compilation; no stock acceptance number is claimed here.
+
+| Quantity | Original/SGLang | Harness before correction |
+|---|---|---|
+| gamma/query/verify semantic rows | 5/5/6 | 5/8/6 (8 physical rows) |
+| Full draft attention keys | 128 history + 5 draft = 133 | 123 history + 5 draft = 128 |
+| Warm last processed position | q=positions[0] after _seq_step | newest hidden labeled q-1 |
+| Next outstanding bonus position | q+1 | q |
+| Latest target hidden | HC means of target-layer inputs 37/38/39 | previous MoE streams 36/37/38: aligned |
+| Proposal rows | query rows 0..4, Markov begins at bonus | aligned after previous shift fix |
+
+Verdict: progress. Warm labeling changed to _p0=int(positions[0]) (no subtraction), with a next-position
+invariant log. This is a structural fix, NOT a passed numerical gate; GPU validation remains pending and must
+precede any timing/acceptance claim. The 133-vs-128 key mismatch remains UNFIXED: sparse_attn.cuh statically
+requires W=128, so simply extending window_rows would be an invalid fix. Cold missing context requires valid-key
+masking/context injection, not zero keys counted in the softmax denominator.
+
+Why older claims could be wrong: the full history dropped by the current table is p-123..p-127;
+true history is p-127..p plus draft positions p+1..p+5. All positions must be checked with identical tokens
+and cache, independently of an isolated 3/5 acceptance. No claim that remaining low acceptance is model quality.
+
+
+### 13.ar.357 STOCK SGLANG DSPARK BENCH32 ROW0: 387/625 = 61.92%, mean accept length 4.096 over 125 counted blocks
+
+Configuration: stock SGLang commit 2118303b0a81ef220f3f170813c0e2b5c7734e6b (clean worktree),
+DeepSeek-V4.1-Flash-1017 TP8, gamma=5, verify width=6, static verify, temperature=0, ignore_eos,
+512 output tokens. B=1 graph tier only, prefill graph/autotune disabled; NO Mirage model hook,
+NO acceptance simulation, NO forced target tokens, stock default proposal sampler.
+Native trace enabled with SGLANG_DSPARK_DEBUG_DUMP=core,reqs.
+Artifacts: /opt/dlami/nvme/saboxu/runs/sgl_dspark_b1_20261211_040145/bench32_row0; launch/source manifests in its parent. All response/IDs/blocks/metadata preserved.
+
+| Quantity | Measured |
+|---|---|
+| bench32 row | id=0, repo=ossf__fuzz-introspector, original raw code prompt |
+| Exact input IDs | 27992, add_special_tokens=False; SHA256 ab3ca23b8c29e09a0b4af401796c3f65d00bb889dc3d0c6f3e4b88e68e02ce63 |
+| Output IDs | 512 |
+| Request-counted verify blocks | 125 |
+| Accepted/proposed drafts | 387/625 |
+| Draft acceptance rate | 0.6192 |
+| Mean accept length INCLUDING bonus | 4.096 |
+| Histogram k=0..5 | [13,17,18,23,5,49] |
+| Native trace rows | 126, of which 1 begins past output length and is excluded |
+| Alignment/ID/position/count validation errors | 0 |
+| First block | P=27992 anchor=201 drafts=[361,38783,33251,1698,5480], accepted4/5, bonus7709 |
+| Second block | P=27997 anchor=7709 drafts=[81118,8180,10499,5225,361], accepted3/5, bonus294 |
+| Third block | P=28001 anchor=294 drafts=[710,6177,5225,361,362], accepted1/5, bonus9359 |
+
+Verdict: progress. This is the first actual stock SGLang long-run baseline, NOT a parity claim for the
+harness. The old harness 8/150 rate is much lower, but it used different warm/context state and positions;
+only a same-prefix comparison can attribute the discrepancy. Native records after request completion are
+kept separately (post_completion_blocks.json); counting them gives the wrong 392/630 rate. Counted blocks
+reproduce request metadata exactly. Every committed token was checked against actual output_ids, including
+bonus alignment and next anchor P+k+1. Parser self-test detects a deliberately wrong output token.
+
+Why it could be wrong: this validates stock spec trace internally, not equivalence with a separate plain
+stock greedy decode; that independent target gate still needs running. Trace/readback perturbs timings,
+so request wall time is not used as a performance benchmark. The first eight IDs agree with r0v5 golden;
+older golden_bench32k.jsonl row0 is a different tokenization/fixture and is NOT used here.
+
+
+### 13.ar.358 WARM WRITERS RACE ON COMPRESSED PAGES; DYNAMIC ENGRAM REPRODUCES FIXTURE 16/16 EXACT
+
+Structural audit of live e2e_decode.py and ckv_post/index_k_post: before warm, verify maps rows0..5 to the
+same compressed-page copy0, while all warm positions are equal and only input row0 contains the real token.
+At first warm P27993, ratio2 writers0..5 all address row13996 and ratio1 writers address row27993.
+This is a concrete conflicting-write defect, NOT evidence of floating-point atomic reduction ordering.
+The compile flag SA_SHARED_RING is not Python DSV41_SA_SHARED_RING: default HP window tables isolate
+window writes at [89,217,345,473,601,729,857,985], so no default window write collision is claimed.
+
+| Gate | Measured result |
+|---|---|
+| New stateless Engram helper vs fixture | L1/L14 x step1..8 =16/16 BF16 bit-equal, maxabs0, relRMS0 |
+| Candidate batch Engram vs sequential same-prefix | both layers bit-equal for6 candidates |
+| Hash windows | [current,previous1,previous2,previous3], real27992-token prompt; compressed vocab99092 |
+| Giant embedding rows gathered | only24 rows/layer/candidate; weight FP8 E4M3, scale E8M0, BF16 dequant |
+| Stock DSpark repeat |382/650=58.7692%, mean3.93846,130 counted blocks; trace/metadata/output gate0 errors |
+| Repeat output vs first stock run | first232 IDs equal;273/512 differ after first divergence; prefixes not interchangeable |
+
+Verdict: progress. Added opt-in-by-default actual-history spec Engram helper, with fixture bit-equality gate
+before use. Warm now maps each inactive row's compressed pages/state to its independent copy; before verify
+restores causal shared pages/state-prev chain while preserving committed state0. Added optional independent
+stock-output prefix gate and machine-readable per-block candidates/target_predictions/correct_len/bonus traces.
+Python AST passes; GPU correctness gate remains PENDING. No new timing or acceptance claim on edited harness.
+Engram candidates are derived from prompt + committed input prefix + candidate predecessors, never from a
+position-only fixture file after rejected draft tokens. Old warm path reused fixture step1 rows throughout.
+
+
+### 13.ar.359 REAL PROMPT TAIL EXPORTED: 128x5120 BF16 main_x,8/8 TP ranks equal; draft-only133-key path implemented, GPU gate pending
+
+Observer config: stock numerical calls unchanged, prefill eager only; wrap existing DSpark project_target_hidden
+return under inject_prefill scope, retain positions27864..27991 (last128 of27992-token raw bench32 row0).
+Artifacts: runs/stock_prefill_context_20261211/context_rank00..07.pt;
+observed stock request runs/sgl_dspark_b1_20261211_042622/bench32_context_export.
+
+| Gate | Result |
+|---|---|
+| Export count |8 rank files |
+| Export positions |27864..27991, exactly128 contiguous |
+| main_x |BF16[128,5120], before stage KV projection/norm/RoPE |
+| raw target main_hidden |[128,15360] |
+| main_x rank equality |7 comparisons vs rank0 bit-equal |
+| Observed stock64-token request |52/65 accepted,13 blocks; counts match request |
+| New draft attention Python AST |3/3 |
+| Old/new target graph metadata, feature unset |2/2 WINDOW64 variants equal |
+| Draft invalid-argument rejects |2/2 |
+| CPU history-length coverage |129/129 (0..128) |
+| CPU tail valid-count coverage |6/6 (0..5) |
+
+Verdict: progress. Draft attention feature DSV41_DRAFT_FULL_CONTEXT=1 adds a second128-key MMA tile
+containing5 real e4m3 KV staging rows and123 invalid masked rows. Full128 history remains in first tile;
+sink added only once, existing online softmax/PV and RoPE preserved. Feature is mtp-only/default-off and
+restricted to window-only528-byte KV, BF16 output, no split/DSM/V4 special paths. Tables are
+ draft_rows[T,5] physical staging row IDs plus draft_history_len[T] valid newest-first history prefix length.
+Invalid history/extra tail keys are masked, not zero keys counted in the denominator.
+
+Host reads real exported main_x history, writes shared ring explicitly on prefix commits (not default
+per-token private window tables), and binds128-history+5-draft tables separately. GPU gate gate358 launched
+with2 warm steps, actual-history Engram, isolated inactive compressed pages and independent stock-output gate.
+No numerical pass or acceptance claim until that run completes. Backup paths are outside code where possible.
+
+Confounders: observer readback may alter launch timing;64-token stock accept_len metadata is length-trimmed
+(64/13=4.9230769) while raw per-block k+1 sums65/13=5.0. Do not conflate these at output boundary. Stock
+repeat requests also can have small numeric/caching path differences; same-prefix token/hidden comparison
+remains required. The benchmark's real code prompt, not synthetic text, supplies context here.
+
+
+### 13.ar.360 FIRST133-KEY HARNESS GATE: independent warm token checks pass, history continuity gate detects missing eager row
+
+Command: timeout -k20s1500s bash /tmp/gate358.sh (STATIC_TOKENS8, SPEC1, WARM2, DRAFT_FULL_CONTEXT1,
+real stock prompt-tail file, dynamic Engram, stock512-output prefix gate).
+Artifact runs/e2e40_gate358.FQjZUH; original baseline runs/sgl_dspark_b1_20261211_040145/bench32_row0.
+
+| Gate | Result |
+|---|---|
+| CUDA compile of all target and3 draft attention/MoE |completed |
+| Engram initial rows vs exact fixture |2/2 bit-equal |
+| Warm sampled tokens vs stock same-prefix |2/2 pass |
+| Warm newest hidden position |processed27994,newest27994,next bonus27995 |
+| First full-context draft |stopped by contiguous-history assertion before model launch |
+| History defect |prompt tail ends27991,warm begins27993; eager27992 missing |
+
+Verdict: progress (gate not complete). Added eager target main_x at27992 to history before advancing warm;
+will repeat identical gate. This is why the new continuity assertion is mandatory: previously missing history
+was silently read as a zero/stale ring row. No acceptance/timing claim for this run. Compilation warnings are
+not failures; the actual failure was the explicit Python invariant. The wrapper subprocess returned0 after
+printing launcher rc, so only GATE358_EXIT/traceback decides pass, not outer SSH rc.
+
+
+### 13.ar.361 SAME-PREFIX COMPARISON: target short-prefix gate passes, DSpark proposal parity STILL FAILS at P27997
+
+Commands: /tmp/gate358.sh corrected history gap, then /tmp/gate_sgl_block1.sh with4 warm steps and3 blocks.
+Artifacts e2e40_gate358.KxHsJ6, e2e40_gate_sgl_block1.VovB58;
+comparison_to_stock.json validates prefix before comparing each anchor.
+
+| Gate | Measured |
+|---|---|
+|2-step warm independently checked target tokens |pass |
+| Latest hidden/bonus position after2 warm |27994/27995 |
+| Full133-key draft compiles/runs |pass |
+| Emitted IDs vs stock after2 warm+1spec block |first6 IDs equal |
+|4-step warm independent token checks |pass |
+| Stock at P27997,anchor7709 |drafts[81118,8180,10499,5225,361],accepted3/5,bonus294 |
+| Harness same P27997,anchor7709 |drafts[81118,710,37641,3785,682],accepted1/5,bonus8180 |
+| Subsequent harness blocks |P27999 accepted1/5,P28001 accepted0/5 |
+| Emitted IDs vs stock after4 warm+3blocks |first11 IDs equal |
+
+Verdict: progress, NOT fixed. Full context/state/Engram fixes are necessary but insufficient for proposal
+parity. Target emitted short prefix now has an independent comparison; numerical target/verify correctness
+beyond those tokens is not claimed. Exact same-prefix comparison disproves that all remaining poor draft
+quality was inherent to the checkpoint. Next is a per-stage tensor fork-point audit at the same P27997.
+No speed conclusion is drawn while numerical parity is not established.
+
+
+### 13.ar.362 PER-STAGE AUDIT GATE RETAINS TARGET PREFIX BUT CHANGES REJECTED DRAFT TAIL; no deterministic-kernel claim
+
+Config /tmp/gate_draft_audit.sh, P27997 bonus7709, real128-row prompt context,4 warm, gamma5.
+Artifact e2e40_gate_draft_audit.Nv62SG/draft_audit, p27996_{input,st0..2_input/attn/moe}.pt.
+
+| Quantity | Before audit readbacks | With readbacks |
+|---|---|---|
+| Same anchor drafts |[81118,710,37641,3785,682] |[81118,710,9359,201,15] |
+| Accepted drafts |1/5 |1/5 |
+| Target emitted prefix |stock first11 IDs in3blocks |stock first8 IDs in1block |
+| Stage0 actual o_q ABI |not captured |raw65536 uint8 = BF16[8,8,512] |
+| Attention keys on all rows |133 by configured feature |dump confirms history128 + tail[128..132] |
+| History row order |newest-first table |[92,91,90,89,88,...], oldest-first consumer |
+
+Verdict: progress. Audit perturbs later rejected proposals; this does not establish a root cause. Saved values
+are explicitly dtype/shape checked before comparison. Snapshot present for every stage, no reused /tmp ref dump.
+CPU-only stage0 attention oracle is being prepared. No unsupported claim that timing perturbations prove
+floating-point nondeterminism or that good target argmax proves all hidden states are correct.
+
+
+### 13.ar.363 FIRST NUMERICAL FORK-POINT AUDIT: stage0 cache exactly correct, o_q relRMS0.00029 vs online64 oracle
+
+Command: CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 venvs/sglang/bin/python -I
+/tmp/cpu_audit_draft_attention.py runs/e2e40_gate_draft_audit.Nv62SG/draft_audit --position27996.
+Snapshot P27997 queries,bonus7709,rank0 local8 heads,full133-key set.
+
+| Comparison | Measured |
+|---|---|
+| buf_o_q verified ABI |65536 uint8 bytes -> BF16[8,8,512],no ignored tail |
+| Stage0 staging KV vs same-input independent CPU projection/norm/RoPE/quant |4224/4224 bytes exact |
+| Stage0 context128 KV vs captured main_x projection/norm/RoPE/quant |67584/67584 bytes exact |
+| Context nonrope min/median/max relRMS |0/0/0 |
+| o_q vs mathematical FP32 softmax |relRMS0.0010932,cos0.9999991 |
+| o_q vs online64 BF16 probabilities |relRMS0.00028984,32447/32768 values equal |
+| active rows0..4 math relRMS |0.00104665 |
+| active row1 online64 |4096/4096 BF16 exact |
+
+Verdict: progress. The same-input stage0 Q/KV/attention path is numerically close; stage0 cache writes
+are exact to independent projections and table semantics. Huge attention magnitude defects previously
+inferred from sign-only probes/misread scratch are not supported here. Next compare stage0 full64-head
+wo_a/wo_b output and mHC post before blaming later MoE/stages.
+
+Why it could be wrong: CPU reference Q is reconstructed, not a separately captured kernel Q; post-launch cache
+readbacks do not alone prove all visibility, although matching o_q strongly constrains it. FP32 oracle and
+online64 diagnostic differ from GPU MMA/exp accumulation; near-BF16 rounding differences are expected.
+This does NOT establish final proposal parity (same-anchor drafts still differ) or full model bit-exactness.
+Old draft_ref.py contains independently identified reference traps: identity pre_mix reset each stage and
+kernel_torch.act_quant(inplace=True) not mutating inputs while original caller ignores return. Do not use that
+full-forward script as an oracle without fixing/revalidating those semantics against stock SGLang.
+
+
+### 13.ar.364 INDEPENDENT STOCK PLAIN GREEDY: spec agrees first119 tokens, forks at bonus of stock block25
+
+Independent plain launch has NO speculative-algorithm/draft flags, same checkpoint/TP8/B1/raw bench32 input IDs,
+temperature0,ignore_eos,512 outputs; no Mirage hooks. Artifact
+runs/sgl_plain_b1_20261211_044307/bench32_plain and stock_spec_vs_plain.json.
+
+| Compare | Result |
+|---|---|
+| Stock spec first vs independent plain |first119 IDs equal; offset119 plain12947,spec37641 |
+| Stock spec repeat vs independent plain |same first fork offset119,12947 vs37641 |
+| Observed stock64 vs plain |64/64 exact |
+| Stock first vs repeat |first232 IDs equal; offset232 differs |
+| Fork stock block25 |P28108 anchor5225,drafts[361,362,285,295,285],accepted2,bonus37641 |
+| Same accepted prefix through fork |...5225,361,362; differing next token is BONUS, not accepted erroneous proposal |
+
+Verdict: progress; unconditional long-trajectory equivalence is not established even for stock spec vs stock
+plain. Do NOT claim this proves a cache bug or harmless rounding: need same-prefix logits/margins at offset119
+before attribution. Separate exact harness/SGL block parity from verify/serial numeric validation. Spec trace
+internal acceptance consistency still passes, but that is not an independent proof of target equivalence.
+The reference context/trajectory for harness must identify which stock path it comes from.
+
+
+### 13.ar.365 FIRST STAGE0 FORK BRACKET: attention core near-exact, HC coefficients near-exact, TP projection/post differs~31%
+
+CPU same-input full64-head projection audit, --full-projection, snapshot gate_draft_audit.Nv62SG.
+Log /tmp/cpu_audit_full_projection.log, script /tmp/cpu_audit_draft_attention.py.
+
+| Tensor comparison | relRMS / exact |
+|---|---|
+| Independent vs captured HC pre |2.0e-8 |
+| Independent vs captured HC post |6.4e-7 |
+| Independent vs captured HC comb |8.3e-8 |
+| x_out recomputed from ACTUAL streams + captured pre |40960/40960 BF16 exact |
+| All64 onlineattention→wo_a→wo_b→post vs actual streams,active0:5 |0.31325 |
+| Same, expected x_out vs actual |0.32405 |
+| lossy inverse-post recovered rawy vs expected |0.33799,cos0.94133 |
+
+Verdict: progress. The earliest bracket is stage0 projection/TP-reduction/post, after attention o_q and before
+MoE, not yet uniquely one kernel: full64 oracle still reconstructs unmeasured ranks' attention. Captured-rank0
+o_q substitution does not remove the error. Next collect each rank's o_q,wo_a_parts,oa_q,wo_b_parts after the
+launch (same-prefix gate) and compare measured local partials and their deterministic sum directly.
+Do not infer an allreduce failure from output scale alone. Part layouts must be decoded using actual buffers.
+Captured HC coefficients and normalization themselves are essentially/bit-exact on their own operands.
+
+
+### 13.ar.366 EXACT STAGE0 FAILURE SIGNATURE: actual post equals sum(ranks1..7), omitting rank0,163840/163840 values
+
+Artifacts: runs/e2e40_gate_draft_audit.Sv8e0a/draft_audit/p27996_st0_rank{0..7}_buffers.pt;
+CPU numerical report /tmp/cpu_audit_allrank.log. Same input/P27997/bonus7709; actual per-rank captures,not
+reconstructed missing ranks. Decode FP32 parts exactly from P*T*N*4 raw sizes; sum Kparts in order,roundBF16.
+
+| Boundary | Measured |
+|---|---|
+| All8 Q projection FP32 vs independent |relRMS6.5e-8..9.8e-8 |
+| All8 actual o_q vs online64 |relRMS0.0003076 |
+| All8 wo_a FP32 from measured o_q |relRMS3.5e-7..6.2e-7 |
+| All8 captured oa_q vs measured wo_a quant |8192/8192 values exact per rank |
+| All8 wo_b FP32 from measured oa_q |relRMS3.4e-8..4.2e-8 |
+| Post reconstructed with8 actual rank partials |18197/163840 exact,relRMS0.323856 |
+| Post reconstructed OMIT rank0 |163840/163840 exact,maxabs0,relRMS0 |
+| Omit ranks1..7 controls |only13287..15539 values exact,relRMS0.393..0.562 |
+| Linear-fit coefficient of rank0 |~-0.00015..0.0001 across active rows |
+| Linear-fit coefficients ranks1..7 |~1.0; residual0.0023 due BF16 inversion |
+
+Verdict: progress (exactly localized). Stage0 raw output used by rank0 post is precisely missing rank0's
+measured nonzero local projection; arithmetic at all earlier measured projection boundaries is right. This
+proves the wrong sum, not yet the reason the sender is absent (publication,stale-zero exchange,local alias,
+reduction). Next test full reset(mode0) plus explicit drain/rank barrier,without changing model input,
+and capture each rank's post/exchange. No blanket allreduce correctness claim from rank-equal outputs.
+
+
+### 13.ar.367 SOURCE LIFECYCLE CHECK: draft mode2 skips every mailbox generation while ordinary REARM is off
+
+Read actual live host.cuh1048-1082,build_serving638+,config.cuh and generated draft code. Allreduce reader
+unconditionally sums ranks0..7; no local-rank skip. Publication uses multimem.st to allbound devices.
+
+| Quantity | Source value |
+|---|---|
+| Draft mailbox |buf20,offset4096,length655360 bytes,GPUS8 |
+| EXCHANGE_SET in generated layer |659456 bytes |
+| reset_state_mode2 exchange test |excludes bases in[rv,rv+EXCHANGE_SETS*EXCHANGE_SET) |
+| y_sent reset base each generation |rv+4096+set*659456 (all excluded) |
+| Reader readiness |any non-FFFFFFFF vector accepted;no payload generation tag |
+| REARM |defaultfalse unless STATIC_REARM |
+| reset_state_mode cache |resets_dev initialized once;firstmode sticks,not keyed bymode |
+
+Verdict: progress (source-backed lifecycle defect). After generation wrap, old finite slots remain valid and
+reader can consume previous prefix-fill data before current sender. This is a concrete mechanism consistent
+with the exactly omitted-rank0 post signature. It does not identify which historical launch produced the zero;
+reader operand capture would be needed for that. Controlled fresh-process mode0 gate launched from first
+seed/reset,existing device drain+rankbarrier retained, no token/position changes. Do not toggle resetmode in a
+live module as an A/B: the reset list's mode is cached. End-of-kernel exchange snapshots may already contain
+current data even when the reader used stale data earlier, so correct end dump cannot rule out this race.
+
+
+### 13.ar.368 FIXED STAGE0 MAILBOX: full reset restores8rank post163840/163840exact; sameP27997drafts5/5match stock
+
+Single-variable fresh-process test /tmp/gate_draft_reset0.sh differs from previous allrank audit only by
+DSV41_DRAFT_RESET_MODE=0 (all exchange generations reset), with existing device drain + rank barrier.
+Artifact e2e40_gate_draft_reset0.maVKUf/draft_audit. Original broken artifact gate_draft_audit.Sv8e0a.
+
+| Comparison | Previousmode2 | Fullresetmode0 |
+|---|---|---|
+| Post from8 measuredrankpartials |18197/163840exact |163840/163840exact,maxabs0,relRMS0 |
+| Post omittingrank0 |163840/163840exact |18197/163840exact |
+| All8 rank post equality |notcaptured |8/8bit-equal |
+| P27997anchor7709drafts |[81118,710,6177,5225,2251] |[81118,8180,10499,5225,361] |
+| Same stock drafts |[81118,8180,10499,5225,361] |5/5candidatesmatch |
+| Accepted/bonus |1/5,next8180 |3/5,next294 (stock3/5,next294) |
+| Independent emitted prefix gate |pass |pass |
+
+Verdict: fixed (this specific mailbox/dataflow defect). Default _draft_reset now mode0 from first use.
+Fresh process important: reset_state_mode caches its entrylist once and cannot validly switch modes midrun.
+Root mechanism: refill/prefix attention zero-masked keys publish zeros to all mailbox sets; mode2 skips
+sentinel refill and REARM isfalse,so a later reader may accept an earlier finitezero while its current sender
+hasn'tpublished. Allreader operands exactly matching7rank sum are the decisive measurement. Source confirms
+no rank0 exception in multicast/reader code. Fullreset plus drainedrank rendezvous prevents stale readiness.
+
+This is NOT completion of longrun parity:20block gate with realprompt context, corrected Engram and state
+mapping, independent stock-outputprefix checks has been launched next. Timing is excluded during gate.
+
+
+### 13.ar.369 FIRST THREE POSTFIX DRAFT BLOCKS MATCH STOCK; local target fork at P28007 also reproduces serially,margin0.125
+
+Artifacts e2e40_sgl_parity20.mJvyxF (fullreset,realcontext,dynamicEngram,20block requested;stop on independent mismatch)
+and e2e40_target_serial15.gmUiwn (serial only,sameprompt/cache/tokenprefix,independent gate).
+
+| Quantity | Stock | Harness |
+|---|---|---|
+|P27997 drafts |[81118,8180,10499,5225,361] |exact5/5;accept3/5,bonus294 |
+|P28001 drafts |[710,6177,5225,361,362] |exact5/5;accept1/5,bonus9359 |
+|P28003 drafts |[6177,5225,361,362,285] |exact5/5;accept4/5 |
+|P28003 bonus |9359 |12947 (firstoutputfork offset16) |
+|Independent local SERIAL P28007 input362 |stocknext9359 |local12947,top127.875,9359logit27.750 |
+|Serial target prefix before firstfork |same |16IDs agree independently |
+
+Verdict: progress, longrun gateNOTpassed. The first3 draft candidateblocks now match stock but target greedy
+at low-margin row differs. Serial local reproduces sameargmax as batched local (full logits comparison pending),
+so this evidence does not prove a batched commit bug. Next same-prefix batched/serial topk/logits and stock
+logprobs at P28007, then firstlayer fork if discrepancy exceeds rounding budget. Do not bypass independent gate
+and report a longrun number as parity. Postfix 20block run terminated at3,not20completed.
+
+
+### 13.ar.370 LOCAL VERIFY VS LOCAL SERIAL AT FIRSTSTOCK FORK: all5 prefix rows top8logits EXACT, margin0.125
+
+Same-prefix serial target artifact e2e40_target_serial15.gmUiwn/serial_audit/p28003..28007.json;
+batched target artifact e2e40_target_block2.iQciDN/spec_blocks.json. Inputs at P28003..28007:
+[9359,6177,5225,361,362], samecontextbefore28003. Batched candidates match stock block3.
+
+| Position | Localbatch argmax | Localserial argmax | Top8 IDs+logits |
+|---|---|---|---|
+|28003 |6177 |6177 |exact |
+|28004 |5225 |5225 |exact |
+|28005 |361 |361 |exact |
+|28006 |362 |362 |exact |
+|28007 |12947 |12947 |exact |
+
+At28007 local12947logit27.875 versus9359logit27.750; stockgreedy picks9359. Thus localbatch/serial agree
+at this firstreference fork; the fork itself does not identify a localverify/commit bug. This is only top8
+comparison, not everyvocabulary logit. Independent local512sequential baseline launched to test longrun
+spec/commit correctness independently of stocktarget numerical differences, while stock perblock61.92%
+baseline and exact-prefix candidate comparators remain preserved. NOTa claim of stocknumeric equivalence.
+Verdict: progress; full longrun localcorrectness and acceptance parity remainPENDING.
+
+
+### 13.ar.371 LONGRUN CAPACITY BUG: RoPE allocatedonlyto28160;512stepserial crosses bound and faults
+
+Artifact e2e40_local_greedy512.D2oUpP requested512warmserialsteps from27992; old StaticAttn max_pos=pos+8,
+roundup256 gives28160frequencyrows. Last printed step160; CUDAillegalmemoryaccess subsequently at runboundary.
+This was NOTan acceptance result and generated no completed512reference. It is consistent with
+out-of-bounds position reads; new explicit hostguards added before warm/verify launches.
+
+| Requested quantity | Old allocation | New allocation rule |
+|---|---|---|
+|Serial512positions |through28504 |oldmax28160insufficient |
+|Target/draftmaxpos |pos+8 |pos+max(8,GEN_N,WARM+6*SPEC)+T+16 |
+|Prelaunchwarmguard |none |nextposition<freqs_rows |
+|Prelaunchverifyguard |none |P+T<=freqs_rows |
+|Serialoutputartifact |onlyatend |persistaftereverystep |
+
+Verdict: progress, capacityfixawaitsGPUgate. Tensor/cachedata itself is unchanged; larger tables/capacity
+muststillbe checked againstfixturebefore claiminglongrun. Competingerrorsarenotexcludedby crashlocationalone;
+newguardsensurethisparticularout-of-bounds cannot silentlyrecur. Independentserial512rerunlaunchednext.
+
+
+### 13.ar.372 EXPANDED CAPACITY GRAPH WARMUP STALLS: stop own run and isolate serial/batched numerics withGRAPH0
+
+Artifact e2e40_local_greedy512.FJNWzd,capacityrequestedlast28534,generatedfreqselements1835008=28672*64.
+Untimedstepfinite40/40dumpcompleted05:11:54; no generation/capturecomplete marker by05:13:13;8GPUs100%.
+Sourceboundary between dump andgen is capture_graph warmup _segment then device synchronize. NoCPUJIT compiler
+was active. This is a graph/segment lifecycle bug to localize,not machinefailure and not an acceptance result.
+Stopped ONLY exactownrun PIDs plus itsserial_then_spec waiter; no broadprocesspattern.
+
+Verdict: negative result. Independentserial512and subsequentspec80 correctness gated withGRAPH0 next;
+graph parity remains separate UNRESOLVEDgate. Addedopt-inhostonly capture stage markers for futurecapture
+localization; no deviceprintf or numericalchange. GRAPH0fallback willnotcountasproof of graphcapturecorrectness.
+
+
+### 13.ar.373 INDEPENDENT LOCAL SERIAL512 COMPLETES:514IDs, throughP28504; correctedRoPEcapacity eliminatespreviousOOB
+
+Config /tmp/local_serial512_bare.sh, GRAPH0,realprompt128context,actualhistoryEngram,isolatedpaddingpages,
+512sequentialtargetsteps (plus eagerstep). Artifact e2e40_local_serial512_bare.mqXpUZ/serial_output_ids.json,
+serial_audit perposition top8. This run does not use draft proposals or batched verify.
+
+| Gate | Measured |
+|---|---|
+|Sequentialstepscompleted |512/512 |
+|SavedIDsincluding eagerinput/output |514 |
+|Lastprocessed/nextbonusposition |28504/28505 |
+|Former28160RoPEboundary |crossedsafely |
+|Stockoutputfirstfork |offset16(local12947,stock9359),alreadylocalized |
+|Newbaselineindependence |localserialtargetonly,noSpecblockforward |
+
+Verdict: progress. LonglocalSpec80correctnessgateautomaticallychainedafter serialworkersfullyexit,
+withprefixgateagainstthisseparateserialreference,notagainstitsownacceptedoutputs. Stock numericparity
+remainsaseparategate; thisreferencewillnotbe presentedasstockgolden. Graphcapturecapacityexpandedpath
+stillrequiresitsowngate; barepassdoesnotprovecapturedreplaycorrect.
+
+
+### 13.ar.374 PROVEN STAGEDCOMPRESSORCOMMIT BUG: copies writeoneparity,wholecopycommit clobbersotherparity
+
+Read compressor.cuh105-151: state req[t] writesONLY slot=(P+t)%2; firingpool readsoppositefromprev[t].
+No fullstatecopypropagationisdone. Old_commit usedstate0.copy_(state[k]),includingstaleoppositeparity.
+Counterexample P27997,k3: acceptedpositions27997..28000, finalcopy3containsnewparity0butparity1isnot
+thecommitted27999writer(copy2). Replacingwholecopyloseslatestacceptedparity1fornextfiringrow.
+
+| Structuralgate | Result |
+|---|---|
+|Newcommit |for eachparity,lastacceptedwriterofthatparity;leaveuntouchedparityifnowriter |
+|Smallindependent statealgebra |24/24(Pmod4,k0..5) |
+|PriorSpec80vsindependentserial512 |stopsatblock2,offset16 |
+|NewSpec80parityfixGPUgate |running,PENDING |
+
+Verdict: progress. Sourceequationsprovewrongstatecomponentcommit;GPUgatewilldetermineitsnumericaleffect.
+AlsoextractedEXACTexistingstepresetblockinto_reset_step_modulesandreusedbeforecapturewarmup,withoutside
+capturedevicecompletion/rankrendezvous. Sourceprovestheoldcapturewarmup called_segmentwithoutresetafter
+eagerpasswhilecounters/scratchremainedlive;theparticularstalledwaitisnotmeasured. GraphreplaygatePENDING.
+Noaccepted-rateclaimuntilindependentserialprefixpass. Existinglongbarebaselinecompleted512steps/514IDs.
+
+
+### 13.ar.375 COMMITPARITYFIX ALONE DOESNOTREMOVE FIRSTLOCAL SERIAL/SPEC FORK; same-state branch auditprepared
+
+Artifact e2e40_local_parity80_fix.rBuXQQ,GRAPH0/fulltrajectorycapacity,80blocksrequested,
+independentbaselinee2e40_local_serial512_bare.mqXpUZ.
+
+| Gate | Measured |
+|---|---|
+|Blockscompletedbeforeprefixassert |3 |
+|Acceptedblock0/1/2 |3/5,1/5,4/5 |
+|Firstlocalbaselinefork |offset16,P28007 |
+|SpecP28007top2 |9359=27.875,12947=27.875 (argmax9359) |
+|Separate serialP28007top2 |12947=27.875,9359=27.750 |
+|Perparitycommitnumericaleffectonthefork |unchanged |
+
+Verdict: negativeresultforattributingthisforksolelytooppositeparitycommit. That structuralfix remains
+correctbywriteownership,buttheobservedforkrequiresfirstlayercomparison. Earlierseparate-runbatch/serial
+5rowtop8exactgate usedaoneblockcoldprefix,notthesamemultiblockcache;cannotgeneralizetolongcommitstate.
+Newbranchgate snapsactualcache/persistentstate,executesbatchedblock,savesalllayeroutputs,restoresstate,
+executesidenticalcandidateprefixseriallyinthesameprocess,andreportsfullvocabularylogitdiff+firstlayerfork.
+Thisisolatesverifydataflowfromindependentrun/largerbuildnumericdifferences. Branchgateonly,notbenchmark.
+
+
+### 13.ar.376 SAMESTATE BRANCH LOCATES FIRSTTARGETFORK AT L1/ENGRAM: row0exact,row1+diverge; externalKV reset missing
+
+Artifact e2e40_verify_branch.YTb6Sx/verify_branch_audit.json; snapshot allpersistentcache/state once,
+batchedblockP28003candidates[9359,6177,5225,361,362,285],restorethenserialsamecandidateprefixinprocess.
+
+| Row | FullvocablogitrelRMS | Firstlayerfork |
+|---|---|---|
+|0 |0exact |none(alllayeroutputs exact) |
+|1 |0.06767 |L1attnstreams0.3400 |
+|2 |0.33018 |L1attnstreams0.5348 |
+|3 |0.05399 |L1attnstreams0.5266 |
+|4 |0.08104 |L1attnstreams0.4650 |
+|5 |0.18452 |L1attnstreams0.4629 |
+
+Verdict: progress. Strongerthanindependent-runargmax,layer0attn+MoE outputsareexact butL1readsEngram-modified
+residual,notlayer0streams_outalone. ExternalEG_KV threegenerationallocationcomesfromengram_kv_buffer();
+engram_gate key/value rearm both compile-time REARM(defaultfalse);_reset_step_modules resetsmoduleentries,
+NOTthisexternalallocation. Existingstepgenadvancecyclesexternalgenerationswithoutclearingfinitepayload.
+AddedallgenerationEG_KV sentinel-fillbeforeexistingpost-resetcollective;singlevariablesamebranchgate
+verify_branch_egfix launched. Noassertionofnumericalfixuntilthatgate. Sourceprovedlifetimegap,
+consumedstalevaluesstillneedcounterfactualgateorreaderoperandcapture. No broadGPUprocesscleanup.
+
+
+### 13.ar.377 ACTUALBOUNDINPUT GATE: Engramrows/residualexact,butbatchedL1xrows1..5ZERO; eagerignoresin-kernelNX
+
+Artifact e2e40_verify_branch_inputs.JxNEEL/verify_branch_audit.json,sameprocesssamecache.
+
+| Quantity | row0 |rows1..5 |
+|---|---|---|
+|ActualEngram input L1/L14 |bit-equal |bit-equal |
+|L0bound x/R |bit-equal |bit-equal |
+|L1bound R |bit-equal |bit-equal |
+|L1bound x |bit-equal |batchzero,serialnonzero |
+|Firstlayeroutputfork |none |L1attention |
+
+Sourceproof: step eagerboundary usedeg_next_x_into(X_EG[0],...)and_SX=X_EG unconditionally,
+ignoringEG_NX_INK. Graph_segment correctlyusesmoe[i-1].w[x_out]whenNXenabled. Original helperonly
+handlesrow0/pre[:HC]. Thus batchedrows1+reachL1/L14withzeronormalizedx although residual/Engramarecorrect.
+
+Verdict: progress. Eagernowusesall-rowin-kernelNXoutputlikegraphpath;non-NXfallbackloopsoverallTwith
+unchangedrowarithmetic. Same-state full-layer/full-logitsgate verify_branch_nxfix launchednext.
+ExternalEngramresetcounterfactual producedidenticalbrancherrors(13.ar.376),soitwasNOTthenumericalcause
+ofthisfork;doNOTattributethiszeroxresulttoexternalmailboxrearm. Thatlifecycleguardremainsseparatelyaudited.
+NoacceptanceorlongcorrectnessclaimuntilNXgatepasses.
+
+
+### 13.ar.378 FIXED EAGER ALL-ROW NX: same-state verify6 vsserial ALL logits+40layeroutputsbit-exact
+
+Singlefixcounterfactual after13.ar.377. Artifact e2e40_verify_branch_nxfix.uGLclX/verify_branch_audit.json.
+Samecache/sameprefixP28003..28008,candidates[9359,6177,5225,361,362,285]. Batchthenrestorecachethenserial
+inthe sameprocess. DynamicEngramactualrowsandboundlayer0/1/14inputsalsochecked.
+
+| Row | Fullvocabularylogitbit-equality | relRMS | Firstlayerfork |
+|---|---|---|---|
+|0 |129280/129280 |0 |none |
+|1 |129280/129280 |0 |none |
+|2 |129280/129280 |0 |none |
+|3 |129280/129280 |0 |none |
+|4 |129280/129280 |0 |none |
+|5 |129280/129280 |0 |none |
+
+Verdict: fixed(thisall-rowEngramboundarydefect). EagernowhonorsEG_NX_INKlikecapturedpath;fallback
+per-rowpre/normusesactualrowcoefficientandstreamforeachrow. 13.ar.376externalmailboxresetwasnot
+thenumericalcauseofthisfork(counterfactualunchanged);theactualboundinputmeasurementidentifiesrow0-only
+normalizationasthecause. NoFloatAtomicnondeterminismclaim.
+
+Automaticchainnx_gate_to_longrun.py acceptedthis6rowgateandstartedGRAPHserial512followedbyGRAPHspec80,
+withlongcapacity,perparitycommit,fullmailboxresetandrealpromptcontext. Longcommit/graphgatesPENDING;
+shortexactpassisnotproofall80blocks. Eachindependentfailurewillstopchainandrecordexactfirstfork.
+
+
+### 13.ar.379 GRAPH512SERIALPASS; GRAPH SPEC REACHES54BLOCKS/188OF270DRAFTS,thenindependentserialforkoffset247
+
+Chain nx_gate_to_longrun.py afterall6rowbit-exactgate. Graphserial artifact e2e40_serial512_fixed.DdHlBW
+(512steps,514IDs); graphspec artifact e2e40_nx_graph_spec80.3AAirk/spec_blocks.json.
+
+| Gate | Measured |
+|---|---|
+|Graphcapturewarmupaftersharedresetfix |completed,1graph40layers |
+|Graphserial512steps |completedthrough28504 |
+|Specblockschecked |54of80requested |
+|Accepted/proposedexecuted |188/270=69.6296% |
+|Independentserialprefix |247IDsagree;firstoffset247spec285,serial4798 |
+|Firstforkblock |block53,P28234,anchor23642,drafts[438,16461,361,362,39102],accepted4 |
+|Specbonuslogits |28527.25,479827.0 |
+|Separate serialP28238 |479827.0,28526.5 |
+
+Verdict: progress,longrungateNOTcomplete. Acceptanceisnownearstock59-62%butondifferentlocaltrajectory;
+notclaimedanapples-to-applesacceptancecomparison. Noerrorignored:chainstopsatfirstindependentprefixfork.
+Nextexactsamecachebranchatblock53andcompareacceptedstateperrowaftercommitversusserial. Captureallcache
+andcompressorstate;fullvocab/perlayerforkwillidentifycurrentverifyversusaccumulatedstateissue.
+
+
+### 13.ar.380 INDEPENDENT-RUNFORK ISNOTCURRENTVERIFYDEFECT: firstforksamecache6rows/fullstatebit-exact
+
+Artifact e2e40_graph_firstfork.aMyYGn/verify_branch_audit.json. Automatic snapshotatfirstdifferentemittedtoken
+againstindependentgraphserial,thenrestoreandserialsamecandidates. Thisrun'sfirstforkwasatP28080
+ratherthanpriorblock53;nospecificnondeterministicmechanismisclaimed.
+
+| Gate | Measured |
+|---|---|
+|Same-statequeryrows |6/6fullvocabularylogitsbit-exact |
+|All40layerssame-stateoutputs |nofirst_forksoneveryrow |
+|Acceptedcommittedwindow/validcompressed/index/state |allcomparisonentriesbit-equal |
+|Independentfree-runningtrajectorymatch |notachieved;firstforkvaries |
+
+Verdict: progress. Thefirstforkitselfdoesnotprovebatch/commitarithmeticdefectwhenbothbranchesagreefrom
+identicalcaches. Strongerlonggatenowcheckseveryblock: snapshot→batch→commit→restore→serial→compareALL8ranks
+fullvocab/alllayers/acceptedstate,thenrestoreactualbatchtrajectorybeforeacceptance. Nooverrideofcandidate
+orbonustokens. Sourceofindependentrunvariationstillrequiresitsowncontrolledinput-stateinvestigation;
+notexcusedasroundingorchangedgoal. Same-prefixstockcandidatecomparisonremainsdistinctfromthatgate.
+
+
+### 13.ar.381 STATECOMPARATOR RETRACTION: index_k is page-packed,not68byteinterleaved; block0logits/layersalreadyexact
+
+Artifact e2e40_graph_verify80.K4yNuA/verify_blocks_audit.jsonl.
+
+| Gate | Measured |
+|---|---|
+|All6rowsfullvocabularylogits |bit-exact |
+|All40layersoutputs |bit-exact |
+|Reportedstatefailure |index_konly;rows13997/13998and27995..27997 |
+|Trueindex_kphysicalpage |128*64 data bytes +128*4 scale bytes |
+|Oldcomparison |flat[:n,68] incorrectlyincludesdifferentlogical/futurebytes |
+|Newcomparatorcontrols |5lengths:validmutationdetected,futuremutationignored |
+
+Verdict: retracted(theoldindex-statefailureinterpretation). New_valid_index_rows constructslogicalrows
+fromeachpage'sdatasegmentandscalesegmentbeforecomparingonlycommittedprefix. Doesnotchangeanymodel
+numericsorweakenbitequality. Everyblockgategraph_verify80_v2launchednext,requiringall8ranksfullvocab/alllayers/
+acceptedpersistentstatematchsame-stateindependentserial;stopsatfirstfailure. Nooverall80blockpassyet.
+
+
+### 13.ar.382 STRICTLONGGATE PASSES35BLOCKS; BLOCK35 FIRSTMISMATCH L4MOE ROW4,NOTROUNDEDLOGITTIE
+
+Artifact e2e40_graph_verify80_v2.pLI2U1/verify_blocks_audit.jsonl. All8ranks everyrow fullvocab,
+all40layeroutputs,acceptedvalidpersistentstatecompared tosame-state serial foreachblock.
+
+| Gate | Measured |
+|---|---|
+|Completedstrictpassblocks |35/35beforefailure |
+|Block35P28151rows0..3 |fullvocab+alllayersbit-exact |
+|Block35row4P28155firstfork |L4MoEstreamsrelRMS4.9625,max18.6729 |
+|Block35row4logitsrelRMS |0.20348 |
+|Block35row5P28156firstfork |L5attention(historyofrow4),L4row5stillmatch |
+|Stateerrorsafterfork |laterwindow/compress/indexstatepropagatefromrow4 |
+
+Verdict: progress,longrunNOTpassed. NoattributiontofpreductionorinputstateuntilMoErouting/expertrows
+aremeasured. nextmoe_fork80gatecapturesallMoEinput/routing/expertnodebuffersatthefirstsame-statefork,
+allranks; no differenttoken/positionhistories. Instrumentationisopt-in andseparatenumericalgate; timingsinvalid.
+
+
+### 13.ar.383 HEAVIERMOEAUDITPERTURBSFIRSTFORK TO L13ROW5; router/shared/HCexact, runtime-ownedpairs/routednotcapturedyet
+
+Artifact e2e40_moe_fork80.8h1jIe/moe_fork/b2_L13_row5_rank0..7.pt. Everyblocknumericalgate
+passes2blocks,thirdblockrow5P28008firstforkL13MoE(streamsrel0.84367);earlierrowsfullvocabexact.
+
+| Capturedrank0batchrow5 vsserialrow0 | Result |
+|---|---|
+|RouterFP32parts |bit-exact |
+|SharedsdFP32part |bit-exact |
+|HCcoef/pre |bit-exact |
+|Namedw[x]/w[streams] |bothzero(unboundstand-ins,NOTvalidinputevidence) |
+|Streamsoutput |relRMS0.84367 |
+|Runtimeownedpairs/routed_rows |absentfromtorchbufdictionary |
+
+Verdict: progress. DoNOTinterpretzero namedw[x] asactualkernelinput;actualboundinputscapturedseparately.
+Read-onlyruntimebufferaccessor addedtohostdiagnosticstatic_host_buffer with buf:<name> andexactdeclaredsize,
+restrictedout/scratchonly;noarithmeticchanges. Nextmoe_routes80gatewillcaptureruntimepairs/routed_rows
+fromtheliveGbuffer,notastand-in. Accessorcompilechangemustpasscorrectnessgatebeforeanytimingclaim.
+Heavierprobeschangefirstfailedrow/layer,soinstrumentationdependenceisrecordedbutnotassignedarootcause.
+
+
+### 13.ar.384 PROVEN W2 TILE CORRUPTION / TMEM SCALE ALIAS: shippedRING6 weightstage5 overlapsactivationstage0
+
+Artifact e2e40_moe_routes80.PAyAoY/moe_fork/b5_L18_row0/2_rank4.pt; independentCPUW2script
+/tmp/cpu_moe_w2_fork.py usesactualexpert30h_q/scales andcheckpointW2rank4columns1152..1439.
+
+| Exactoperand/result check | Measured |
+|---|---|
+|All8rankroutepairs |batchvsserialexact |
+|Sharedsd,HCcoef |all8exact |
+|Rank4expert30h_q/scalesrow0 |exact(batchslot0,serialslot1) |
+|Rank4expert30W2tile1 columns128..255 |batchrelRMS99.96465vsCPU;serialrel0 |
+|Sameexpertother39W2tiles |CPUexact |
+|Other7rankroutedoutputs |batchvsserialexact |
+|HeaderdefaultSMAX |5 (NOTactiveconfiguration) |
+|Actualnvccflags/run_e2e40 default |STATIC_RING_STAGES_T16=6 |
+|WeightscaleTMEM |232+8*stage;stage5=[272,280) |
+|OldHQscaleTMEM |272+8*stage;stage0=[272,280) |
+|NewHQbase |max(272,TM_W13_SF+8*SMAX)=280atdepth6 |
+|Newscaleaddressaudit |16/16(TW8/16/32/64,depth3..6)disjoint/bounded |
+
+Verdict: progress(source-levelaliasfixed,GPUgatepending). Twoindependentissuerscanloadweightscaleinstage5
+whileanotherconsumesHQscaleinstage0: actualsixstageringpermitsaliasedliveoperands. ExistingTW8staticassert
+checkedboundsbutNOTdisjointness. UpdatedTM_HQtopreserve<=5layoutandseparate>=6ranges,unconditional
+TM_W13_SF+8*SMAX<=TM_HQassert. Nextverify80_scale_fixfullallblocknumericalgate,speednotmeasured.
+PriorqueuecoordinatesassumingSMAX5retracted;actualbadtileg42/43=>stages0/1,precedingtile40/41=>4/5,
+matchingstage5weight/stage0Hcollision. ThisdoesnotclaimallpossibleTMEMlifecyclebugsareexcluded.
+
+
+### 13.ar.385 TMEM SCALE FIX: STRICT80/80 ALL8RANKS EXACT; CLEAN SERIAL512/SPEC80 OUTPUTS355/355 EXACT
+
+Commands bash /tmp/verify80_scale_fix.sh then python3 /tmp/scale_fix_longrun_chain.py. Artifacts
+runs/e2e40_verify80_scale_fix.plgNqI, e2e40_serial512_scale_fix.axVTwV, e2e40_spec80_scale_fix.fAjrYg.
+
+| Gate | Result |
+|---|---|
+|Same-state all-block branch |80/80 blocks x8ranks pass |
+|Fullvocab6rows / all40layer outputs / committedvalidstate |all bit-exact with serial for everyblock |
+|Separate uninstrumented sequential run |512steps complete,514IDs |
+|Separate uninstrumented realDSpark spec |80blocks complete,355/355 outputIDs equal serialprefix |
+|Accepted/proposed |269/400=67.25% (both diagnostic/cleanrun) |
+|Mean rawacceptlen inclbonus |4.3625 |
+|Originalstock512 baseline |387/625=61.92%,repeat382/650=58.77% |
+
+Verdict: fixed (observed TMEM alias and tested verify/commit correctness); SGLangcompletealignment stillprogress.
+PhysicalT8 with6semanticverifyrows/5DSparkqueryrows. Stock/local trajectories diverge early, so rates are not
+sameprefixparityproof. Need stockteacherprefixdiagnostic to compare all125blocks withoutmistakingdifferent
+trajectories for draftererrors. Diagnostic timing notperformance. Clean serial runner didnotexplicitlyexportGRAPH;
+record actualrunlogcapturemode rather than assumegraphbyfilename. No lowmarginroundingclaimmadeaboutstockfork.
+
+
+### 13.ar.386 SGLANG SAMEPREFIX124BLOCKS: harness380/620=61.2903% vsstock383/620=61.7742% (0.4839pp)
+
+Command bash /tmp/stock_teacher124.sh. Artifact runs/e2e40_stock_teacher124.Kon9Tw/
+stock_teacher_blocks.json,stock_teacher_summary.json. Baseline stock sgl_dspark_b1_20261211_040145/bench32_row0.
+Diagnostic mode DSV41_STOCK_TEACHER_PREFIX replays true stock output prefix sequentially; everyblock actual
+localDSpark proposals andlocaltargetverify sampled before restoring initialcache and advancing onstocktokens.
+It is NOT a free-running output-correctness gate. Both5drafts+6verifyrows,matchingabsoluteP,anchortoken,promptID.
+
+| Sameprefixquantity | Measured |
+|---|---|
+|Comparableblocks |124(stockblocks1..124;block0notincluded:4warmsteps) |
+|Local accepted/proposed |380/620=61.29032258% |
+|Stock accepted/proposed |383/620=61.77419355% |
+|Absoluteacceptancerategap |0.48387097percentagepoints |
+|All5candidateblocksexact |91/124 |
+|Candidatetokensexact |559/620=90.16129% |
+|Teacherforcedtargetargmaxmatch |497/507=98.0276% |
+|Firstcandidatefork |stockblock13P28051slot1:local438,stock66565 |
+|Firsttargetfork |stockblock3P28007input362:local12947,stock9359 |
+|Localfirstforktop2 |12947=27.875,9359=27.75 |
+
+Verdict: progress(acceptance/statisticalstructure alignment achieved; exactstocknumericalidentity notclaimed).
+Localmain_x comesfromlocaltarget understocktokenprefix;stockmain_x divergesnumericallythereforecandidate
+exactnessnotrequiredbyacceptancecomparison,notproofthatallremainingdraftmathisexact. Currenttargetfirstfork
+lacksstocklogitmargin/fulltensors so cannotcallharmlessrounding. Teacher diagnostic includesactuallocaldrafts,
+no stockproposal substitution; onlyfutureprefix isforcedandclearlylabeled. PhysicalT8stillnotphysicalT6.
+Separatefree-running355IDvsserialgate13.ar.385isproofagainstcircularteacherforcingclaim. Actualcleanserial
+logconfirmedcaptured1graph(40layers):run_e2e40defaultGRAPH1;priornoexplicitexportdoesnotmeanbaremode.
+
+
+### 13.ar.387 FULL512+ FREE-RUNNING GATE PASSES:130BLOCKS557OUTPUTS EXACT VS SEPARATE800STEP SERIAL
+
+Command python3 -I /tmp/scale_fix_full512_chain.py (bounded eachownrun1500s). Artifacts
+runs/e2e40_serial800_scale_fix.9CI6pN and e2e40_spec130_scale_fix.SpeYuD;
+runs/scale_fix_full512_result.json. Realbench32row0prompt,TP8,GRAPH1,gamma5,physicalT8/semanticverify6,
+actualDSpark+dynamicEngram+real128promptcontext. No teacher forcing in these free-running steps.
+
+| Gate | Result |
+|---|---|
+|Independentsequentialtargetsteps |800complete;802IDs |
+|Realspecblocks |130complete |
+|OutputIDscompared |557/557equal independentserialprefix |
+|First512generatedIDs |all exact |
+|Accepted/proposed |421/650=64.76923077% |
+|Meanrawacceptlengthinclbonus |4.2384615385 |
+|k0..5histogram |[20,14,14,8,15,59] |
+
+Verdict: fixed(testedlocalfree-runningverify/commitlongrun); stocknumericalidentitystillprogress13.ar.386.
+Allprefixassertionsactiveaftereveryblock,notjustfinalsample. Separateprocessesavoidsharedmutatedcache;
+sourcepatchteacherprefixfeatureunsetduringthisrun. CPUtests48parity+9indexlayout+16TMEMrange+390historycasespass.
+No performanceclaimfromrunlogmeans:correctnessinstrumentationremainsandnointerleavedtimingABperformed.
+Nextobservationalstockverifylogitsexportwillmeasurefirstlocal-vsstockargmaxforkratherthanassumeitscause.
+
+
+### 13.ar.388 MEASURED STOCK LOGITS AT FIRSTFORK:9359stock28.0vslocal27.75;12947both27.875
+
+Observer stock_verify_logits_observer.py wrapsTargetVerifyExecutor._forward_prepared_verify,originalcalledonce,
+unchangedreturn; actualpostforwardverify_input.positions/ids andreturnednext_token_logits collectedoutsidecapture.
+Stockcheckoutgitstatusclean. Command python3 -I /tmp/stock_logits_chain.py;requestsamebench32id0,512tokens.
+Artifacts runs/stock_live_verify_logits_20261211/verify_p28003.pt and
+runs/sgl_dspark_b1_20261211_063306/bench32_live_logits. Localcomparison freshlyfixed
+runs/e2e40_serial800_scale_fix.9CI6pN/serial_audit/p28007.json. Samepositions/tokenprefixthrough28007input362;
+stockcandidatesatP28003=[9359,6177,5225,361,362,285].
+
+| Logit atposition28007 | Localtarget | Stocktarget |
+|---|---:|---:|
+|12947 |27.875 |27.875 |
+|9359 |27.75 |28.0 |
+|Greedyargmax |12947 |9359 |
+|Winner'smargin |0.125 |0.125 |
+
+| Observedstockrequest | Value |
+|---|---|
+|Outputtokens |512 |
+|Countedblocks |121 |
+|Accepted/proposed |394/605=65.12396694% |
+|Parsererrors |0 |
+|Observerrequestvsfirststockbaselinefirstfork |offset119 |
+|Excludedpostcompletionblocks |1 |
+
+Verdict: progress(remainingstocknumericalgapisquantified,notfixed). Argmaxflipswith0.25logitdifferenceinonecandidate;
+smallmarginisfactbutdoesNOTproveharmlessroundingoridentifytheorigin. Noequal-logitclaim/noarithmeticidentityclaim.
+Observedstockacceptanceratefallsin64.77%localfree-runningrange,butdifferenttrajectoriesprohibitusingthisas
+bitexactparityproof. Structuralaccept/gamma/anchorandlocalverify-correctness gatesremainseparate.
+
+
+### 13.ar.389 GRAPH LAYER OBSERVER PERTURBS STOCK OUTPUT; 64TOKEN TRACEPARSEFAILED(16vs15),NOTA PASS
+
+Command python3 -I /tmp/stock_layer_chain.py. Artifact stocktargetlayerobserver server
+runs/sgl_dspark_b1_20261211_064228/bench32_target_layers; layerdump
+runs/stock_target_layers_20261211/p28007.pt. Originalfunctioncalledonce/unmodifiedreturns; snapshotsareCUDAgraph
+clonenodes refreshedonreplay,notstalePythoncapturetimecopies.
+
+| Observer validation | Measured |
+|---|---|
+|Snapshotposition/token/layers |28007/362/40 validated |
+|Request |64outputs,HTTP200 |
+|Outputfirstforkvsoriginalbaseline |offset16(NOTpreserved) |
+|Traceblocks / responseblocks |16 /15 |
+|Traceaccepted / responseaccepted |53 /48 |
+|Traceproposed / responseproposed |80 /75 |
+
+Verdict: negative result(forunperturbedstockoracleclaim). DoNOTcallthisobservernumericallytransparentmerely
+becausePythonreturnsunchanged. Doesnotretractunmodifiedstocklive-logitexport13.ar.388,butthese40layer
+snapshotscome fromadifferentobservedexecutionthatnowselectslocal12947atp28007,notoriginal9359.
+Originalperblockparsercorrectlyreturnsnonzeroforcountmismatch;notenoughtocallthisoverlapexclusionuntil
+actualcompletionboundarysemanticsverified. ThisrequestisNOTusedforacceptancestatistics. Pairedlocaldiagnostic
+maystilllocatebroadnumericaldifferencesunderidenticalprefix,butcannotexplainoriginalforkwithunchangedstock
+trajectory. Do notsilenceparsererrorbyclaimingoverallPASS.
+
+
+### 13.ar.390 PAIREDLAYERDIAGNOSTIC: L0INPUTSEXACT,L1REL2.3..2.6%,LOCAL15STEPPREFIXPASS; STOCKPROBEISPERTURBED
+
+Command python3 -I /tmp/compare_live_target_layers_chain.py. Actualgraphcopyclonesrefreshperreplay,
+position28007input362checkedinbothdumps. Artifacts runs/stock_target_layers_20261211/p28007.pt,
+runs/local_target_layers_20261211/p28007.pt, runs/stock_vs_local_layers_20261211.json;
+localrun e2e40_local_target_layers.dH2BoI.
+
+| Tensor atposition28007 | Measuredlocalvsobservedstock |
+|---|---|
+|L0actualnormalizedx / HCresidualstreams |bothbit-exact |
+|L1x / R relRMS |0.02618808 /0.02328933 |
+|L39x / R relRMS |0.13776737 /0.13672946 |
+|Localprobe15stepsvsindependentserial |allprefixchecksPASS |
+|Stockprobeoutputvsunprobedstock |firstforkoffset16;see389notapass |
+
+Verdict: progress(locatesfirstlayerdifferenceinthisobservedpaironly); notproofthatunprobedstockhasidentical
+firstforkinsideL0. NeedbreakL0attention/MoE/HCintoequal-semanticcheckpointsandvalidateprobeoutputstability;
+nohighlevelroundingrootcauseclaimed. NoGPUjobsremainingafterthispairedgate.
+
+### 13.ar.391 SAVE VERIFIEDCORRECTNESS ON USER-REQUESTED ds41_mega; README CLAIM AUDIT
+
+Userexplicitlyrequested2026-12-11:pushds41_megaandkeepfutureeditsonthatbranch,supersedingoldmega_dspark
+skilltarget. CurrentHEADbeforecommitb2915e18e902e4097474c97a032bbfa704d53c95.
+
+| Precommitcheck | Result |
+|---|---|
+|READMErootclaims |generalMPK/Qwenonly,noDSparkmeasurementsinvalidated |
+|README.zh-CN/docsperformance/docsyncscript |notpresent;mirrorchecknotapplicable |
+|ScopedREADME_correctness |addedmeasuredgates+limits+exactartifactpaths;noperfclaim |
+|QuotedCPUcontrols |48+9+16+390casesPASS |
+|Reproductionwrapper |AST/helpPASS;fullGPUrunnotrerunwithnewwrapper,explicitlydocumented |
+|ActualequivalentworkerGPUcommands |strict80/800serial+130specPASS,see385/387 |
+|ChangedPythonAST |allpass |
+|gitdiff --check |clean |
+|Latestdefault-offlocalgraphprobe |15stepprefixvsserialPASS |
+
+Verdict: progress(savedverifiedfixes;stocknumericalidentitystillopen). Commitmustimmediatelypushsamebranch,
+nohistoryrewrites/forcepush;stageonlylistedsource/docs/testfiles,nosecrets/generatedmodelartifacts.

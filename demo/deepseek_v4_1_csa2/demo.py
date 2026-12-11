@@ -218,6 +218,14 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         mpk.max_bufs = (36 if full else 30) + xb   # exactly the slots the graph uses (each one more costs every launch)
     elif compressed and xb:
         mpk.max_bufs = 25   # a Reuse layer: config.cuh's default 24 and sum_store's exchange buffer
+    draft_full_context = "draft_rows" in w or "draft_history_len" in w
+    if draft_full_context:
+        if "draft_rows" not in w or "draft_history_len" not in w:
+            raise ValueError("draft full context requires both draft tables")
+        if compressed:
+            raise ValueError("draft full context is window-only")
+        # Only draft graphs attach the two additional tables. Target ws need not contain them.
+        mpk.max_bufs = getattr(mpk, "max_bufs", MAX_BUFS) + 2
     NQ, G = heads * D, heads // 8
     t = {}
     def a(k):   # one tensor per name: writers and readers
@@ -286,10 +294,14 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
     # FlashInfer mxfp8_ll on summed wo_a_part (or SA_FLASHMLA fused MXFP8), then AR+mHC.
     # SA_FLASHMLA_OQ keeps mirage wo_a/wo_b in attn_tail — do not force WO_B_LL.
     WO_B_LL = (os.environ.get("DSV41_WO_B_LL", "0") != "0" or SA_FLASHMLA) and not SA_FLASHMLA_OQ
+    if draft_full_context and SA_FLASHMLA:
+        raise ValueError("draft full context requires internal sparse attention")
     if not SA_FLASHMLA:
         # wo_a dtype follows the loaded weight (checkpoint e4m3 by default; DSV41_WO_A_BF16=1 -> bf16).
         # bf16: o stays bf16, gemm_tile. e4m3: sparse_attn writes oa-style o_q, gemm_fp8_tile (groups=G).
         wo_a_bf16 = w["wo_a_weight"].dtype == torch.bfloat16 and G == 1
+        if draft_full_context:
+            cx.update(draft_rows=a("draft_rows"), draft_history_len=a("draft_history_len"))
         o_q = nt((T, NQ), bfloat16 if wo_a_bf16 else uint8, "o_q")
         mpk.sparse_attn_layer(q=wq_b_part, window_cache=a("window_cache"), positions=pos, freqs=freqs, attn_sink=a("attn_sink"),
                               output=o_q, window_rows=a("window_rows"), output_bf16=wo_a_bf16, **cx)   # q from wq_b's K parts (its RoPE done there)

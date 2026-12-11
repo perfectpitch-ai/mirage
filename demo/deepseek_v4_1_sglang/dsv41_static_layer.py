@@ -712,6 +712,8 @@ class StaticAttn(MhcMixin):
         self.T = T
         self.layer, self.pdl, self.steps, self.filled, self.pool, self.binds = layer, pdl, 0, 0, False, {}
         self.variant = attn_weights.variant_of(cfg, layer)
+        self.draft_full_context = bool(name_prefix and name_prefix.startswith("mtp.") and
+                                       os.environ.get("DSV41_DRAFT_FULL_CONTEXT", "0") == "1")
         ratio = cfg["compress_ratios"][layer]
         self.ratio = ratio
         csrc = layer == cfg["candidate_source_layer"]
@@ -722,6 +724,13 @@ class StaticAttn(MhcMixin):
             attn_weights.layer_tensors(reader(ckpt), cfg, layer, tp, rank, rows, dev, name_prefix=name_prefix)
         self.weight_keys = list(lt)
         w = {**lt, **attn_demo.state_tensors(self.variant, ratio, csrc, cap, dev), **sources.shared(layer, self.variant)}
+        if self.draft_full_context:
+            if self.variant != "swa":
+                raise ValueError("draft full context requires an MTP window-only layer")
+            # The caller fills/rebinds these and window_rows before launching; positions
+            # remains the query's absolute RoPE position, NOT the history length.
+            w.update(draft_rows=torch.full((T, 5), -1, dtype=torch.int32, device=dev),
+                     draft_history_len=torch.zeros(T, dtype=torch.int32, device=dev))
         self.engram = engram_kv is not None
         if self.engram:
             w.update(engram_kv_tensors(reader(ckpt), engram_kv[2] if len(engram_kv) > 2 else layer + 1, tp, rank, dev,
@@ -759,6 +768,8 @@ class StaticAttn(MhcMixin):
         if XFLAG:
             assert mhc and "-DSTATIC_NO_START_BARRIER" in flags, "DSV41_X_FLAG: mHC in the kernels, a serving build"
             flags.append("-DSTATIC_X_FLAG")
+        if self.draft_full_context:
+            flags.append("-DDSV41_DRAFT_FULL_CONTEXT=1")
         # the index layers' scores by tcgen05 MMAs (tasks/indexer_score.cuh IS_TCGEN05, from mirage-opt: the same y bits, 1.4 to
         # 4.6 us less a layer); DSV41_STATIC_IS_TCGEN05=1 turns it on here (default off: this tree's measured builds)
         if os.environ.get("DSV41_STATIC_IS_TCGEN05", "0") != "0" and self.variant not in ("swa", "reuse"):

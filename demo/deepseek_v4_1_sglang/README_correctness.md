@@ -1,0 +1,95 @@
+# DSpark correctness gates (2026-12-11)
+
+This is a **correctness report, not a throughput benchmark**. Tested on the real
+bench32 code sample id 0: 27,992 prompt tokens, temperature 0, TP8, 40 target
+layers, DeepSeek-V4.1-Flash-1017. The current build has **eight physical rows,
+six semantic verify rows and five DSpark proposal rows**; this is not a claim
+that physical T=6 is implemented.
+
+## Verified results
+
+| Gate | Observed result |
+|---|---|
+| Same-state batched verify vs sequential | 80/80 blocks, all 8 ranks |
+| Compared at every block | All six full-vocabulary logits, all 40 layers, valid committed KV/index/compressor state: bit-exact |
+| Separate-process free-running regression | 800 serial steps; 130 real DSpark blocks; 557/557 output IDs equal the independent serial prefix |
+| Free-running acceptance | 421/650 = 64.7692%; raw mean accept length including bonus 4.23846 |
+| Original SGLang same-token-prefix comparison | 124 blocks; local 380/620 = 61.2903%, stock 383/620 = 61.7742% |
+| Absolute same-prefix acceptance gap | 0.4839 percentage points |
+| Draft proposal equality on that prefix | 559/620 token IDs; all five proposals equal in 91/124 blocks |
+
+The same-prefix comparison deliberately advances on stock output tokens, but
+computes actual local proposals and local verification. It is **not** a
+free-running correctness proof; the separate 557-ID test supplies that proof.
+The first stock block was skipped because four serial warm steps put both
+implementations at stock block 1, position 27997.
+
+## Fixes and remaining limits
+
+The six-stage ring formerly placed weight scale stage 5 and intermediate scale
+stage 0 in the same TMEM columns `[272,280)`. A measured rank-4 expert-30 W2
+output tile had relative RMS error 99.96465 against a CPU oracle while the
+serial result, other 39 output tiles and the inputs matched exactly. Intermediate
+scales now start at column 280 for that configuration; disjointness is asserted.
+Other repaired paths include the 128-history + 5-draft attention key set,
+full draft mailbox reset, actual-history Engram inputs, all-row eager Engram
+normalization input, warm-cache isolation, position/capacity handling and
+per-parity compressor commit. See FINDINGS 13.ar.355–388 for individual evidence.
+
+**Exact SGLang numerical identity is not established.** On identical token
+prefixes, target argmax matched at 497/507 steps. At the first fork, position
+28007/input 362, token 12947 has logit 27.875 in both implementations; token
+9359 is 27.75 locally and 28.0 in stock. The resulting top-1 changes. This
+measures the gap but does not prove its source or dismiss it as harmless rounding.
+A later graph-copy layer observer changed stock outputs and failed trace-count
+reconciliation; its artifacts are diagnostic only (FINDINGS 13.ar.389).
+
+## Reproduction
+
+Use existing real prompt/cache fixture and observed prompt-tail target-hidden
+context. Do not use a random-input smoke run as a correctness result.
+
+```bash
+python3 demo/deepseek_v4_1_sglang/run_spec_correctness.py \
+  --inputs /opt/dlami/nvme/saboxu/golden/r0v5 \
+  --draft-context /opt/dlami/nvme/saboxu/runs/stock_prefill_context_20261211/context_rank00.pt \
+  --out /opt/dlami/nvme/saboxu/runs/spec_correctness_reproduction
+```
+
+The runner defaults to the measured sequence: strict 80-block state audit,
+800-step independent serial baseline, then 130-block free-running spec. It uses
+bounded subprocesses and only terminates its own process group on timeout.
+The wrapper's syntax/help and CPU controls were tested; the measured GPU runs
+used equivalent retained worker scripts `/tmp/verify80_scale_fix.sh` and
+`/tmp/scale_fix_full512_chain.py`, not a fresh full execution of this wrapper.
+Serialize your own GPU runs; never stop another tenant's process.
+
+CPU-only algebra/layout controls:
+
+```bash
+python3 -I demo/deepseek_v4_1_sglang/correctness/test_same_prefix_contracts.py
+```
+
+Measured: 48 parity-commit, 9 index-page, 16 scale-layout and 390 history-key cases
+pass. These controls are independent small models of invariants, not substitutes
+for source linkage or GPU regression.
+
+## Artifact paths
+
+Under `/opt/dlami/nvme/saboxu/runs/`:
+
+- `e2e40_verify80_scale_fix.plgNqI/verify_blocks_audit.jsonl`
+- `e2e40_serial800_scale_fix.9CI6pN/serial_output_ids.json`
+- `e2e40_spec130_scale_fix.SpeYuD/spec_blocks.json` and `spec_output_ids.json`
+- `scale_fix_full512_result.json`
+- `e2e40_stock_teacher124.Kon9Tw/stock_teacher_summary.json` and `stock_teacher_blocks.json`
+- Original baseline: `sgl_dspark_b1_20261211_040145/bench32_row0`
+- Stock live logits: `stock_live_verify_logits_20261211/verify_p28003.pt`
+
+No speed claim is made from the logged audit times. Throughput comparisons need
+separate interleaved, repeated A/B measurement with correctness gates still green.
+
+## Branch
+
+User instruction on 2026-12-11: all ongoing changes and pushes use **ds41_mega**.
+The older `mega_dspark` skill target is superseded; do not force-push it.

@@ -804,6 +804,15 @@ def eg_next_x_into(out, sm, L, d):
     return _apply_pre_into(out, sk["R_flat"], sk["pre"], L, "attn", d)
 
 
+def eg_next_x_batch_into(out, sm, L, d):
+    """All-row fallback for a boundary without in-kernel NX; preserve row math."""
+    cf = sm.bufs[0]["hc_coef"].view(torch.float32).reshape(T, -1)
+    streams = sm.w["streams_eg"].view(T, HC * HID)
+    for row_index in range(T):
+        _apply_pre_into(out[row_index], streams[row_index], cf[row_index, :HC], L, "attn", d)
+    return out
+
+
 EG_EMB = {}
 if EG_ON:
     def _eg_rows(src):
@@ -912,6 +921,11 @@ if SHARE_TABLES:
         _HP_TAB_BUF = _tb
 t0 = time.perf_counter()
 _phase_t = {}
+# Every compiled RoPE/cache table must cover the full requested trajectory.
+_spec_capacity = int(os.environ.get("DSV41_E2E_SPEC_WARM", "0")) + 6 * int(os.environ.get("DSV41_E2E_SPEC", "0"))
+_RUN_MAX_POS = pos + max(8, _GEN_N, _spec_capacity) + T + 16
+if RANK == 0:
+    log("[capacity] start=%d requested_last=%d graph_rows=%d" % (pos, _RUN_MAX_POS, T))
 def _ph(k, t):
     _phase_t[k] = _phase_t.get(k, 0.0) + (time.perf_counter() - t)
 # -- MoE weight prefetch: 1.8 s of the 2.0 s a StaticMoE takes is reading its weights (measured, [moe-ph]). The
@@ -935,7 +949,7 @@ for L in range(a.layers):
         _egattn = (_kvv, _kvmc, L + 1)
     # (FINDINGS 12.59.6) the Engram kv's generation: the attention kernel writes it, the gate reads it, both on the
     # device (% 3). Only the Engram layers: a layer with no kv has nothing to index.
-    sa = Lm.StaticAttn(L, a.checkpoint, RANK, WORLD, dev, a.out, pos + 8, sources, _pdl_l, pool, None,
+    sa = Lm.StaticAttn(L, a.checkpoint, RANK, WORLD, dev, a.out, _RUN_MAX_POS, sources, _pdl_l, pool, None,
                        mhc=MHC, stats=False, engram_kv=_egattn, weights_from=None,
                        step_gen=(STEP_GEN if (_egattn is not None or L in EG_HOST) else None))
     _ph("StaticAttn", _t_ph)
@@ -997,7 +1011,7 @@ for L in range(a.layers):
             # are the main layers' -- sharing them corrupted the module load (SIGSEGV in _load_static).
             _dout = os.path.join(a.out, "draft")
             os.makedirs(_dout, exist_ok=True)
-            _d = Lm.StaticAttn(_st, a.checkpoint, RANK, WORLD, dev, _dout, pos + 8, _dsources, bool(a.pdl), _dpool, None,
+            _d = Lm.StaticAttn(_st, a.checkpoint, RANK, WORLD, dev, _dout, _RUN_MAX_POS, _dsources, bool(a.pdl), _dpool, None,
                                mhc=MHC, stats=False, name_prefix=_pfx, cfg_override=_dcfg)
             _ph("DraftAttn", _t_d)
             if RANK == 0 and _st == 0:
@@ -1034,7 +1048,7 @@ for L in range(a.layers):
             _t_c = time.perf_counter()
             _cdir = os.path.join(a.out, "draft_ctl")
             os.makedirs(_cdir, exist_ok=True)
-            DRAFT_CTL = Lm.StaticAttn(0, a.checkpoint, RANK, WORLD, dev, _cdir, pos + 8, _dsources, bool(a.pdl),
+            DRAFT_CTL = Lm.StaticAttn(0, a.checkpoint, RANK, WORLD, dev, _cdir, _RUN_MAX_POS, _dsources, bool(a.pdl),
                                       _dpool, None, mhc=MHC, stats=False, name_prefix="layers.0")
             _ph("DraftCtl", _t_c)
             if RANK == 0:
@@ -1096,6 +1110,17 @@ for L in range(a.layers):
         # seeding state can lag: the ring the drafter reads is always the last 128 real positions.
         _DHIST = []
 
+        _draft_context_file = os.environ.get("DSV41_DRAFT_CONTEXT_FILE")
+        if _draft_context_file:
+            _ctx = torch.load(_draft_context_file, map_location="cpu", weights_only=True)
+            _ctx_pos = _ctx["positions"].long().tolist()
+            assert _ctx["main_x"].shape == (len(_ctx_pos), HID)
+            assert _ctx_pos == list(range(pos - len(_ctx_pos), pos)), "draft context must end before eager token"
+            assert len(_ctx_pos) == min(128, pos), "full real prompt tail required"
+            _DHIST.extend((int(_p), _m.float().clone()) for _p, _m in zip(_ctx_pos, _ctx["main_x"]))
+            if RANK == 0:
+                log("[draft-context] loaded actual stock main_x positions %d..%d" % (_ctx_pos[0], _ctx_pos[-1]))
+
         def _his_add(_P, _mx):
             # (13.ar.351) POSITION-DEDUP: the seed re-adds the warm s newest position; a duplicate shifts the
             # rebuilt 128-row window by one and every later block stays shifted (measured: 4/5, 3/5 then 0/5 x8).
@@ -1125,6 +1150,9 @@ for L in range(a.layers):
                     DRAFT[_st].tables_shared = True
                     DRAFT[_st].w["positions"].copy_(_pos)
                     DRAFT[_st].w["window_loc"][:T].copy_(torch.tensor(_loc, dtype=torch.int32, device=dev))
+                    if "draft_rows" in DRAFT[_st].w:
+                        DRAFT[_st].w["draft_rows"].fill_(-1)
+                        DRAFT[_st].w["draft_history_len"].zero_()
                     _draft_reset(DRAFT[_st])
                     DRAFT[_st].run(_xf, _pos, None)
                     _dsect()
@@ -1160,7 +1188,15 @@ for L in range(a.layers):
                 # staging window_loc, and a prefix fill that inherits that state writes the anchor s KV into the
                 # STAGING rows (W+t) instead of the ring (p % W) -- the next block s ring entry is then stale. That
                 # is why block 0 (seeded before any draft forward) accepted 3/5 and every later block 0/5.
-                DRAFT[_st].tables_shared = False
+                # Explicit shared-ring addresses: Python default window_tables
+                # uses t*W+p%W, which is wrong for multi-row prefix commits.
+                DRAFT[_st].tables_shared = True
+                DRAFT[_st].w["positions"].copy_(_pos)
+                DRAFT[_st].w["window_loc"].copy_((_pos % _W_TAB).to(torch.int32))
+                DRAFT[_st].w["window_rows"].copy_((_pos[:, None] - torch.arange(_W_TAB, device=dev)) % _W_TAB)
+                if "draft_rows" in DRAFT[_st].w:
+                    DRAFT[_st].w["draft_rows"].fill_(-1)
+                    DRAFT[_st].w["draft_history_len"].zero_()
                 _draft_reset(DRAFT[_st])
                 DRAFT[_st].run(_xf, _pos, None)
                 _dsect()
@@ -1229,7 +1265,16 @@ for L in range(a.layers):
             # plus 123 ring rows (positions _P, _P-1, ...). The earlier causal tables gave row 0 only two
             # real KVs (its own + the anchor) against the official's six, which is the direction of the
             # measured o magnitude deficit.
-            if os.environ.get("DSV41_E2E_DRAFT_CAUSAL", "0") != "0":
+            _full_context = os.environ.get("DSV41_DRAFT_FULL_CONTEXT", "0") == "1"
+            if _full_context:
+                # History and current draft keys are separate: 128+5, not 123+5.
+                _hist_positions = [p for p, _ in _DHIST if p <= int(_P)]
+                _keep = _hist_positions[-_W_TAB:]
+                assert _keep == list(range(int(_P) - len(_keep) + 1, int(_P) + 1))
+                _history_len = len(_keep)
+                _one_history = [((int(_P) - j) % _W_TAB) for j in range(_W_TAB)]
+                _rows = _one_history * T
+            elif os.environ.get("DSV41_E2E_DRAFT_CAUSAL", "0") != "0":
                 _rows = []
                 for _t_ in range(T):
                     _rows += [_W_TAB + _j_ for _j_ in range(_t_, -1, -1)]
@@ -1251,6 +1296,9 @@ for L in range(a.layers):
                 _atts[_st].w["positions"].copy_(_pos)
                 _atts[_st].w["window_loc"][:T].copy_(torch.tensor(_loc, dtype=torch.int32, device=dev))
                 _atts[_st].w["window_rows"][:T].copy_(torch.tensor(_rows, dtype=torch.int32, device=dev).view(T, _W_TAB))
+                if _full_context:
+                    _atts[_st].w["draft_rows"].copy_(torch.arange(_W_TAB, _W_TAB + 5, dtype=torch.int32, device=dev).expand(T, -1))
+                    _atts[_st].w["draft_history_len"].fill_(_history_len)
             if os.environ.get("DSV41_E2E_DBBIND", "0") != "0" and RANK == 0:
                 # (13.ar.344) the x-binding probe: is the graph tensor "x" really reading the launch s x?
                 _a0 = _atts[0]
@@ -1267,7 +1315,19 @@ for L in range(a.layers):
                 log("[db] x absmean %.5f pos %s R absmean %.5f" % (
                     float(x_c.float().abs().mean()), _pos[:4].tolist(), float(_R.float().abs().mean())))
             _DSYNC = os.environ.get("DSV41_E2E_DRAFT_FULLSYNC", "0") != "0"
+            _draft_audit = os.environ.get("DSV41_DRAFT_AUDIT", "0") == "1"
+            if _draft_audit and RANK == 0:
+                _audit_dir = os.path.join(a.out, "draft_audit")
+                os.makedirs(_audit_dir, exist_ok=True)
+                torch.save(dict(start_pos=int(_P), bonus=int(_toks[0]), positions=_pos.cpu(),
+                                history_positions=[p for p, _ in _DHIST[-128:]],
+                                main_x=torch.stack([m for _, m in _DHIST[-128:]]),
+                                input_x=x_c.detach().cpu(), input_R=_R.detach().cpu()),
+                           os.path.join(_audit_dir, "p%d_input.pt" % int(_P)))
             for _st in range(3):
+                if _draft_audit and RANK == 0:
+                    torch.save(dict(x=x_c.detach().cpu(), R=_R.detach().cpu()),
+                               os.path.join(_audit_dir, "p%d_st%d_input.pt" % (int(_P), _st)))
                 if _DSYNC:
                     torch.cuda.synchronize(dev)
                     dist.barrier(GROUP)
@@ -1283,6 +1343,30 @@ for L in range(a.layers):
                     _npr8.save(os.path.join(a.out, "dl_st%d_as_pre_r%d.npy" % (_st, RANK)),
                                _atts[_st].w["streams_out"].view(T, HC, HID).float().cpu().numpy())
                 _sync()
+                if _draft_audit and _st == 0:
+                    _rank_audit_dir = os.path.join(a.out, "draft_audit")
+                    os.makedirs(_rank_audit_dir, exist_ok=True)
+                    _rank_buffers = {"positions": _atts[_st].w["positions"].detach().cpu(),
+                                     "streams_out": _atts[_st].w["streams_out"].detach().cpu(),
+                                     "hc_coef": _atts[_st].bufs[0]["hc_coef"].detach().cpu()}
+                    # Saved local exchange bytes only after this rank's launch completes.
+                    # Actual generation offsets will be read from generated metadata.
+                    if getattr(_atts[_st], "exchange_view", None) is not None:
+                        _rank_buffers["exchange_raw"] = _atts[_st].exchange_view.detach().cpu()
+                    for _name in ("o_q", "wo_a_part", "wo_b_part", "oa_q", "wq_b_part", "wkv_part"):
+                        if _name in _atts[_st].bufs[0]:
+                            _rank_buffers["buf_" + _name] = _atts[_st].bufs[0][_name].detach().cpu()
+                        elif _name in _atts[_st].w:
+                            _rank_buffers["tensor_" + _name] = _atts[_st].w[_name].detach().cpu()
+                    torch.save(_rank_buffers, os.path.join(_rank_audit_dir, "p%d_st0_rank%d_buffers.pt" % (int(_P), RANK)))
+                if _draft_audit and RANK == 0:
+                    _audit = {k: _atts[_st].w[k].detach().cpu() for k in
+                              ("x_out", "streams_out", "window_cache", "window_rows", "positions", "draft_rows", "draft_history_len")
+                              if k in _atts[_st].w}
+                    for _name in ("o_q", "hc_coef", "wo_a_part", "wo_b_part", "oa_q", "wq_b_part", "wkv_part"):
+                        if _name in _atts[_st].bufs[0]:
+                            _audit["buf_" + _name] = _atts[_st].bufs[0][_name].detach().cpu()
+                    torch.save(_audit, os.path.join(_audit_dir, "p%d_st%d_attn.pt" % (int(_P), _st)))
                 # (13.ar.334) THE MAIN S SUBLAYER SHAPE (what _prepare_sublayers feeds StaticMoE): the attention s
                 # post writes the FFN s input as w["x_out"] (the normed hc collapse) and the FFN s residual as
                 # w["streams_out"]. run() s return value is w["y"], which under mHC is a MARKER (zero here): the
@@ -1297,6 +1381,12 @@ for L in range(a.layers):
                 _dsect()
                 _wait(_moes[_st], "draft moe %d" % _st)
                 _sync()
+                if _draft_audit and RANK == 0:
+                    _audit = {k: _moes[_st].w[k].detach().cpu() for k in ("x_out", "streams_out", "h_pre", "logits") if k in _moes[_st].w}
+                    for _name in ("pairs", "scores", "hc_coef", "sum_store"):
+                        if _name in _moes[_st].bufs[0]:
+                            _audit["buf_" + _name] = _moes[_st].bufs[0][_name].detach().cpu()
+                    torch.save(_audit, os.path.join(_audit_dir, "p%d_st%d_moe.pt" % (int(_P), _st)))
                 # (13.ar.328) THE MAIN S STREAM CHAIN: the next layer s R is the MOE s streams_out (R = mR), and the
                 # next layer s x is the MOE s x_out -- the mHC post s NEXT INPUT (normed by the gamma_next) -- not
                 # the moe s raw y (13.ar.329).
@@ -1930,6 +2020,12 @@ def _sublayer(i: int) -> None:
     # one that needs the gathered rows: the condition is the gate's, not its negation. Passing None here left the
     # attention's gather reading a buffer nothing had written, which is what made R'' differ by 0.0069 -- the
     # in-kernel NX block was never the problem.
+    if os.environ.get("DSV41_TARGET_LAYER_EXPORT"):
+        # These copies become graph nodes during capture, refreshed on replay.
+        # Actual p and cloned inputs are checked against the requested row later.
+        globals().setdefault("_TARGET_LAYER_WRITES", {})[i] = dict(x=xx.detach().clone(), R=R.detach().clone(), positions=p.detach().clone())
+    if globals().get("_BRANCH_CAPTURE_INPUTS") is not None and i in (0, 1, 14):
+        globals()["_BRANCH_CAPTURE_INPUTS"][i] = dict(x=xx.detach().clone(), R=R.detach().clone())
     ai.run(xx, p, R, emb=(EG_EMB.get(i) if ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else None))
     if not _CAP:
         _wait(ai, f"attn L{i}")
@@ -2096,7 +2192,7 @@ def _segment(lo: int, hi: int) -> None:
                 # difference from the host path is "a captured copy instead of a captured chain".
                 X_EG[0].copy_(X_EG_STAGE[i])
             else:
-                eg_next_x_into(X_EG[0], moe[i - 1], i, dev)
+                eg_next_x_batch_into(X_EG, moe[i - 1], i, dev)
             # (13.ar.35) with EG_NX_INK the kernel's own gate wrote x_out for this attention: read it where the MoE
             # left it, and this segment derives nothing at all.
             _SX = moe[i - 1].w["x_out"] if EG_NX_INK else X_EG
@@ -2425,6 +2521,66 @@ def _pdl_edges(g, *, cross_layer_edges=0) -> None:
         log("[pdl] failed (%r)" % (e,))
 
 
+def _reset_step_modules():
+    """Reset all executed target modules, on the current launch stream, before a whole-chain pass."""
+    if os.environ.get("DSV41_E2E_STEP_RESET", "0") != "0":
+        # (rebuild 2026-12-10) ONE RESET PER STEP, on the launch stream, before any of the step s launches: the
+        # serving build s kernel_begin resets only 2-3 slots and never the 0xFF-prefilled ones (13.ar.242), so a
+        # decode step read the previous step s counters/slots and recomputed it (13.ar.234-245). The sync is what
+        # makes it a step boundary: every rank s reset has landed before any rank writes into the exchange region.
+        _mods = globals().get("_STEP_RESET_MODS")
+        if _mods is None:   # (the eager step runs before the GEN setup: build the list on first use)
+            _mods = [m for m in (list(attn) + list(moe) + list(ATTN_TAIL) + list(attn_post)
+                                 + ([f[0] for f in FSUB] if FUSE else []))
+                     if getattr(m, "sk", None) is not None]
+            globals()["_STEP_RESET_MODS"] = _mods
+        _st_rst = torch.cuda.current_stream().cuda_stream
+        _rmode = int(os.environ.get("DSV41_E2E_STEP_RESET", "1"))
+        _t0r = time.perf_counter()
+        if _rmode == 1 and len(_mods) > 1:
+            # (rebuild 2026-12-10, 13.ar.251) ONE LAUNCH A STEP: every module s entries collected once, the blob
+            # handed to the first module, whose fill kernel the step fires. 80 launches -> 1.
+            if globals().get("_SRST_OWNER") is None:
+                _blob = b"".join(_la.sk.reset_export(1) for _la in _mods)
+                _owner = _mods[0]
+                _owner.sk.reset_share(_blob)
+                torch.cuda.synchronize(dev)
+                globals()["_SRST_OWNER"] = _owner
+                if RANK == 0:
+                    log("[srst] shared reset list: %d modules, %d bytes" % (len(_mods), len(_blob)))
+            globals()["_SRST_OWNER"].sk.reset_fire(_st_rst)
+        else:
+            for _la in _mods:
+                if _rmode >= 2:
+                    _la.sk.reset_state_mode(_st_rst, _rmode)
+                else:
+                    _la.sk.reset_state(_st_rst)
+        # Engram KV is an external symmetric allocation, NOT a module reset
+        # entry. With reader REARM disabled, every generation otherwise retains
+        # finite old inputs and a gate may consume them before this step's gather.
+        if os.environ.get("DSV41_RESET_EXTERNAL_ENGRAM", "1") != "0":
+            for _kv_view, _kv_keep, _kv_mc in EG_KV.values():
+                _kv_keep[0].fill_(0xFF)
+        _t1r = time.perf_counter()
+        # (rebuild 2026-12-10, 13.ar.255) DEVICE-ORDERED RENDEZVOUS instead of sync + host barrier: the all-reduce is
+        # queued on the launch stream behind the reset kernel, so this rank s part of it can only complete after its
+        # reset has, and the collective completes only when every rank contributed -- i.e. when every rank s reset is
+        # done. The host barrier this replaces showed multi-millisecond spikes from rank skew (13.ar.252-254).
+        _rdt = globals().get("_RST_RDV")
+        if _rdt is None:
+            _rdt = torch.zeros(1, dtype=torch.int32, device=dev)
+            globals()["_RST_RDV"] = _rdt
+        if WORLD > 1:
+            dist.all_reduce(_rdt, op=dist.ReduceOp.SUM)
+        else:
+            torch.cuda.current_stream().synchronize()
+        _t2r = time.perf_counter()
+        _t3r = _t2r
+        if RANK == 0 and os.environ.get("DSV41_E2E_STEP_RESET_TIME"):
+            log("[srst] step %d: queue %.0f us, drain %.0f us, barrier %.0f us (%d modules)"
+                % (_STEP_NO[0], (_t1r - _t0r) * 1e6, (_t2r - _t1r) * 1e6, (_t3r - _t2r) * 1e6, len(_mods)))
+
+
 def capture_graph() -> None:
     """One uncaptured pass over every segment (the warm-up a capture needs), then one graph per segment. The first
     segment's graph opens with a reset_gen: every replay then starts at launch number 1, which is what the kernel's
@@ -2441,13 +2597,24 @@ def capture_graph() -> None:
             if 0 < _L < a.layers:
                 X_EG_STAGE[_L] = eg_next_x(moe[_L - 1], _L, dev).clone()
         torch.cuda.synchronize(dev)
+    # Warmup below is an actual execution, unlike graph recording. It must
+    # obey the same counter/mailbox reset contract as step().
+    torch.cuda.synchronize(dev)
+    if WORLD > 1:
+        dist.barrier(GROUP)
+    Lm.set_launch_stream()
+    _reset_step_modules()
     _CAP = True
     try:
         _SX, _SR = _seg_entry(0)
         for k, (lo, hi) in enumerate(_SEGS):
             if k:
                 _SX, _SR = _seg_entry(lo)
+            if os.environ.get("DSV41_CAPTURE_GATE_LOG", "0") == "1":
+                log("[capture-gate] segment %d warmup begin layers %d..%d" % (k, lo, hi))
             _segment(lo, hi)
+        if os.environ.get("DSV41_CAPTURE_GATE_LOG", "0") == "1":
+            log("[capture-gate] warmup enqueued; waiting for device completion")
         torch.cuda.synchronize(dev)
         _G = []
         for k, (lo, hi) in enumerate(_SEGS):
@@ -2733,56 +2900,7 @@ def step():
         # rank's own streams only; this orders the ranks.
         dist.barrier()
     Lm.set_launch_stream()                   # (all 80 launches are on this step's stream: cached, see _launch)
-    if os.environ.get("DSV41_E2E_STEP_RESET", "0") != "0":
-        # (rebuild 2026-12-10) ONE RESET PER STEP, on the launch stream, before any of the step s launches: the
-        # serving build s kernel_begin resets only 2-3 slots and never the 0xFF-prefilled ones (13.ar.242), so a
-        # decode step read the previous step s counters/slots and recomputed it (13.ar.234-245). The sync is what
-        # makes it a step boundary: every rank s reset has landed before any rank writes into the exchange region.
-        _mods = globals().get("_STEP_RESET_MODS")
-        if _mods is None:   # (the eager step runs before the GEN setup: build the list on first use)
-            _mods = [m for m in (list(attn) + list(moe) + list(ATTN_TAIL) + list(attn_post)
-                                 + ([f[0] for f in FSUB] if FUSE else []))
-                     if getattr(m, "sk", None) is not None]
-            globals()["_STEP_RESET_MODS"] = _mods
-        _st_rst = torch.cuda.current_stream().cuda_stream
-        _rmode = int(os.environ.get("DSV41_E2E_STEP_RESET", "1"))
-        _t0r = time.perf_counter()
-        if _rmode == 1 and len(_mods) > 1:
-            # (rebuild 2026-12-10, 13.ar.251) ONE LAUNCH A STEP: every module s entries collected once, the blob
-            # handed to the first module, whose fill kernel the step fires. 80 launches -> 1.
-            if globals().get("_SRST_OWNER") is None:
-                _blob = b"".join(_la.sk.reset_export(1) for _la in _mods)
-                _owner = _mods[0]
-                _owner.sk.reset_share(_blob)
-                torch.cuda.synchronize(dev)
-                globals()["_SRST_OWNER"] = _owner
-                if RANK == 0:
-                    log("[srst] shared reset list: %d modules, %d bytes" % (len(_mods), len(_blob)))
-            globals()["_SRST_OWNER"].sk.reset_fire(_st_rst)
-        else:
-            for _la in _mods:
-                if _rmode >= 2:
-                    _la.sk.reset_state_mode(_st_rst, _rmode)
-                else:
-                    _la.sk.reset_state(_st_rst)
-        _t1r = time.perf_counter()
-        # (rebuild 2026-12-10, 13.ar.255) DEVICE-ORDERED RENDEZVOUS instead of sync + host barrier: the all-reduce is
-        # queued on the launch stream behind the reset kernel, so this rank s part of it can only complete after its
-        # reset has, and the collective completes only when every rank contributed -- i.e. when every rank s reset is
-        # done. The host barrier this replaces showed multi-millisecond spikes from rank skew (13.ar.252-254).
-        _rdt = globals().get("_RST_RDV")
-        if _rdt is None:
-            _rdt = torch.zeros(1, dtype=torch.int32, device=dev)
-            globals()["_RST_RDV"] = _rdt
-        if WORLD > 1:
-            dist.all_reduce(_rdt, op=dist.ReduceOp.SUM)
-        else:
-            torch.cuda.current_stream().synchronize()
-        _t2r = time.perf_counter()
-        _t3r = _t2r
-        if RANK == 0 and os.environ.get("DSV41_E2E_STEP_RESET_TIME"):
-            log("[srst] step %d: queue %.0f us, drain %.0f us, barrier %.0f us (%d modules)"
-                % (_STEP_NO[0], (_t1r - _t0r) * 1e6, (_t2r - _t1r) * 1e6, (_t3r - _t2r) * 1e6, len(_mods)))
+    _reset_step_modules()
     if DRIFT_US is not None and RANK == DRIFT_US[0]:   # (12.59.10) this rank starts its step late: the drift injection
         torch.cuda._sleep(int(DRIFT_US[1] * 1e-6 * _DRIFT_CLK))
     if HOP_ON and HOP is not None and HOP_RESET:
@@ -2836,7 +2954,7 @@ def step():
                 # re-derivation; a plain cut takes its entry from the previous hop's fixed buffers.
                 torch.cuda.synchronize(dev)
                 if (not EG_ASYNC) and EG_ON and lo in EG_LAYERS and not EG_X_ON:
-                    eg_next_x_into(X_EG[0], moe[lo - 1], lo, dev)
+                    eg_next_x_batch_into(X_EG, moe[lo - 1], lo, dev)
                     # (12.62.67) R'' too, exactly as the eager path below does. _seg_entry bound R_EG's POINTER into
                     # the graph, so replaying without this refreshes x and leaves R'' at its CAPTURE-TIME contents:
                     # the Engram layer then mixes the wrong residual, and the answer drifts with the number of
@@ -3029,13 +3147,16 @@ def step():
     _SX, _SR = _seg_entry(0)
     for i in range(a.layers):
         if EG_ON and i in EG_LAYERS:
-            if EG_X_ON:
+            if EG_X_ON or EG_NX_INK:
+                # Same boundary as _segment(): in-kernel NX produced ALL T rows.
+                # The old eager path ignored NX and overwrote only X_EG[0],
+                # leaving verify rows 1..T-1 zero before L1/L14 attention.
                 pass
             else:
-                if not EG_ASYNC:                 # (the device-side re-derivation needs no host sync, FINDINGS 12.53.3)
+                if not EG_ASYNC:
                     torch.cuda.synchronize(dev)
-                eg_next_x_into(X_EG[0], moe[i - 1], i, dev)
-            _SX = X_EG
+                eg_next_x_batch_into(X_EG, moe[i - 1], i, dev)
+            _SX = moe[i - 1].w["x_out"] if EG_NX_INK else X_EG
             if EG_X_ON:
                 _SR = moe[i - 1].w["streams_eg"].view(T, HC, HID)
             elif RBIND:
@@ -3073,9 +3194,11 @@ def _draft_reset(mod):
     second launch reuses the first launch s counters/scratch: measured via the KV (non-rope columns frozen at
     the seed s main_x even with x scaled 100x)."""
     if getattr(mod, "sk", None) is not None:
-        # mode 2: counters + 0xFF slots only, no exchange region -- the main chain resets the exchange with a
-        # rendezvous after it; a bare per-launch exchange reset deadlocked (measured, first attempt).
-        mod.sk.reset_state_mode(torch.cuda.current_stream().cuda_stream, 2)
+        # All mailbox generations must be sentinel-filled as well: this build
+        # has no reader REARM, so mode2 permits stale finite slots after wrap.
+        # Every rank drains reset before rendezvous; no publisher can race a peer reset.
+        _draft_reset_mode = int(os.environ.get("DSV41_DRAFT_RESET_MODE", "0"))
+        mod.sk.reset_state_mode(torch.cuda.current_stream().cuda_stream, _draft_reset_mode)
         # (13.ar.351) DRAIN the reset before lining the ranks up: a bare host barrier lets a rank s next launch
         # race a peer s reset through the exchange, which makes the draft s cross-rank sum timing-dependent
         # (measured: identical greedy runs produced different drafts even with per-launch device syncs).
@@ -4055,6 +4178,7 @@ if _GEN_N > 0:
         def _block_launch(_toks, _P):
             """One launch verifying _toks (rows 0.._NB-1) at positions _P..: returns the rows' argmax."""
             assert len(_toks) == _NB
+            assert _P + T <= attn[0].w["freqs_cis"].shape[0], "RoPE capacity exhausted before verify block"
             # (fix 13.ar.288) DO NOT set _GEN_PENDING: step() then runs positions.add_(1) (the gen loop's own
             # advance), and the rows would be verified at p+1 -- the measured symptom was the row 0 of a block
             # reading an even position (no ckv fire, an empty group row, the state slots parity-flipped).
@@ -4088,20 +4212,24 @@ if _GEN_N > 0:
                         _loc.append(7 * _w + _t)
                         _rows += [_w + _t] * _w
                 _HP_TAB_PIN.copy_(torch.tensor(_loc + _rows, dtype=torch.int32))
-            if EG_ON:
-                for _L in sorted(EG_HOST):
-                    if _L >= a.layers:
-                        continue
-                    for _t in range(_NB):
-                        _f = os.path.join(PRE, "layers", "step%d" % (_P + _t - 27991),
-                                          "L%02d_eg_emb.f32" % EG_HOST[_L])
-                        if os.path.exists(_f):
-                            _row = torch.from_numpy(_np.fromfile(_f, dtype=_np.float32)).to(dev).bfloat16()
-                            EG_EMB[_L][_t].copy_(_row)
+            if _spec_eg is not None:
+                _spec_engram_candidates(list(_toks))
+            elif EG_ON:
+                raise RuntimeError("spec verify requires actual-history Engram inputs; fixture-by-position is invalid after rejected drafts")
             torch.cuda.synchronize(dev)
             step()
             torch.cuda.synchronize(dev)
             return [int(torch.argmax(_GEN_LOGITS[_t]).item()) for _t in range(_NB)]
+
+        def _valid_index_rows(_tensor, _valid):
+            # Index KV is page-packed: [128*64 data bytes |128*4 scale bytes],
+            # not physically interleaved [128,68]. Compare only logical rows.
+            _cap = _tensor.shape[1]
+            _valid = min(int(_valid), int(_cap))
+            _pages = _tensor.contiguous().view(torch.uint8).reshape(-1, 128 * 68)
+            _data = _pages[:, :128*64].reshape(-1, 64)[:_valid]
+            _scale = _pages[:, 128*64:].reshape(-1, 4)[:_valid]
+            return torch.cat((_data, _scale), dim=1)
 
         def _commit(_P, _k):
             """The accepted rows 0.._k: the state copy _k becomes the ring (copy 0); their window staging rows go
@@ -4111,7 +4239,13 @@ if _GEN_N > 0:
             for _sa in attn:
                 _st = _sa.w.get("cmp_state")
                 if _st is not None:
-                    _st[0].copy_(_st[_k])
+                    # Each staged compressor copy writes only (P+j)%ratio.
+                    # Copying the whole final copy also copied an unwritten/stale
+                    # opposite parity. Commit the last accepted writer per parity.
+                    for _parity in range(_st.shape[1]):
+                        _writers = [j for j in range(_k + 1) if (_P + j) % _st.shape[1] == _parity]
+                        if _writers:
+                            _st[0, _parity].copy_(_st[_writers[-1], _parity])
                 _wc = _sa.w.get("window_cache")
                 if _wc is not None:
                     _flat = _wc.view(-1, _wc.shape[-1])
@@ -4124,11 +4258,64 @@ if _GEN_N > 0:
         _GOLD = [201] + _fl            # 201: the eager step s token; _fl: the tokens forced into the steps after it
         _emitted = [_tok0]
         _PERF = []
+        _SPEC_DYNAMIC_EG = os.environ.get("DSV41_E2E_SPEC_DYNAMIC_EG", "1") != "0"
+        _spec_eg = None
+        if EG_ON and _SPEC_DYNAMIC_EG:
+            from spec_engram_inputs import SpecEngramInputs
+            assert len(ids) == pos, "spec Engram prompt must match the prefill dump's token count"
+            _spec_eg = SpecEngramInputs(a.checkpoint, tok, dev)
+            _eg_gate = _spec_eg.assert_fixture(ids, dec_tok, {
+                host: os.path.join(PRE, "layers", "step1", "L%02d_eg_emb.f32" % layer)
+                for host, layer in EG_HOST.items() if layer < a.layers})
+            if RANK == 0:
+                log("[spec-engram] initial fixture bit-equal: %s" % _eg_gate)
+        _reference_path = os.environ.get("DSV41_E2E_SPEC_REFERENCE")
+        _spec_ref_ids = json.load(open(_reference_path)) if _reference_path else None
+        if _spec_ref_ids is not None:
+            assert int(_spec_ref_ids[0]) == int(dec_tok)
+            assert int(_spec_ref_ids[1]) == int(_tok0)
+
+        def _spec_engram_candidates(_toks):
+            if _spec_eg is None:
+                return
+            # The outstanding bonus is not target-processed yet. Rejected candidates
+            # never enter the next call's history.
+            _prefix = list(ids) + [int(dec_tok)] + list(_emitted[:-1])
+            _eg_rows_now = _spec_eg.rows_for(_prefix, _toks)
+            for _host, _values in _eg_rows_now.items():
+                if _host in EG_EMB and _host < a.layers:
+                    EG_EMB[_host][:len(_toks)].copy_(_values)
+
+        def _spec_cache_mapping(_verify):
+            # Sequential warm is one real sequence plus independent scratch rows.
+            # Verify is one causal candidate chain with shared position-addressed KV.
+            for _sa in attn:
+                _pg = _sa.w.get("compress_pages")
+                if _pg is not None:
+                    _cp = torch.arange(_pg.shape[1], device=dev, dtype=_pg.dtype)
+                    if _verify:
+                        _pg.copy_(_cp.unsqueeze(0).expand_as(_pg))
+                        if T > _NB:
+                            _pg[_NB:] = _cp + 2 * _pg.shape[1]
+                    else:
+                        _pg.copy_(_cp.unsqueeze(0) + torch.arange(T, device=dev, dtype=_pg.dtype)[:, None] * _pg.shape[1])
+                _rs = _sa.w.get("req_slots")
+                if _rs is not None:
+                    _own = torch.arange(T, dtype=_rs.dtype, device=dev)
+                    _rs.copy_(_own)
+                    if _verify and T > _NB:
+                        _rs[_NB:] = T - 1
+                    _prev = _sa.w.get("state_prev")
+                    if _prev is not None:
+                        _prev.copy_((_own - 1).clamp_min(0) if _verify else _own)
+            torch.cuda.synchronize(dev)
 
         def _seq_step(_tok):
             """One ordinary sequential decode step (the gen loop's convention: position += 1, T=8 rows of the same
             token, greedy). Returns the sampled token. (13.ar.301, DSV41_E2E_SPEC_WARM)"""
+            assert int(positions[0].item()) + 1 < attn[0].w["freqs_cis"].shape[0], "RoPE capacity exhausted before warm step"
             _GEN_PENDING[0] = True
+            _spec_engram_candidates([int(_tok)])
             _ev = _emb_dev[_tok].float()
             _xn = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0v).to(torch.bfloat16)
             x[0].copy_(_xn)
@@ -4161,20 +4348,60 @@ if _GEN_N > 0:
             # (13.ar.301) THE SEQUENTIAL WARMUP: fill the draft stages' 128-row prefix KV rings with the main
             # model's own hidden from the decode positions it runs here (a fixture replay has no prefill hidden,
             # so this is the only way to give the drafter a full window before the blocks).
+            _spec_cache_mapping(False)
+            # Preserve the eager step at pos before adding later warm positions.
+            # The exported prompt tail ends at pos-1, so otherwise pos is a hole.
+            _his_add(_p0, _main_x(_main_hidden_rows([0])))
             _H3 = []
             _tokw = _emitted[-1]
             for _i in range(_WARM):
                 _prevw = _tokw
                 _tokw = _seq_step(_tokw)
+                if RANK == 0 and os.environ.get("DSV41_SPEC_LOGIT_AUDIT"):
+                    _vals, _ix = torch.topk(_GEN_LOGITS[0].float(), 8)
+                    _serial_dir = os.path.join(a.out, "serial_audit")
+                    os.makedirs(_serial_dir, exist_ok=True)
+                    _serial_rec = dict(position=int(positions[0].item()), input_token=int(_prevw),
+                                       predicted=int(_tokw), topk=list(zip(_ix.cpu().tolist(), _vals.cpu().tolist())))
+                    with open(os.path.join(_serial_dir, "p%d.json" % int(positions[0].item())), "w") as _sf:
+                        json.dump(_serial_rec, _sf)
+                _target_export = os.environ.get("DSV41_TARGET_LAYER_EXPORT")
+                if _target_export and int(positions[0].item()) == int(os.environ.get("DSV41_TARGET_LAYER_POSITION", "28007")):
+                    _target_position = int(positions[0].item())
+                    _target_payload = dict(position=_target_position,input_token=int(_prevw),predicted=int(_tokw),layers={},source="graph_copy_nodes_live_postforward")
+                    for _li,_v in globals()["_TARGET_LAYER_WRITES"].items():
+                        _pp = _v["positions"].detach().cpu().flatten()
+                        assert int(_pp[0]) == _target_position, (_li,_pp.tolist(),_target_position)
+                        _target_payload["layers"][_li] = dict(x=_v["x"][0].detach().cpu(),R=_v["R"][0].detach().cpu(),position=int(_pp[0]))
+                    assert len(_target_payload["layers"]) == a.layers
+                    if RANK == 0:
+                        os.makedirs(_target_export,exist_ok=True)
+                        torch.save(_target_payload,os.path.join(_target_export,"p%d.pt" % _target_position))
+                        log("[target-layer-export] actualgraphinputsnapshots %d layers at position%d input%d" % (a.layers,_target_position,_prevw))
+                if _spec_ref_ids is not None:
+                    _ref_index = int(positions[0].item()) - pos + 1
+                    assert _ref_index < len(_spec_ref_ids), "reference output too short for warm"
+                    if _tokw != int(_spec_ref_ids[_ref_index]):
+                        raise RuntimeError("reference warm mismatch at position %d: predicted %d expected %d; input=%d" %
+                                           (int(positions[0].item()), _tokw, int(_spec_ref_ids[_ref_index]), _prevw))
                 # (13.ar.333) the official main_hidden: the input streams' hc mean at layers 37-39
                 _H3.append(_main_hidden_rows([0]).float().cpu()[0])   # (13.ar.344) [15360], not [1,15360]
                 _emitted.append(_tokw)
+                if RANK == 0 and os.environ.get("DSV41_SPEC_SERIAL_ONLY", "0") == "1":
+                    with open(os.path.join(a.out, "serial_output_ids.json"), "w") as _serial_f:
+                        json.dump([int(dec_tok)] + list(_emitted), _serial_f)
                 if RANK == 0 and _i % 32 == 0:
                     log("[warm] step %d token %d" % (_i, _tokw))
-            _p0 = int(positions[0].item()) - 1
+            # 13.ar.356: _seq_step has already processed positions[0]. Its sampled bonus
+            # belongs at positions[0]+1. Do not relabel the newest hidden as q-1.
+            _p0 = int(positions[0].item())
             _hb = torch.stack(_H3[-128:])
             _nh = _hb.shape[0]
             _hpos0 = _p0 + 1 - _nh
+            assert _hpos0 + _nh - 1 == int(positions[0].item())
+            if RANK == 0:
+                log("[warm-position] processed=%d newest_hidden=%d next_bonus=%d" %
+                    (_p0, _hpos0 + _nh - 1, _p0 + 1))
             # (13.ar.305) the prefix rows' KV = wkv(main_x) -- the official model.py passes main_x to the attention
             # which "seeds the window KV cache" from it. main_x = main_norm(main_proj(cat of the target layers 37-39
             # hidden)).
@@ -4200,11 +4427,34 @@ if _GEN_N > 0:
                     _sync()
             if RANK == 0:
                 log("[warm] filled the draft prefix rings with %d positions %d..%d" % (_nh, _hpos0, _hpos0 + _nh - 1))
+        if os.environ.get("DSV41_SPEC_SERIAL_ONLY", "0") == "1":
+            if RANK == 0:
+                with open(os.path.join(a.out, "serial_output_ids.json"), "w") as _serial_f:
+                    json.dump([int(dec_tok)] + list(_emitted), _serial_f)
+                log("[serial-gate] %d sequential target steps complete; independent_reference=%s; no batched verify run" % (_WARM, bool(_spec_ref_ids is not None)))
+            raise SystemExit(0)
         if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
             # (13.ar.333) SEED THE DRAFT RING AT _p0: the first block's draft anchors at the last PROCESSED
             # position (model.py's start_pos), whose main_x KV is the window's newest history row (SGLang's
             # target-hidden KV inject). The eager step (or the last warm step) just produced that row.
             _draft_prefix_kv(_p0, [0])
+        _spec_cache_mapping(True)
+        _block_trace = []
+        _stock_teacher_root = os.environ.get("DSV41_STOCK_TEACHER_PREFIX")
+        _stock_teacher_blocks = None
+        _stock_teacher_trace = []
+        if _stock_teacher_root:
+            # Explicit teacher-prefix diagnostic, NEVER a free-running generation
+            # correctness/acceptance result. Restore rejected candidate state and
+            # advance target on stock tokens only, recording local predictions.
+            assert _spec_ref_ids is None, "teacher-prefix is separate from independent free-running gate"
+            _stock_teacher_ids = json.load(open(os.path.join(_stock_teacher_root,"output_ids.json")))
+            _stock_all_blocks = json.load(open(os.path.join(_stock_teacher_root,"blocks.json")))
+            _stock_teacher_blocks = [b for b in _stock_all_blocks if int(b["anchor_pos"]) >= _p0 + 1]
+            assert _stock_teacher_blocks and int(_stock_teacher_blocks[0]["anchor_pos"]) == _p0 + 1
+            assert [int(dec_tok)] + _emitted == _stock_teacher_ids[:len(_emitted)+1]
+            _SPEC_N = len(_stock_teacher_blocks)
+            if RANK == 0:log("[stock-teacher] DIAGNOSTIC_ONLY %d blocks from P%d; target predictions recorded, stock tokens forced for next prefix" % (_SPEC_N,_p0+1))
         for _s in range(_SPEC_N):
             _P = _p0 + 1                                      # the block's first row position
             _off = _P - 27991                                 # _GOLD[_off] = the token at _P + 1
@@ -4249,19 +4499,240 @@ if _GEN_N > 0:
                     # (13.ar.298) THE DSPARK DRAFTS AS THE BLOCK S DRAFTS: the verify + accept must still emit the
                     # golden trajectory (spec decoding s correctness is drafter-independent) -- fewer accepts when
                     # the drafter is off, the emitted tokens unchanged. The correctness proof for the DSpark path.
-                    # (13.ar.333) THE OFFICIAL PROPOSAL (SGLang sample_from_anchor, model.py forward_spec): the
-                    # draft's row 0 predicts the token at _p0+1 = _P, which the target ALREADY knows (the bonus):
-                    # the block's row 0 is that bonus, so the proposals verified are _dt[1:] (4 of them with the                    # (13.ar.344) THE ALIGNMENT MEASURED RIGHT (with the per-launch reset below): the drafter's
-                    # slot j predicts the block's row-(1+j) token -- _dt[0] is the golden draft at _P+1 (38783 at
-                    # 27994) and three of five are exact. The verified proposals are _dt itself: the block's rows
-                    # are [_emitted[-1]] + _dt (6 rows = the anchor/bonus plus the 5 drafts).
+                    # sample_from_anchor=True uses all gamma query outputs rows0..4.
+                    # Verify candidates=[outstanding bonus]+five Markov proposals.
                     _draft = _dt[:]
             _slog_dbg = globals().pop("_STEP_LOGITS", None)
             _t0 = time.perf_counter()
-            # (13.ar.333) rows = [the bonus at _P] + the proposals + a pad row to _NB (the golden drafter has 5
-            # proposals and fills all 6 rows; the DSpark path has 4 and its 6th row is never read).
+            # Six semantic verify rows: outstanding bonus at P plus gamma=5 proposals.
             _bt = ([_emitted[-1]] + list(_draft) + [list(_draft)[-1]] * _NB)[:_NB]
+            if _stock_teacher_blocks is not None:
+                _sb = _stock_teacher_blocks[_s]
+                assert _P == int(_sb["anchor_pos"])
+                assert int(_bt[0]) == int(_sb["anchor_token"])
+                _teacher_idx = _P - pos
+                assert [int(dec_tok)] + _emitted == _stock_teacher_ids[:_teacher_idx+1]
+                _teacher_saved = []
+                _teacher_seen = set()
+                for _sa in attn:
+                    for _nm in ("window_cache","compress_cache","compress_cache_data","index_k","cmp_state","candidates","compress_idx","compress_pages","req_slots","state_prev"):
+                        _ten = _sa.w.get(_nm)
+                        if torch.is_tensor(_ten) and _ten.data_ptr() not in _teacher_seen:
+                            _teacher_seen.add(_ten.data_ptr()); _teacher_saved.append((_ten,_ten.clone()))
+                _out = _block_launch(_bt, _P)
+                _teacher_k = 0
+                while _teacher_k < _BLK and _draft[_teacher_k] == _out[_teacher_k]:_teacher_k += 1
+                _teacher_rec = dict(stock_block=_sb["block"],anchor_pos=_P,anchor_token=int(_bt[0]),
+                                    local_drafts=list(_draft),stock_drafts=_sb["draft_tokens"],
+                                    candidates_equal=list(_draft)==_sb["draft_tokens"],
+                                    local_accepted=_teacher_k,stock_accepted=_sb["correct_drafts"],
+                                    local_bonus=int(_out[_teacher_k]),stock_bonus=_sb["bonus_token"],
+                                    target_predict=list(_out),teacher_target_steps=[])
+                for _ten,_old in _teacher_saved:_ten.copy_(_old)
+                _spec_cache_mapping(False)
+                positions.fill_(_P - 1); _POS_CUR[0] = _P - 1
+                for _j in range(int(_sb["correct_drafts"])+1):
+                    _q = _P + _j
+                    _idx = _q - pos
+                    _input = int(_stock_teacher_ids[_idx])
+                    _next = int(_stock_teacher_ids[_idx+1]) if _idx+1 < len(_stock_teacher_ids) else int(_sb["bonus_token"])
+                    assert _emitted[-1] == _input
+                    _pred = _seq_step(_input)
+                    _vv,_ii = torch.topk(_GEN_LOGITS[0].float(),2)
+                    _teacher_rec["teacher_target_steps"].append(dict(position=_q,input_token=_input,local_prediction=int(_pred),stock_next=_next,equal=int(_pred)==_next,top2=list(zip(_ii.cpu().tolist(),_vv.cpu().tolist()))))
+                    _draft_prefix_kv(_q,[0])
+                    _emitted.append(_next)
+                _p0 = int(_sb["next_anchor_pos"]) - 1
+                assert int(positions[0].item()) == _p0
+                assert _emitted[-1] == int(_sb["bonus_token"])
+                _spec_cache_mapping(True)
+                _stock_teacher_trace.append(_teacher_rec)
+                if RANK == 0:
+                    with open(os.path.join(a.out,"stock_teacher_blocks.json"),"w") as _tf:json.dump(_stock_teacher_trace,_tf,indent=2)
+                    log("[stock-teacher] stockblock=%d P=%d drafts_equal=%s local_k=%d stock_k=%d target_matches=%d/%d" % (_sb["block"],_P,_teacher_rec["candidates_equal"],_teacher_k,_sb["correct_drafts"],sum(x["equal"] for x in _teacher_rec["teacher_target_steps"]),len(_teacher_rec["teacher_target_steps"])))
+                continue
+            _branch_mode = int(os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1"))
+            _snapshot_branch = _branch_mode == _s or _branch_mode in (-2, -3)
+            _audit_branch = _snapshot_branch
+            if _snapshot_branch:
+                torch.cuda.synchronize(dev)
+                _branch_snap = []
+                _seen_state = set()
+                _state_names = ("window_cache", "compress_cache", "compress_cache_data", "index_k", "cmp_state", "candidates", "compress_idx", "compress_pages", "req_slots", "state_prev")
+                for _lay in attn:
+                    for _name in _state_names:
+                        _tensor = _lay.w.get(_name)
+                        if torch.is_tensor(_tensor) and _tensor.data_ptr() not in _seen_state:
+                            _seen_state.add(_tensor.data_ptr())
+                            _branch_snap.append((_tensor, _tensor.clone()))
+                _branch_x = x.clone()
+                _branch_R = zeros_R.clone()
+                _branch_emitted = list(_emitted)
+                globals()["_BRANCH_CAPTURE_INPUTS"] = {}
+                _branch_input_snapshot = {"positions": positions.detach().cpu()}
+                _branch_input_snapshot["compressor_state0"] = {str(_li): _sa.w["cmp_state"][0].detach().cpu() for _li,_sa in enumerate(attn) if "cmp_state" in _sa.w}
             _out = _block_launch(_bt, _P)
+            if _branch_mode == -2:
+                _probe_k = 0
+                while _probe_k < len(_draft) and _out[_probe_k] == _draft[_probe_k]:
+                    _probe_k += 1
+                _would_emit = [int(dec_tok)] + list(_emitted) + list(_draft[:_probe_k]) + [int(_out[_probe_k])]
+                assert _spec_ref_ids is not None, "automatic first-fork branch needs independent reference"
+                _audit_branch = _would_emit != _spec_ref_ids[:len(_would_emit)]
+            if _audit_branch:
+                _batch_logits = _GEN_LOGITS[:_NB].clone()
+                _batch_bound_inputs = globals()["_BRANCH_CAPTURE_INPUTS"]
+                _batch_engram = {k:v.clone() for k,v in EG_EMB.items()}
+                _batch_layers = []
+                for _li, (_aa, _mm) in enumerate(zip(attn, moe)):
+                    for _kind, _lay in (("attn", _aa), ("moe", _mm)):
+                        for _name in ("streams_out", "streams_eg", "x_out"):
+                            if _name in _lay.w:
+                                _batch_layers.append((_li, _kind, _name, _lay.w[_name][: _NB].clone()))
+                if _branch_mode == -3:
+                    # Preserve the actual post-verify trajectory before diagnostic
+                    # commit/serial replay. Restore it before normal acceptance.
+                    _branch_batch_resume = [(_t, _t.clone()) for _t, _old in _branch_snap]
+                    _branch_resume_extra = []
+                    _resume_seen = set()
+                    for _t in [positions, x, zeros_R, _GEN_LOGITS, STEP_GEN, _HP_TAB_PIN, _HP_TAB_BUF] + list(EG_EMB.values()):
+                        if torch.is_tensor(_t) and _t.data_ptr() not in _resume_seen:
+                            _resume_seen.add(_t.data_ptr())
+                            _branch_resume_extra.append((_t, _t.clone()))
+                    _branch_cur_pos = _POS_CUR[0]
+                _batch_moe_audit = {}
+                if os.environ.get("DSV41_BRANCH_MOE_AUDIT", "0") == "1":
+                    for _li, _mm in enumerate(moe):
+                        _batch_moe_audit[_li] = {"w_"+k:v.detach().clone() for k,v in _mm.w.items() if torch.is_tensor(v) and k in ("x", "streams", "streams_out", "x_out", "h_pre")}
+                        for _name, _tensor in _mm.bufs[0].items():
+                            if torch.is_tensor(_tensor):
+                                _batch_moe_audit[_li]["buf_"+_name] = _tensor.detach().clone()
+                        for _name in ("pairs", "routed_rows"):
+                            _bytes = _mm.sk.read(0, "buf:" + _name)
+                            _batch_moe_audit[_li]["buf_"+_name] = torch.frombuffer(bytearray(_bytes), dtype=torch.uint8).clone()
+                _branch_k = 0
+                while _branch_k < len(_draft) and _out[_branch_k] == _draft[_branch_k]:
+                    _branch_k += 1
+                _commit(_P, _branch_k)
+                _branch_committed = []
+                _seen_commit = set()
+                for _li, _sa in enumerate(attn):
+                    for _name in ("window_cache", "compress_cache", "index_k", "cmp_state"):
+                        _ten = _sa.w.get(_name)
+                        if not torch.is_tensor(_ten) or _ten.data_ptr() in _seen_commit:
+                            continue
+                        _seen_commit.add(_ten.data_ptr())
+                        if _name == "window_cache":
+                            _val = _ten.view(-1, _ten.shape[-1])[:_W_TAB]
+                        elif _name == "cmp_state":
+                            _val = _ten[0]
+                        else:
+                            _cap = _ten.shape[1]
+                            _valid = (_P + _branch_k + 1) // max(1, _sa.ratio)
+                            _val = (_valid_index_rows(_ten, _valid) if _name == "index_k" else
+                                    _ten.reshape(-1, _ten.shape[-1])[:min(_valid, _cap)])
+                        _branch_committed.append((_li, _name, _val.clone()))
+                for _tensor, _saved in _branch_snap:
+                    _tensor.copy_(_saved)
+                x.copy_(_branch_x)
+                zeros_R.copy_(_branch_R)
+                _spec_cache_mapping(False)
+                positions.fill_(_P - 1)
+                _POS_CUR[0] = _P - 1
+                _branch_report = []
+                for _row, _candidate in enumerate(_bt):
+                    globals()["_BRANCH_CAPTURE_INPUTS"] = {}
+                    _serial_pred = _seq_step(int(_candidate))
+                    _serial_bound_inputs = globals()["_BRANCH_CAPTURE_INPUTS"]
+                    _bound_report = []
+                    for _li in sorted(_batch_bound_inputs):
+                        for _name in ("x","R"):
+                            _bb = _batch_bound_inputs[_li][_name][_row].float()
+                            _ss = _serial_bound_inputs[_li][_name][0].float()
+                            _bound_report.append(dict(layer=_li,tensor=_name,bit_equal=torch.equal(_bb,_ss),rel_rms=float((_bb-_ss).norm()/_bb.norm().clamp_min(1e-30))))
+                    _eg_equal = {str(_host):torch.equal(_b[_row],EG_EMB[_host][0]) for _host,_b in _batch_engram.items()}
+                    _al = _GEN_LOGITS[0].float()
+                    _bl = _batch_logits[_row].float()
+                    _delta = _al - _bl
+                    _forks = []
+                    for _li, _kind, _name, _saved in _batch_layers:
+                        _live = (attn if _kind == "attn" else moe)[_li].w[_name][0].float().reshape(-1)
+                        _reference = _saved[_row].float().reshape(-1)
+                        if not torch.equal(_live, _reference):
+                            _forks.append(dict(layer=_li,kind=_kind,tensor=_name,rel_rms=float((_live-_reference).norm()/_reference.norm().clamp_min(1e-30)),max_abs=float((_live-_reference).abs().max())))
+                    if _forks and _batch_moe_audit:
+                        _first = _forks[0]
+                        if _first["kind"] == "moe":
+                            _li = _first["layer"]
+                            _mm = moe[_li]
+                            _moe_fork_dir = os.path.join(a.out, "moe_fork")
+                            os.makedirs(_moe_fork_dir, exist_ok=True)
+                            _live_audit = {"w_"+k:v.detach().cpu() for k,v in _mm.w.items() if torch.is_tensor(v) and k in ("x", "streams", "streams_out", "x_out", "h_pre")}
+                            for _name,_tensor in _mm.bufs[0].items():
+                                if torch.is_tensor(_tensor):_live_audit["buf_"+_name]=_tensor.detach().cpu()
+                            for _name in ("pairs", "routed_rows"):
+                                _bytes = _mm.sk.read(0, "buf:" + _name)
+                                _live_audit["buf_"+_name] = torch.frombuffer(bytearray(_bytes),dtype=torch.uint8).clone()
+                            torch.save(dict(block=_s,position=_P,row=_row,layer=_li,batch={k:v.cpu() for k,v in _batch_moe_audit[_li].items()},serial=_live_audit),
+                                       os.path.join(_moe_fork_dir,"b%d_L%d_row%d_rank%d.pt" % (_s,_li,_row,RANK)))
+                    _topv, _topi = torch.topk(_al, 8)
+                    _rec = dict(engram_input_equal=_eg_equal,bound_inputs=_bound_report,row=_row,position=_P+_row,input_token=int(_candidate),batch_argmax=int(_out[_row]),serial_argmax=int(_serial_pred),logits_bit_equal=torch.equal(_al,_bl),logits_rel_rms=float(_delta.norm()/_bl.norm().clamp_min(1e-30)),logits_max_abs=float(_delta.abs().max()),first_forks=_forks[:12],serial_top8=list(zip(_topi.cpu().tolist(),_topv.cpu().tolist())))
+                    if _row == _branch_k:
+                        _state_report = []
+                        for _li, _name, _saved in _branch_committed:
+                            _ten = attn[_li].w[_name]
+                            if _name == "window_cache":
+                                _live = _ten.view(-1, _ten.shape[-1])[:_W_TAB]
+                            elif _name == "cmp_state":
+                                _live = _ten[0]
+                            else:
+                                _live = (_valid_index_rows(_ten, _saved.shape[0]) if _name == "index_k" else
+                                         _ten.reshape(-1, _ten.shape[-1])[:_saved.shape[0]])
+                            _delta_state = _live.float() - _saved.float()
+                            _unequal_rows = (_live != _saved).reshape(_saved.shape[0], -1).any(1).nonzero().reshape(-1).cpu().tolist()
+                            _state_report.append(dict(layer=_li,tensor=_name,bit_equal=torch.equal(_live,_saved),mismatch_rows=_unequal_rows[:20],mismatched_count=int((_live!=_saved).sum()),max_abs=float(_delta_state.abs().max()) if _delta_state.numel() else 0.0))
+                        _rec["commit_vs_serial"] = _state_report
+                    _branch_report.append(_rec)
+                    if RANK == 0:
+                        log("[verify-branch] %s" % _rec)
+                    if _row + 1 < len(_bt):
+                        _emitted.append(int(_bt[_row+1]))
+                if RANK == 0:
+                    with open(os.path.join(a.out,"verify_branch_audit.json"),"w") as _bf:
+                        json.dump(_branch_report,_bf,indent=2)
+                torch.cuda.synchronize(dev)
+                dist.barrier(GROUP)
+                if _branch_mode != -3:
+                    raise SystemExit(0)
+                _local_branch_ok = (len(_branch_report) == _NB and
+                                    all(_r["logits_bit_equal"] and not _r["first_forks"] for _r in _branch_report) and
+                                    all(_st["bit_equal"] for _r in _branch_report for _st in _r.get("commit_vs_serial", [])))
+                _all_ok = [None] * WORLD
+                dist.all_gather_object(_all_ok, bool(_local_branch_ok), group=GROUP)
+                if RANK == 0:
+                    with open(os.path.join(a.out,"verify_blocks_audit.jsonl"),"a") as _bf:
+                        _bf.write(json.dumps(dict(block=_s,position=_P,all_ranks_ok=_all_ok,rows=_branch_report)) + "\n")
+                    log("[verify-all-blocks] block=%d P=%d all_ranks_bit_exact=%s" % (_s,_P,_all_ok))
+                if not all(_all_ok):
+                    raise RuntimeError("same-state batched verify/commit differs from serial at block %d; ranks=%s" % (_s,_all_ok))
+                for _t, _saved in _branch_batch_resume:
+                    _t.copy_(_saved)
+                for _t, _saved in _branch_resume_extra:
+                    _t.copy_(_saved)
+                for _li, _kind, _name, _saved in _batch_layers:
+                    (attn if _kind == "attn" else moe)[_li].w[_name][:_NB].copy_(_saved)
+                _emitted[:] = _branch_emitted
+                _POS_CUR[0] = _branch_cur_pos
+                _GEN_PENDING[0] = False
+                globals()["_BRANCH_CAPTURE_INPUTS"] = None
+                torch.cuda.synchronize(dev)
+                dist.barrier(GROUP)
+
+            _row_topk = []
+            if _spec_ref_ids is not None or os.environ.get("DSV41_SPEC_LOGIT_AUDIT"):
+                for _r in range(_NB):
+                    _values, _indices = torch.topk(_GEN_LOGITS[_r].float(), 8)
+                    _row_topk.append(list(zip(_indices.cpu().tolist(), _values.cpu().tolist())))
             _k = 0
             _TEMP = float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0"))
             if _TEMP > 0 and _slog_dbg is not None:
@@ -4313,11 +4784,47 @@ if _GEN_N > 0:
                     % (_s, _P, _k, len(_draft), _draft[:_k], _bonus, 1e3 * (_t1 - _t0), 1e3 * (_t2 - _t1)))
             _emitted.extend(_draft[:_k])
             _emitted.append(_bonus)
+            _block_trace.append(dict(block=_s, anchor_pos=_P, anchor_token=int(_bt[0]), draft_tokens=list(_draft),
+                                     target_predict=list(_out), target_topk=_row_topk,
+                                     correct_drafts=_k, bonus_token=_bonus, accept_len=_k+1))
+            if RANK == 0:
+                with open(os.path.join(a.out, "spec_blocks.json"), "w") as _trace_f:
+                    json.dump(_block_trace, _trace_f, indent=2)
+                with open(os.path.join(a.out, "spec_output_ids.json"), "w") as _trace_f:
+                    json.dump([int(dec_tok)] + list(_emitted), _trace_f)
+            if _spec_ref_ids is not None:
+                _actual_prefix = [int(dec_tok)] + list(_emitted)
+                _expected_prefix = _spec_ref_ids[:len(_actual_prefix)]
+                if _actual_prefix != _expected_prefix:
+                    _mismatch = next((i for i, (x, y) in enumerate(zip(_actual_prefix, _expected_prefix)) if x != y), min(len(_actual_prefix), len(_expected_prefix)))
+                    raise RuntimeError("reference spec mismatch after block %d at generated offset %d; topk=%s" % (_s, _mismatch, _row_topk[_k]))
             _p0 = _P + _k                                     # the last consumed position
+        if _stock_teacher_blocks is not None:
+            if RANK == 0:
+                _matches = sum(b["candidates_equal"] for b in _stock_teacher_trace)
+                _local_a = sum(b["local_accepted"] for b in _stock_teacher_trace)
+                _stock_a = sum(b["stock_accepted"] for b in _stock_teacher_trace)
+                _summary = dict(mode="teacher_prefix_diagnostic_NOT_free_running",blocks=len(_stock_teacher_trace),same_candidates_blocks=_matches,
+                                same_candidate_tokens=sum(x==y for b in _stock_teacher_trace for x,y in zip(b["local_drafts"],b["stock_drafts"])),
+                                proposed=5*len(_stock_teacher_trace),local_accepted=_local_a,stock_accepted=_stock_a,
+                                local_acceptance=_local_a/(5*len(_stock_teacher_trace)),stock_acceptance=_stock_a/(5*len(_stock_teacher_trace)),
+                                teacher_target_matches=sum(x["equal"] for b in _stock_teacher_trace for x in b["teacher_target_steps"]),
+                                teacher_target_steps=sum(len(b["teacher_target_steps"]) for b in _stock_teacher_trace))
+                with open(os.path.join(a.out,"stock_teacher_summary.json"),"w") as _tf:json.dump(_summary,_tf,indent=2)
+                log("[stock-teacher] COMPLETE_DIAGNOSTIC %s" % _summary)
+            raise SystemExit(0)
         if RANK == 0:
-            _ok = _emitted == _GOLD[1:1 + len(_emitted)]   # _GOLD[0] = 201, the eager step token
+            if _spec_ref_ids is not None:
+                _checked = [int(dec_tok)] + list(_emitted)
+                _ok = _checked == _spec_ref_ids[:len(_checked)]
+                _gold_status = "INDEPENDENT_OK" if _ok else "INDEPENDENT_MISMATCH"
+            elif len(_GOLD) >= 1 + len(_emitted):
+                _ok = _emitted == _GOLD[1:1 + len(_emitted)]
+                _gold_status = "OK" if _ok else "MISMATCH"
+            else:
+                _gold_status = "UNAVAILABLE_REFERENCE_TOO_SHORT"
             log("[spec] emitted %d tokens: %s (golden prefix: %s)"
-                % (len(_emitted), _emitted, "OK" if _ok else "MISMATCH"))
+                % (len(_emitted), _emitted, _gold_status))
             if _PERF:
                 log("[spec] per block: launch %.2f ms, commit %.2f ms (avg over %d)"
                     % (1e3 * sum(x for x, y in _PERF) / len(_PERF), 1e3 * sum(y for x, y in _PERF) / len(_PERF),

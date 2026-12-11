@@ -961,6 +961,8 @@ class StaticMegakernel(PersistentKernel):
         block_dim: tuple = (256, 1, 1),
         window_lengths: DTensor = None,   # mode 6: [T] int32, valid prefix of window_rows
         compress_lengths: DTensor = None, # mode 6 sparse: [T] int32, prefix bound for compress_idx
+        draft_rows: DTensor = None,       # draft-only [T,5] int32: window-cache row IDs, attention order, -1 padded
+        draft_history_len: DTensor = None, # draft-only [T] int32: valid newest-first history prefix in window_rows
     ):
         """Task (t, g): token t, heads [16 g, 16 g + 16): DeepSeek-V4.1's attention in a decode step: sparse_attn over the
         window, then (compress_cache and compress_idx, the compressed layers) the NC = 512 compressed rows of compress_idx (the
@@ -1001,6 +1003,18 @@ class StaticMegakernel(PersistentKernel):
         flashmla = os.environ.get("DSV41_SA_FLASHMLA_FUSED", "0") == "1"
         if flashmla and (mega_dsm or T != 1 or H != 8 or HL != 8 or not v4 or not output_bf16):
             raise ValueError("fused FlashMLA requires B=1, H=8, native KV and the BF16 inverse-RoPE output slot")
+        draft_mode = draft_rows is not None or draft_history_len is not None
+        if draft_mode:
+            if (draft_rows is None or draft_history_len is None or not output_bf16 or v4 or mega_dsm or flashmla
+                    or raw_bf16 or any(x is not None for x in (compress_cache, compress_idx, compress_pages))):
+                raise ValueError("draft full context requires both draft tables, window-only e4m3 KV and rotated BF16 output")
+            if draft_rows.num_dims != 2 or (draft_rows.dim(0), draft_rows.dim(1)) != (T, 5):
+                raise ValueError(f"draft_rows must have shape ({T}, 5)")
+            if draft_history_len.num_dims != 1 or draft_history_len.dim(0) != T:
+                raise ValueError(f"draft_history_len must have shape ({T},)")
+            self._dtypes("sparse_attn_layer", draft_rows=(draft_rows, int32), draft_history_len=(draft_history_len, int32))
+            if any(producer_of(x, graph_nodes(self)) is not None for x in (draft_rows, draft_history_len)):
+                raise ValueError("draft tables must be host-filled graph inputs, ready before the launch")
         raw_share_ready = raw_bf16 and os.environ.get("DSV41_WOA_SHARE_READY", "0") == "1"
         assert not raw_bf16 or (output_bf16 and T == 1 and H == 8 and v4)
         assert window_cache.num_dims == 3 and (window_cache.dim(0), window_cache.dim(2)) in ((T, D + D // 32), (T, 584))
@@ -1055,7 +1069,7 @@ class StaticMegakernel(PersistentKernel):
                     extra.append(4)
                 elif T == 1 and H == HL == 8 and os.environ.get("DSV41_SA_LOCAL_SOFTMAX", "0") == "1":
                     extra.append(2)  # compressed split-local max; one merge after PV
-        elif not mega_dsm and T == 1 and H == HL == 8 and os.environ.get("DSV41_SA_WINDOW64", "0") == "1":
+        elif not draft_mode and not mega_dsm and T == 1 and H == HL == 8 and os.environ.get("DSV41_SA_WINDOW64", "0") == "1":
             # Two 64-key CTAs, with the existing in-FUSE partial reduction and output epilogue.
             splits, concurrent = 2, 2
             slots = [-1, -1, -1,
@@ -1103,6 +1117,10 @@ class StaticMegakernel(PersistentKernel):
             if len(params) == 8:
                 params.append(0)  # split mode; the compiler can select window clustering
             params.append(1)
+        if draft_mode:
+            assert splits == 1 and not ctensors and params[5:] == [0, 0, 1]
+            params += [0, 0, 5]  # indices 8/9 unchanged (zero); draft-only tail count at 10
+            slots = [self._tensor_slot(draft_rows), self._tensor_slot(draft_history_len)]
         window_cluster_params = params[:8] + [1] + params[9:]
         self._add_node("sparse_attn", (T, H // HL, splits), block_dim,
                        [q, window_cache, positions, freqs, attn_sink] + ctensors + length_inputs + [output],
@@ -1117,7 +1135,7 @@ class StaticMegakernel(PersistentKernel):
                                             and os.environ.get("DSV41_SA_WINDOW64_CLUSTER", "0") == "1" else None),
                        buf_slots=[self._tensor_slot(window_cache), self._tensor_slot(positions), self._tensor_slot(freqs),
                                   self._tensor_slot(attn_sink), self._tensor_slot(window_rows)] + slots,
-                       dry=not mega_dsm and not flashmla and os.environ.get("SA_DRY", "1") != "0")   # its first task on an SM runs S .. the tail once on stand-ins while its inputs are on their way (SA_DRY=0, measurement: no dry pass)
+                       dry=not draft_mode and not mega_dsm and not flashmla and os.environ.get("SA_DRY", "1") != "0")   # its first task on an SM runs S .. the tail once on stand-ins while its inputs are on their way (SA_DRY=0, measurement: no dry pass)
 
     def sum_store_layer(
         self,

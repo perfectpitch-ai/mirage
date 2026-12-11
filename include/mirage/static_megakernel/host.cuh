@@ -1169,6 +1169,19 @@ static void static_host_buffer(int r,
   } else if (name == "start_barrier") {
     p = g.start_barrier;
     bytes = 8;
+  } else if (name.compare(0, 4, "buf:") == 0) {
+    // Read-only diagnostics for runtime-owned out/scratch node buffers.
+    // Use the live G slot, not a torch stand-in or a guessed allocation.
+    auto const bufs = slot_args(g_gpus[r].args, "buf.", MAX_BUFS);
+    std::string const wanted = name.substr(4);
+    for (int i = 0; i < MAX_BUFS; ++i) {
+      if (!bufs[i].empty() && bufs[i][1] == wanted &&
+          (bufs[i][0] == "out" || bufs[i][0] == "scratch")) {
+        p = g.buf[i];
+        bytes = std::stoull(bufs[i][2]);
+        return;
+      }
+    }
   }
 }
 

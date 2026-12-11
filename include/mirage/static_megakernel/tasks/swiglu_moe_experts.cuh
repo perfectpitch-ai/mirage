@@ -266,8 +266,15 @@ struct Slots : ExpertSlots<HQ_,
 // weight scales at TM_W13_SF = 256), x_q's first scale chunk at TM_ZQ (T = 8:
 // 72, between the accumulators and the weight scales; T > 8: past the h_q
 // scales)
-constexpr int TM_HQ = TW == 64 ? TM_W13_SF + 4 * 2 * SMAX : 272;
-constexpr int TM_ZQ = TW == 8 ? 72 : TM_HQ + 4 * 2 * SMAX;
+// Each ring stage owns two four-column scale slots. The historical fixed
+// HQ=272 only clears weight scales when SMAX<=5 (232+8*5=272).
+// The shipped six-stage ring needs HQ>=280; otherwise W2 stage0 activation
+// scales alias W13/W2 stage5 weight scales and corrupt a live MMA tile.
+constexpr int TM_HQ = (TW == 64 || TM_W13_SF + 8 * SMAX > 272)
+                         ? TM_W13_SF + 8 * SMAX : 272;
+constexpr int TM_ZQ = TW == 8 ? 72 : TM_HQ + 8 * SMAX;
+static_assert(TM_W13_SF + 8 * SMAX <= TM_HQ,
+              "routed weight and intermediate activation scales must not overlap in TMEM");
 
 template <class RES>
 struct Smem {
@@ -278,7 +285,7 @@ struct Smem {
   static constexpr int BYTES = OFF_ACC + 128 * TW * 4;
   static_assert(RES::KT_LAT * SF_CHUNK <= OFF_WSF,
                 "the x_q scale chunks in the ring area");
-  static_assert(TW == 8 ? 72 + 4 * RES::KT_LAT <= 232 && 272 + 4 * 2 * SMAX <= 512
+  static_assert(TW == 8 ? 72 + 4 * RES::KT_LAT <= TM_W13_SF && TM_HQ + 4 * 2 * SMAX <= 512
                         : 2 * ACC_STAGES * TW <= TM_W13_SF &&
                              TM_W13_SF + 4 * 2 * SMAX <= TM_HQ &&
                              TM_ZQ + 4 * RES::KT_LAT <= 512,
