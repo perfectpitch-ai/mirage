@@ -22739,3 +22739,27 @@ The block **median** improves in both pairs (11.76->11.61, 11.74->11.57 ms) but 
 throughput delta is inside run noise - the earlier +10% seen in a 24-block window
 was an artefact of that window. Claimed as: fewer syncs, same values, small
 consistent median gain, no throughput claim.
+
+
+### 13.ar.448 NODE TRACE OF THE SHIPPED CONFIG: ATTENTION AND MOE NOW SPLIT THE TARGET 1:1 AT ~90 us/LAYER
+
+Artifact `runs/nsys_best_20261211_134645` (12 spec blocks, profile 4..7, node trace;
+nsys again hung in teardown after writing the report - only the exact own collector PID
+was terminated and the existing `.nsys-rep` was exported separately).
+
+| per block (profiled window) | value |
+|---|---|
+|`layer_kernel` total, 89 launches |8.0 ms |
+|one attention layer_kernel |~90 us |
+|one MoE layer_kernel |~90 us |
+|`reduce_kernel` x16.5 |0.21 ms |
+|`static_reset_fill_kernel` x5 |0.15 ms |
+|NCCL AllReduce u32 x2 |0.12 ms |
+
+The profiled window is 16.4 ms/block against 11.6 ms unprofiled, so these are
+ratios, not throughput. Attention and MoE are balanced at ~90 us each against a
+~12 us/layer HBM roofline (13.ar.440 byte accounting): both are ~7x off, at the
+occupancy design point (1 CTA/SM, 8 warps, 190 regs, 231,424 B smem at the cap).
+That is the remaining critical path; host work is no longer the majority.
+Verdict: diagnosis. Next levers are the 256->512-thread kernel port or the
+V4/native-KV attention port that would allow fusion (40 launches instead of 80).
