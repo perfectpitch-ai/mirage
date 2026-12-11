@@ -4314,8 +4314,18 @@ if _GEN_N > 0:
             # (fix 13.ar.288) DO NOT set _GEN_PENDING: step() then runs positions.add_(1) (the gen loop's own
             # advance), and the rows would be verified at p+1 -- the measured symptom was the row 0 of a block
             # reading an even position (no ckv fire, an empty group row, the state slots parity-flipped).
+            _prep_graph = globals().get("_VERIFY_PREP_GRAPH")
+            if (_prep_graph is None and os.environ.get("DSV41_VERIFY_PREP_GRAPH", "1") == "1"
+                    and _gpu_verify_tables is not None):
+                # (13.ar.456) the whole input preparation + table update in one replay
+                from verify_prep_graph import VerifyPrepGraph
+                _prep_graph = VerifyPrepGraph(_emb_dev, _g0v, cfg["norm_eps"], x, zeros_R,
+                                              attn[0], _gpu_verify_tables, dev, T, HC, HID)
+                globals()["_VERIFY_PREP_GRAPH"] = _prep_graph
+            if _prep_graph is not None:
+                _prep_graph.run(_toks, _P)
             _cached_input = None
-            if _spec_input_mode != "0":
+            if _prep_graph is None and _spec_input_mode != "0":
                 for _tok in _toks:
                     if int(_tok) not in _spec_norm_rows:
                         _ev = _emb_dev[_tok].float()
@@ -4337,7 +4347,7 @@ if _GEN_N > 0:
                             _tb = attn[0].w[_nm]
                             if _tb.numel()==T*HC*HID:
                                 _tb.view(T,HC,HID)[:_NB].copy_(_streams)
-            if _spec_input_mode != "1":
+            if _prep_graph is None and _spec_input_mode != "1":
                 for _t, _tok in enumerate(_toks):
                     _ev = _emb_dev[_tok].float()
                     _xn = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0v).to(dtype=torch.bfloat16)
@@ -4375,7 +4385,7 @@ if _GEN_N > 0:
                         _loc.append(7 * _w + _t)
                         _rows += [_w + _t] * _w
                 _HP_TAB_PIN.copy_(torch.tensor(_loc + _rows, dtype=torch.int32))
-            if _gpu_verify_tables is not None:
+            if _gpu_verify_tables is not None and _prep_graph is None:
                 _expected_tables = None
                 if _gpu_verify_tables_mode == "audit":
                     _expected_tables = (positions.clone(),_HP_TAB_PIN.to(dev),

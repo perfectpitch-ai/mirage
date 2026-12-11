@@ -52,3 +52,31 @@ class VerifyTables:
 
     def __call__(self,p):
         _tables[(1+len(self.values),)](self.positions,self.window,self.pointers,self.ratios,self.limits,int(p),self.n,len(self.values))
+
+    def run_dev(self,pos_tensor):
+        """Same tables, with P read from a device scalar (graph-capturable)."""
+        _tables_dev[(1+len(self.values),)](self.positions,self.window,self.pointers,self.ratios,self.limits,pos_tensor,self.n,len(self.values))
+
+
+@triton.jit
+def _tables_dev(POS,WINDOW,LENGTH_PTR,RATIOS,LIMITS,PP,N:tl.constexpr,NL:tl.constexpr,W:tl.constexpr=128):
+    prog=tl.program_id(0)
+    P=tl.load(PP)
+    if prog==0:
+        i=tl.arange(0,1024)
+        row=i//W;depth=i%W
+        pos=P+row
+        cache_row=tl.where(depth<=row,W+row-depth,(pos-depth)%W)
+        tl.store(WINDOW+N+i,cache_row,mask=i<N*W)
+        t=tl.arange(0,8)
+        tl.store(POS+t,P+t,mask=t<N)
+        tl.store(WINDOW+t,W+t,mask=t<N)
+    else:
+        j=prog-1
+        if j<NL:
+            ptr=tl.load(LENGTH_PTR+j).to(tl.pointer_type(tl.int32))
+            ratio=tl.load(RATIOS+j)
+            limit=tl.load(LIMITS+j)
+            t=tl.arange(0,8)
+            length=tl.minimum(tl.maximum((P+t+1)//ratio,0),limit)
+            tl.store(ptr+t,length,mask=t<N)

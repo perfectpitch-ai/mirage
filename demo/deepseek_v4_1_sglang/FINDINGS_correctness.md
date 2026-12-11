@@ -22910,3 +22910,17 @@ below ~0.5 ms (verify prep ~1.4, draft 2.2 of which most is waiting for the asyn
 KV, main_x 0.33, markov 0.54, prefix 1.17) - the host has gone from 12 ms to ~5.5 ms
 and further gains need the whole block in one graph, not more local captures.
 Verdict: kept (fewer launches, same values, slightly better tail), no speed claim.
+
+
+### 13.ar.456 VERIFY INPUT PREPARATION IN ONE GRAPH: BLOCK MEDIAN 11.06->10.54 ms, 352.4 tok/s
+
+`verify_prep_graph.py` captures the per-row input preparation (one row gather,
+float, scalar mean, rsqrt, gamma, bf16, the copies into x / zeros_R / attention 0's
+x and streams) plus the integer table kernel, whose P now comes from a device scalar
+(`VerifyTables.run_dev`). The per-row formula is reproduced one row at a time, not
+batched, so the values stay what the host loop produced.
+
+Single arm `e2e40_prepgraph.vmrXTe`, 130 blocks, 96 profiled: block median
+11.06 -> 10.54 ms, p90 19.9 -> 14.8 ms, `target_verify` 7.216 -> 6.963 ms,
+352.4 tok/s (+5.1%). 557/557 IDs and all 130 records green.
+Verdict: fixed. The host is now ~5.0 ms of the block and the target graph 5.08 ms.
