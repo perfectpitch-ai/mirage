@@ -22970,3 +22970,26 @@ is a numerics change for no gain.
 What would actually move it: ONE persistent kernel doing the five steps with an
 grid-wide barrier between them (cooperative launch). Triton has no grid sync, so that
 is a small CUDA kernel, worth ~0.3 ms. Recorded as the only remaining option there.
+
+
+### 13.ar.459 NEGATIVE (SECOND TRY): FUSING THE MARKOV ARGMAX ALSO GIVES ZERO; THE WALK IS 5x132 MB OF SERIAL READS
+
+A per-step split probe (forced sync after each op) first suggested argmax ~50 us and
+mv ~35 us. Acting on that, a Triton kernel computing `argmax(base + bias)` directly
+from the two operand tensors (no float cast, no add; `torch.mv` itself unchanged, so
+the deciding logits are bit-identical) was measured on `e2e40_markovamax.AgKO5D`:
+
+| | baseline | fused argmax |
+|---|---:|---:|
+|markov span|0.526 ms|0.557 ms|
+|block median|10.54|10.60|
+|557 IDs / 130 records|green|green|
+
+The probe misled: a forced `synchronize` after the argmax also waits for the mv that
+was enqueued before it, so the two "costs" overlap and neither is separable that way.
+Together with 13.ar.458 (BF16 head, -50% bytes, no change) the conclusion is that the
+walk is **five serial 132 MB passes** at ~3.8 TB/s plus the dependency between them;
+removing launches does not help. Reverted.
+
+Only an algorithmic change (fewer passes) or a single persistent kernel that removes
+the inter-pass gaps - worth <=0.1 ms - could move it. Option closed.
