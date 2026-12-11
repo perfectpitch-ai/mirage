@@ -22712,3 +22712,30 @@ Artifacts `e2e40_fusetank.lcJywX`(N.B. `e2e40_fusetany.lcJywX`) and
 negative result; no unused flag is left in the tree.
 Verdict: negative result, line closed for this session. Fusion stays out of scope
 until someone ports the V4 attention to T>1.
+
+
+### 13.ar.447 DEVICE-RESIDENT DRAFT HISTORY IS QUALIFIED AND NOW THE DEFAULT; +1.4% IS WITHIN NOISE
+
+`_his_add` used to store each accepted row as `.float().cpu()`, i.e. up to six
+device-to-host synchronizations per block inside the accepted-prefix phase.
+`DSV41_DRAFT_DEVICE_HISTORY=1` keeps the exact BF16 rows on the device and clones
+them (metadata positions stay host). It is now the default; `=0` restores the
+CPU copy.
+
+Interleaved A/B/A/B, 96 measured blocks / 403 tokens per arm, 130 spec blocks,
+`runs/devhist_final_result.json`:
+
+| arm | tok/s | block median | p90 | max |
+|---|---:|---:|---:|---:|
+|host1|301.03|11.76|22.83|41.7|
+|device1|320.03|11.61|16.73|35.6|
+|host2|323.26|11.74|13.15|37.4|
+|device2|313.29|11.57|20.82|28.3|
+|mean|312.15/316.66|ratio1.0144| | |
+
+Every arm passed 557/557 independent IDs and all 130 proposal/target/accept
+records; strict80 on the device-history build passed 80/80 across all ranks.
+The block **median** improves in both pairs (11.76->11.61, 11.74->11.57 ms) but the
+throughput delta is inside run noise - the earlier +10% seen in a 24-block window
+was an artefact of that window. Claimed as: fewer syncs, same values, small
+consistent median gain, no throughput claim.

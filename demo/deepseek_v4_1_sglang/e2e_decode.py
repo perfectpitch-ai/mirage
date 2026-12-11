@@ -1122,7 +1122,8 @@ for L in range(a.layers):
             assert _ctx["main_x"].shape == (len(_ctx_pos), HID)
             assert _ctx_pos == list(range(pos - len(_ctx_pos), pos)), "draft context must end before eager token"
             assert len(_ctx_pos) == min(128, pos), "full real prompt tail required"
-            _DHIST.extend((int(_p), _m.float().clone()) for _p, _m in zip(_ctx_pos, _ctx["main_x"]))
+            _history_device = dev if os.environ.get("DSV41_DRAFT_DEVICE_HISTORY", "1") == "1" else "cpu"
+            _DHIST.extend((int(_p), _m.to(_history_device).float().clone()) for _p, _m in zip(_ctx_pos, _ctx["main_x"]))
             if RANK == 0:
                 log("[draft-context] loaded actual stock main_x positions %d..%d" % (_ctx_pos[0], _ctx_pos[-1]))
 
@@ -1133,7 +1134,12 @@ for L in range(a.layers):
             while _DHIST and _DHIST[-1][0] >= _p0i:
                 _DHIST.pop()
             for _i in range(_mx.shape[0]):
-                _DHIST.append((_p0i + _i, _mx[_i].float().cpu()))
+                if os.environ.get("DSV41_DRAFT_DEVICE_HISTORY", "1") == "1":
+                    # Keep exact BF16 values ondevice; clone so a future producer
+                    # cannot mutate a retained view. Metadata positions stayhost.
+                    _DHIST.append((_p0i + _i, _mx[_i].detach().clone()))
+                else:
+                    _DHIST.append((_p0i + _i, _mx[_i].float().cpu()))
             if len(_DHIST) > 256:
                 del _DHIST[:len(_DHIST) - 256]
 
