@@ -23615,3 +23615,15 @@ For 2 CTAs a SM the budget is <= 113,664 B on a 228 KiB part, i.e. the 220 KiB r
 almost exactly in half. Together with 13.ar.481's measured spill (1624 B stores / 2268 B loads at 128
 registers), that is the complete, quantified shape of the occupancy redesign: **one declaration, one smem
 budget, both now measured, neither yet changed.**
+
+### 13.ar.483 the 225,280 B is a real task budget, not a launcher clamp
+
+`smem_launch_bytes(need) = round_up_1KiB(need) + 1024` (config.cuh:90), so `STATIC_SMEM_BYTES = 225,280`
+means a single task's `smem_*` really needs between 223,232 and 224,256 B -- about 219 KiB. It is not a
+reservation or a ceiling: some task genuinely instantiates that much. `static_smem_need` takes the max over
+the nodes, so the whole layer is pinned by whichever task that is, and the ring depth (which only sizes the
+MoE weight stages) is not it -- consistent with 13.ar.482's invariance.
+
+Next question, and it is a cheap one: name that task by probing the entries of the `static_smem_need({...})`
+initializer in turn (the probe is an incomplete-type instantiation, so each answer is seconds of nvcc on a
+tiny translation unit, not a layer build).
