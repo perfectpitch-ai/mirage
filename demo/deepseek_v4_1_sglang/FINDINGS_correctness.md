@@ -23753,3 +23753,20 @@ O's place and the V4 staging re-derived after that.
 Nothing here is a flag: K's row count is the attention's own candidate tile, and P/S/R follow it. It is a
 genuine re-tile of the node, and it must land with a full gate -- which is exactly why 13.ar.481-483's
 occupancy redesign is a project rather than a switch.
+
+### 13.ar.489 SWIGLU_COARSE 8 is already the optimum, and 16 is not merely slow -- it is wrong
+
+The value that 13.ar.437/440 measured at -20.6 pct verify had never been swept. Two full B arms:
+
+| `SWIGLU_COARSE` | `target_verify` | gate |
+| --- | --- | --- |
+| 4 | **7.016 ms** (+12 pct vs 6.244) | passes (130 blocks, serial prefix, acceptance) |
+| 8 (shipped) | 6.244 ms | passes |
+| 16 | -- | **wrong**: "reference spec mismatch after block 8 at generated offset 41" |
+
+The full span table at 4 (verify 7.016, draft 1.837, prefix kv 1.160, engram 0.624, markov 0.554, main_x 0.323)
+shows the loss is in verify itself, not a side effect elsewhere.
+
+**Negative result, and a useful one:** the claim granularity cannot be pushed up to 16 -- the record and the
+reference diverge at block 8 -- and pushing it down to 4 costs 12 pct. This knob is spent; the shipped 8 is
+the optimum of the admissible range. No code change, both arms were environment-only.
