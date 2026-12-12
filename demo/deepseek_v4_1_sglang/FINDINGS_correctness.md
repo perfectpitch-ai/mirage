@@ -24875,3 +24875,41 @@ three runs) is not in doubt. The host setting is specific to this machine: on a 
 driver sets no policy. The step inside the synchronize call that the balancer delays is not identified.
 
 **Verdict: fixed.** Task 13.ar.545/546 closed; 2500 tok/s is not reached.
+
+### 13.ar.548 Shared memory of the layer kernel: twelve tasks each need 215-224 KB, not one
+
+Compile-time probe, no GPU (`runs/native_numa_default/smem_entries_L2.json`): every entry of
+`static_smem_need({...})` in the generated L2 layer kernel of the default build
+(`e2e40_fmlalink_hcab61me.mA4Vlv/rank0/attn2_t6/build/layer.cu`, 23 entries) was compiled on its own as
+`P<entry> x;` with the kernel's headers and flags, and the value read from the compiler's message.
+
+| Task of the attention layer kernel | Entries | Shared memory needed, bytes |
+| --- | ---: | ---: |
+| `sparse_attn` | 1 | 223,504 |
+| `gemm_fp8_tile` | 6 | 221,184 each |
+| `gemm_tile`, `hc_coef` | 5 | 215,040 each |
+| `indexer_score` | 1 | 78,464 |
+| `indexer_topk` | 1 | 38,032 |
+| `act_quant`, `q_norm`, `kv_post`, `compressor`, `ckv_post`, `index_k_post`, `indexer_q`, `sum_store`, `hc_post_combine` | 9 | 0 |
+
+The kernel reserves the maximum over its tasks, 223,504 bytes, against 232,448 bytes available on an SM.
+Earlier notes assumed one task was responsible and that naming it would show what to shrink. That is not
+the case: twelve of the 23 tasks each take 92-96 percent of the shared memory of an SM by themselves, and
+the MoE kernel reserves 226,304 bytes (13.ar.520). Two thread blocks per SM therefore needs the shared
+memory of twelve tasks halved (to at most 113,664 bytes) and the kernel's 255 registers halved as well;
+there is no single task to fix.
+
+**What this changes.** The layer chain is not one kernel waiting on one oversized task. Per block the 40
+attention kernels sum to 3.80 ms and the 40 MoE kernels to 3.54 ms on rank 0 (13.ar.520, node trace; they
+overlap into a 5.12 ms graph). By the checkpoint size one verify step reads about 4 GB of weights per rank
+(about 3.4 GB of activated experts, 0.5 GB attention projections, 0.17 GB language-model head), which is
+about 0.5 ms at the measured-class bandwidth of 7.7 TB/s; the chain takes 5.1-5.6 ms. It is bound by the
+latency of many small dependent steps, each of which occupies a whole SM-wide block.
+
+**Why it could be wrong.** The 4 GB is an estimate from the configuration (384 experts, six per token, FP4
+experts, 6 tokens, eight ranks), not a measured byte count; the bandwidth figure is the part's peak, not a
+measurement on this board.
+
+**Verdict: negative result for the single-task idea.** The next lever is a design decision: shorten the
+heavy tasks one by one, or split the kernel into a heavy and a light part that can share an SM. Neither is
+measured.
