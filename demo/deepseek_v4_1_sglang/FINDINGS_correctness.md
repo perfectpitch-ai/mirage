@@ -23726,3 +23726,30 @@ around them.
 result (the GEMM family halves to 111,616 B on a build flag) this is the whole of the remaining smem half,
 and the only way it closes is a sparse_attn whose per-pair compressed staging and O place are cut for two
 resident CTAs -- a layout change that must be landed with a full gate, never as a flag.
+
+### 13.ar.488 sparse_attn's smem ledger: K's 128 candidates are 59 pct of it
+
+Every term from `sparse_attn.cuh:87-155` (SA_HPT = 16, SA_QLD = 520):
+
+| region | bytes | share |
+| --- | --- | --- |
+| q `[16][520]` bf16 | 16,640 | 7 pct |
+| **K `[128][520]` bf16 -- the 128 candidates** | **133,120** | **59 pct** |
+| P `[16][136]` bf16 | 4,352 | 2 pct |
+| S `[16][132]` fp32 | 8,448 | 4 pct |
+| R / E / F | 768 | 0 pct |
+| O `[16][520]` fp32 (tail place) | 33,280 | 15 pct |
+| compressed-pair staging `128 * SA_CROW` | 36,864 | 16 pct |
+| V4 window staging (switchable) | 19,200 | 9 pct |
+| pair scale bytes | 768 | 0 pct |
+| **total (`SA_SMEM`)** | **~221-224 KB** | |
+
+**This is the design target, and it is one number: the 128 candidates staged in bf16.** Cutting K to 64
+candidates halves it (-66,560 B), and the same 64-row cut on the compressed-pair staging gives another
+-18,432 B; with `SA_V4_STAGE=0` that is -104 KB, i.e. ~120 KB -- still above the 111,616 B two CTAs a SM
+allow, so a 2-CTA `sparse_attn` has to be designed as **64 candidates and 64 compressed rows a round**, with
+O's place and the V4 staging re-derived after that.
+
+Nothing here is a flag: K's row count is the attention's own candidate tile, and P/S/R follow it. It is a
+genuine re-tile of the node, and it must land with a full gate -- which is exactly why 13.ar.481-483's
+occupancy redesign is a project rather than a switch.
