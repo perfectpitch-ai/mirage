@@ -25132,3 +25132,42 @@ acceptance of a wide draft are estimates; the 2.0 ms of other work could shrink.
 **Verdict: estimate.** The goal of 2500 tok/s is not reachable by widening the draft alone, nor by
 shortening the layer alone at six tokens per block. The two have to be done together, and the first
 measurement that would make the estimate firm is the loop's verify time at 16 distinct tokens.
+
+### 13.ar.554 In the loop every layer is equally slow and the ranks arrive together: the gap to the plain step is not rank skew or a cold clock
+
+Two checks on why the loop's layer takes 112 us against 58 us in the plain step (13.ar.552).
+
+**Rank skew.** The stamps of 13.ar.549 put on one timeline (`runs/native_moe_stamps/rank_skew.py`): the
+hyper-connection combine's first stage stamp marks, on every rank, the moment the last rank's partial sums
+have landed. Relative to that instant, the eight ranks' own rank sums end within 1.3-4.6 us of each other
+(sixteen samples: layer 3 and layer 20, four blocks, attention and MoE kernel), and the kernel then needs
+another 6-10 us. A rank therefore waits about 2-4 us at each of the two rendezvous of a layer: about 5 us
+of the 54 us.
+
+**Early and late layers.** `runs/native_moe_stamps_late`: the stamp capture repeated for layers 3, 10, 20,
+31, 38 and 39 (timing build, host-driven chain, quiet board, 384 stamp files). Kernel span medians over 32
+samples:
+
+| Layer | Attention kernel | MoE kernel |
+| --- | ---: | ---: |
+| 3 | 51.4 us | 60.8 us |
+| 10 | 49.9 us | 58.9 us |
+| 20 (indexer) | 126.1 us | 58.6 us |
+| 31 | 49.5 us | 60.2 us |
+| 38 | 50.9 us | 60.7 us |
+| 39 | 50.1 us | 96.1 us (this MoE kernel also computes the language-model head) |
+
+A layer at the end of the verify chain is as slow as one at its start, so a clock that has not risen at
+the beginning of a block is not the cause. The sum over the chain, 32 layers at about 110 us, eight with
+the indexer at about 185 us and the last MoE kernel 35 us longer, is 5.0 ms: the verify time of the loop.
+
+**What remains.** The differences not yet explained are in the steps themselves (13.ar.552): about 10 us
+in the routed experts with distinct rows, about 10 us in the sparse attention, and 3-8 us on each of
+several small steps that wait for a producer (key-value post, query norm, quantisation, the mixing
+projection). The plain step repeats one input and its plan differs ("plain launch"), so it is not yet
+established that its waits are the same ones.
+
+**Why it could be wrong.** Timing-build captures; two hypotheses excluded, not the cause found.
+
+**Verdict: negative results** for rank skew and for the clock. The cause of the loop's longer small steps is
+still open; it is the next thing to measure, step by step, against the plain step's plan.
