@@ -25287,3 +25287,43 @@ position are extrapolated; the time of a 16-row verify in the loop is not measur
 **Verdict: negative result for "widen the block" with the draft as it is.** Tokens a block rise by half at
 most while the verify time rises by at least 45 percent. A wider block pays only with a draft whose
 per-token acceptance is much higher or a tree that covers the target's path after a rejection.
+
+### 13.ar.558 At a rejected position the target's token is the draft's second candidate in 46 percent of blocks, among the first five in 75 percent
+
+Question (from 13.ar.557): after a rejection, is the target's token among the draft's next candidates, so
+that a draft offering several candidates a step (a tree) could continue the block? `runs/native_draftrank`:
+the default path with the host-driven chain and the diagnostic `DSV41_SPEC_DRAFT_RANK=1` (default off; the
+rank of the target's token in the draft's own logits at each of the five draft positions, written to
+`draft_rank.jsonl`), run beside the co-tenant jobs. Independent gate in the same run: 560/560 IDs, 424/650
+accepted. 130 blocks, each recorded by the eight ranks (1,040 records; the fractions below are the same on
+every rank).
+
+First rejection at draft position: 0 in 136, 1 in 136, 2 in 128, 3 in 56, 4 in 88 records; none in 496.
+
+| Rank of the target's token in the draft's logits | Second | Among the first 3 | Among the first 5 | Among the first 10 | Among the first 20 | Beyond the first 100 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| At the first rejected position (544 records) | 45.6 pct | 60.3 pct | 75.0 pct | 82.4 pct | 86.8 pct | 2.9 pct |
+| At every position from the first rejection on (1,160) | 56.2 pct | 66.8 pct | 75.7 pct | 82.7 pct | 88.5 pct | 3.5 pct |
+
+**Reading.** In 46 of 100 rejections the target's token is the draft's second choice, in 60 of 100 among
+its first three, in 75 of 100 among its first five; in a quarter of rejections the draft did not have the
+token anywhere near its first choices. A draft with three candidates a step would therefore recover the
+block in 60 percent of rejections.
+
+**What a tree would give with this draft (estimate).** A block now emits 4.26 tokens (3.26 accepted drafts
+and the bonus token) and meets a rejection in 52 percent of blocks. With k candidates at each of the five
+steps the block needs about 5k rows. At the first rejection the tree continues in 46, 60 or 75 percent of
+cases (k = 2, 3, 5). If the continuation is the draft's remaining tokens, which after a rejection match the
+target in 41-61 percent of cases (13.ar.557), a block emits about 4.8, 4.9 or 5.1 tokens in 10, 15 or 25
+rows; with a fresh five-token draft from the recovered token, about 5.3, 5.6 or 5.9. Against the verify time
+of 13.ar.553 (at least 1.45 times today's at 16 rows) the best of these is about a tenth above today's
+552 tok/s, several are not above it, and the 25-row variants are slower.
+
+**Why it could be wrong.** The ranks are from the draft's logits along its own path; after a recovered
+token the draft would have to be run again, which is a different distribution. The estimates use the plain
+step's scaling of the verify time and today's 2.0 ms of other work. One prompt.
+
+**Verdict: negative result for the tree with the draft as it is.** The draft's misses are mostly not
+near-misses: its per-token accuracy of 86 percent is the limit, and neither a longer chain (13.ar.557) nor a
+tree of up to five candidates makes a wider block clearly worthwhile. The diagnostic switch stays in the
+driver, off by default.

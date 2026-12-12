@@ -5404,6 +5404,8 @@ if _GEN_N > 0:
                                     _dt_t[_j] = torch.argmax(_lg)
                                     _prev_t = _dt_t[_j:_j + 1]
                                 _dt = [int(_x) for _x in _dt_t.tolist()]
+                                if os.environ.get("DSV41_SPEC_DRAFT_RANK"):
+                                    globals()["_DRAFT_SLOG"] = list(_slog)   # diagnostic 13.ar.558: the draft's logits per step
                                 _prev = _dt[-1]
                             else:
                                 for _j in range(_NB - 1):
@@ -5677,6 +5679,12 @@ if _GEN_N > 0:
                     torch.cuda.synchronize(dev)
                     dist.barrier(GROUP)
 
+                if os.environ.get("DSV41_SPEC_DRAFT_RANK") and globals().get("_DRAFT_SLOG"):
+                    # (13.ar.558) diagnostic: where the target's token stands in the draft's own logits, per position
+                    _sl_all = globals()["_DRAFT_SLOG"]
+                    _rk = [int((_sl.float() > _sl[int(_out[j])]).sum().item()) for j, _sl in enumerate(_sl_all)]
+                    with open(os.path.join(a.out, "draft_rank.jsonl"), "a") as _fh:
+                        _fh.write(json.dumps(dict(block=_s, draft=[int(x) for x in _draft][:len(_rk)], target=[int(x) for x in _out][:len(_rk)], rank=_rk)) + "\n")
                 _row_topk = []
                 if (os.environ.get("DSV41_SPEC_LOGIT_AUDIT") or _spec_ref_ids is not None and
                         os.environ.get("DSV41_SPEC_DEFER_TOPK", "0") != "1"):
