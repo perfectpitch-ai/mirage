@@ -336,6 +336,21 @@ smaller slow-block tail in that run; the merge itself lowers the block median
 by 0.105 ms. Verify itself is unchanged at about 6.1 ms. **No 2500 tok/s result
 is claimed.**
 
+**Slow-block tail removed (2026-12-13, FINDINGS 13.ar.546-547).** This host has
+automatic NUMA balancing on (`kernel.numa_balancing=1`). During the loop it
+marked the rank processes' pages and cost one rank's host thread 12-15 ms about
+once every 16 blocks: 7-11 slow blocks per 96 per rank and a p90 of 12-13 ms.
+The driver now sets an explicit memory policy in every rank before it imports
+torch, which keeps the balancer out of the process: `DSV41_NUMA_POLICY=preferred`
+(default: prefer the NUMA node the rank starts on, other nodes still allowed),
+`bind` (that node only) or `0` (off); no policy is set on a host with one node.
+Clean single runs on an exclusive board without diagnostics, same window:
+548.82 tok/s with the default (block median 7.651 ms, p90 7.790 ms) and
+551.76 tok/s with `bind` (7.624 ms, p90 7.725 ms), each with no slow block in
+768 rank-blocks. Earlier clean single runs of the same path without the policy
+were 462.94-483.92 tok/s. The step that the balancer delays inside the
+synchronize call is not identified; only the effect of the policy is measured.
+
 Precision on the default path with no switch set: independent spec130
 560/560 IDs and 424/650 accepted, strict80 80/80 blocks on all eight ranks,
 and all 130 proposal/target/accept/bonus records equal to the earlier default.

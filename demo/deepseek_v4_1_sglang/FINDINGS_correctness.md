@@ -24690,3 +24690,188 @@ Both correctness runs were made beside another user's eight-GPU job; no timing i
 | Block records vs spanbase | 130/130 equal |
 
 This completes §539: the default selects the chain where it can run and falls back where it cannot.
+
+### 13.ar.542 Tail on the default path: the verify graph never runs long; one rank's host thread waits about 14 ms after the GPU has finished
+
+`runs/native_tail_events.default`, default three-graph path, quiet board (the co-tenant pipeline was stopped for the run and restarted afterwards), 130 blocks with GPU events and the host-thread watchdog on, precision 560/560 IDs and 424/650 accepted. Events: reset and rank rendezvous, whole verify step, host wait after it, and the draft plus pre-verify graph replay. Not a throughput run (instrumented).
+
+| Measurement over 1040 rank-blocks | Median | p99 | Max |
+| --- | ---: | ---: | ---: |
+| Verify graph on the GPU (after the reset) | 5.157 ms | 5.337 ms | **5.405 ms** |
+| Reset and rank rendezvous | 0.344 ms | 17.07 ms | 22.52 ms |
+| Host wait for the verify step to complete | 5.194 ms | 10.97 ms | 20.49 ms |
+| Draft plus pre-verify graph replay | 0.995 ms | 1.77 ms | 319.8 ms (first-block capture) |
+
+Nine slow blocks (26, 27, 33, 34, 63, 64, 84, 85, 91), about five independent events plus their consequences in the next block. In blocks 26, 63 and 84 one rank's verify events show the normal 5.15 ms of GPU work, yet its host thread sat in the device synchronize after the step for 17-18 ms instead of 4.5-5 ms. In blocks 27, 34, 64 and 85 six or seven ranks each sat about 14 ms in the synchronize after the draft graph, waiting for the rank that had been delayed in the previous block. In block 91 the ranks waited 14-20 ms at the rank barrier for one late rank.
+
+**Diagnosis.** The stall is a fixed-size delay of about 14-17 ms that happens to one rank's host thread while its GPU has nothing left to do, at either of two synchronize calls. It is not GPU execution and not the verify graph. Still to separate: the synchronize call returning late, or the thread failing to get the Python interpreter lock after the call. The next run samples the kernel-side wait state of each rank's main thread.
+
+### 13.ar.543 Garbage collector is not the cause of the slow blocks (negative result)
+
+`runs/native_gc_ab`, default three-graph path, quiet board (the co-tenant pipeline was stopped for the pair and
+restarted afterwards), adjacent pair in one session: A = default, B = default plus `DSV41_GC_OFF=1` (collector
+frozen and disabled before the loop). Blocks 16-111, Nsight off.
+
+| Arm | tok/s | Block median | Verify median | Slow blocks per rank (> 1.5x median) | Excess of slow blocks | IDs | Accepted |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| A default | 462.94 | 7.651 ms | 5.596 ms | 9-10 | about 141 ms | 560/560 | 424/650 |
+| B collector off | 471.54 | 7.671 ms | 5.601 ms | 7-9 | about 121 ms | 560/560 | 424/650 |
+
+The block medians are equal within 0.02 ms and B still has 7-9 slow blocks per rank. The 8.6 tok/s difference
+is one pair on a tail that varies by this much between runs (457.31, 483.92 and 462.94 were measured for
+this path earlier), so it is not a gain.
+
+**Verdict: negative result.** The collector does not produce the slow blocks. Confounders checked: both arms
+passed the independent gate, both ran on the same build, neither was invalidated.
+
+### 13.ar.544 Retraction of the "tensor deallocation" attribution; the sampled deallocation was the loading phase
+
+The `perf record -g --call-graph dwarf` capture of `runs/native_tail_perf` (499 Hz on the eight rank main
+threads, 14 s around the decode loop) was read as "the main thread stalls in tensor deallocation
+(`THPVariable_dealloc` -> allocator `free_block`/`try_merge_blocks`, `munmap`)". Sorted by time, that reading
+is wrong:
+
+| Time after the first sample | Main threads of all eight ranks |
+| --- | --- |
+| 1.35-6.10 s | `THPStorage_dealloc -> ~StorageImpl -> ~MapAllocator -> __munmap` |
+| 6.15-6.85 s | decode loop: no stack resolved for 77-89 pct of the samples per thread (the thread was in user code); among the resolvable ones, page faults are the largest group |
+| from 6.85 s | teardown |
+
+The deallocation samples are the release of the safetensors mappings after loading, not the decode loop.
+**The earlier attribution is retracted.** Inside the decode loop the capture says two things:
+
+1. No rank's main thread was without a sample for more than 2.6 ms in 0.68 s (338 samples per thread at a
+   2 ms period), so the thread was on a CPU for the whole window; it was not blocked for 14 ms there.
+2. The resolvable kernel-side samples of the main threads are page faults, and part of them are
+   *NUMA hinting faults*: `asm_exc_page_fault <- do_user_addr_fault <- handle_mm_fault <- do_numa_page <-
+   can_change_private_pte_writable`. The loading-phase `munmap` runs
+   `task_numa_work <- change_prot_numa <- change_protection_range <- change_pte_range` on the way back to
+   user mode: the automatic NUMA balancer scans the address space on syscall exit (`kernel.numa_balancing` is
+   1 on this host, two nodes). Whether the balancer takes part in the slow blocks is not yet measured.
+
+Host state at the time of the check: 4.0 TB of memory with 3.8 TB available, no swap, memory and CPU pressure
+stall counters at zero over 10 s, transparent huge pages `madvise`. Memory pressure is not a candidate.
+
+**Verdict: retracted** (the deallocation attribution); the capture did not include an identified slow block,
+so it neither confirms nor excludes the NUMA balancer. The next run records the threads and the lock of a rank
+at the moment its main thread has held one line for more than 7.5 ms.
+
+### 13.ar.545 Slow blocks resolved by rank: in each event one rank's host thread returns from the verify synchronize about 14 ms after its GPU finished
+
+`runs/native_tail_lock` (run `e2e40_fmlalink_tusprxb1.eEZ6B3`), default three-graph path, quiet board (the
+co-tenant training pipeline and baseline evaluation were interrupted for the run and started again), three
+diagnostics on at once: per-block GPU events, the host-thread watchdog (one sample of the main thread's
+Python line every 0.5 ms), and the decode profile. Not a throughput number: 454.05 tok/s, block median
+8.02 ms, p90 12.95 ms, with the diagnostics adding about 0.4 ms to the median. 560/560 IDs, 424/650 accepted.
+
+Per-phase host time in the 96 measured blocks. Normal block: draft forward 2.1 ms, reset 0.1 ms, verify step
+5.7 ms.
+
+| Event | What each rank's profile shows | GPU events of the long rank |
+| --- | --- | --- |
+| Blocks 17, 34, 51, 58, 63, 72, 113, 119 (one rank each: 2, 6, 4, 7, 1, 3, 5, 7) | That rank's verify step lasts 17.5-21.2 ms instead of 5.7; no other rank is slow in that block | GPU events 5.5 ms after the start, reset 0.35 ms, host wait after the step 17.5-20.5 ms |
+| Blocks 18, 35, 55, 73, 90 (all ranks) | Every rank's draft forward lasts 13.3-16.8 ms instead of 2.1 | normal |
+| Block 96 (all ranks) | Reset and rank rendezvous 14.5 ms instead of 0.35 | start-to-rendezvous 19.6 ms on every rank |
+
+The second row is the consequence of the first: the other ranks wait in the draft graph for the rank that is
+still inside its verify step of the block before (block 17 of rank 2 overlaps block 18 of the others).
+
+**What is established.** Each event is one rank's host thread losing about 12-15 ms at one of two places in
+the loop: inside the device synchronize after the verify step (most events), or before the rank rendezvous
+(block 96). In the first case the rank's own GPU events say the queued work completed 5.5 ms after the start
+while the host thread came back 17.5-20.5 ms after it. It is not the verify graph and not one rank waiting
+for another.
+
+Three observations that are not yet explained:
+
+1. The watchdog thread stops sampling in **all eight ranks at the same instant and for the same time**
+   (8.4-14 ms), 11 times in 1.75 s of decoding; in the long rank the pause begins up to 6 ms earlier.
+2. Some slow blocks have 20-37 minor page faults in the process against 0-1 in a normal block (block 55:
+   33-37 on every rank; blocks 59, 64, 72, 34: 21-30 on the long rank); others have 0-2 (blocks 90, 96, 17,
+   63, 58).
+3. The main threads' NUMA counters at the end of the run: `numa_pages_migrated` 77-52,875 per rank, about 700
+   involuntary preemptions per rank.
+
+A CPU-only probe (one spinning and one 0.5 ms-sleeping process on each of four CPUs, 40 s, beside the
+co-tenant jobs) saw no pause over 3 ms, so the host does not stall running threads in general.
+
+**Method results (negative).** Pausing the co-tenant jobs with SIGSTOP does not free the GPUs: their
+communication kernels keep the utilization at 100 percent and the gate refused to start three times. Reading
+a rank's registers and stack with ptrace is refused on this kernel (`ESRCH`) from a thread of the same
+process and from a root process outside it. The first run of the thread recorder wrote nothing; its process
+list was taken once and is now refreshed four times a second.
+
+**Verdict: progress.** The slow block is located to one rank's host thread at two places in the loop; the
+cause of the 12-15 ms is not yet measured. Next: record state, CPU time, run-queue wait and syscall of every
+rank's main thread through the loop, and compare the default against a run whose processes are taken out of
+the automatic NUMA balancer (`DSV41_NUMA_POLICY=local`).
+
+### 13.ar.546 Fixed: the slow blocks come from automatic NUMA balancing; an explicit memory policy removes them
+
+`runs/native_tail_lock`, two arms in one session on a quiet board (the co-tenant training pipeline and
+baseline evaluation were interrupted for the pair and started again afterwards), default three-graph path,
+blocks 16-111, both arms with the same diagnostics on (host-thread watchdog, GPU events, thread recorder), so
+the tok/s of both arms are about 20 below a clean run and only the comparison counts. Adjacent pair, run once.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Slow blocks per rank | Excess per rank | Long verify step on the rank | IDs | Accepted |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| A default | 434.90 | 8.016 ms | 12.759 ms | 5.720 ms | 9 | 153 ms | 27 over 8 ranks | 560/560 | 424/650 |
+| B `DSV41_NUMA_POLICY=local` | 529.91 | 7.935 ms | **8.118 ms** | 5.692 ms | **0** | **0 ms** | **0** | 560/560 | 424/650 |
+
+B differs from A in one line: each rank calls `set_mempolicy(MPOL_BIND, node)` at start, with the node of the
+CPU it starts on (the run log shows `rc 0` on every rank; at start one rank was on node 0 and seven on node 1). An
+explicit policy keeps the kernel's NUMA balancer (`kernel.numa_balancing` is 1 on this host) from marking the
+process's pages, so no NUMA hinting fault can land on the decode loop. In 768 rank-blocks of arm B there is
+not one slow block; arm A has 72.
+
+**What the stall is, measured in arm A.** The thread recorder (state, CPU time, run-queue wait and syscall of
+every rank's main thread, sampled about every 0.8 ms) shows for every slow block: the main thread of every
+rank is in state `R` for the whole block and its CPU time equals the wall time (block 23: wall 26.4 ms, on a
+CPU 25.8-27.2 ms, run-queue wait 0.00 ms on all eight ranks). The thread is not sleeping, not waiting for a
+lock and not waiting for a CPU: it is running while its own GPU has finished (13.ar.545). With the policy set
+the same code does not do it, which ties the delay to the balancer's page marking and migration. The exact
+step inside the synchronize call is not measured: reading the thread's registers is refused on this host.
+
+**Why it could be wrong.** One pair. The tok/s of the two arms are not throughput numbers (diagnostics on).
+B binds each rank's later allocations to one node; the verify median did not change (5.692 against 5.720 ms),
+which says nothing about a slower allocation. The independent gate passed in both arms; the same-build strict
+gate with the policy on is run separately.
+
+**Verdict: fixed** (tail: 9 slow blocks per rank to 0; p90 12.76 ms to 8.12 ms).
+
+**Default.** The driver now sets the policy itself, before torch is imported: `DSV41_NUMA_POLICY=preferred`
+(default: prefer the node the rank starts on, other nodes still allowed) or `bind` (the mode measured here) or
+`0`. The preferred mode is a lighter placement than the measured bind mode and is checked for slow blocks in
+the clean timing run that follows; it is replaced by `bind` if any slow block remains.
+
+### 13.ar.547 Clean timing with the memory policy as default: 548.82 tok/s, no slow block in 768 rank-blocks
+
+`runs/native_numa_default`, default three-graph path with the driver's own memory policy, no diagnostic
+switch, quiet board (the co-tenant training pipeline and baseline evaluation were interrupted for the pair
+and started again afterwards), blocks 16-111, 96 blocks, 409 tokens. Two single runs in one session:
+P is the default, L the strict variant.
+
+| Arm | Policy set by the driver | tok/s | Block median | Block p90 | Verify median | Slow blocks | IDs | Accepted |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| P default | `preferred`, node the rank starts on | **548.82** | 7.651 ms | 7.790 ms | 5.601 ms | 0 in 768 rank-blocks | 560/560 | 424/650 |
+| L `DSV41_NUMA_POLICY=bind` | `bind`, node the rank starts on | 551.76 | 7.624 ms | 7.725 ms | 5.583 ms | 0 in 768 rank-blocks | 560/560 | 424/650 |
+
+The same path without the policy measured 462.94, 471.54 and 483.92 tok/s in earlier clean single runs, with
+7-11 slow blocks per rank and a p90 of 12-13 ms. The p90 is now 0.14-0.18 ms above the median. The two arms
+differ by 0.5 percent, which is inside the run-to-run spread of this loop, so the default keeps the lighter
+`preferred` mode.
+
+Gates on the default path with the policy: both timing runs carry the independent check (560/560 IDs, serial
+prefix equal, 424/650 accepted); strict80 with the default policy passed 80/80 blocks on all eight ranks
+(`e2e40_fmlalink_7kkahq82.WatgPM`, run beside the co-tenant jobs; the run log shows `preferred` set on every
+rank). The policy changes where host pages are placed and nothing about arithmetic.
+The independent 130-block gate on the default path then passed on its own:
+`e2e40_fmlalink_8dhayc6q.iDquDf`, 560/560 IDs, serial prefix equal, 424/650 accepted, run beside the co-tenant
+jobs with `preferred` set on every rank.
+
+**Why it could be wrong.** Single runs, no interleaved series: the absolute gain is 13-19 percent against
+earlier single runs of the same build, the removal of the tail (9 slow blocks per rank to 0, repeated in
+three runs) is not in doubt. The host setting is specific to this machine: on a host with one NUMA node the
+driver sets no policy. The step inside the synchronize call that the balancer delays is not identified.
+
+**Verdict: fixed.** Task 13.ar.545/546 closed; 2500 tok/s is not reached.

@@ -27,6 +27,32 @@ import ctypes
 import sys
 import time
 
+# Automatic NUMA balancing (kernel.numa_balancing is 1 on this host) marks this process's pages and moves
+# them while the decode loop runs. On this machine that cost one rank's host thread 12-15 ms about once
+# every 16 blocks (FINDINGS 13.ar.546). An explicit memory policy keeps the balancer out of the process.
+# Default: prefer the NUMA node this rank starts on, other nodes stay allowed. It is set before any other
+# thread exists, so every thread of the rank inherits it. Nothing here touches arithmetic.
+#   DSV41_NUMA_POLICY=preferred (default) | bind (that node only) | 0 (off)
+_NUMA_POLICY_MODES = {"preferred": 1, "bind": 2}          # MPOL_PREFERRED, MPOL_BIND
+_np_mode = os.environ.get("DSV41_NUMA_POLICY", "preferred")
+if _np_mode not in ("", "0", "off") and os.path.exists("/sys/devices/system/node/node1"):
+    _np_libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        _np_cpu = _np_libc.sched_getcpu()
+        _np_node = next(int(x[4:]) for x in os.listdir("/sys/devices/system/node") if x.startswith("node")
+                        and ("cpu%d" % _np_cpu) in os.listdir("/sys/devices/system/node/" + x))
+    except (OSError, StopIteration, ValueError, AttributeError):
+        _np_node = 0
+    _np_libc.syscall.restype = ctypes.c_long
+    _np_libc.syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+    _np_mask = (ctypes.c_ulong * 1)(1 << _np_node)
+    ctypes.set_errno(0)
+    _np_rc = _np_libc.syscall(238, _NUMA_POLICY_MODES[_np_mode], _np_mask, 64, 0)     # __NR_set_mempolicy
+    if _np_rc != 0:      # not fatal: the loop still runs, only without the protection measured in 13.ar.546
+        print("[numa-policy] WARNING set_mempolicy(%s, node %d) failed with errno %d" % (_np_mode, _np_node, ctypes.get_errno()), flush=True)
+    else:
+        print("[numa-policy] set_mempolicy(%s, node %d) rc %d" % (_np_mode, _np_node, _np_rc), flush=True)
+
 import torch
 import numpy as _np
 
@@ -5224,8 +5250,47 @@ if _GEN_N > 0:
             _stall_main = _threading.main_thread().ident
             _stall_samples = []
             _stall_marks = {}
+            _stall_cap = []                 # one record per long hold of one Python line by the main thread
+            _stall_cap_max = int(os.environ.get("DSV41_STALL_CAPTURE", "60"))
+            _stall_cap_ms = float(os.environ.get("DSV41_STALL_CAPTURE_MS", "7.5"))
+            _stall_cap_last = [0.0]
+            def _stall_read(p):
+                try:
+                    with open(p) as fh:
+                        return fh.read()
+                except OSError:
+                    return ""
+            def _stall_exec_maps():
+                out = []
+                for line in _stall_read("/proc/self/maps").splitlines():
+                    f = line.split(None, 5)
+                    if len(f) >= 5 and "x" in f[1]:
+                        lo, hi = (int(x, 16) for x in f[0].split("-"))
+                        out.append((lo, hi, f[5].strip().rsplit("/", 1)[-1] if len(f) > 5 else "anon"))
+                return out
+            _stall_trig = os.environ.get("DSV41_STALL_TRIG")
+            _stall_block = [-1]
+            def _stall_capture(line, held_ms):
+                """Threads of this process, and a trigger file for the external tracer (root) that reads
+                the main thread's registers and stack."""
+                cap = dict(t=time.monotonic(), held_ms=round(held_ms, 3), line=list(line), threads=[])
+                for tid in sorted(int(x) for x in os.listdir("/proc/self/task")):
+                    st = _stall_read(f"/proc/self/task/{tid}/stat").rsplit(")", 1)[-1].split()
+                    cap["threads"].append(dict(tid=tid, comm=_stall_read(f"/proc/self/task/{tid}/comm").strip(),
+                                               state=st[0] if st else "?",
+                                               wchan=_stall_read(f"/proc/self/task/{tid}/wchan").strip(),
+                                               syscall=" ".join(_stall_read(f"/proc/self/task/{tid}/syscall").split()[:8])))
+                cap["block"] = _stall_block[0]
+                _stall_cap.append(cap)
+                if _stall_trig:
+                    with open(os.path.join(_stall_trig, "%d_%d" % (os.getpid(), len(_stall_cap))), "w") as fh:
+                        fh.write(json.dumps(dict(pid=os.getpid(), held_ms=cap["held_ms"], line=list(line), block=cap["block"])))
             def _stall_thread():
                 get = _sys._current_frames
+                if _stall_trig:
+                    with open(os.path.join(_stall_trig, "wd_%d" % os.getpid()), "w") as fh:
+                        fh.write(str(_threading.get_native_id()))
+                held = [None, 0.0]          # (own file, own line, inner file, inner line), first seen
                 while not _stall_stop.is_set():
                     f = get().get(_stall_main)
                     if f is not None:
@@ -5238,10 +5303,18 @@ if _GEN_N > 0:
                         _fr = []
                         for _g in (inner, inner.f_back, inner.f_back.f_back if inner.f_back else None, own):
                             _fr.extend([_g.f_code.co_filename.rsplit("/", 1)[-1], _g.f_lineno, _g.f_code.co_name] if _g is not None else ["", 0, ""])
-                        _stall_samples.append([time.perf_counter()] + _fr)
+                        now = time.perf_counter()
+                        _stall_samples.append([now] + _fr)
+                        key = (_fr[3], _fr[4], _fr[1], _fr[2])
+                        if key != held[0]:
+                            held = [key, now]
+                        elif now - held[1] > _stall_cap_ms * 1e-3 and now - _stall_cap_last[0] > 0.05 and len(_stall_cap) < _stall_cap_max and _stall_block[0] >= 2:
+                            _stall_cap_last[0] = now
+                            _stall_capture(key, (now - held[1]) * 1e3)
                     _stall_stop.wait(0.0005)
             _threading.Thread(target=_stall_thread, name="stall-watchdog", daemon=True).start()
             def _stall_begin(_s):
+                _stall_block[0] = _s
                 _stall_marks[_s] = [time.perf_counter(), None]
             def _stall_end(_s):
                 _stall_marks[_s][1] = time.perf_counter()
@@ -5266,7 +5339,7 @@ if _GEN_N > 0:
                     rows.append(dict(block=_s, wall_ms=(_e - _b) * 1e3, samples=len(inblk),
                                      top=[dict(ms=round(m, 3), own=k[0], own_line=k[1], inner=k[2], inner_line=k[3]) for m, k in runs[:6]]))
                 with open(os.path.join(a.out, "stall_watchdog_rank%d.json" % RANK), "w") as _fh:
-                    json.dump(dict(rows=rows, marks={str(k): v for k, v in _stall_marks.items()}, samples=_stall_samples), _fh)
+                    json.dump(dict(pid=os.getpid(), rows=rows, marks={str(k): v for k, v in _stall_marks.items()}, samples=_stall_samples, captures=_stall_cap), _fh)
         else:
             def _stall_begin(_s):
                 pass

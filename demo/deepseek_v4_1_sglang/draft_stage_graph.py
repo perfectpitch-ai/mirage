@@ -83,6 +83,9 @@ class DraftStageGraph:
                 torch.cuda.synchronize(self.device)
                 self.reset()
             self.tail_graph.replay();torch.cuda.synchronize(self.device)
+            if _ev:
+                self._ev[1].record(); self._ev[1].synchronize()
+                self._ev[2].write('{"replay_ms": %.3f}\n' % self._ev[0].elapsed_time(self._ev[1])); self._ev[2].flush()
             return self.moes[-1].w['logits']
         self.graph.replay();torch.cuda.synchronize(self.device)
         if _ev:
