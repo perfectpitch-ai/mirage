@@ -25171,3 +25171,48 @@ established that its waits are the same ones.
 
 **Verdict: negative results** for rank skew and for the clock. The cause of the loop's longer small steps is
 still open; it is the next thing to measure, step by step, against the plain step's plan.
+
+### 13.ar.555 Retraction: the plain step does not wait for this step's inputs, so its 58 us a layer is not a reference for the loop
+
+The plain decode step was used in 13.ar.551 to 13.ar.553 as the faster twin of the loop's verify: the same
+kernels in 58 us a layer against 112 us in the loop. That reading is wrong.
+
+**Evidence (CPU only, from the saved stamps of `runs/native_plain_stamps` and
+`runs/native_moe_stamps_late`, layer 3).**
+1. The task placement is the same: the `worker_task_queues` of the attention kernel (362 tasks) and of the
+   MoE kernel (357 tasks) are identical in the two captures, and the graph nodes are the same except one
+   parameter of the sparse attention (the compressed length the harness computed once: 14,080 against
+   14,592 in the loop).
+2. Tasks that need no input take the same time in both: the first query and key-value projections end at
+   8.0 and 10.7-11.2 us in both, the hyper-connection coefficient projection at 10.7 in both, the router and
+   routing steps within 0.4 us.
+3. Tasks that wait for a producer are the ones that differ, and in the plain step some of them finish
+   before the producer has. Of 13 pairs (consumer node, producer node) in the attention kernel, four end
+   before their input in the plain step and none in the loop:
+
+| Consumer | Plain step ends | Its producer ends | Loop: consumer ends |
+| --- | ---: | ---: | ---: |
+| query norm | 5.1 us | query projection, 8.1 us | 9.8 us |
+| key-value post | 4.4 us | key-value projection, 10.9 us | 13.1 us |
+| output absorption | 15.4 us | sparse attention, 20.6 us | 35.7 us |
+| rank sum | 17.5 us | output projection, 24.0 us | 39.6 us |
+
+In the MoE kernel one pair of eleven does the same (the input quantisation ends at 6.1 us, its projection at
+7.4 us). The plain harness replays one step on the same input, so a consumer that runs on the previous
+step's data still produces the same numbers; the loop advances every block and every wait is real.
+
+**What this changes.**
+- 13.ar.552: the 54 us a layer between the plain step and the loop is mostly the waits a real step needs,
+  not a removable difference. Its "next measurement" (aligning the ranks) was done in 13.ar.554 and found
+  about 5 us of skew.
+- 13.ar.553: the sentence that at 58 us a layer 16 tokens would give 2,700-2,900 tok/s is withdrawn; 58 us
+  is not reachable by a step that waits for its inputs. The first half of that estimate stands as an
+  estimate: with the loop's kernels as they are, about 1,700 tok/s with a perfect draft of 16 or 32 tokens.
+- 13.ar.551: the token-count scaling (1.45 times at 16 tokens, 3.31 at 32) was measured without the waits,
+  so it shows how the tasks' own work grows, and the loop's verify will grow at least as fast.
+
+**Why it could be wrong.** One layer and one step of each capture; a consumer may legitimately overlap a
+producer that releases its counter before its last task ends, but not finish 3-8 us before it.
+
+**Verdict: retracted** (the plain step as a reference speed for the loop). The loop's 112 us a layer is the
+dependency chain's time; making it shorter means removing waits from the chain, not copying the plain step.
