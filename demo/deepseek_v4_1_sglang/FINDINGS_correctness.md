@@ -24678,3 +24678,15 @@ another default-path check. The real fallback run uses the default T6 runner wit
 Engram; its result is recorded in the next entry.
 
 Both correctness runs were made beside another user's eight-GPU job; no timing is taken from them.
+
+### 13.ar.540 Real fallback run: the batched-mmap configuration keeps the previous path
+
+`runs/e2e40_defaultfallback_hz8nx7c7.2m8E2A`, launched with the default T6 runner script (`/tmp/hostcopy_clean_B.sh`, batched-mmap Engram) and no device-chain switch anywhere, beside another user's eight-GPU job. The log has no device-chain line, so the loop took the earlier host-driven path.
+
+| Check | Result |
+| --- | --- |
+| Independent spec130 vs serial800 | 560/560 IDs |
+| Actual acceptance | 424/650 |
+| Block records vs spanbase | 130/130 equal |
+
+This completes §539: the default selects the chain where it can run and falls back where it cannot.
