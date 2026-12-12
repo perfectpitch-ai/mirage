@@ -2101,6 +2101,50 @@ def _hop_moe(i: int, R: torch.Tensor):
     return so.view(T, HC, HID), xo.view(T, HID)
 
 
+def _oq_dump(ai, i, tag, p):
+    """DSV41_OQ_DUMP=<dir>,<layers a+b>,<calls a layer>: the first `calls` outputs of those layers."""
+    import os as _os
+    spec = _os.environ.get("DSV41_OQ_DUMP")
+    if not spec or RANK != 0 or torch.cuda.is_current_stream_capturing():
+        return
+    d, layers, calls = spec.split(",")
+    if str(i) not in layers.split("+"):
+        return
+    n = globals().setdefault("_OQ_DUMP_N", {})
+    k = (tag, i)
+    n[k] = n.get(k, 0) + 1
+    if n[k] > int(calls):
+        return
+    torch.cuda.synchronize(dev)
+    # the internal path keeps its attention output in the buffer set; only the FlashMLA path
+    # keeps an `o_q` in `w` (a same-named tensor there on the internal path is an audit decoy)
+    oq = None
+    for b in (ai.bufs or []):
+        if b and torch.is_tensor(b.get("o_q")):
+            oq = b["o_q"]
+            break
+    if oq is None:
+        oq = (ai.w or {}).get("o_q")
+    out = {"o_q": oq.detach().float().cpu() if torch.is_tensor(oq) else None}
+    for name in ("positions", "window_rows", "window_loc", "compress_idx", "y", "x_out", "attn_sink"):
+        x = (ai.w or {}).get(name)
+        if torch.is_tensor(x):
+            out[name] = x.detach().cpu()
+    wc = (ai.w or {}).get("window_cache")
+    if torch.is_tensor(wc):
+        out["window_cache_row0"] = wc[0].detach().cpu()          # row 0's window slice [W, 528]
+    out["p"] = p.detach().cpu() if torch.is_tensor(p) else p
+    core = (SA_CORES[i] if (SA_CORES and tag == "fmla") else None)
+    if core is not None:
+        for name in ("q_rows", "indices", "extra_indices", "_o_raw"):
+            x = getattr(core, name, None)
+            if torch.is_tensor(x):
+                out[name] = x.detach().cpu()
+    _os.makedirs(d, exist_ok=True)
+    torch.save(out, _os.path.join(d, "%s_L%d_%d.pt" % (tag, i, n[k])))
+    log("[oq-dump] %s L%d call %d o_q %s" % (tag, i, n[k], tuple(oq.shape) if torch.is_tensor(oq) else None))
+
+
 def _sublayer(i: int) -> None:
     """Layer i's two launches (attention, then MoE) and the state the next sublayer reads.
 
@@ -2195,6 +2239,8 @@ def _sublayer(i: int) -> None:
         if TRACE and i in TRACE:
             torch.cuda.synchronize(dev)
             log(f"attn L{i} AFTER" + "\n" + _trace(attn[i], f"L{i} after"))
+        if not SA_FLASHMLA:
+            _oq_dump(attn[i], i, "ref", p)
     if WO_B_LL or SA_FLASHMLA_OQ:
         # Sum wo_a K-parts -> mxfp8_ll local partial; then AR+post via attn_post / HOP / NCCL.
         # SA_FLASHMLA: FlashMLA+fused_rope_wo_a MXFP8 -> mxfp8_ll (no wo_a_part).
@@ -2240,6 +2286,8 @@ def _sublayer(i: int) -> None:
                     _core.capture(_kc, position=STEP_POS, extra_k_cache=None)
             _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
             _core.run()  # child replay, or inline into parent graph when capturing
+            if SA_FLASHMLA_OQ:
+                _oq_dump(ai, i, "fmla", p)
             if HOSTT and not _CAP:
                 _HW["sa_flash_replay"] = _HW.get("sa_flash_replay", 0.0) + time.perf_counter() - _t0
             if SA_FLASHMLA_OQ:
@@ -3499,6 +3547,11 @@ if SA_FLASHMLA:
             _core.set_weights(torch.zeros(1024, 4096, dtype=torch.bfloat16, device=dev), _sa.w["freqs_cis"])
             if "o_q" not in _sa.w:
                 _sa.w["o_q"] = torch.zeros(T, 8 * 512, dtype=torch.bfloat16, device=dev)
+            # (13.ar.496) the compressed top-k rows as well: without them every non-swa layer
+            # attends to the window alone
+            if _sa.variant != "swa":
+                _core.bind_compressed(_sa.w["compress_cache"], _sa.w["compress_idx"],
+                                      _sa.w["compress_pages"])
         else:
             _ww = _w if _w.dim() == 2 else _w.view(-1, _w.shape[-1])
             assert _ww.shape[-1] == 4096 and _ww.shape[0] == 1024, _ww.shape

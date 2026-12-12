@@ -23968,3 +23968,48 @@ kernel wants more bytes in flight, not fewer, which is the opposite of what a sh
 closes the occupancy line by measurement rather than by argument: the ring cannot be deepened (six stages
 already fill the 227 KB a SM has) and cannot be traded for a second CTA (13.ar.492, 13.ar.494b), and the
 kernel is slower either way.
+
+### 13.ar.496 FlashMLA at T=6 row 0: the attention is right; the output rotation and the compressed rows were not, and layer 2 still differs by 14 pct
+
+Followed with a dump switch (`DSV41_OQ_DUMP=<dir>,<layers a+b>,<calls>`, off by default) that saves the host
+core's inputs and outputs next to the layer's tables. All numbers are the first step's row 0.
+
+**1. The rows are not the problem on that step.** The failing assertion is the first generated token, which
+comes from a single-token forward: all six rows sit at position 27992 and only row 0 carries a query (rows
+1..5 are zero by construction). So rows 1..5 reading zero in the dump is expected, and the batch layout is
+not what fails. Standalone, with random KV rows and no model: `flash_mla_with_kvcache` returns all six rows
+bit-identical to running them one at a time, both as batch 6 and as one sequence of 6. The kernel takes
+several rows; the wrapper now feeds them as batch = T (one token an entry).
+
+**2. FlashMLA's attention agrees with an independent oracle.** Plain fp32 attention in PyTorch over the
+query and the KV rows the core was given (512 fp8 values, then a scale byte a 32 values, the sink folded in
+as `exp(lse) / (exp(lse) + exp(sink))`):
+
+| layer | FlashMLA raw output against the oracle |
+| --- | --- |
+| 0 (window rows only) | 0.16 pct |
+| 2 | 0.16 pct against a window-only oracle -- which is the next finding |
+
+**3. The tail needs the output rotated, with the inverse sign.** `build_attn_tail` is a plain bf16 GEMM over
+`o_q` and does no rotation; inside the megakernel the wo_a epilogue rotates each head's channels 448..511
+(`gemm_tile.cuh`: `x' = x*cos + y*sin`, `y' = y*cos - x*sin`). The rows path first copied the raw output,
+then rotated it with the query's (forward) sign; both left the first token wrong. With the inverse sign,
+layer 0's output matches the megakernel's own rotated output to **0.12 pct on channels 0..447 and 0.11 pct
+on 448..511**. (The megakernel's value was read by running the internal path in the configuration that
+writes the rotated output to `o_q`: `DSV41_FORCE_LEGACY_WOA=1 DSV41_WO_A_BF16=1`; its `o_q` is bf16 held in
+a byte-typed tensor.)
+
+**4. OQ mode never bound the compressed rows.** `bind_compressed` was called only in the non-OQ branch, so
+with `SA_FLASHMLA_OQ` every non-swa layer attended to the window alone -- 30 of the 40 layers. On layer 2
+the host output was 1.5x away from the megakernel's. Binding them brought that to **13.9 pct (channels
+0..447) and 17.5 pct (448..511)**: the compressed rows now count, but not to the same result.
+
+**5. Open: what the remaining 14 pct at layer 2 is.** Checked and found equal to the megakernel's: the nibble
+order of the 512 e2m1 values, the pairing of the 32 scale bytes with groups of 16 values, and the row mapping
+for row 0. The one known difference is arithmetic: the megakernel dequantizes a compressed row to bf16
+exactly, while the host bridge requantizes it to fp8 (a scale a 32 values) for FlashMLA's KV format. By
+estimate that costs well under 1 pct of the output, so it does not explain 14 pct on its own; something else
+is still unaccounted for. The first generated token is still wrong, so the path is not usable yet.
+
+**Side result: the bf16-wo_a divergence at id 196 (13.ar.493/494) is a near-tie.** The reference arm
+diverged where the top two logits were 26.75 and 26.625.

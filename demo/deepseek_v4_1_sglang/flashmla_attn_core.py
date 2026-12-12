@@ -235,18 +235,19 @@ class FlashMlaWoA:
         assert W == WLEN and window_rows.dtype == torch.int32, (window_rows.shape, window_rows.dtype)
         assert positions.dtype == torch.int32 and positions.numel() == T
         self._rows, self._win, self._pos = T, window_rows, positions.reshape(T)
-        self.q_rows = torch.zeros(1, T, H_PAD, D, dtype=torch.bfloat16, device=self.device)
-        self.indices = torch.zeros(1, T, WLEN, dtype=torch.int32, device=self.device)
-        self.topk_length = torch.full((1,), WLEN, dtype=torch.int32, device=self.device)
+        # BATCH_ROWS: one batch entry a token -- the decode kernel's native shape
+        self.q_rows = torch.zeros(T, 1, H_PAD, D, dtype=torch.bfloat16, device=self.device)
+        self.indices = torch.zeros(T, 1, WLEN, dtype=torch.int32, device=self.device)
+        self.topk_length = torch.full((T,), WLEN, dtype=torch.int32, device=self.device)
         self._q_acc_rows = torch.empty(T, H_LOCAL * D, dtype=torch.float32, device=self.device)
         self._re_rows = torch.empty(T, H_LOCAL, RD // 2, dtype=torch.float32, device=self.device)
         if self._compressed is not None:
             selected = self._compressed[1]
             n = selected.numel() // T
             assert n * T == selected.numel() and n % 128 == 0, (selected.numel(), T)
-            self._extra_slots = torch.arange(n * T, device=self.device, dtype=torch.int32).view(1, T, n)
+            self._extra_slots = torch.arange(n * T, device=self.device, dtype=torch.int32).view(T, 1, n)
             self.extra_indices = torch.empty_like(self._extra_slots)
-            self.extra_topk = torch.full((1,), n, dtype=torch.int32, device=self.device)
+            self.extra_topk = torch.full((T,), n, dtype=torch.int32, device=self.device)
 
     def _prep_q_rows(self):
         """Per row: sum wq_b's K parts, then the query RoPE at that row's position.
@@ -276,7 +277,7 @@ class FlashMlaWoA:
         b.addcmul_(a, s_, value=1)                                 # b*c + a*s, a still original
         a.copy_(re)
         self.q_rows.zero_()
-        self.q_rows[0, :, :H_LOCAL].copy_(q)
+        self.q_rows[:, 0, :H_LOCAL].copy_(q)
         self.sink.zero_()
         self.sink[:H_LOCAL].copy_(self._sink_src.reshape(-1)[:H_LOCAL])
 
@@ -284,7 +285,7 @@ class FlashMlaWoA:
         assert self._include_oq and self._swapab is None, \
             "rows path: FlashMLA -> o_q on the window-cache KV"
         self._prep_q_rows()
-        self.indices[0].copy_(self._win)
+        self.indices[:, 0].copy_(self._win)
         kw = dict(
             q=self.q_rows, k_cache=k_cache, block_table=None, cache_seqlens=None, head_dim_v=D,
             tile_scheduler_metadata=self.meta, softmax_scale=self.scale, causal=False,
@@ -295,7 +296,23 @@ class FlashMlaWoA:
             kw["extra_indices_in_kvcache"] = self.extra_indices
             kw["extra_topk_length"] = self.extra_topk
         o, _lse = flash_mla.flash_mla_with_kvcache(**kw)
-        self._oq.copy_(o[0, :self._rows, :H_LOCAL].reshape(self._rows, H_LOCAL * D))
+        live = o[:self._rows, 0, :H_LOCAL].reshape(self._rows, H_LOCAL, D)
+        import os as _os
+        if _os.environ.get("DSV41_OQ_DUMP"):
+            self._o_raw = live.clone()
+        # the inverse RoPE on each head's channels 448..511, at the row's own position: the
+        # inverse of the query's rotation, as the megakernel's wo_a epilogue does it, on bf16 via fp32
+        fr = self.freqs.index_select(0, self._pos.long()).float()
+        c = fr[:, 0::2][:, None, :]
+        s_ = fr[:, 1::2][:, None, :]
+        x = live[..., -RD::2].float()
+        y = live[..., -RD + 1::2].float()
+        torch.mul(y, c, out=y)
+        y.addcmul_(x, s_, value=-1)                    # y*cos - x*sin, x still original
+        x = x * c + (live[..., -RD + 1::2].float() * s_)
+        live[..., -RD::2] = x.to(live.dtype)
+        live[..., -RD + 1::2] = y.to(live.dtype)
+        self._oq.copy_(live.reshape(self._rows, H_LOCAL * D))
         return None, None
 
     def _call(self, k_cache, extra_k_cache=None):
