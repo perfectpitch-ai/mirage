@@ -24013,3 +24013,45 @@ is still unaccounted for. The first generated token is still wrong, so the path 
 
 **Side result: the bf16-wo_a divergence at id 196 (13.ar.493/494) is a near-tie.** The reference arm
 diverged where the top two logits were 26.75 and 26.625.
+
+### 13.ar.497 nsys of the T=6 spec loop by stage: half the block is host time and rank skew, not the layer kernels
+
+Captured with the decode profiler's window (`DSV41_DECODE_PROFILE=1 DSV41_DECODE_NSYS=1`, 16 blocks after
+warm-up) under `nsys profile --capture-range=cudaProfilerApi --capture-range-end=stop --trace=cuda,nvtx`,
+on the shipped configuration. One rank, sums over the 16 blocks; the capture is slower than the unprofiled
+loop (about 13 ms a block against 10.38), so the split is indicative and the unprofiled spans are quoted
+beside it.
+
+| stage | wall, nsys | in CUDA-graph executions | in kernels outside graphs | neither (host or waiting) | wall, unprofiled |
+| --- | --- | --- | --- | --- | --- |
+| `target_verify` | 9.04 ms | **5.26 ms** | 1.68 ms | 2.09 ms | 6.244 ms |
+| `draft_forward_including_refill` | 1.96 | 0.40 | 0.76 | 0.80 | 1.188 |
+| `actual_history_engram` | 1.76 | 0.13 | 0.05 | 1.58 | 0.603 |
+| `accepted_prefix_kv` | 1.58 | 0.01 | 0.25 | 1.32 | 1.157 |
+| `markov` | 0.62 | 0 | 0.38 | 0.23 | 0.539 |
+| `main_x_projection` | 0.41 | 0 | 0.15 | 0.26 | 0.308 |
+| `target_reset` | 0.19 | 0 | 0.13 | 0.06 | 0.117 |
+
+**1. The layer chain is 5.0-5.3 ms a block.** Two graph executions sit inside `target_verify`; the large
+one has a median duration of 5045 us. That is the 40 attention + 40 MoE launches, and it agrees with the
+5.08 ms verify graph of the earlier budget. Its attention / MoE split needs `--cuda-graph-trace=node`:
+this capture records each graph as one execution (1072 rows) and none of its kernels.
+
+**2. Outside that chain the GPU is mostly idle.** `accepted_prefix_kv` and `actual_history_engram` together
+are 3.3 ms of wall in the capture with 0.4 ms of GPU work; unprofiled they are 1.76 ms of the block. The
+work there is host side: a few hundred tiny kernels a block (47 elementwise / reduce / gather launches in
+`accepted_prefix_kv` alone, 1.5-3 us each) driven from Python.
+
+**3. The ranks are not in step, and the fast ones pay.** The per-block rendezvous is a one-word u32 NCCL
+all-reduce. Across the eight ranks its own duration is 16 us for the last rank to arrive, but the arrival
+times differ by a median of **537 us** (twice a block), so a rank that is ahead waits about half a
+millisecond at each one. The f32 all-reduce in `target_verify` looked like 1.3 ms a call, but that is the
+first call (initialisation): the median is 17 us for the last-arriving rank and the ranks arrive within
+149 us.
+
+**What this says about the levers.** The block is 10.38 ms: 5.08 ms of layer kernels and about 5.3 ms of
+everything else, most of it host time and waiting rather than GPU work. The closed lines (13.ar.479,
+13.ar.492, 13.ar.494b) stay closed -- they were about overlapping GPU work, and there is little GPU work
+outside the chain to overlap. The open ones are (a) the chain itself, 5.08 ms, where any attention
+replacement can only save the attention share; and (b) the host side of the loop: fewer launches, less
+Python per block, and less skew between ranks.
