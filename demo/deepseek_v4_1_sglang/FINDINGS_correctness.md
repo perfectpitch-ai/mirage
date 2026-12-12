@@ -24055,3 +24055,42 @@ everything else, most of it host time and waiting rather than GPU work. The clos
 outside the chain to overlap. The open ones are (a) the chain itself, 5.08 ms, where any attention
 replacement can only save the attention share; and (b) the host side of the loop: fewer launches, less
 Python per block, and less skew between ranks.
+
+### 13.ar.498 the layer chain is 52 pct attention launches and 48 pct MoE launches (and node-level tracing hangs the loop after the capture)
+
+Second capture, the same window with `--cuda-graph-trace=node`, so the kernels inside the verify graph are
+listed. All 80 layer launches of a block are one kernel, `layer_kernel`, and alternate attention / MoE in
+start order (attention's dynamic shared memory is 225,280 B, the MoE's 226,304 B), which is how they were
+told apart:
+
+| | launches a block | mean | a block | share |
+| --- | --- | --- | --- | --- |
+| attention launch (projections, attention, wo_a, wo_b, mHC) | 40 | 96.1 us | 3.842 ms | 52 pct |
+| MoE launch | 40 | 89.6 us | 3.585 ms | 48 pct |
+| everything else inside `target_verify` | 168 | -- | 1.05 ms | 11 pct |
+
+The rest is mostly the first call of the f32 all-reduce (0.71 ms of its 0.71 ms a block is that one call)
+and the reset fill (0.11 ms).
+
+Node tracing lengthens them (7.43 ms a block here against the 5.08 ms graph unprofiled), so the shares are
+the result, not the times: scaled to the unprofiled chain, about **2.6 ms of attention launches and 2.5 ms
+of MoE launches** a block. The attention launches that are slowest are the index layers' (141-146 us against
+78-85 us for the window layers).
+
+**What that means for replacing the attention.** The attention launch is not the attention computation: it
+carries the Q / KV projections, wo_a, wo_b and the mHC post as well. At T=1 the `sparse_attn` node's
+criticality was measured at 0.02 (13.ar.192) and halving its window rounds moved the step by 0.0 us
+(13.ar.169), so the part FlashMLA could replace was not on the critical path. Whether that still holds at
+T = 6 has not been measured; the additive probe for it exists (`SA_SLEEP_NS`, 13.ar.171) and needs a quiet
+device.
+
+**Hazard: node-level tracing hangs this loop after the capture ends.** With `--cuda-graph-trace=node` the
+run wrote its report at the end of the captured window and then stopped making progress two blocks later:
+all eight ranks at 100 pct GPU (the persistent kernels spinning on a cross-rank rendezvous), for 26
+minutes, until the run's own process group was killed. The report on disk was complete and is what this
+entry is read from. For this harness: capture with node tracing only to answer a question about the
+captured window, expect to stop the run by hand afterwards, and kill the rank processes by their own PIDs
+(`torchrun` puts them in process groups of their own, so killing the launcher's group leaves them alive).
+
+**Also recorded: from 03:11 on 2026-12-12 another user's job (eight training processes) was on all eight
+GPUs, so no speed figure measured after that time on this box is clean.**
