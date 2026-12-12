@@ -103,8 +103,9 @@ class FlashMlaWoA:
 
     def bind_oq(self, o_q: torch.Tensor):
         """Mirage bf16 o_q [T, H_LOCAL*D] written by FlashMLA (no fused_wo_a / mxfp8)."""
-        assert o_q.numel() == H_LOCAL * D, o_q.shape
-        self._oq = o_q.view(1, H_LOCAL * D)
+        # (13.ar.494) [T, H_LOCAL*D]: a T == 1 row was the only shape checked before
+        assert o_q.shape[-1] == H_LOCAL * D, o_q.shape
+        self._oq = o_q.view(-1, H_LOCAL * D)
         self._include_oq = True
 
     def bind_wob(self, w_q: torch.Tensor, w_s: torch.Tensor, out_bf16: torch.Tensor, in_graph: bool = False):

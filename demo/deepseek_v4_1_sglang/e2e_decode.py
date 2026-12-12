@@ -1016,6 +1016,9 @@ for L in range(a.layers):
         # one: static_megakernel.py:1008 admits only that pair for a full-context draft.
         _nkv_saved = os.environ.pop("DSV41_SA_MEGA_NATIVE_KV", None)
         _rope_saved = os.environ.pop("DSV41_WOA_INVERSE_ROPE", None)
+        # (13.ar.493) the draft full-context path needs the internal sparse attention
+        _sfl_saved = [os.environ.pop(k, None) for k in
+                      ("DSV41_SA_FLASHMLA", "DSV41_SA_FLASHMLA_OQ", "DSV41_WO_B_LL", "DSV41_E2E_HOP")]
         _woa_bf16_old = os.environ.get("DSV41_WO_A_BF16")
         if os.environ.get("DSV41_E2E_DRAFT_WOA_BF16", "1") != "0":
             os.environ["DSV41_WO_A_BF16"] = "1"
@@ -1066,6 +1069,9 @@ for L in range(a.layers):
             os.environ.pop("DSV41_WOA_INVERSE_ROPE", None)
         else:
             os.environ["DSV41_WOA_INVERSE_ROPE"] = _rope_saved
+        for _k, _v in zip(("DSV41_SA_FLASHMLA", "DSV41_SA_FLASHMLA_OQ", "DSV41_WO_B_LL", "DSV41_E2E_HOP"), _sfl_saved):
+            if _v is not None:
+                os.environ[_k] = _v
         if os.environ.get("DSV41_E2E_DRAFT_CTL", "0") != "0":
             # (13.ar.323) THE CLEAN CONTROL: a FOURTH attention built from the main L0 s tensors from the start (a
             # cache hit: the same build as attn[0]) -- the draft chain runs stage0 = it (the same code path, the

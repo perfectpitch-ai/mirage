@@ -23843,3 +23843,29 @@ methodological error to correct next time:
 **Next arm must split them:** ring 3 alone, then min-blocks 2 alone, then both. The code changes that carry
 this are inert by default (`STATIC_MIN_BLOCKS` defaults to 1, `DSV41_MOE_STATIC_FLAGS` is empty), so nothing
 is reverted; the tree keeps the capability and the negative result.
+
+### 13.ar.493 FlashMLA at T=6: five structural gates fall, and the sixth is numerical -- it needs bf16 wo_a
+
+Chasing the host FlashMLA attention path on the T=6 spec loop, one gate at a time. Five are structural and
+were opened; the sixth is arithmetic and does not open.
+
+| # | gate | resolution |
+| --- | --- | --- |
+| 1 | `demo.py:298` draft full context requires internal sparse attention | scope `DSV41_SA_FLASHMLA*`/`WO_B_LL`/`HOP` off around the three draft stages (they read the env inside `build_graph`) |
+| 2 | `DSV41_WO_B_LL` asserts `T == 1` | use `SA_FLASHMLA_OQ`, which keeps mirage wo_a/wo_b in attn_tail and does not force the host mxfp8_ll wo_b |
+| 3 | `SA_FLASHMLA needs bf16 wo_a, got torch.uint8` | `DSV41_WO_A_BF16=1` selects the existing `weights.py:120` e4m3->bf16 dequant |
+| 4 | `bind_oq` asserted `o_q.numel() == H_LOCAL*D` (a single row) | check the last dim and view `(-1, H_LOCAL*D)` |
+| 5 | `No module named 'sgl_nvidia_mega'` | it lives at `/opt/dlami/nvme/saboxu/sgl_nvidia_mega`, and `run_e2e40.sh:12` was overwriting `PYTHONPATH`; it now appends |
+
+With all five open the path **runs end to end**: `[e2e] all 40 attn + 40 moe x_out finite, logits (6, 129280)
+finite`, and then the first generated token disagrees with the serial reference.
+
+**The sixth gate is the arithmetic, and it is the one that matters.** FlashMLA requires bf16 wo_a, and bf16
+wo_a alone -- FlashMLA off, `DSV41_WO_A_BF16=1` only -- was measured separately: **196 output ids match the
+serial reference and id 196 diverges (201 against 6328)**, after which the run aborts. The dequantised bf16
+wo_a is a different arithmetic from the in-kernel e4m3 x scale MMA, so it cannot reproduce the reference
+trajectory.
+
+**Verdict:** at T=6 the FlashMLA path is blocked by precision, not by structure. Using it means adopting a new
+numerical baseline (a serial reference re-derived on the bf16-wo_a configuration) and accepting a different
+greedy trajectory -- a decision about accuracy, not a bug to fix.

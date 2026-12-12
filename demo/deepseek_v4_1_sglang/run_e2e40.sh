@@ -9,7 +9,7 @@ cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV=$ROOT/venvs/sglang/bin
 export PATH=$VENV:/usr/local/cuda-13.5/bin:$PATH
 export LD_LIBRARY_PATH=$ROOT/venvs/mirage/lib/python3.12/site-packages/z3/lib:${LD_LIBRARY_PATH:-}
-export PYTHONPATH=$PWD/boot
+export PYTHONPATH=$PWD/boot${PYTHONPATH:+:$PYTHONPATH}   # keep a caller-supplied path
 if [[ ${DSV41_SA_FLASHMLA_PDL:-0} == 1 ]]; then
   export PYTHONPATH="$PYTHONPATH:$PWD/../../third_party/sgl_nvidia_mega"
 fi
