@@ -4871,6 +4871,26 @@ if _GEN_N > 0:
             assert _stock_teacher_blocks is None, "measure free-running spec, not teacher-prefix replay"
             from decode_profile import DecodeProfile
             _decode_prof = DecodeProfile(a.out, RANK, WORLD, _SPEC_N)
+            # (13.ar.499) the collector: a log of its slow collections, or none at all
+            import gc as _gc
+            if os.environ.get("DSV41_GC_OFF", "0") == "1":
+                _gc.collect()
+                _gc.freeze()
+                _gc.disable()
+                if RANK == 0:
+                    log("[gc] frozen and disabled: %d objects in the permanent generation" % _gc.get_freeze_count())
+            elif os.environ.get("DSV41_GC_LOG", "0") == "1" and RANK == 0:
+                _gc_t = {}
+
+                def _gc_cb(phase, info):
+                    if phase == "start":
+                        _gc_t[0] = time.perf_counter()
+                    elif _gc_t:
+                        _ms = (time.perf_counter() - _gc_t[0]) * 1e3
+                        if _ms >= 0.5:
+                            log("[gc] generation %d collected %d objects in %.2f ms" % (info["generation"], info["collected"], _ms))
+                _gc.callbacks.append(_gc_cb)
+                log("[gc] thresholds %s" % (_gc.get_threshold(),))
             _draft_refill = _decode_prof.wrap("draft_refill", _draft_refill)
             _draft_forward = _decode_prof.wrap("draft_forward_including_refill", _draft_forward)
             _draft_prefix_kv = _decode_prof.wrap("accepted_prefix_kv", _draft_prefix_kv)

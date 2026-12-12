@@ -24094,3 +24094,54 @@ captured window, expect to stop the run by hand afterwards, and kill the rank pr
 
 **Also recorded: from 03:11 on 2026-12-12 another user's job (eight training processes) was on all eight
 GPUs, so no speed figure measured after that time on this box is clean.**
+
+### 13.ar.499 12-15 pct of the decode time is one rank stalling 10-17 ms every few blocks; it is not the garbage collector
+
+**CORRECTION to 13.ar.497.** It called the long f32 all-reduce "the first call (initialisation)". That is
+wrong. The sixteen calls of the capture last, in order (us): 210 136 380 18 146 177 160 194 124 1732 119 159
+145 190 **16806** 159, and in the node-level capture the long one is the fourteenth (8886 us). It is one
+outlier call in each capture, not a first call.
+
+**The outlier is one instance of something larger.** Every unprofiled arm carries slow blocks. From the
+decode profiler's own records (96 blocks after warm-up, rank 0):
+
+| arm | median block | mean | blocks over 1.5x the median | their excess over the median |
+| --- | --- | --- | --- | --- |
+| `spanbase` (the 350.8 tok/s arm) | 10.38 ms | 12.14 ms | 12 | 169 ms of 1166 ms (15 pct) |
+| `pkvconc` | 10.54 | 12.10 | 10 | 13 pct |
+| `mb5` | 10.77 | 12.30 | 12 | 12 pct |
+
+**The shape, from all eight ranks of `spanbase`.** In each slow block exactly ONE rank is slow and the other
+seven are not slower inside that block; they pay for it at the next block's rendezvous:
+
+    block 20   block time a rank: 0:10.2 1:10.7 2:10.7 3:10.7 4:24.8 5:10.7 6:10.7 7:10.7   (rank 4: target_verify 20.4 ms)
+    block 21   0:23.8 1:24.3 2:35.8 3:24.3 4:10.1 5:24.2 6:24.3 7:24.2                        (the others wait in the draft)
+    block 22   0:21.0 1:21.6 2:10.1 3:21.6 ...                                              (this time rank 2)
+    block 29   ... 3:27.9 ...                                                                 (rank 3: accepted_prefix_kv 18.3 ms)
+
+The rank changes from one slow block to the next and so does the stage.
+
+**Not the collector.** Two arms on the shipped configuration, both through the full gate:
+
+| arm | result |
+| --- | --- |
+| `DSV41_GC_LOG=1` | thresholds (700, 10, 10); three collections over 0.5 ms in 96 blocks: one generation-2 collection of 463 ms (after the model is loaded) and two generation-1 collections of about 1 ms |
+| `DSV41_GC_OFF=1` (freeze 1,022,214 objects, then no automatic collection) | the slow blocks are still there (17 of 96 in that arm) |
+
+**What the nsys capture shows for the slow rank.** A waiter at a rendezvous has a LONG all-reduce kernel (it
+spins for the others); the last rank to arrive has the shortest. Taking the shortest (not the latest start,
+which is a waiter -- the first reading of this capture was wrong that way): in the first capture two
+rendezvous lasted 16.6 and 16.8 ms, the last ranks to arrive were rank 7 and rank 4, and in each case that
+rank's GPU had nothing running for 16.67 and 16.84 ms before it arrived. Meanwhile its host thread was
+inside one CUDA call: on rank 7 a `cudaMemcpyAsync` that took 16.51 ms, on rank 4 a
+`cudaDeviceSynchronize` that took 16.73 ms. No memory copy longer than 1 ms is recorded, so the host was
+not waiting for a transfer; it was blocked in the call. That is the shape of a page of file-backed memory
+being read from disk when something touches it. The Engram path reads its tables through `np.memmap`
+(`spec_engram_inputs_gpu.py`), which makes that a candidate, not yet a finding.
+
+**Open: whether the stalls are page faults.** The block records now carry the process's page-fault counts
+per block (`majflt`, `minflt`), to settle it.
+
+**Both arms above ran while another user's job held all eight GPUs** (from 03:11 on 2026-12-12): their
+median blocks were 71.9 and 71.4 ms, so their timings say nothing about speed, only the gate results and
+the slow-block counts do.

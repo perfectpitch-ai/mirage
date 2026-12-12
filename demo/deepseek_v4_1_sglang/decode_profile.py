@@ -13,6 +13,21 @@ import torch
 import torch.distributed as dist
 
 
+def _faults():
+    """(13.ar.499) the process's page-fault counters: a read of a file-backed page that is not in
+    the page cache is a major fault, i.e. a disk read inside whatever touched the page."""
+    import resource
+    r = resource.getrusage(resource.RUSAGE_SELF)
+    return r.ru_majflt, r.ru_minflt
+
+
+def _fault_delta(before):
+    if before is None:
+        return {}
+    maj, mn = _faults()
+    return dict(majflt=maj - before[0], minflt=mn - before[1])
+
+
 class DecodeProfile:
     def __init__(self, out, rank, world, total_blocks):
         self.out, self.rank, self.world = Path(out), rank, world
@@ -45,12 +60,14 @@ class DecodeProfile:
             if self.nvtx:
                 torch.cuda.nvtx.range_push('spec_block_%d' % block)
             self.block_wall = time.perf_counter()
+            self.block_faults = _faults()
 
     def end_block(self, emitted):
         if not self.active:
             return
         self.tokens += emitted
-        self.blocks.append(dict(block=self.block, tokens=emitted, host_wall_ms=(time.perf_counter()-self.block_wall)*1000))
+        self.blocks.append(dict(block=self.block, tokens=emitted, host_wall_ms=(time.perf_counter()-self.block_wall)*1000,
+                              **_fault_delta(getattr(self, 'block_faults', None))))
         if self.nvtx:
             torch.cuda.nvtx.range_pop()
         if self.block+1 == self.start+self.count:
