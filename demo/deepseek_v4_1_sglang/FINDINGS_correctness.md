@@ -23770,3 +23770,24 @@ shows the loss is in verify itself, not a side effect elsewhere.
 **Negative result, and a useful one:** the claim granularity cannot be pushed up to 16 -- the record and the
 reference diverge at block 8 -- and pushing it down to 4 costs 12 pct. This knob is spent; the shipped 8 is
 the optimum of the admissible range. No code change, both arms were environment-only.
+
+### 13.ar.490 the cheaper structural fix is to uncouple the smem budgets, not to re-tile K
+
+13.ar.481-488 established that the layer kernel is stuck at one CTA a SM because the dynamic shared memory
+is **one number per launch** -- the max over the nodes -- and `sparse_attn`'s 219 KiB pins it for every CTA,
+including the ones running a GEMM task that needs only 111,616 B at `STATIC_RING_STAGES_T16=3`.
+
+Re-tiling `sparse_attn`'s K (128 candidates, 133,120 B, 59 pct of the node) is what closes it *within one
+launch*, and it is a real rewrite: `SA_OFF_K` is read or staged at `sparse_attn.cuh:676, 1106, 1239, 1278,
+1412, 2527`, and the MMA's M = 128 candidates is what those sites' tile decomposition assumes.
+
+**But the coupling is an artefact of one launch, not of the algorithm.** Under the granted authority
+(structure and grid decomposition are freely changeable) the cheap version is to give the two families their
+own launches: an attention launch at 225 KiB and a GEMM/MoE launch at 111,616 B with
+`__launch_bounds__(256, 2)`. No arithmetic changes, no re-tiling of K, and the family that actually streams
+the weights -- the one whose 5 pct of HBM peak is the whole problem -- gets the second resident CTA.
+
+Cost: one more launch a layer (the fused two-launch plan already exists as `FUSE=0`, 80 launches for 40
+layers, and the measured launch cost is in the microsecond range against a 6.244 ms verify), plus the
+exchange/pool slots the split needs. That trade is worth measuring before rewriting a 3,000-line attention
+node.
