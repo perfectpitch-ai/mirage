@@ -57,6 +57,7 @@ if _np_mode not in ("", "0", "off") and os.path.exists("/sys/devices/system/node
 # per-task timestamps of the attention kernel and the MoE kernel of these layers after the listed blocks.
 _STAMP_BLOCKS = {int(x) for x in os.environ.get("DSV41_VERIFY_STAMP_DUMP", "").split(",") if x.strip().isdigit()}
 _STAMP_LAYERS = [int(x) for x in os.environ.get("DSV41_VERIFY_STAMP_LAYERS", "2,3,20").split(",") if x.strip().isdigit()]
+_STAMP_N = [0]                                            # steps taken by the plain decode step
 
 import torch
 import numpy as _np
@@ -6530,6 +6531,17 @@ for _ in range(a.reps):
     start.record()
     step()
     end.record()
+    if _STAMP_BLOCKS and _STAMP_N[0] in _STAMP_BLOCKS:
+        from mirage.mpk.static_harness import Harness as _TimingHarness
+        for _li in _STAMP_LAYERS:
+            for _kind, _layer in (("attn", attn[_li]), ("moe", moe[_li])):
+                _th = _TimingHarness(_layer.sk)
+                _rep = dict(block=_STAMP_N[0], position=pos, rank=RANK, kind=_kind, layer=_li,
+                            schedule=os.path.join(_layer.out, "schedules", "schedule_gpu%d.json" % RANK),
+                            timing=_th.timing()[0], tasks=_th.task_times()[0])
+                with open(os.path.join(a.out, "verify_stamps_b%d_l%d_k%s_r%d.json" % (_STAMP_N[0], _li, _kind, RANK)), "w") as _fh:
+                    json.dump(_rep, _fh, separators=(",", ":"))
+    _STAMP_N[0] += 1
     if _NO_STEP_SYNC:
         _evs_all.append((start, end))
     else:

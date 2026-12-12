@@ -25058,3 +25058,38 @@ What grows between 16 and 32 tokens was not identified.
 **Verdict: progress.** The question is answered for this harness: the chain's time grows sub-linearly up to
 16 tokens per step. Whether a speculative loop can propose and accept enough draft tokens to use that room
 is not measured; the loop's draft, its token tables and the `hand_plan` placement are written for six.
+
+### 13.ar.552 The same kernels run in 58 us per layer in the plain step and 112 us in the speculative loop; the difference is spread over the steps
+
+`runs/native_plain_stamps`: the plain decode step at six tokens per step, timing build, the stamp diagnostic
+of 13.ar.549 extended to the plain step (`DSV41_VERIFY_STAMP_DUMP`), quiet board, layers 2, 3 and 20, four
+steps after warm-up. The step measured 2.74 ms (one slow step at p90: 244 ms, not investigated). Layer 3,
+one step, rank 0, end of each step in microseconds from the kernel's first task; the speculative loop's
+numbers are those of 13.ar.549 (layer 3, block 17, rank 0).
+
+| Attention kernel | Plain step | Speculative loop | MoE kernel | Plain step | Speculative loop |
+| --- | ---: | ---: | --- | ---: | ---: |
+| projections, query norm, query up-projection | 11.7 | 13.2 | router, routing, mixing projections | 7.4 | 7.6 |
+| key-value post | 4.4 | 12.9 | hyper-connection coefficients | 10.5 | 11.0 |
+| sparse attention | 20.6 (median task 18.4) | 31.1 (median task 29.7) | input quantisation, mixing projection | 6.7 | 15.9 |
+| output absorption, output projection | 15.4, 24.0 | 35.2, 38.3 | routed experts (median task) | 22.3 (14.6) | 35.2 (26.0) |
+| rank sum | 17.5 | 40.4 | rank sum | 24.2 | 49.3 |
+| hyper-connection combine | 28.6 (median task 9.2) | 50.7 (median task 13.2) | hyper-connection combine | 29.2 (7.0) | 58.4 (31.6 with its wait) |
+| kernel span | **28.6** | **51.6** | kernel span | **29.2** | **60.6** |
+
+**Reading.** The two kernels together take 58 us in the plain step and 112 us in the loop; 40 layers give
+2.3 ms against 4.5 ms, which is the difference between the plain step's 2.74 ms and the loop's verify of
+about 5 ms. No single step holds the difference. The largest gaps are the routed experts (about 10 us: the
+plain step's rows are one repeated token, so they route to the same six experts and read fewer weights),
+the sparse attention (about 10 us), the rank sums and combines (about 20 us together), and a few microseconds on each of the small steps (key-value post 8 us, query norm
+4 us, quantisation and mixing projection 9 us).
+
+**Why it could be wrong.** The plain step is not the loop: its six rows are identical, its caches are the
+harness's stand-ins, and its eight ranks start every step together from one launch. So part of the
+difference is the real work of the loop (more experts, real attention) and part may be removable (the
+combines wait longer for the other ranks, and the small steps take longer for reasons not identified). The two captures are single samples
+of one layer, each with the timing build; the per-task numbers of 13.ar.550 describe the loop's waits.
+
+**Verdict: progress.** The loop's verify is not twice the plain step for one reason. The next measurement
+that could separate real work from removable waiting is the same stamp capture on the loop with the eight
+ranks' timelines aligned per step.
