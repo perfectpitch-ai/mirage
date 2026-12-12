@@ -23869,3 +23869,42 @@ trajectory.
 **Verdict:** at T=6 the FlashMLA path is blocked by precision, not by structure. Using it means adopting a new
 numerical baseline (a serial reference re-derived on the bf16-wo_a configuration) and accepting a different
 greedy trajectory -- a decision about accuracy, not a bug to fix.
+
+### 13.ar.494 the bf16 wo_a dequant is EXACT (e8m0 scales), so FlashMLA's divergence is the MMA, not the weights
+
+13.ar.493 left FlashMLA blocked on precision with bf16 wo_a as the suspect. Checking the arithmetic instead of
+assuming it:
+
+    layers.6.attn.wo_a.scale   torch.float8_e8m0fnu   (256, 128)   all_pow2 True
+
+The block scales are **e8m0 -- powers of two**. An e4m3 value's mantissa is 3 bits and bf16 has 8, so
+`w * 2^e` is representable in bf16 with no rounding at all: `weights.py:130`'s
+`(w8.view(...) * sc[:, None, :, None]).reshape(R, C).bfloat16()` is **lossless**. The bf16 weight carries
+exactly the value the mxfp8 MMA uses.
+
+So the 196-token divergence is **not** a dequantisation error and cannot be fixed by making the dequant more
+careful. It comes from the MMA itself: a bf16 MMA and a block-scaled mxfp8 MMA group and round their fp32
+accumulation differently. That is a different arithmetic, not a bug, and no amount of code in the loader
+makes the two produce bit-identical results -- only issuing the same instruction would.
+
+**Consequence for FlashMLA at T=6:** it is not "blocked by a fixable precision bug". It is a different
+numerical implementation, slightly *more* exact on the weight side (no per-block scale rounding in the
+product) and different in its accumulation. Adopting it means adopting a new reference trajectory, decided as
+an accuracy policy, and then re-running the gate against that reference -- exactly what
+[[same-format-precision-acceptance]] describes for a change of implementation.
+
+### 13.ar.494b the MoE-only two-CTA declaration is still 1.1 pct below baseline: the ring cost dominates
+
+`DSV41_MOE_MIN_BLOCKS=2` (attention left at 1) with `DSV41_MOE_STATIC_FLAGS=-DSTATIC_RING_STAGES_T16=3`:
+
+| | baseline | MoE only, ring 3 | blanket (13.ar.492) |
+| --- | --- | --- | --- |
+| `target_verify` | 6.244 | **7.213** | 7.646 |
+| block median | 10.379 | **10.770** | 11.543 |
+| tok/s | 350.8 | **346.2** | 331.7 |
+
+Scoping the declaration to the one launch that can use it recovered 0.43 ms of the 1.40 ms regression, so
+13.ar.492's diagnosis was right: the attention kernel was paying spill for nothing. What remains (+0.97 ms) is
+the MoE's own ring 6 -> 3, i.e. **the shallower weight prefetch costs more than the second resident CTA buys**.
+Two CTAs cannot pay for a halved ring on a kernel at 5 pct of HBM peak: it is latency-bound, and the ring is
+what covers the latency.

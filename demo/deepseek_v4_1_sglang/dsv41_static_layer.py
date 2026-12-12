@@ -1170,11 +1170,18 @@ class StaticMoE(MhcMixin):
         # takes it from the -D in DSV41_MOE_STATIC_FLAGS. Scope both to this build.
         _moe_ring_old = os.environ.get("STATIC_RING_STAGES_T16")
         _moe_extra = os.environ.get("DSV41_MOE_STATIC_FLAGS", "")
+        _moe_mb_old = os.environ.get("DSV41_STATIC_MIN_BLOCKS")
+        if os.environ.get("DSV41_MOE_MIN_BLOCKS"):
+            os.environ["DSV41_STATIC_MIN_BLOCKS"] = os.environ["DSV41_MOE_MIN_BLOCKS"]
         if "-DSTATIC_RING_STAGES_T16=" in _moe_extra:
             os.environ["STATIC_RING_STAGES_T16"] = _moe_extra.split("-DSTATIC_RING_STAGES_T16=")[1].split()[0]
         self.sk, self.bufs, self.info, self.shared = _build_shared(moe_demo.build, [w], out, extra_flags=flags, device=dev.index,
                                                                    profile=TIMING, x_flag=XFLAG, x_flag_prefill=XFLAG_PREFILL,
                                                                    **rk)   # (bufs: as StaticAttn)
+        if _moe_mb_old is None:
+            os.environ.pop("DSV41_STATIC_MIN_BLOCKS", None)
+        else:
+            os.environ["DSV41_STATIC_MIN_BLOCKS"] = _moe_mb_old
         if _moe_ring_old is None:
             os.environ.pop("STATIC_RING_STAGES_T16", None)
         else:
