@@ -312,6 +312,34 @@ the explicit flag (`e2e40_cmbstrict80.aHMFrH`) and on the promoted default with
 no flag anywhere in EXTRA (`e2e40_promostrict80.kPhNe1`), 80/80 across all ranks,
 full vocabulary, all 40 layers and committed state.
 
+## Default graphs around verify in the speculative loop
+
+Since 2026-12-12 the DSpark speculative loop at T=6 runs the work around verify
+as CUDA Graphs by default (FINDINGS 13.ar.534, 537-539): commit, accepted-row
+main_x and prefix KV in one graph per accepted row count; the Markov walk,
+verify-row tokens, Engram lookup and input preparation captured together with
+the three draft stages. A block therefore runs three graphs: verify,
+post-commit, and draft plus pre-verify. Set `DSV41_SPEC_DEVICE_CHAIN=0` to
+restore the earlier host-driven path.
+
+The default applies wherever the chain can run (sharded or CPU Engram, draft
+graph with full context, GPU commit and verify tables, input cache, KV-only
+writer). Other configurations, among them the batched-mmap Engram of the older
+runner, keep the earlier path.
+
+Measured once per build on an idle board, B-only, blocks 16–111, 96 blocks,
+409 tokens: four-graph build 457.31 tok/s (block median 7.702 ms), three-graph
+build 483.92 tok/s (block median 7.597 ms); the control without the chain
+measured the same way was 388.19 tok/s (9.228 ms). These are single runs, not
+an interleaved series, and the difference between the two builds is mostly a
+smaller slow-block tail in that run; the merge itself lowers the block median
+by 0.105 ms. Verify itself is unchanged at about 6.1 ms. **No 2500 tok/s result
+is claimed.**
+
+Precision on the default path with no switch set: independent spec130
+560/560 IDs and 424/650 accepted, strict80 80/80 blocks on all eight ranks,
+and all 130 proposal/target/accept/bonus records equal to the earlier default.
+
 ## Branch
 
 User instruction on 2026-12-11: all ongoing changes and pushes use **ds41_mega**.

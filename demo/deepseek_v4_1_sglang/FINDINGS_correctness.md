@@ -24654,3 +24654,27 @@ All changes are opt-in; the shipped defaults are unchanged. Every throughput fig
 **Reading.** The time outside verify fell from about 3.1 ms to about 1.4 ms per block and the block median from 9.23 to 7.70 ms (+17.6% in throughput against the control). Merging the draft and pre-verify graphs lowers the block median by a further 0.105 ms (7.702 to 7.597). The verify span of the three-graph run is smaller only because the pre-verify work moved into the draft-forward span (draft plus verify: 7.520 against 7.416 ms); verify itself did not get faster. The larger throughput gap between the two device-chain builds (457 against 484) comes mostly from fewer slow blocks in that run (106.7 against 142.8 ms of excess), and the tail is random in time (§533), so it should not be credited to the merge.
 
 **Verdict: progress; 2500 tok/s not met.** Verify is now about 6.1 ms of a 7.6 ms block. Both switches remain default-off. To restart another user's pipeline after the measurement, its process group had been interrupted at the owner's explicit request and the pipeline was relaunched with its recorded command; it reported stage 0 complete and proceeded to the next phase.
+
+### 13.ar.539 The three-graph device chain is now the default wherever it can run
+
+`e2e_decode.py` no longer needs a switch: with no `DSV41_SPEC_DEVICE_CHAIN` in the environment the
+speculative loop selects the device chain with the draft merge (`DSV41_DEVICE_CHAIN_MERGE_DRAFT` also
+defaults to 1). It falls back to the previous path only where the chain cannot run: the batched-mmap
+Engram (no hash/table interface), a physical row count other than 6, no draft graph or draft full
+context, no GPU commit, GPU verify tables or input cache, full KV refill, no DSpark draft, or the
+graph-argmax and draft diagnostic modes. An explicit `DSV41_SPEC_DEVICE_CHAIN=0` or `1` always wins.
+Owner's decision of 2026-12-12 after §538.
+
+| Check on the default path (no device-chain switch set) | Result |
+| --- | --- |
+| Decision logic, 17 configurations evaluated without a GPU | on for the sharded and the CPU Engram and the unset default; off for each configuration listed above and for an explicit 0 |
+| Independent spec130, run with no switch | chain active in the log; 560/560 IDs, 424/650 accepted (`runs/e2e40_fmlalink_p84enemi.UFMBNj`) |
+| strict80, run with no switch beside the spec130 run | chain active; 80/80 blocks, 8/8 ranks (`runs/e2e40_fmlalink__z5pe8j2.xC3Rr8`) |
+| Throughput of this configuration | 483.92 tok/s, block median 7.597 ms (§538, measured with the switches set explicitly, same code path) |
+
+A third run that was meant to show the fallback (`fallback.log` in the same directory) did not test it:
+the gate's launcher sets the sharded Engram itself, so the chain was active and the run passed as
+another default-path check. The real fallback run uses the default T6 runner with the batched-mmap
+Engram; its result is recorded in the next entry.
+
+Both correctness runs were made beside another user's eight-GPU job; no timing is taken from them.

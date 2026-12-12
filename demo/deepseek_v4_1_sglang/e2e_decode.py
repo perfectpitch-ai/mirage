@@ -1455,7 +1455,7 @@ for L in range(a.layers):
                         globals()["__DRAFT_PREP_K"] = _pk
                     _pk.run(_ids)
                     _tail = None
-                    if (globals().get("_DEV_CHAIN") and os.environ.get("DSV41_DEVICE_CHAIN_MERGE_DRAFT", "0") == "1"):
+                    if (globals().get("_DEV_CHAIN") and os.environ.get("DSV41_DEVICE_CHAIN_MERGE_DRAFT", "1") == "1"):
                         # One graph for the draft stages and the pre-verify work. This
                         # function receives the last processed position; the block's
                         # first row is one further.
@@ -2880,9 +2880,39 @@ def _reset_step_modules():
                 % (_STEP_NO[0], (_t1r - _t0r) * 1e6, (_t2r - _t1r) * 1e6, (_t3r - _t2r) * 1e6, len(_mods)))
 
 
-# DSV41_SPEC_DEVICE_CHAIN=1: the block's post-verify work runs as CUDA Graphs
-# (Markov, Engram, input preparation; commit, main_x, prefix KV). Default off.
-_DEV_CHAIN_ON = (os.environ.get("DSV41_SPEC_DEVICE_CHAIN", "0") == "1"
+def _dev_chain_default():
+    """The device chain (FINDINGS 13.ar.534, 537-539) is on by default wherever it can run.
+    It falls back to the previous path only in a configuration where it cannot run at
+    all: its graphs are built from the draft graph, the KV-only writer, GPU commit and
+    tables, the incremental refill, the Markov (DSpark) draft, and an Engram
+    implementation that exposes the hash and table interface (the batched-mmap one does
+    not). An explicit DSV41_SPEC_DEVICE_CHAIN=0 or 1 always wins."""
+    _set = os.environ.get("DSV41_SPEC_DEVICE_CHAIN")
+    if _set is not None:
+        return _set
+    _ok = (T == 6
+           and os.environ.get("DSV41_E2E_DRAFT", "0") != "0"
+           and os.environ.get("DSV41_E2E_SPEC_DSPARK", "0") != "0"
+           and os.environ.get("DSV41_DRAFT_GRAPH", "0") == "1"
+           and os.environ.get("DSV41_DRAFT_FULL_CONTEXT", "0") == "1"
+           and os.environ.get("DSV41_DRAFT_PREP_KERNEL", "1") == "1"
+           and os.environ.get("DSV41_DRAFT_KV_WRITER", "full") == "writer"
+           and os.environ.get("DSV41_SPEC_GPU_COMMIT", "0") == "1"
+           and os.environ.get("DSV41_SPEC_GPU_TABLES", "0") == "1"
+           and os.environ.get("DSV41_SPEC_INPUT_CACHE", "0") == "1"
+           and os.environ.get("DSV41_DRAFT_REFILL_MODE", "") == "incremental"
+           and os.environ.get("DSV41_PREFIX_KV_GRAPH", "1") == "1"
+           and os.environ.get("DSV41_VERIFY_PREP_GRAPH", "1") == "1"
+           and os.environ.get("DSV41_SPEC_ENGRAM_IMPL", "scalar") != "batched_mmap"
+           and not _GRAPH_ARGMAX_REQUESTED
+           and not os.environ.get("DSV41_E2E_DRAFT_CTL")
+           and not os.environ.get("DSV41_DRAFT_AUDIT"))
+    return "1" if _ok else "0"
+
+
+# The block's post-verify and pre-verify work runs as CUDA Graphs: commit, accepted-row
+# main_x, prefix KV; Markov, Engram and input preparation captured together with the draft.
+_DEV_CHAIN_ON = (_dev_chain_default() == "1"
                  and os.environ.get("DSV41_DEVICE_CHAIN_PRECOMPUTE", "1") == "1")
 _QD6_BUF = None
 
@@ -4581,7 +4611,7 @@ if _GEN_N > 0:
                 globals()["_VERIFY_PREP_GRAPH"] = _prep_graph
             if _toks is None:
                 _chain = _get_device_chain(_prep_graph)
-                if os.environ.get("DSV41_DEVICE_CHAIN_MERGE_DRAFT", "0") != "1":
+                if os.environ.get("DSV41_DEVICE_CHAIN_MERGE_DRAFT", "1") != "1":
                     _prep_graph.pos.fill_(_P)
                     _chain.pre.set_inputs(_DEV_INPUT["anchor"], _DEV_INPUT["prefix"])
                     _chain.pre.run()
@@ -4880,7 +4910,7 @@ if _GEN_N > 0:
                 if _host in EG_EMB and _host < a.layers:
                     EG_EMB[_host][:len(_toks)].copy_(_values)
 
-        _DEV_CHAIN = os.environ.get("DSV41_SPEC_DEVICE_CHAIN", "0") == "1"
+        _DEV_CHAIN = _dev_chain_default() == "1"
         _DEV_INPUT = {}
 
         def _hash_prefix_list():
