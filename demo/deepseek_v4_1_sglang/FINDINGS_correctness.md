@@ -24636,3 +24636,21 @@ All changes are opt-in; the shipped defaults are unchanged. Every throughput fig
 | strict80 | 80/80 blocks, 8/8 ranks, six rows each (`runs/e2e40_fmlalink_f1yn9jb5.ShScXg`) |
 
 **Precision qualified for this T6 fixture; throughput not yet measured.** The switch is default-off. B-only timing of the four-graph and the three-graph builds is queued with the stricter admission of §536.
+
+### 13.ar.538 Device chain measured on a quiet board: 388 -> 457 (four graphs) -> 484 tok/s (three graphs)
+
+`runs/native_device_chain3.sg8tksz1`, B-only timing requested by the owner, native TP8 B=1, T=6, blocks 16–111 (409 tokens), profiler off. Admission required 15 seconds of idle GPUs and no other GPU job started or ended during either timed run; the only other GPU process was one idle 916 MiB service. Control is the tensor-core-score B arm of §531 measured the same way on an earlier run (not interleaved). Each timed run also passed 560/560 IDs and 424/650 accepted.
+
+| Metric (rank 0) | Native control (§531) | Device chain, four graphs | Device chain, three graphs (`DSV41_DEVICE_CHAIN_MERGE_DRAFT=1`) |
+| --- | ---: | ---: | ---: |
+| Decode tok/s | 388.19 | 457.31 | 483.92 |
+| Block median, ms | 9.228 | 7.702 | 7.597 |
+| Block mean, ms | 10.930 | 9.278 | 8.761 |
+| Block p90, ms | 15.299 | 14.190 | 9.241 |
+| Blocks above 1.5x median, and their excess | 11, 159.5 ms | 11, 142.8 ms | 9, 106.7 ms |
+| Draft forward span (host), ms | 1.118 | 1.260 | 1.833 |
+| Verify span (host), ms | 6.108 | 6.260 | 5.583 |
+
+**Reading.** The time outside verify fell from about 3.1 ms to about 1.4 ms per block and the block median from 9.23 to 7.70 ms (+17.6% in throughput against the control). Merging the draft and pre-verify graphs lowers the block median by a further 0.105 ms (7.702 to 7.597). The verify span of the three-graph run is smaller only because the pre-verify work moved into the draft-forward span (draft plus verify: 7.520 against 7.416 ms); verify itself did not get faster. The larger throughput gap between the two device-chain builds (457 against 484) comes mostly from fewer slow blocks in that run (106.7 against 142.8 ms of excess), and the tail is random in time (§533), so it should not be credited to the merge.
+
+**Verdict: progress; 2500 tok/s not met.** Verify is now about 6.1 ms of a 7.6 ms block. Both switches remain default-off. To restart another user's pipeline after the measurement, its process group had been interrupted at the owner's explicit request and the pipeline was relaunched with its recorded command; it reported stage 0 complete and proceeded to the next phase.
