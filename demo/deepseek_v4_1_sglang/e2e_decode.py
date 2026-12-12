@@ -1957,6 +1957,9 @@ def _progress(layer, tag=""):
 _CAP = False        # True while a CUDA graph is being captured: nothing inside may touch the host
 _G = []             # one graph per segment (see _segments)
 _SEGS = []
+_GRAPH_ARGMAX_REQUESTED = os.environ.get("DSV41_SPEC_GRAPH_ARGMAX", "0") == "1"
+_GRAPH_ARGMAX_ROWS = 6
+_GRAPH_ARGMAX = None
 _SX = _SR = None    # the [T, HID] x and the [T, HC, HID] residual the next sublayer reads
 SUB = []            # per layer: (attn, R view, x_out, moe, R'' view or None, x_out or None)
 FSUB = []           # (--fuse-sublayers) per layer: (fused, R'' view, x_out or None)
@@ -2101,7 +2104,7 @@ def _hop_moe(i: int, R: torch.Tensor):
     return so.view(T, HC, HID), xo.view(T, HID)
 
 
-def _oq_dump(ai, i, tag, p):
+def _oq_dump(ai, i, tag, p, layer_x, layer_streams):
     """DSV41_OQ_DUMP=<dir>,<layers a+b>,<calls a layer>: the first `calls` outputs of those layers."""
     import os as _os
     spec = _os.environ.get("DSV41_OQ_DUMP")
@@ -2126,20 +2129,52 @@ def _oq_dump(ai, i, tag, p):
     if oq is None:
         oq = (ai.w or {}).get("o_q")
     out = {"o_q": oq.detach().float().cpu() if torch.is_tensor(oq) else None}
+    for name in ("index_k", "compress_cache", "candidates", "cmp_state"):
+        x = (ai.w or {}).get(name)
+        if torch.is_tensor(x):
+            out["state_" + name] = x.detach().cpu().clone()
+    for name in ("streams_out", "streams", "h_pre"):
+        x = (ai.w or {}).get(name)
+        if torch.is_tensor(x):
+            out["post_" + name] = x.detach().cpu().clone()
     for name in ("positions", "window_rows", "window_loc", "compress_idx", "y", "x_out", "attn_sink"):
         x = (ai.w or {}).get(name)
         if torch.is_tensor(x):
             out[name] = x.detach().cpu()
+    for name in ("scores", "q_idx", "iq_part", "wp_part", "qr_q", "x_q"):
+        for bset in (ai.bufs or []):
+            x = bset.get(name) if bset else None
+            if torch.is_tensor(x):
+                out["buf_" + name] = x.detach().cpu()
+    out["x"] = layer_x.detach().cpu()
+    out["input_streams"] = layer_streams.detach().cpu()
+    out["input_x_ptr"] = layer_x.data_ptr()
+    out["input_streams_ptr"] = layer_streams.data_ptr()
+    out["bound_x_ptr"] = ai.sk.get_binding("x")
+    out["bound_streams_ptr"] = ai.sk.get_binding("streams")
     wc = (ai.w or {}).get("window_cache")
     if torch.is_tensor(wc):
         out["window_cache_row0"] = wc[0].detach().cpu()          # row 0's window slice [W, 528]
     out["p"] = p.detach().cpu() if torch.is_tensor(p) else p
+    _pre = globals().get("_OQ_PRE", {}).pop(i, None)
+    if _pre is not None:
+        out["compress_idx_before"] = _pre.cpu()
     core = (SA_CORES[i] if (SA_CORES and tag == "fmla") else None)
     if core is not None:
         for name in ("q_rows", "indices", "extra_indices", "_o_raw"):
             x = getattr(core, name, None)
             if torch.is_tensor(x):
                 out[name] = x.detach().cpu()
+        comp = getattr(core, "_compressed", None)
+        if comp is not None:
+            cache, selected, pages = comp
+            ncomp = selected.numel() // max(int(getattr(core, "_rows", 1)), 1)
+            sel = selected[:ncomp]
+            logical = sel.clamp_min(0).long()
+            row = pages[logical // 128].long() * 128 + logical % 128
+            out["compressed_rows_row0"] = cache[row].cpu()
+            out["compressed_valid_row0"] = (sel >= 0).cpu()
+            out["fp4_values"] = core._fp4_values.detach().float().cpu()
     _os.makedirs(d, exist_ok=True)
     torch.save(out, _os.path.join(d, "%s_L%d_%d.pt" % (tag, i, n[k])))
     log("[oq-dump] %s L%d call %d o_q %s" % (tag, i, n[k], tuple(oq.shape) if torch.is_tensor(oq) else None))
@@ -2230,6 +2265,11 @@ def _sublayer(i: int) -> None:
         globals().setdefault("_TARGET_LAYER_WRITES", {})[i] = dict(x=xx.detach().clone(), R=R.detach().clone(), positions=p.detach().clone())
     if globals().get("_BRANCH_CAPTURE_INPUTS") is not None and i in (0, 1, 14):
         globals()["_BRANCH_CAPTURE_INPUTS"][i] = dict(x=xx.detach().clone(), R=R.detach().clone())
+    _od = os.environ.get("DSV41_OQ_DUMP") if not _CAP and RANK == 0 else None
+    if _od:
+        _oq_input_x, _oq_input_R = xx, R
+    if _od and RANK == 0 and str(i) in _od.split(",")[1].split("+") and torch.is_tensor((attn[i].w or {}).get("compress_idx")):
+        globals().setdefault("_OQ_PRE", {})[i] = attn[i].w["compress_idx"].detach().clone()
     ai.run(xx, p, R, emb=(EG_EMB.get(i) if ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else None))
     if not _CAP:
         _wait(ai, f"attn L{i}")
@@ -2239,8 +2279,8 @@ def _sublayer(i: int) -> None:
         if TRACE and i in TRACE:
             torch.cuda.synchronize(dev)
             log(f"attn L{i} AFTER" + "\n" + _trace(attn[i], f"L{i} after"))
-        if not SA_FLASHMLA:
-            _oq_dump(attn[i], i, "ref", p)
+        if _od and not SA_FLASHMLA:
+            _oq_dump(ai, i, "ref", p, _oq_input_x, _oq_input_R)
     if WO_B_LL or SA_FLASHMLA_OQ:
         # Sum wo_a K-parts -> mxfp8_ll local partial; then AR+post via attn_post / HOP / NCCL.
         # SA_FLASHMLA: FlashMLA+fused_rope_wo_a MXFP8 -> mxfp8_ll (no wo_a_part).
@@ -2286,8 +2326,6 @@ def _sublayer(i: int) -> None:
                     _core.capture(_kc, position=STEP_POS, extra_k_cache=None)
             _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
             _core.run()  # child replay, or inline into parent graph when capturing
-            if SA_FLASHMLA_OQ:
-                _oq_dump(ai, i, "fmla", p)
             if HOSTT and not _CAP:
                 _HW["sa_flash_replay"] = _HW.get("sa_flash_replay", 0.0) + time.perf_counter() - _t0
             if SA_FLASHMLA_OQ:
@@ -2298,18 +2336,12 @@ def _sublayer(i: int) -> None:
                 if not _CAP:
                     _wait(_tail, f"attn_tail L{i}")
                     _sync()
-                _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
-                mi.run(xx, R, emb=(None if ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else EG_EMB.get(i)))
-                if not _CAP:
-                    _wait(mi, f"moe L{i}")
-                    _sync()
-                    if HOSTT:
-                        _HW["moe"] = _HW.get("moe", 0.0) + time.perf_counter() - _t0
-                _SX, _SR = xx, R
-                return
-            _bf = ai.w["partial"].view(T, HID)
-            if HOSTT and not _CAP:
-                _HW["sa_flash_wob"] = _HW.get("sa_flash_wob", 0.0)  # in-graph; keep key for log
+                    if _od:
+                        _oq_dump(ai, i, "fmla", p, _oq_input_x, _oq_input_R)
+            else:
+                _bf = ai.w["partial"].view(T, HID)
+                if HOSTT and not _CAP:
+                    _HW["sa_flash_wob"] = _HW.get("sa_flash_wob", 0.0)  # in-graph; keep key for log
         else:
             _wap = _ab.get("wo_a_part")
             if _wap is None:
@@ -2320,39 +2352,40 @@ def _sublayer(i: int) -> None:
             for _p in range(1, _parts.shape[0]):
                 _act.add_(_parts[_p])
             _bf = _wo_b_ll.wo_b_ll(_act.bfloat16(), WO_B_WQ[i], WO_B_WS[i], out=ai.w["partial"].view(T, HID))
-        if WO_B_POST and fused_pm:
-            _fm = fused_pm[i]
-            _dst = _fm.w.get("p.wo_b_part")
-            assert _dst is not None, f"L{i}: postmoe missing p.wo_b_part"
-            _dst.copy_(_bf.float().view_as(_dst))
-            _emb = None if ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else EG_EMB.get(i)
-            xx = _fm.run(R, emb=_emb)
-            R = _fm.out_streams().view(T, HC, HID)
-            if not _CAP:
-                _wait(_fm, f"postmoe L{i}")
-                _sync()
-            if HOP_ON and NO_MOE_POST and (GATE_ON or not (EG_ON and i in EG_HOST)):
-                R, xx = _hop_moe(i, R)
-            _SX, _SR = xx, R
-            return
-        if WO_B_POST:
-            _ap = attn_post[i]
-            _dst = _ap.w.get("wo_b_part")
-            assert _dst is not None, f"L{i}: attn_post missing wo_b_part"
-            _dst.copy_(_bf.float().view_as(_dst))
-            _ap.run(R)
-            R = _ap.w["streams_out"].view(T, HC, HID)
-            xx = _ap.w["x_out"].view(T, HID) if "x_out" in _ap.w else aX
-            ai.w["streams_out"].view(T, HC, HID).copy_(R)
-            if "x_out" in ai.w and "x_out" in _ap.w:
+        if not SA_FLASHMLA_OQ:
+            if WO_B_POST and fused_pm:
+                _fm = fused_pm[i]
+                _dst = _fm.w.get("p.wo_b_part")
+                assert _dst is not None, f"L{i}: postmoe missing p.wo_b_part"
+                _dst.copy_(_bf.float().view_as(_dst))
+                _emb = None if ((GATE_ON or EG_NX_INK) and EG_ON and i in EG_HOST) else EG_EMB.get(i)
+                xx = _fm.run(R, emb=_emb)
+                R = _fm.out_streams().view(T, HC, HID)
+                if not _CAP:
+                    _wait(_fm, f"postmoe L{i}")
+                    _sync()
+                if HOP_ON and NO_MOE_POST and (GATE_ON or not (EG_ON and i in EG_HOST)):
+                    R, xx = _hop_moe(i, R)
+                _SX, _SR = xx, R
+                return
+            if WO_B_POST:
+                _ap = attn_post[i]
+                _dst = _ap.w.get("wo_b_part")
+                assert _dst is not None, f"L{i}: attn_post missing wo_b_part"
+                _dst.copy_(_bf.float().view_as(_dst))
+                _ap.run(R)
+                R = _ap.w["streams_out"].view(T, HC, HID)
+                xx = _ap.w["x_out"].view(T, HID) if "x_out" in _ap.w else aX
+                ai.w["streams_out"].view(T, HC, HID).copy_(R)
+                if "x_out" in ai.w and "x_out" in _ap.w:
+                    ai.w["x_out"].view(T, HID).copy_(xx)
+            elif HOP_ON and HOP_ATTN:
+                R, xx = _hop_attn(i, R)
+                ai.w["streams_out"].view(T, HC, HID).copy_(R)
                 ai.w["x_out"].view(T, HID).copy_(xx)
-        elif HOP_ON and HOP_ATTN:
-            R, xx = _hop_attn(i, R)
-            ai.w["streams_out"].view(T, HC, HID).copy_(R)
-            ai.w["x_out"].view(T, HID).copy_(xx)
-        else:
-            dist.all_reduce(_bf, group=GROUP)
-            R, xx = _attn_post_ll(i, _bf, R.view(T, HC, HID))
+            else:
+                dist.all_reduce(_bf, group=GROUP)
+                R, xx = _attn_post_ll(i, _bf, R.view(T, HC, HID))
     elif HOP_ON and HOP_ATTN:
         R, xx = _hop_attn(i, R)
     else:
@@ -2566,7 +2599,46 @@ def _graph_kernel_name(lib, node) -> str:
     return name.value.decode("utf-8", "replace")
 
 
-def _pdl_edges(g, *, cross_layer_edges=0) -> None:
+def _check_argmax_graph_tail(edges, kind, name, layer_symbol, layers):
+    """Check the normal dependency path from the last layer to the pinned copy."""
+    edges = list(edges)
+    layer_nodes = {i for i in kind if kind[i] == 0 and name[i] == layer_symbol}
+    if len(layer_nodes) != 2 * layers:
+        raise RuntimeError(f"graph argmax: unexpected layer node count {len(layer_nodes)}")
+    consumers = {a for a, b, *_ in edges}
+    incoming = {}
+    for a, b, source_port, dest_port, dep in edges:
+        if (source_port, dest_port, dep) == (0, 0, 0):
+            incoming.setdefault(b, set()).add(a)
+    layer_sources = {a for a, b, *_ in edges if a in layer_nodes and b in layer_nodes}
+    final_layers = layer_nodes - layer_sources
+    if len(final_layers) != 1:
+        raise RuntimeError("graph argmax: cannot identify the last native layer")
+    final = next(iter(final_layers))
+    def ancestors(node):
+        found, todo = set(), list(incoming.get(node, ()))
+        while todo:
+            n = todo.pop()
+            if n not in found:
+                found.add(n)
+                todo.extend(incoming.get(n, ()))
+        return found
+    # CUDA graph node type 1 = memcpy. Require one terminal copy behind a
+    # full-completion reduction path, with no reliance on a PDL trigger.
+    copies = []
+    for leaf in set(kind) - consumers:
+        if kind[leaf] != 1:
+            continue
+        reductions = [n for n in ancestors(leaf) if "argmax" in name[n].lower() or "reduce_kernel" in name[n]]
+        if any(final in ancestors(n) for n in reductions):
+            copies.append(leaf)
+    layer_pdl = sum(a in layer_nodes and b in layer_nodes and edge == _EDGE_T_PROG
+                    for a,b,_,_,edge in edges)
+    if len(copies) != 1 or layer_pdl != 2 * layers - 1:
+        raise RuntimeError(f"graph argmax: unexpected completion path or PDL count: {copies=} {layer_pdl=}")
+
+
+def _pdl_edges(g, *, cross_layer_edges=0, verify_argmax=False) -> None:
     """Convert eligible edges after capture and before graph instantiation."""
     try:
         lib = ctypes.CDLL("libcuda.so.1")
@@ -2641,6 +2713,12 @@ def _pdl_edges(g, *, cross_layer_edges=0) -> None:
             v = getattr(x, "value", x)
             return int(v or 0)
         idx = {_ptr(nodes[i]): i for i in range(n.value)}
+        if verify_argmax:
+            _check_argmax_graph_tail(
+                ((idx[_ptr(fr[e])], idx[_ptr(to[e])], ed[e].from_port, ed[e].to_port, ed[e].type)
+                 for e in range(ne.value)), kind, name, mega, cross_layer_edges + 1)
+            if RANK == 0:
+                log("[graph-argmax] verified full-completion reduction/readback and original PDL edges")
         conv, seen, verbose = 0, 0, (GRAPH_PDL >= 3 and RANK == 0)
         oq_pdl = SA_FLASHMLA_OQ and os.environ.get("DSV41_SA_FLASHMLA_PDL", "0") == "1"
         oq_edges = {"partial->combine": 0, "partial->tail": 0, "combine->tail": 0}
@@ -2731,7 +2809,7 @@ def _pdl_edges(g, *, cross_layer_edges=0) -> None:
             "skip_none=%d skip_mine=%d skip_prog=%d fail_rm=%d fail_add=%d"
             % (conv, ne.value, mega, len(mine), skip_none, skip_mine, skip_prog, fail_rm, fail_add))
     except Exception as e:
-        if MEGA_PROJECTION_SLOTS or (SA_FLASHMLA_OQ and os.environ.get("DSV41_SA_FLASHMLA_PDL", "0") == "1"):
+        if verify_argmax or MEGA_PROJECTION_SLOTS or (SA_FLASHMLA_OQ and os.environ.get("DSV41_SA_FLASHMLA_PDL", "0") == "1"):
             raise
         log("[pdl] failed (%r)" % (e,))
 
@@ -2796,13 +2874,58 @@ def _reset_step_modules():
                 % (_STEP_NO[0], (_t1r - _t0r) * 1e6, (_t2r - _t1r) * 1e6, (_t3r - _t2r) * 1e6, len(_mods)))
 
 
+# DSV41_SPEC_DEVICE_CHAIN=1: the block's post-verify work runs as CUDA Graphs
+# (Markov, Engram, input preparation; commit, main_x, prefix KV). Default off.
+_DEV_CHAIN_ON = (os.environ.get("DSV41_SPEC_DEVICE_CHAIN", "0") == "1"
+                 and os.environ.get("DSV41_DEVICE_CHAIN_PRECOMPUTE", "1") == "1")
+_QD6_BUF = None
+
+
+def _dev_chain_qd_tail():
+    """main_hidden of layers 37-39 for every row and its act_quant, at the end of
+    the verify graph. Per-row arithmetic identical to _main_x's quantization."""
+    _parts = []
+    for _L in (37, 38, 39):
+        _w = moe[_L - 1].w
+        _so = _w["streams_eg"] if "streams_eg" in _w else _w["streams_out"]
+        _parts.append(_so.view(T, HC, HID).float().mean(dim=1).bfloat16())
+    _z = torch.cat(_parts, dim=-1).float()
+    _m = _z.view(_z.shape[0], _z.shape[-1] // 32, 32)
+    _s = torch.exp2(torch.ceil(torch.log2(_m.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448.0)))
+    _QD6_BUF.copy_(((_m / _s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * _s).reshape(_z.shape))
+
+
 def capture_graph() -> None:
     """One uncaptured pass over every segment (the warm-up a capture needs), then one graph per segment. The first
     segment's graph opens with a reset_gen: every replay then starts at launch number 1, which is what the kernel's
     start barrier (`hello >= gen`) and its exchange-set parity are relative to."""
-    global _CAP, _G, _SEGS, _SX, _SR
+    global _CAP, _G, _SEGS, _SX, _SR, _GRAPH_ARGMAX
     assert not _CAP and not _G
     _SEGS = _segments()
+    if _DEV_CHAIN_ON:
+        assert not _GRAPH_ARGMAX_REQUESTED, "device chain and graph argmax are separate experiments"
+        global _QD6_BUF
+        _QD6_BUF = torch.empty(T, 3 * HID, dtype=torch.float32, device=dev)
+    if _GRAPH_ARGMAX_REQUESTED:
+        if not (GRAPH and GRAPH_PDL and not (FUSE or SA_FLASHMLA or SA_MEGA_DSM or HOP_ON
+                                             or MEGA_GRAPH_SLOTS or MEGA_PROJECTION_SLOTS)
+                and T == _GRAPH_ARGMAX_ROWS and a.layers == 40 and moe[-1].head and len(_SEGS) == 1
+                and _GEN_N > 0 and int(os.environ.get("DSV41_E2E_SPEC", "0")) > 0
+                and os.environ.get("DSV41_SPEC_BATCH_ARGMAX", "0") == "1"
+                and float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0")) == 0
+                and os.environ.get("DSV41_E2E_EXTRA_REPLAYS", "0") == "0"):
+            raise ValueError("DSV41_SPEC_GRAPH_ARGMAX requires native greedy T6 verify in one graph")
+        if _GRAPH_ARGMAX is not None:
+            torch.cuda.synchronize(dev)  # any previous graph's DMA must be complete before release
+        _logits = moe[-1].w["logits"]
+        assert _logits.ndim == 2 and _logits.shape[0] == _GRAPH_ARGMAX_ROWS
+        _GRAPH_ARGMAX = (_logits, torch.empty(_GRAPH_ARGMAX_ROWS, device=dev, dtype=torch.int64),
+                         torch.empty(_GRAPH_ARGMAX_ROWS, pin_memory=True, dtype=torch.int64),
+                         torch.cuda.Event())
+    def _argmax_tail():
+        _logits, _gpu, _host, _ = _GRAPH_ARGMAX
+        torch.argmax(_logits, dim=1, out=_gpu)
+        _host.copy_(_gpu, non_blocking=True)
     # Allocate Engram fixed scratch BEFORE cuda graph capture (never inside the graph).
     _eg_scratch(dev)
     if DERIVE_MODE == "copy":
@@ -2828,15 +2951,19 @@ def capture_graph() -> None:
             if os.environ.get("DSV41_CAPTURE_GATE_LOG", "0") == "1":
                 log("[capture-gate] segment %d warmup begin layers %d..%d" % (k, lo, hi))
             _segment(lo, hi)
+        if _GRAPH_ARGMAX_REQUESTED:
+            _argmax_tail()
         if os.environ.get("DSV41_CAPTURE_GATE_LOG", "0") == "1":
             log("[capture-gate] warmup enqueued; waiting for device completion")
         torch.cuda.synchronize(dev)
         _G = []
         for k, (lo, hi) in enumerate(_SEGS):
             g = torch.cuda.CUDAGraph()
+            _tail = _GRAPH_ARGMAX_REQUESTED and k == len(_SEGS) - 1
             if GRAPH_PDL:
                 g.register_capture_end_hook(
-                    lambda graph, count=hi - lo: _pdl_edges(graph, cross_layer_edges=count))
+                    lambda graph, count=hi - lo, tail=_tail: _pdl_edges(graph, cross_layer_edges=count,
+                                                                       verify_argmax=tail))
             if lo:
                 _refresh_entry(lo)   # (12.62.68) outside the graph: the entry's contents, not a copy op
             with torch.cuda.graph(g):
@@ -2844,6 +2971,10 @@ def capture_graph() -> None:
                 if k == 0 and GRAPH_RESET:
                     _reset_gen()
                 _segment(lo, hi)
+                if _tail:
+                    _argmax_tail()
+                if _DEV_CHAIN_ON and k == len(_SEGS) - 1:
+                    _dev_chain_qd_tail()
             _G.append(g)
     finally:
         _CAP = False
@@ -3118,6 +3249,9 @@ def step():
         dist.barrier()
     Lm.set_launch_stream()                   # (all 80 launches are on this step's stream: cached, see _launch)
     _reset_step_modules()
+    _vev_now = globals().get("_vev")
+    if _vev_now and "mid" in _vev_now:
+        _vev_now["mid"].record()
     if DRIFT_US is not None and RANK == DRIFT_US[0]:   # (12.59.10) this rank starts its step late: the drift injection
         torch.cuda._sleep(int(DRIFT_US[1] * 1e-6 * _DRIFT_CLK))
     if HOP_ON and HOP is not None and HOP_RESET:
@@ -3541,7 +3675,8 @@ if SA_FLASHMLA:
     for _i, _sa in enumerate(attn):
         _core = _fmc.FlashMlaWoA(dev, max_pos=int(_sa.w["freqs_cis"].shape[0]), mega_swapab=SA_MEGA_SWAPAB)
         _w = _sa.w["wo_a_weight"]
-        if _w.dtype != torch.bfloat16:
+        # (13.ar.501) the OQ tail also takes the shipped fp8 wo_a (act_quant -> gemm_fp8_tile)
+        if _w.dtype != torch.bfloat16 and not SA_FLASHMLA_OQ:
             raise SystemExit(f"SA_FLASHMLA needs bf16 wo_a, got {_w.dtype}")
         if SA_FLASHMLA_OQ:
             _core.set_weights(torch.zeros(1024, 4096, dtype=torch.bfloat16, device=dev), _sa.w["freqs_cis"])
@@ -4364,6 +4499,9 @@ if _GEN_N > 0:
         _fl = [int(t) for t in os.environ.get("DSV41_E2E_GEN_FORCE", "").split(",") if t.strip()]
         _BLK = 5
         _NB = _BLK + 1            # the block's rows: the base token + the drafts
+        if _GRAPH_ARGMAX_REQUESTED:
+            if _GRAPH_ARGMAX is None or _NB != _GRAPH_ARGMAX_ROWS or _GRAPH_ARGMAX[0].data_ptr() != _GEN_LOGITS.data_ptr():
+                raise RuntimeError("graph argmax was not captured against the active verify logits")
         _g0v = globals().get("_g0_dev") or g0.float().to(dev)
 
         # the block's fixed staging: cache rows through copy 0, one state copy per position, the ring in copy 0
@@ -4414,12 +4552,15 @@ if _GEN_N > 0:
         if _VEVENTS:
             _vev["start"] = torch.cuda.Event(enable_timing=True)
             _vev["stop"] = torch.cuda.Event(enable_timing=True)
+            _vev["mid"] = torch.cuda.Event(enable_timing=True)   # after the reset and its rank rendezvous
             _vev["log"] = open("/tmp/verify_events_rank%d.jsonl" % RANK, "w")
+
+        _skip_verify_prep_sync = os.environ.get("DSV41_SPEC_SKIP_VERIFY_PREP_SYNC", "0") == "1"
 
         def _block_launch(_toks, _P):
             """One launch verifying _toks (rows 0.._NB-1) at positions _P..: returns the rows' argmax."""
             _pre_t = time.perf_counter()
-            assert len(_toks) == _NB
+            assert _toks is None or len(_toks) == _NB
             assert _P + T <= attn[0].w["freqs_cis"].shape[0], "RoPE capacity exhausted before verify block"
             # (fix 13.ar.288) DO NOT set _GEN_PENDING: step() then runs positions.add_(1) (the gen loop's own
             # advance), and the rows would be verified at p+1 -- the measured symptom was the row 0 of a block
@@ -4432,7 +4573,33 @@ if _GEN_N > 0:
                 _prep_graph = VerifyPrepGraph(_emb_dev, _g0v, cfg["norm_eps"], x, zeros_R,
                                               attn[0], _gpu_verify_tables, dev, T, HC, HID)
                 globals()["_VERIFY_PREP_GRAPH"] = _prep_graph
-            if _prep_graph is not None:
+            if _toks is None:
+                _chain = _get_device_chain(_prep_graph)
+                _prep_graph.pos.fill_(_P)
+                _chain.pre.set_inputs(_DEV_INPUT["anchor"], _DEV_INPUT["prefix"])
+                _chain.pre.run()
+                if os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") == "1":
+                    torch.cuda.synchronize(dev)
+                    _dl = DRAFT_MOE[-1].w["logits"]
+                    _prev_t = torch.tensor([int(_DEV_INPUT["anchor"])], dtype=torch.long, device=dev)
+                    _ref_dt = []
+                    for _j in range(_NB - 1):
+                        _lg = _dl[_j].float() + torch.mv(globals()["_MW2"],
+                                                         globals()["_MW1"].index_select(0, _prev_t).squeeze(0))
+                        _prev_t = torch.argmax(_lg)[None]
+                        _ref_dt.append(int(_prev_t.item()))
+                    _got_dt = _chain.pre.dt.tolist()
+                    assert _ref_dt == _got_dt, "device-chain Markov ids differ at P%d: %s vs %s" % (_P, _got_dt, _ref_dt)
+                    _ref_toks = ([_DEV_INPUT["anchor"]] + _ref_dt + [_ref_dt[-1]] * _NB)[:_NB]
+                    for _host, _v in _spec_eg.rows_for(_DEV_INPUT["prefix"], _ref_toks).items():
+                        if _host in EG_EMB:
+                            assert torch.equal(_v, EG_EMB[_host][:_v.shape[0]]), "device-chain Engram rows differ (host %d)" % _host
+                    for _t, _tok in enumerate(_ref_toks):
+                        _ev = _emb_dev[_tok].float()
+                        _xn = (_ev * torch.rsqrt(_ev.square().mean() + cfg["norm_eps"]) * _g0v).to(dtype=torch.bfloat16)
+                        assert torch.equal(x[_t], _xn) and torch.equal(zeros_R[_t], _emb_dev[_tok].expand(HC, HID)),                             "device-chain verify input row %d differs" % _t
+                    log("[device-chain] P%d pre-verify audit bit-equal, draft %s" % (_P, _ref_dt))
+            elif _prep_graph is not None:
                 _prep_graph.run(_toks, _P)
             _cached_input = None
             if _prep_graph is None and _spec_input_mode != "0":
@@ -4507,11 +4674,17 @@ if _GEN_N > 0:
                     _all = [None]*WORLD
                     dist.all_gather_object(_all,_ok,group=GROUP)
                     assert all(_all), "GPUverifytablesdifferfromexacthostformula"
-            if _spec_eg is not None:
+            if _toks is None:
+                pass   # the Engram rows were produced inside the pre-verify graph
+            elif _spec_eg is not None:
                 _spec_engram_candidates(list(_toks))
             elif EG_ON:
                 raise RuntimeError("spec verify requires actual-history Engram inputs; fixture-by-position is invalid after rejected drafts")
-            torch.cuda.synchronize(dev)
+            # step() already drains the device for _GEN_N > 0, before its existing
+            # rank barrier, reset, and graph replay. Keep the outer drain for the
+            # event attribution mode (its start event follows verify preparation).
+            if not _skip_verify_prep_sync or _VEVENTS or _GEN_N <= 0:
+                torch.cuda.synchronize(dev)
             globals()["_SPEC_GPU_TABLES_ACTIVE"] = _gpu_verify_tables is not None
             _syn_t = time.perf_counter()
             _wait_t = 0.0
@@ -4527,11 +4700,18 @@ if _GEN_N > 0:
                 globals()["_SPEC_GPU_TABLES_ACTIVE"] = False
             if _VEVENTS:
                 _drain_t = time.perf_counter()
-            torch.cuda.synchronize(dev)
+            if _GRAPH_ARGMAX_REQUESTED:
+                if not _G or _GRAPH_ARGMAX[0].data_ptr() != _GEN_LOGITS.data_ptr():
+                    raise RuntimeError("graph argmax replay lost its captured logits binding")
+                # _G replays on this thread's current stream; step() does not switch it.
+                _GRAPH_ARGMAX[3].record(torch.cuda.current_stream(dev))
+                _GRAPH_ARGMAX[3].synchronize()
+            if not _GRAPH_ARGMAX_REQUESTED or _VEVENTS or os.environ.get("DSV41_NCU_MOE_OPERANDS"):
+                torch.cuda.synchronize(dev)
             if _VEVENTS:
                 _gpu_ms = _vev["start"].elapsed_time(_vev["stop"])
-                _vev["log"].write('{"block":%d,"prep_ms":%.3f,"gpu_ms":%.3f,"drain_ms":%.3f}\n'
-                                  % (_P, _pre_host, _gpu_ms, (time.perf_counter() - _drain_t) * 1e3))
+                _vev["log"].write('{"block":%d,"prep_ms":%.3f,"reset_ms":%.3f,"gpu_ms":%.3f,"drain_ms":%.3f}\n'
+                                  % (_P, _pre_host, _vev["start"].elapsed_time(_vev["mid"]), _gpu_ms, (time.perf_counter() - _drain_t) * 1e3))
                 _vev["log"].flush()
             if os.environ.get("DSV41_NCU_MOE_OPERANDS") and int(_P) in (27997,28001):
                 _dir = os.environ["DSV41_NCU_MOE_OPERANDS"]
@@ -4548,7 +4728,8 @@ if _GEN_N > 0:
                                         environment={k:v for k,v in os.environ.items() if k.startswith(("DSV41_MOE_","DSV41_MEGA_","STATIC_RING_"))},
                                         routed_rows=moe[_li].sk.read(0,"buf:routed_rows")),_dst)
             if os.environ.get("DSV41_SPEC_BATCH_ARGMAX", "0") == "1":
-                _predictions = torch.argmax(_GEN_LOGITS[:_NB], dim=1).cpu().tolist()
+                _predictions = (_GRAPH_ARGMAX[2].tolist() if _GRAPH_ARGMAX_REQUESTED
+                                else torch.argmax(_GEN_LOGITS[:_NB], dim=1).cpu().tolist())
                 if os.environ.get("DSV41_SPEC_ARGMAX_AUDIT", "0") == "1":
                     _old = [int(torch.argmax(_GEN_LOGITS[_t]).item()) for _t in range(_NB)]
                     assert _predictions == _old, "batched argmax differs from per-row greedy tie break"
@@ -4647,6 +4828,12 @@ if _GEN_N > 0:
         _spec_ref_ids = json.load(open(_reference_path)) if _reference_path else None
         if _spec_ref_ids is not None:
             assert int(_spec_ref_ids[0]) == int(dec_tok)
+            if RANK == 0:
+                _v0, _i0 = torch.topk(_GEN_LOGITS[0].float(), 5)
+                _r0 = int(_spec_ref_ids[1])
+                log("[tok0] predicted %d reference %d logit(reference) %.3f top5 %s" % (
+                    int(_tok0), _r0, float(_GEN_LOGITS[0].float()[_r0]),
+                    [(int(a), round(float(b), 3)) for a, b in zip(_i0.tolist(), _v0.tolist())]))
             assert int(_spec_ref_ids[1]) == int(_tok0)
 
         def _spec_engram_candidates(_toks):
@@ -4683,6 +4870,71 @@ if _GEN_N > 0:
             for _host, _values in _eg_rows_now.items():
                 if _host in EG_EMB and _host < a.layers:
                     EG_EMB[_host][:len(_toks)].copy_(_values)
+
+        _DEV_CHAIN = os.environ.get("DSV41_SPEC_DEVICE_CHAIN", "0") == "1"
+        _DEV_INPUT = {}
+
+        def _hash_prefix_list():
+            """The n-1 tokens before the verify rows: the same suffix as the tail
+            path of _spec_engram_candidates."""
+            assert _spec_eg is not None and _spec_eg_oracle is None
+            assert os.environ.get("DSV41_SPEC_ENGRAM_TAIL", "1") == "1"
+            _tail_n = _spec_eg.layout.max_ngram_size - 1
+            _k, _prefix = _tail_n, []
+            if _k and len(_emitted) > 1:
+                _take = list(_emitted[-min(_k, len(_emitted) - 1) - 1:-1])
+                _prefix = _take
+                _k -= len(_take)
+            if _k:
+                _prefix = [int(dec_tok)] + _prefix
+                _k -= 1
+            if _k:
+                _prefix = list(ids[-_k:]) + _prefix
+            return _prefix
+
+        def _get_device_chain(prep):
+            _c = globals().get("_DEV_CHAIN_OBJ")
+            if _c is not None:
+                return _c
+            from types import SimpleNamespace
+            from device_chain_graph import PreVerify, PostVerify
+            from prefix_kv_graph import PrefixKvGraph
+            assert (_gpu_commit is not None and _gpu_commit_mode == "1"
+                    and _draft_kv_mode == "writer" and _draft_graph_mode
+                    and _gpu_verify_tables_mode == "1" and _spec_input_mode == "1"
+                    and os.environ.get("DSV41_PREFIX_KV_GRAPH", "1") == "1"
+                    and _draft_refill_mode == "incremental" and _draft_ring_initialized[0]
+                    and T == _NB and not _GRAPH_ARGMAX_REQUESTED), "device chain needs the validated graph path"
+            if globals().get("_MW1") is None:
+                from safetensors import safe_open as _so
+                with _so(os.path.join(a.checkpoint, idx["mtp.2.markov_head.embed.weight"]), "pt") as _h:
+                    globals()["_MW1"] = _h.get_slice("mtp.2.markov_head.embed.weight")[:].to(dev).float()
+                with _so(os.path.join(a.checkpoint, idx["mtp.2.markov_head.head.weight"]), "pt") as _h:
+                    globals()["_MW2"] = _h.get_slice("mtp.2.markov_head.head.weight")[:].to(dev).float()
+            _sources = []
+            for _L in (37, 38, 39):
+                _w = moe[_L - 1].w
+                _sources.append(_w["streams_eg"] if "streams_eg" in _w else _w["streams_out"])
+            _kv = PrefixKvGraph(_DRAFT_KV_WRITERS,
+                                torch.empty(T, HID, dtype=torch.bfloat16, device=dev),
+                                torch.empty(T, dtype=torch.int32, device=dev), dev)
+            _pre = PreVerify(_spec_eg, EG_EMB, a.layers, globals()["_MW1"], globals()["_MW2"],
+                             DRAFT_MOE[-1].w["logits"], T, prep, prep.pos)
+            _post = PostVerify(_gpu_commit, DRAFT, _DRAFT_KV_WRITERS, _kv, W_PROJ, MN_W, cfg["norm_eps"],
+                               T, _W_TAB, globals().get("_QD6_BUF"), _sources)
+            _c = SimpleNamespace(pre=_pre, post=_post)
+            globals()["_DEV_CHAIN_OBJ"] = _c
+            log("[device-chain] ready: precompute=%s" % (_DEV_CHAIN_ON,))
+            return _c
+
+        def _dev_hist_mirror(_P, _n):
+            """Host list of processed positions; the rows live in the graph's ring."""
+            while _DHIST and _DHIST[-1][0] >= _P:
+                _DHIST.pop()
+            for _i in range(_n):
+                _DHIST.append((_P + _i, None))
+            if len(_DHIST) > 256:
+                del _DHIST[:len(_DHIST) - 256]
 
         def _spec_cache_mapping(_verify):
             # Sequential warm is one real sequence plus independent scratch rows.
@@ -4851,6 +5103,14 @@ if _GEN_N > 0:
             _draft_prefix_kv(_p0, [0])
         _spec_cache_mapping(True)
         _block_trace = []
+        _defer_trace_io = os.environ.get("DSV41_SPEC_DEFER_TRACE_IO", "0") == "1"
+
+        def _flush_spec_trace():
+            with open(os.path.join(a.out, "spec_blocks.json"), "w") as _trace_f:
+                json.dump(_block_trace, _trace_f, indent=2)
+            with open(os.path.join(a.out, "spec_output_ids.json"), "w") as _trace_f:
+                json.dump([int(dec_tok)] + list(_emitted), _trace_f)
+
         _stock_teacher_root = os.environ.get("DSV41_STOCK_TEACHER_PREFIX")
         _stock_teacher_blocks = None
         _stock_teacher_trace = []
@@ -4901,11 +5161,73 @@ if _GEN_N > 0:
             globals()["_reset_step_modules"] = _decode_prof.wrap("target_reset", _reset_step_modules)
             if _spec_eg is not None:
                 _spec_engram_candidates = _decode_prof.wrap("actual_history_engram", _spec_engram_candidates)
+        # Diagnostic: sample the main thread's Python line every ~1 ms and keep the
+        # longest waits inside each decode block that ran long.
+        _stall_on = os.environ.get("DSV41_STALL_WATCHDOG", "0") == "1"
+        _stall_stop = None
+        if _stall_on:
+            import sys as _sys, threading as _threading
+            _stall_stop = _threading.Event()
+            _stall_main = _threading.main_thread().ident
+            _stall_samples = []
+            _stall_marks = {}
+            def _stall_thread():
+                get = _sys._current_frames
+                while not _stall_stop.is_set():
+                    f = get().get(_stall_main)
+                    if f is not None:
+                        inner, own, g = f, None, f
+                        while g is not None:
+                            fn = g.f_code.co_filename
+                            if own is None and "site-packages/torch/" not in fn and "/python/mirage/" not in fn:
+                                own = g
+                            g = g.f_back
+                        _fr = []
+                        for _g in (inner, inner.f_back, inner.f_back.f_back if inner.f_back else None, own):
+                            _fr.extend([_g.f_code.co_filename.rsplit("/", 1)[-1], _g.f_lineno, _g.f_code.co_name] if _g is not None else ["", 0, ""])
+                        _stall_samples.append([time.perf_counter()] + _fr)
+                    _stall_stop.wait(0.0005)
+            _threading.Thread(target=_stall_thread, name="stall-watchdog", daemon=True).start()
+            def _stall_begin(_s):
+                _stall_marks[_s] = [time.perf_counter(), None]
+            def _stall_end(_s):
+                _stall_marks[_s][1] = time.perf_counter()
+            def _stall_report():
+                _stall_stop.set()
+                rows = []
+                for _s, (_b, _e) in sorted(_stall_marks.items()):
+                    if _e is None:
+                        continue
+                    inblk = [x for x in _stall_samples if _b <= x[0] <= _e]
+                    runs, prev, first, last = [], None, None, None
+                    for x in inblk:
+                        key = (x[3], x[4], x[1], x[2])
+                        if key != prev:
+                            if prev is not None:
+                                runs.append((last - first + 0.001, prev))
+                            prev, first = key, x[0]
+                        last = x[0]
+                    if prev is not None:
+                        runs.append((last - first + 0.001, prev))
+                    runs.sort(reverse=True)
+                    rows.append(dict(block=_s, wall_ms=(_e - _b) * 1e3, samples=len(inblk),
+                                     top=[dict(ms=round(m, 3), own=k[0], own_line=k[1], inner=k[2], inner_line=k[3]) for m, k in runs[:6]]))
+                with open(os.path.join(a.out, "stall_watchdog_rank%d.json" % RANK), "w") as _fh:
+                    json.dump(dict(rows=rows, marks={str(k): v for k, v in _stall_marks.items()}, samples=_stall_samples), _fh)
+        else:
+            def _stall_begin(_s):
+                pass
+            def _stall_end(_s):
+                pass
+
         try:
             for _s in range(_SPEC_N):
                 if _decode_prof is not None:
                     _decode_prof.begin_block(_s)
+                _stall_begin(_s)
                 _P = _p0 + 1                                      # the block's first row position
+                if _DEV_CHAIN:
+                    _DEV_INPUT.update(anchor=int(_emitted[-1]), prefix=_hash_prefix_list())
                 _off = _P - 27991                                 # _GOLD[_off] = the token at _P + 1
                 _draft = [_GOLD[_off + j] if 0 <= _off + j < len(_GOLD) else _tok0 for j in range(_BLK)]
                 if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
@@ -4917,61 +5239,64 @@ if _GEN_N > 0:
                     # rows sit at _p0+1.. (row 0 = the bonus token at _P), whose main_x KV was just seeded. The old
                     # argument _P put every row one position too far and read an unseeded anchor row.
                     _dl = _draft_forward([_emitted[-1]] * T, _p0)
-                    if "_MW1" not in globals():
-                        from safetensors import safe_open as _so
-                        globals()["_MW1"] = None
-                    if globals()["_MW1"] is None:
-                        with safe_open(os.path.join(a.checkpoint, idx["mtp.2.markov_head.embed.weight"]), "pt") as _h:
-                            globals()["_MW1"] = _h.get_slice("mtp.2.markov_head.embed.weight")[:].to(dev).float()
-                        with safe_open(os.path.join(a.checkpoint, idx["mtp.2.markov_head.head.weight"]), "pt") as _h:
-                            globals()["_MW2"] = _h.get_slice("mtp.2.markov_head.head.weight")[:].to(dev).float()
-                    _prev = int(_emitted[-1])
-                    _dt = []
-                    _slog = []
-                    if _decode_prof is not None:
-                        _markov_range = _decode_prof.span("markov")
+                    if _DEV_CHAIN:
+                        pass   # the draft forward above already ran; Markov stays on the device
                     else:
-                        from contextlib import nullcontext
-                        _markov_range = nullcontext()
-                    with _markov_range:
-                        # (13.ar.454) the walk is sequential but its five argmax
-                        # results only need to reach the host once, at the end.
-                        if os.environ.get("DSV41_MARKOV_DEV", "1") == "1":
-                            _prev_t = torch.tensor([int(_prev)], dtype=torch.long, device=dev)
-                            _dt_t = torch.empty(_NB - 1, dtype=torch.long, device=dev)
-                            for _j in range(_NB - 1):
-                                _lg = _dl[_j].float() + torch.mv(
-                                    globals()["_MW2"],
-                                    globals()["_MW1"].index_select(0, _prev_t).squeeze(0))
-                                _slog.append(_lg)
-                                _dt_t[_j] = torch.argmax(_lg)
-                                _prev_t = _dt_t[_j:_j + 1]
-                            _dt = [int(_x) for _x in _dt_t.tolist()]
-                            _prev = _dt[-1]
+                        if "_MW1" not in globals():
+                            from safetensors import safe_open as _so
+                            globals()["_MW1"] = None
+                        if globals()["_MW1"] is None:
+                            with safe_open(os.path.join(a.checkpoint, idx["mtp.2.markov_head.embed.weight"]), "pt") as _h:
+                                globals()["_MW1"] = _h.get_slice("mtp.2.markov_head.embed.weight")[:].to(dev).float()
+                            with safe_open(os.path.join(a.checkpoint, idx["mtp.2.markov_head.head.weight"]), "pt") as _h:
+                                globals()["_MW2"] = _h.get_slice("mtp.2.markov_head.head.weight")[:].to(dev).float()
+                        _prev = int(_emitted[-1])
+                        _dt = []
+                        _slog = []
+                        if _decode_prof is not None:
+                            _markov_range = _decode_prof.span("markov")
                         else:
-                            for _j in range(_NB - 1):
-                                _lg = _dl[_j].float() + torch.mv(globals()["_MW2"], globals()["_MW1"][_prev])
-                                _slog.append(_lg)
-                                _prev = int(torch.argmax(_lg).item())
-                                _dt.append(_prev)
-                    globals()["_STEP_LOGITS"] = _slog
-                    if RANK == 0:
-                        log("[draft] block %d markov drafts at %d: %s (golden drafts %s)" % (_s, _P, _dt, _draft))
-                    if os.environ.get("DSV41_E2E_DLDUMP"):
-                        import numpy as _npr3
-                        # (13.ar.333) the BASE logits of every draft row (the hidden dump lives in _draft_forward,
-                        # where its tensors are in scope) and the final per-slot logits after the markov bias.
-                        for _jj in range(min(5, _dl.shape[0])):
-                            _npr3.save(os.path.join(a.out, "dl_s%d_r%d.npy" % (_s, _jj)), _dl[_jj].float().cpu().numpy())
-                        for _jj in range(len(_slog)):
-                            _npr3.save(os.path.join(a.out, "dl_l%d.npy" % _jj), _slog[_jj].float().cpu().numpy())
-                    if os.environ.get("DSV41_E2E_SPEC_DSPARK", "0") != "0":
-                        # (13.ar.298) THE DSPARK DRAFTS AS THE BLOCK S DRAFTS: the verify + accept must still emit the
-                        # golden trajectory (spec decoding s correctness is drafter-independent) -- fewer accepts when
-                        # the drafter is off, the emitted tokens unchanged. The correctness proof for the DSpark path.
-                        # sample_from_anchor=True uses all gamma query outputs rows0..4.
-                        # Verify candidates=[outstanding bonus]+five Markov proposals.
-                        _draft = _dt[:]
+                            from contextlib import nullcontext
+                            _markov_range = nullcontext()
+                        with _markov_range:
+                            # (13.ar.454) the walk is sequential but its five argmax
+                            # results only need to reach the host once, at the end.
+                            if os.environ.get("DSV41_MARKOV_DEV", "1") == "1":
+                                _prev_t = torch.tensor([int(_prev)], dtype=torch.long, device=dev)
+                                _dt_t = torch.empty(_NB - 1, dtype=torch.long, device=dev)
+                                for _j in range(_NB - 1):
+                                    _lg = _dl[_j].float() + torch.mv(
+                                        globals()["_MW2"],
+                                        globals()["_MW1"].index_select(0, _prev_t).squeeze(0))
+                                    _slog.append(_lg)
+                                    _dt_t[_j] = torch.argmax(_lg)
+                                    _prev_t = _dt_t[_j:_j + 1]
+                                _dt = [int(_x) for _x in _dt_t.tolist()]
+                                _prev = _dt[-1]
+                            else:
+                                for _j in range(_NB - 1):
+                                    _lg = _dl[_j].float() + torch.mv(globals()["_MW2"], globals()["_MW1"][_prev])
+                                    _slog.append(_lg)
+                                    _prev = int(torch.argmax(_lg).item())
+                                    _dt.append(_prev)
+                        globals()["_STEP_LOGITS"] = _slog
+                        if RANK == 0:
+                            log("[draft] block %d markov drafts at %d: %s (golden drafts %s)" % (_s, _P, _dt, _draft))
+                        if os.environ.get("DSV41_E2E_DLDUMP"):
+                            import numpy as _npr3
+                            # (13.ar.333) the BASE logits of every draft row (the hidden dump lives in _draft_forward,
+                            # where its tensors are in scope) and the final per-slot logits after the markov bias.
+                            for _jj in range(min(5, _dl.shape[0])):
+                                _npr3.save(os.path.join(a.out, "dl_s%d_r%d.npy" % (_s, _jj)), _dl[_jj].float().cpu().numpy())
+                            for _jj in range(len(_slog)):
+                                _npr3.save(os.path.join(a.out, "dl_l%d.npy" % _jj), _slog[_jj].float().cpu().numpy())
+                        if os.environ.get("DSV41_E2E_SPEC_DSPARK", "0") != "0":
+                            # (13.ar.298) THE DSPARK DRAFTS AS THE BLOCK S DRAFTS: the verify + accept must still emit the
+                            # golden trajectory (spec decoding s correctness is drafter-independent) -- fewer accepts when
+                            # the drafter is off, the emitted tokens unchanged. The correctness proof for the DSpark path.
+                            # sample_from_anchor=True uses all gamma query outputs rows0..4.
+                            # Verify candidates=[outstanding bonus]+five Markov proposals.
+                            _draft = _dt[:]
                 _slog_dbg = globals().pop("_STEP_LOGITS", None)
                 _t0 = time.perf_counter()
                 # Six semantic verify rows: outstanding bonus at P plus gamma=5 proposals.
@@ -5041,7 +5366,19 @@ if _GEN_N > 0:
                     globals()["_BRANCH_CAPTURE_INPUTS"] = {}
                     _branch_input_snapshot = {"positions": positions.detach().cpu()}
                     _branch_input_snapshot["compressor_state0"] = {str(_li): _sa.w["cmp_state"][0].detach().cpu() for _li,_sa in enumerate(attn) if "cmp_state" in _sa.w}
-                _out = _block_launch(_bt, _P)
+                _out = _block_launch(None if _DEV_CHAIN else _bt, _P)
+                if _DEV_CHAIN:
+                    # The draft ids stayed on the device; the host reads them once,
+                    # together with the verify result it already waited for.
+                    _draft = _DEV_CHAIN_OBJ.pre.dt.tolist()
+                    # The graph assembled the six verify rows from these draft ids on
+                    # the device; rebuild the host copy with the same rule so the
+                    # same-state serial audit, the trace and the emitted list see
+                    # the tokens that were actually verified.
+                    _bt = ([_emitted[-1]] + list(_draft) + [list(_draft)[-1]] * _NB)[:_NB]
+                    globals()["_STEP_LOGITS"] = [_DEV_CHAIN_OBJ.pre.slog[_j] for _j in range(_NB - 1)]
+                    if RANK == 0:
+                        log("[draft] block %d markov drafts at %d: %s (device chain)" % (_s, _P, _draft))
                 if _branch_mode == -2:
                     _probe_k = 0
                     while _probe_k < len(_draft) and _out[_probe_k] == _draft[_probe_k]:
@@ -5242,9 +5579,38 @@ if _GEN_N > 0:
                             if _t2 is not None:
                                 np.save(os.path.join(_db, "b%d_L%d_%s.npy" % (_s, _L2, _nm)),
                                         _t2.view(torch.uint8).cpu().numpy())
-                _commit(_P, _k)
-                if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
-                    _draft_prefix_kv(_P, list(range(_k + 1)))
+                if _DEV_CHAIN:
+                    _chain = _get_device_chain(globals()["_VERIFY_PREP_GRAPH"])
+                    # After a same-state serial audit the verify graph's tail is stale.
+                    _chain.post.precomputed = _DEV_CHAIN_ON and _branch_mode == -1
+                    _audit = os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") == "1" and _s < 12
+                    if _audit:
+                        _commit(_P, _k)
+                        _draft_prefix_kv(_P, list(range(_k + 1)))
+                        torch.cuda.synchronize(dev)
+                        _ref = _main_x(_main_hidden_rows(list(range(_k + 1)))).clone()
+                        _ring = [d.w["window_cache"].clone() for d in DRAFT]
+                        # Every attention layer that owns compressor state (sliding-window and ratio-1 layers have none).
+                        _cmp_layers = [l for l in range(a.layers) if torch.is_tensor(attn[l].w.get("cmp_state"))]
+                        assert _cmp_layers, "no attention layer exposes compressor state"
+                        _state = [(l, attn[l].w["cmp_state"].clone()) for l in _cmp_layers]
+                    else:
+                        _dev_hist_mirror(_P, _k + 1)
+                    _chain.post.run(_k + 1, _P, _k)
+                    if _audit:
+                        torch.cuda.synchronize(dev)
+                        _ok = (torch.equal(_chain.post.mx[:_k + 1], _ref)
+                               and all(torch.equal(x, d.w["window_cache"]) for x, d in zip(_ring, DRAFT))
+                               and all(torch.equal(x, attn[l].w["cmp_state"]) for l, x in _state))
+                        _all = [None] * WORLD
+                        dist.all_gather_object(_all, bool(_ok), group=GROUP)
+                        assert all(_all), "device-chain post-verify differs from the eager path at block %d: %s" % (_s, _all)
+                        if RANK == 0:
+                            log("[device-chain] block %d rows %d post-verify audit bit-equal" % (_s, _k + 1))
+                else:
+                    _commit(_P, _k)
+                    if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
+                        _draft_prefix_kv(_P, list(range(_k + 1)))
                 _t2 = time.perf_counter()
                 _PERF.append((_t1 - _t0, _t2 - _t1))
                 if RANK == 0 and os.environ.get("DSV41_E2E_SENT"):
@@ -5258,27 +5624,38 @@ if _GEN_N > 0:
                 _block_trace.append(dict(block=_s, anchor_pos=_P, anchor_token=int(_bt[0]), draft_tokens=list(_draft),
                                          target_predict=list(_out), target_topk=_row_topk,
                                          correct_drafts=_k, bonus_token=_bonus, accept_len=_k+1))
-                if RANK == 0:
-                    with open(os.path.join(a.out, "spec_blocks.json"), "w") as _trace_f:
-                        json.dump(_block_trace, _trace_f, indent=2)
-                    with open(os.path.join(a.out, "spec_output_ids.json"), "w") as _trace_f:
-                        json.dump([int(dec_tok)] + list(_emitted), _trace_f)
+                if RANK == 0 and not _defer_trace_io:
+                    _flush_spec_trace()
                 if _spec_ref_ids is not None:
                     _actual_prefix = [int(dec_tok)] + list(_emitted)
                     _expected_prefix = _spec_ref_ids[:len(_actual_prefix)]
                     if _actual_prefix != _expected_prefix:
                         _mismatch = next((i for i, (x, y) in enumerate(zip(_actual_prefix, _expected_prefix)) if x != y), min(len(_actual_prefix), len(_expected_prefix)))
-                        if not _row_topk:
-                            _values,_indices = torch.topk(_GEN_LOGITS[_k].float(),8)
-                            _row_topk = [[] for _ in range(_NB)]
-                            _row_topk[_k] = list(zip(_indices.cpu().tolist(),_values.cpu().tolist()))
-                        raise RuntimeError("reference spec mismatch after block %d at generated offset %d; topk=%s" % (_s, _mismatch, _row_topk[_k]))
+                        # The accepted drafts and bonus are predictions of rows 0..k;
+                        # the first wrong token need not be the bonus (row k).
+                        _bad_row = _mismatch - (len(_actual_prefix) - (_k + 1))
+                        _bad_topk = None
+                        if 0 <= _bad_row <= _k and _TEMP == 0:
+                            if _row_topk:
+                                _bad_topk = _row_topk[_bad_row]
+                            else:
+                                _values, _indices = torch.topk(_GEN_LOGITS[_bad_row].float(), 8)
+                                _bad_topk = list(zip(_indices.cpu().tolist(), _values.cpu().tolist()))
+                        raise RuntimeError(
+                            f"reference spec mismatch after block {_s} at generated offset {_mismatch}; "
+                            f"verify_row={_bad_row}, actual={_actual_prefix[_mismatch:_mismatch+1]}, "
+                            f"expected={_expected_prefix[_mismatch:_mismatch+1]}, topk={_bad_topk}")
                 _p0 = _P + _k                                     # the last consumed position
+                _stall_end(_s)
                 if _decode_prof is not None:
                     _decode_prof.end_block(_k + 1)
         finally:
             if _decode_prof is not None:
                 _decode_prof.finish(completed=False)
+            if _stall_on:
+                _stall_report()
+            if RANK == 0 and _defer_trace_io and _block_trace:
+                _flush_spec_trace()
         if _stock_teacher_blocks is not None:
             if RANK == 0:
                 _matches = sum(b["candidates_equal"] for b in _stock_teacher_trace)

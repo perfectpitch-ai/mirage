@@ -1,0 +1,158 @@
+"""Opt-in device chain around speculative verify (default off).
+
+PreVerify: Markov walk -> verify-row ids -> Engram lookup -> verify input
+preparation, in one CUDA Graph. The draft ids stay on the device; the host
+supplies only the anchor token, the n-1 hash-prefix tokens and the position.
+
+PostVerify: target commit -> accepted-row main_x -> draft history append ->
+draft KV tables -> three prefix-KV writers, one CUDA Graph per accepted-row
+count (1..6). Every operator keeps the eager path's shape and order, so the
+arithmetic is the eager arithmetic; only the host dispatch disappears.
+"""
+import torch
+
+
+class PreVerify:
+    def __init__(self, spec_eg, eg_emb, n_layers, mw1, mw2, logits, n_rows, prep, pos_dev):
+        dev = logits.device
+        self.spec_eg, self.eg_emb, self.n_layers, self.prep = spec_eg, eg_emb, n_layers, prep
+        self.mw1, self.mw2, self.logits = mw1, mw2, logits
+        self.pos_dev = pos_dev
+        self.n_draft = n_rows - 1
+        self.ngram = spec_eg.layout.max_ngram_size
+        self.anchor = torch.zeros(1, dtype=torch.int64, device=dev)
+        self.prefix = torch.zeros(max(self.ngram - 1, 1), dtype=torch.int64, device=dev)
+        self.pin_prefix = torch.zeros(self.prefix.numel(), dtype=torch.int64, pin_memory=True)
+        self.plen = torch.zeros(1, dtype=torch.int64, device=dev)
+        self.dt = torch.zeros(self.n_draft, dtype=torch.int64, device=dev)
+        self.slog = torch.empty(self.n_draft, logits.shape[-1], dtype=torch.float32, device=dev)
+        self.graph = None
+
+    def set_inputs(self, anchor, hash_prefix):
+        assert 0 <= len(hash_prefix) <= self.prefix.numel()
+        self.anchor.fill_(int(anchor))
+        self.pin_prefix.zero_()
+        if hash_prefix:
+            self.pin_prefix[self.prefix.numel() - len(hash_prefix):] = torch.as_tensor(hash_prefix, dtype=torch.int64)
+        self.prefix.copy_(self.pin_prefix, non_blocking=True)
+        self.plen.fill_(len(hash_prefix))
+
+    def _launch(self):
+        dev = self.dt.device
+        prev = self.anchor
+        for j in range(self.n_draft):
+            torch.add(self.logits[j].float(),
+                      torch.mv(self.mw2, self.mw1.index_select(0, prev).squeeze(0)), out=self.slog[j])
+            torch.argmax(self.slog[j], dim=0, keepdim=True, out=self.dt[j:j + 1])
+            prev = self.dt[j:j + 1]
+        parts = [self.anchor, self.dt]
+        if self.n_draft + 1 < self.prep.ids.numel():
+            parts.append(self.dt[-1:].expand(self.prep.ids.numel() - 1 - self.n_draft))
+        rows = torch.cat(parts)
+        self.prep.ids.copy_(rows)
+        n, count = self.ngram, rows.numel()
+        off = torch.arange(n, device=dev)[None, :]
+        pos = self.plen[:, None] + torch.arange(count, device=dev)[:, None]
+        idx = pos - off
+        valid = idx >= 0
+        gather = torch.where(valid & (idx < self.plen), idx, idx - self.plen + (n - 1)).clamp(0, n - 1 + count)
+        full = torch.cat([self.prefix, rows])
+        tokens = torch.where(valid, full[gather], torch.zeros((), dtype=torch.int64, device=dev))
+        hashes, _ = self.spec_eg.hasher.hash_windows(tokens, ~valid)
+        for i, layer in enumerate(self.spec_eg.layout.layer_ids):
+            host = int(layer) - 1
+            if host in self.eg_emb and host < self.n_layers:
+                self.eg_emb[host][:count].copy_(
+                    self.spec_eg.tables[layer].lookup(hashes[:, i].contiguous()).reshape(count, -1))
+        self.prep.pos.copy_(self.pos_dev)
+        self.prep._launch()
+
+    def run(self):
+        if self.graph is None:
+            self._launch()               # real work for this block, and the capture warm-up
+            torch.cuda.synchronize(self.dt.device)
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph):
+                self._launch()
+            torch.cuda.synchronize(self.dt.device)
+            return
+        self.graph.replay()
+
+
+class PostVerify:
+    def __init__(self, commit, drafts, writers, kv_buffers, w_proj, mn_w, eps, rows, width, qd6=None, sources=None):
+        dev = w_proj.device
+        self.commit, self.drafts, self.writers, self.kv = commit, drafts, writers, kv_buffers
+        self.w_proj, self.mn_w, self.eps, self.width = w_proj, mn_w, eps, width
+        self.qd6 = qd6 if qd6 is not None else torch.empty(rows, 3 * w_proj.shape[0], dtype=torch.float32, device=dev)
+        self.sources = sources            # layer outputs 36..38, for the in-graph main_hidden
+        # True: the verify graph's tail already filled qd6 (it is stale after a
+        # same-state serial replay, so audits recompute it here instead).
+        self.precomputed = qd6 is not None
+        self.mx = torch.empty(rows, w_proj.shape[0], dtype=torch.bfloat16, device=dev)
+        self.xf = torch.empty_like(self.mx)
+        self.pos = torch.zeros(rows, dtype=torch.int32, device=dev)
+        self.pos_dev = torch.zeros(1, dtype=torch.int32, device=dev)
+        self.k_dev = torch.zeros(1, dtype=torch.int32, device=dev)
+        self.hist = torch.empty(256, w_proj.shape[0], dtype=torch.bfloat16, device=dev)
+        self.hcnt = torch.zeros(1, dtype=torch.int64, device=dev)
+        self.graphs = {}
+
+    def _fill_qd6(self):
+        hid = self.mx.shape[1]
+        parts = [s.view(s.shape[0], -1, hid).float().mean(dim=1).bfloat16() for s in self.sources]
+        z = torch.cat(parts, dim=-1).float()
+        m = z.view(z.shape[0], z.shape[-1] // 32, 32)
+        s = torch.exp2(torch.ceil(torch.log2(m.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448.0)))
+        self.qd6.copy_(((m / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * s).reshape(z.shape))
+
+    def _launch(self, n):
+        dev = self.pos.device
+        if not self.precomputed:
+            self._fill_qd6()
+        mx = self.qd6[:n] @ self.w_proj.t()
+        mx = (mx * torch.rsqrt(mx.square().mean(-1, keepdim=True) + self.eps) * self.mn_w).bfloat16()
+        self.mx[:n].copy_(mx)
+        self.xf[:n].copy_(self.mx[:n])
+        self.xf[n:].copy_(self.mx[n - 1:n])
+        self.hist.index_copy_(0, (self.hcnt + torch.arange(n, device=dev)) % self.hist.shape[0], self.mx[:n])
+        self.hcnt += n
+        base = self.pos_dev + (n - 1)
+        self.pos.copy_(base.expand(self.pos.numel()))
+        self.pos[:n].copy_(self.pos_dev + torch.arange(n, dtype=torch.int32, device=dev))
+        loc = (self.pos % self.width).to(torch.int32)
+        rows = (self.pos[:, None] - torch.arange(self.width, device=dev)) % self.width
+        for d in self.drafts:
+            d.w["positions"].copy_(self.pos)
+            d.w["window_loc"].copy_(loc)
+            d.w["window_rows"].copy_(rows)
+            if "draft_rows" in d.w:
+                d.w["draft_rows"].fill_(-1)
+                d.w["draft_history_len"].zero_()
+        self.commit.run_device(self.pos_dev, self.k_dev)
+        self.kv.xf.copy_(self.xf)
+        self.kv.pos.copy_(self.pos)
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        for w in self.writers:
+            w.sk.reset_state_mode(stream, 0)
+            w.run(self.kv.xf, self.kv.pos)
+
+    def run(self, n, position, k):
+        """n accepted rows (k+1) at `position`. Returns True when the work was
+        done by an eager launch (first use of this n), False when by a replay."""
+        assert 1 <= n <= self.mx.shape[0]
+        self.pos_dev.fill_(int(position))
+        self.k_dev.fill_(int(k))
+        for d in self.drafts:
+            d.tables_shared = True
+        graph = self.graphs.get(n)
+        if graph is None:
+            self._launch(n)               # this block's real work, and the capture warm-up
+            torch.cuda.synchronize(self.pos.device)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                self._launch(n)
+            self.graphs[n] = graph
+            return True
+        graph.replay()
+        return False

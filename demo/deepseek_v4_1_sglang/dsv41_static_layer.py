@@ -772,6 +772,9 @@ class StaticAttn(MhcMixin):
             flags.append("-DDSV41_DRAFT_FULL_CONTEXT=1")
         # the index layers' scores by tcgen05 MMAs (tasks/indexer_score.cuh IS_TCGEN05, from mirage-opt: the same y bits, 1.4 to
         # 4.6 us less a layer); DSV41_STATIC_IS_TCGEN05=1 turns it on here (default off: this tree's measured builds)
+        # The exact warp compaction changes only the native indexer's select/candidate output scans.
+        if os.environ.get("DSV41_STATIC_IT_WARP_COMPACT", "0") == "1" and self.variant not in ("swa", "reuse"):
+            flags.append("-DIT_WARP_COMPACT=1")
         if os.environ.get("DSV41_STATIC_IS_TCGEN05", "0") != "0" and self.variant not in ("swa", "reuse"):
             flags.append("-DIS_TCGEN05")
         # I1c (11-19; default off): DSV41_I1C=1 builds the index layers' attention kernels (DSV41_I1C_VARIANTS) with
@@ -989,6 +992,7 @@ class StaticAttnTail(MhcMixin):
         w = {
             "o_q": sa_w.get("o_q", torch.zeros(T, NQ, dtype=torch.bfloat16, device=dev)),
             "wo_a_weight": sa_w["wo_a_weight"],
+            "wo_a_scales": sa_w.get("wo_a_scales"),   # (13.ar.501) the fp8 wo_a's scale chunks
             "wo_b_weight": sa_w["wo_b_weight"],
             "wo_b_scales": sa_w["wo_b_scales"],
             "streams": sa_w["streams"],

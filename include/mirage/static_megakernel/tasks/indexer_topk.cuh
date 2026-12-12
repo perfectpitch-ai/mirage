@@ -152,6 +152,9 @@ constexpr int IT_KEY_PINF = 0xFFFF; // above every bf16 key (a forced block)
 #ifndef IT_MASK
 #define IT_MASK 0
 #endif
+#ifndef IT_WARP_COMPACT
+#define IT_WARP_COMPACT 0
+#endif
 // (13.ar.99) IT_FILL_VEC: the key fill loads 16 B per load and stores its 8 keys as one uint4.
 // ld16_relaxed carries a "memory" clobber, so the 16 fills of a thread go one L2 round trip at a time
 // (472 cycles each); ld16_poll is the same instruction without the clobber and they pipeline. The 8
@@ -376,6 +379,40 @@ __device__ __forceinline__ void it_compact(uint16_t const *keys,
     }
     return;
   }
+#if IT_WARP_COMPACT
+  // Warps own consecutive, nonoverlapping position ranges. Read consecutive
+  // keys per warp, count via ballots, then use the same global tie budget.
+  int const w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  int const per_warp = (n + 255) / 256 * 32;
+  int const begin = w * per_warp, end = min(n, begin + per_warp);
+  int gt = 0, same = 0;
+  for (int base = begin; base < end; base += 32) {
+    int i = base + lane;
+    uint32_t k = i < end ? keys[i] : 0;
+    gt += __popc(__ballot_sync(0xffffffffu, i < end && k > tk));
+    same += __popc(__ballot_sync(0xffffffffu, i < end && k == tk));
+  }
+  if (lane == 0) { red[w] = gt; red[8+w] = same; }
+  __syncthreads();
+  gt = 0; same = 0;
+  for (int j = 0; j < w; ++j) { gt += red[j]; same += red[8+j]; }
+  __syncthreads();
+  IT_MARK(7)
+  unsigned const lower = (1u << lane) - 1u;
+  for (int base = begin; base < end; base += 32) {
+    int i = base + lane;
+    uint32_t k = i < end ? keys[i] : 0;
+    unsigned g = __ballot_sync(0xffffffffu, i < end && k > tk);
+    unsigned e = __ballot_sync(0xffffffffu, i < end && k == tk);
+    int const ties = same + __popc(e & lower);
+    int const out = gt + __popc(g & lower) + min(eq, ties);
+    unsigned const bit = 1u << lane;
+    if ((g & bit) || ((e & bit) && ties < eq)) emit(i, out);
+    gt += __popc(g);
+    same += __popc(e);
+  }
+  return;
+#endif
   int const per = (n + 255) / 256, lo = min(n, (int)threadIdx.x * per),
             hi = min(n, lo + per);
   int ngt = 0, neq = 0;

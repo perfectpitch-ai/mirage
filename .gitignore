@@ -114,3 +114,6 @@ benchmark/microbench/*.json
 # third_party is fetched and patched; see demo/deepseek_v4_1_sglang/setup_flashmla.sh
 /third_party/*
 !/third_party/README.md
+
+# locally compiled helper libraries (see flashmla_native_oq.py)
+demo/deepseek_v4_1_sglang/.build/

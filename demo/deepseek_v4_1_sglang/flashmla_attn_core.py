@@ -66,6 +66,15 @@ class FlashMlaWoA:
         self._tactic = None
         self._einsum_rope = None
         self._compressed = None
+        self._exact_compressed = os.environ.get("DSV41_FLASHMLA_EXACT_COMPRESSED", "0") == "1"
+        self._fused_kv = self._exact_compressed and os.environ.get("DSV41_FLASHMLA_FUSED_KV", "0") == "1"
+        self._fused_rope = os.environ.get("DSV41_FLASHMLA_FUSED_ROPE", "0") == "1"
+        self._native_order = os.environ.get("DSV41_FLASHMLA_NATIVE_ORDER", "0") == "1"
+        if self._native_order and not self._fused_rope:
+            raise ValueError("DSV41_FLASHMLA_NATIVE_ORDER requires DSV41_FLASHMLA_FUSED_ROPE=1")
+        self._native_core = os.environ.get("DSV41_FLASHMLA_NATIVE_CORE", "0") == "1"
+        if self._native_core and not (self._native_order and self._fused_kv):
+            raise ValueError("native core requires native order and exact fused KV")
         self._rows = 1            # (13.ar.495) tokens a call; > 1 after bind_rows
         self._win = self._pos = None
 
@@ -160,18 +169,28 @@ class FlashMlaWoA:
         self._fp4_values = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.,
                                          0., -.5, -1., -1.5, -2., -3., -4., -6.], device=self.device)
 
-    def _pack_compressed(self):
-        cache, selected, pages = self._compressed
+    def _compressed_physical_rows(self):
+        """Resolve the selected IDs through each query row's live page table."""
+        _, selected, pages = self._compressed
+        logical = selected.view(self._rows, -1).clamp_min(0).long()
+        page = pages.view(self._rows, -1).gather(1, logical // 128)
+        return (page.long() * 128 + logical % 128).flatten()
+
+    def _decode_compressed(self):
+        cache, selected, _ = self._compressed
         # Gather selected FP4 rows and convert only these to FlashMLA's FP8 KV.
         # This bridge is included in timed replay; it is not Mega's native pager.
-        logical = selected.clamp_min(0).long()
-        row = pages[logical // 128].long() * 128 + logical % 128
+        row = self._compressed_physical_rows()
         raw = torch.where(selected[:, None] >= 0, cache[row], 0)
         packed = raw[:, :256]
         codes = torch.stack((packed & 15, packed >> 4), dim=-1).reshape(-1, 32, 16).long()
         scale = raw[:, 256:].contiguous().view(torch.float8_e4m3fn).float()
         kv = (self._fp4_values[codes] * scale[..., None]).reshape(-1, 16, 32)
         self.extra_indices.copy_(torch.where(selected.view_as(self.extra_indices) >= 0, self._extra_slots, -1))
+        return kv
+
+    def _pack_compressed(self):
+        kv = self._decode_compressed()
         if self._swapab is not None:
             return self._pack_mega_kv(kv.reshape(-1, D))
         exp = torch.ceil(torch.log2(kv.abs().amax(-1).clamp_min(1e-4) / 448.0))
@@ -238,6 +257,8 @@ class FlashMlaWoA:
         # BATCH_ROWS: one batch entry a token -- the decode kernel's native shape
         self.q_rows = torch.zeros(T, 1, H_PAD, D, dtype=torch.bfloat16, device=self.device)
         self.indices = torch.zeros(T, 1, WLEN, dtype=torch.int32, device=self.device)
+        if self._exact_compressed:
+            self._window_slots = torch.arange(T * WLEN, device=self.device, dtype=torch.int32).view(T, WLEN)
         self.topk_length = torch.full((T,), WLEN, dtype=torch.int32, device=self.device)
         self._q_acc_rows = torch.empty(T, H_LOCAL * D, dtype=torch.float32, device=self.device)
         self._re_rows = torch.empty(T, H_LOCAL, RD // 2, dtype=torch.float32, device=self.device)
@@ -248,6 +269,15 @@ class FlashMlaWoA:
             self._extra_slots = torch.arange(n * T, device=self.device, dtype=torch.int32).view(T, 1, n)
             self.extra_indices = torch.empty_like(self._extra_slots)
             self.extra_topk = torch.full((T,), n, dtype=torch.int32, device=self.device)
+            if self._fused_kv:
+                from flashmla_kv_unpack import prepare
+                self._kv_prepare = prepare
+                self._kv_bf16 = torch.empty((T * (W + n), 1, D), dtype=torch.bfloat16, device=self.device)
+                self._kv_indices = torch.empty((T, 1, W + n), dtype=torch.int32, device=self.device)
+
+        if self._native_core:
+            from flashmla_native_oq import NativeAttention
+            self._native = NativeAttention(T, n if self._compressed is not None else 0, self.device)
 
     def _prep_q_rows(self):
         """Per row: sum wq_b's K parts, then the query RoPE at that row's position.
@@ -281,25 +311,70 @@ class FlashMlaWoA:
         self.sink.zero_()
         self.sink[:H_LOCAL].copy_(self._sink_src.reshape(-1)[:H_LOCAL])
 
+    def _attend_exact_compressed(self, k_cache):
+        if self._fused_kv:
+            cache, selected, pages = self._compressed
+            self._kv_prepare(k_cache, (selected, cache), pages, self.indices[:, 0],
+                             self._fp4_values, self._kv_bf16, self._kv_indices)
+            out, _, _ = flash_mla.flash_mla_sparse_fwd(
+                self.q_rows[:, 0], self._kv_bf16, self._kv_indices, self.scale,
+                attn_sink=self.sink)
+            return out.unsqueeze(1)
+        # Read the same live window rows and compressed IDs as the FP8 decode path.
+        # BF16 exactly represents the decoded FP4 * E4M3 and E4M3 * E8M0
+        # values in the supported exponent range. No new cache format is stored.
+        pages = k_cache.view(-1, 528)
+        ids = self.indices[:, 0]
+        win = pages[ids.clamp_min(0).long()]
+        codes = win[..., :D].contiguous().view(torch.float8_e4m3fn).float().view(-1, D // 32, 32)
+        scale = torch.exp2(win[..., D:].float().reshape(-1, D // 32) - 127)
+        window = (codes * scale[..., None]).reshape(-1, D)
+        comp = self._decode_compressed().reshape(-1, D)
+        kv = torch.cat((window, comp)).bfloat16().view(-1, 1, D)
+        local = self._window_slots.masked_fill(ids < 0, -1)
+        extra = self.extra_indices[:, 0]
+        extra = torch.where(extra >= 0, extra + window.shape[0], extra)
+        indices = torch.cat((local, extra), dim=-1).unsqueeze(1)
+        out, _, _ = flash_mla.flash_mla_sparse_fwd(
+            self.q_rows[:, 0], kv, indices, self.scale, attn_sink=self.sink)
+        return out.unsqueeze(1)
+
     def _call_rows(self, k_cache):
         assert self._include_oq and self._swapab is None, \
             "rows path: FlashMLA -> o_q on the window-cache KV"
-        self._prep_q_rows()
-        self.indices[:, 0].copy_(self._win)
-        kw = dict(
-            q=self.q_rows, k_cache=k_cache, block_table=None, cache_seqlens=None, head_dim_v=D,
-            tile_scheduler_metadata=self.meta, softmax_scale=self.scale, causal=False,
-            is_fp8_kvcache=True, indices=self.indices, attn_sink=self.sink,
-            topk_length=self.topk_length, use_legacy=False)
-        if self._compressed is not None:
-            kw["extra_k_cache"] = self._pack_compressed()
-            kw["extra_indices_in_kvcache"] = self.extra_indices
-            kw["extra_topk_length"] = self.extra_topk
-        o, _lse = flash_mla.flash_mla_with_kvcache(**kw)
+        if self._fused_rope:
+            from flashmla_kv_unpack import prepare_query
+            prepare_query(self._wq_b.view(torch.float32), self._pos, self.freqs, self.q_rows,
+                          native=self._native_order)
+            self.sink[:H_LOCAL].copy_(self._sink_src.reshape(-1)[:H_LOCAL])
+        else:
+            self._prep_q_rows()
+        # The incoming table is newest first; native sparse_attn reads it in reverse.
+        self.indices[:, 0].copy_(self._win.flip(-1) if self._native_order else self._win)
+        if self._native_core:
+            o = self._native.run(self.q_rows, self.sink, k_cache, self.indices[:, 0],
+                                 self._compressed, getattr(self, "_fp4_values", None), self.scale)
+        elif self._exact_compressed and self._compressed is not None:
+            o = self._attend_exact_compressed(k_cache)
+        else:
+            kw = dict(
+                q=self.q_rows, k_cache=k_cache, block_table=None, cache_seqlens=None, head_dim_v=D,
+                tile_scheduler_metadata=self.meta, softmax_scale=self.scale, causal=False,
+                is_fp8_kvcache=True, indices=self.indices, attn_sink=self.sink,
+                topk_length=self.topk_length, use_legacy=False)
+            if self._compressed is not None:
+                kw["extra_k_cache"] = self._pack_compressed()
+                kw["extra_indices_in_kvcache"] = self.extra_indices
+                kw["extra_topk_length"] = self.extra_topk
+            o, _lse = flash_mla.flash_mla_with_kvcache(**kw)
         live = o[:self._rows, 0, :H_LOCAL].reshape(self._rows, H_LOCAL, D)
         import os as _os
         if _os.environ.get("DSV41_OQ_DUMP"):
             self._o_raw = live.clone()
+        if self._fused_rope:
+            from flashmla_kv_unpack import store_output
+            store_output(o, self._pos, self.freqs, self._oq, native=self._native_order)
+            return None, None
         # the inverse RoPE on each head's channels 448..511, at the row's own position: the
         # inverse of the query's rotation, as the megakernel's wo_a epilogue does it, on bf16 via fp32
         fr = self.freqs.index_select(0, self._pos.long()).float()

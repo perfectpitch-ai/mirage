@@ -62,5 +62,15 @@ class DraftStageGraph:
                 set_launch_stream();self._launch()
             torch.cuda.synchronize(self.device)
             self.reset()
+        _ev = os.environ.get("DSV41_VERIFY_GPU_EVENTS", "0") == "1"
+        if _ev and not hasattr(self, "_ev"):
+            import time
+            self._ev = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True),
+                        open("/tmp/draft_events_rank%s.jsonl" % os.environ.get("LOCAL_RANK", "0"), "a"))
+        if _ev:
+            self._ev[0].record()
         self.graph.replay();torch.cuda.synchronize(self.device)
+        if _ev:
+            self._ev[1].record(); self._ev[1].synchronize()
+            self._ev[2].write('{"replay_ms": %.3f}\n' % self._ev[0].elapsed_time(self._ev[1])); self._ev[2].flush()
         return self.moes[-1].w['logits']

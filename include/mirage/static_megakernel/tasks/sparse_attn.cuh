@@ -97,6 +97,9 @@ constexpr int SA_OFF_Q = 0, // q [16][512] bf16; after S, o_q's bytes [16][512]
         SA_OFF_F + 32 * 8;       // O [16][SA_OSLD] fp32 for the tail (its own
                                  // place: the dry pass's tail must not touch K)
 constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
+#ifndef SA_HEAD_MAX_POLL
+#define SA_HEAD_MAX_POLL 0
+#endif
 #ifndef SA_SLEEP_NS
 // (13.ar.171) DIAGNOSTIC ONLY, never a default: a pure delay inside a window task, just before its tail stores O. This
 // is the *additive* probe. 13.ar.169 measured that removing half the rounds changes the step by 0.0 us, which says the
@@ -1993,36 +1996,44 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
             }
             // the earlier pairs' maxima of head r, polled (all loads of a
             // round in flight) until written (a max is never 0xFFFFFFFF)
-            float2 v[NS - 1];
-            bool ok[NS - 1];
+            // Each warp owns two heads. For the optional path, lane 0 of
+            // each 16-lane group does the original ordered maxima fold.
+            // All lanes still use the same normalization and P/V arithmetic.
+            if (!SA_HEAD_MAX_POLL || (tid & 15) == 0) {
+              float2 v[NS - 1];
+              bool ok[NS - 1];
 #pragma unroll
-            for (int c = 0; c < NS - 1; c++) {
-              ok[c] = c >= s;
+              for (int c = 0; c < NS - 1; c++) {
+                ok[c] = c >= s;
+              }
+              bool all;
+              do {
+                all = true;
+#pragma unroll
+                for (int c = 0; c < NS - 1; c++) {
+                  if (!ok[c]) {
+                    asm volatile("ld.relaxed.gpu.global.v2.f32 {%0, %1}, [%2];"
+                                 : "=f"(v[c].x), "=f"(v[c].y)
+                                 : "l"(pml + (c * SA_HPT + r) * 4));
+                  }
+                }
+#pragma unroll
+                for (int c = 0; c < NS - 1; c++) {
+                  if (!ok[c]) {
+                    ok[c] = validf(v[c].x) && validf(v[c].y);
+                  }
+                  all = all && ok[c];
+                }
+              } while (!all);
+#pragma unroll
+              for (int c = 0; c < NS - 1; c++) {
+                if (c < s) {
+                  mr = fmaxf(mr, fmaxf(v[c].x, v[c].y));
+                }
+              }
             }
-            bool all;
-            do {
-              all = true;
-#pragma unroll
-              for (int c = 0; c < NS - 1; c++) {
-                if (!ok[c]) {
-                  asm volatile("ld.relaxed.gpu.global.v2.f32 {%0, %1}, [%2];"
-                               : "=f"(v[c].x), "=f"(v[c].y)
-                               : "l"(pml + (c * SA_HPT + r) * 4));
-                }
-              }
-#pragma unroll
-              for (int c = 0; c < NS - 1; c++) {
-                if (!ok[c]) {
-                  ok[c] = validf(v[c].x) && validf(v[c].y);
-                }
-                all = all && ok[c];
-              }
-            } while (!all);
-#pragma unroll
-            for (int c = 0; c < NS - 1; c++) {
-              if (c < s) {
-                mr = fmaxf(mr, fmaxf(v[c].x, v[c].y));
-              }
+            if constexpr (SA_HEAD_MAX_POLL) {
+              mr = __shfl_sync(0xffffffffu, mr, 0, 16);
             }
           }
         }

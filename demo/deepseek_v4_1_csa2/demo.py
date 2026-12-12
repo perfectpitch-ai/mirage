@@ -444,8 +444,16 @@ def build_attn_tail_graph(mpk, w: dict, heads: int):
     assert "o_q" in w and w["o_q"].dtype == torch.bfloat16
     o_q = a("o_q")
     wo_a_part = nt((T, G * OL), float32, "wo_a_part")
-    assert w["wo_a_weight"].dtype == torch.bfloat16 and G == 1
-    mpk.gemm_tile_layer(input=o_q, weight=a("wo_a_weight"), output=wo_a_part)
+    if w["wo_a_weight"].dtype == torch.bfloat16:
+        assert G == 1
+        mpk.gemm_tile_layer(input=o_q, weight=a("wo_a_weight"), output=wo_a_part)
+    else:
+        # (13.ar.501) the shipped wo_a arithmetic: o quantized to e4m3 by the kernel's own
+        # act_quant, then the fp8 wo_a -- the nodes the shipped layer runs after its attention
+        oa_in = nt((T, NQ), uint8, "oa_in")
+        mpk.act_quant_layer(input=o_q, output=oa_in)
+        mpk.gemm_fp8_tile_layer(input=oa_in, weight=a("wo_a_weight"), weight_scales=a("wo_a_scales"),
+                                output=wo_a_part, groups=G)
     fused = True
     if fused:
         oa_q = wo_a_part
