@@ -25410,3 +25410,49 @@ landing of the partial sums. The estimate looked only at the exchange.
 experiment; it is the first structural change of this batch that reached a clean timing, and it shows that
 merging tasks of this kernel trades parallel waiting for serial work. Removing hops pays only when the
 merged task does not serialise waits that were overlapping.
+
+### 13.ar.561 Status of the 2500 tok/s goal: 552 tok/s measured, and the measured reasons why the present design stays below about 700
+
+A summary of 13.ar.543-560 for the owner. Everything below is measured unless it says "estimate".
+Branch `ds41_mega`, default path, B=1, six tokens a step, blocks 16-111, quiet board, no diagnostics.
+
+| | Value |
+| --- | --- |
+| Decode throughput, clean single runs of the default | 548.82, 549.66, 550.46, 552.41 tok/s |
+| Block median / p90 | 7.60-7.65 ms / 7.70-7.86 ms |
+| Verify (the 40-layer chain) | about 5.59 ms a block |
+| Other work a block (draft, commit, graphs) | about 2.0 ms |
+| Precision | independent gate 560/560 IDs and 424/650 accepted; strict80 80/80 blocks |
+
+**What this batch changed.** The slow-block tail is gone: its cause was the host's automatic NUMA
+balancing, and the driver now sets an explicit memory policy in every rank (13.ar.546-547). Before, the
+default measured 462.94-483.92 tok/s.
+
+**What was measured and did not help.**
+
+| Lever | Result | Entry |
+| --- | --- | --- |
+| Garbage collector, tensor deallocation, rank skew, a cold clock, load imbalance of the experts | not the cause of the loop's time | 543, 544, 550, 554, 559 |
+| Moving single waits by a microsecond or two (polling without sleeping, first weight stage first) | within run-to-run spread; strict80 passed | 556 |
+| One task per token for the hyper-connection combine (bit-identical) | 14 percent slower: waits that overlapped became serial | 560 |
+| A longer chain of the present draft | about 6.4 tokens a block at 15 draft tokens, against 4.26 today (estimate from the measured 86 percent acceptance) | 557 |
+| A tree of two to five candidates a step with the present draft | at most about a tenth above today (estimate; the target token is the second candidate in 46 percent of rejections) | 558 |
+
+**Where the time is.** A layer takes about 112 us in the loop without the indexer and about 180 us with
+it: the attention kernel (51 us) and the MoE kernel (59 us) run one after the other. The routed experts
+take about 17.5 us and run near the memory bandwidth; the rest is about twenty dependent steps whose
+arithmetic is small (549, 550). Each step costs 2-4 us after its input has landed. The plain decode step
+is not a reference: it does not wait for its inputs (555).
+
+**Ceiling (estimate).** Even if every draft token were accepted, a 16-row block would give about
+1,700 tok/s and a 32-row block about 1,690 with these kernels (553). With the present draft a wider block
+gives at most about 700 (557, 558). To reach 2500 the loop would need both a verify chain about twice as
+fast and a draft that accepts far more than 86 percent of its tokens; the first structural change tried
+made the chain slower (560), and the remaining merges of dependent steps are estimated at 1-2 us a hop.
+
+**Why it could be wrong.** The ceilings rest on the plain step's token scaling and on extrapolated
+acceptance rates; the loop was not run with more than six tokens a block.
+
+**Verdict: status.** The goal of 2500 tok/s is not met and is not in reach of changes to the present
+kernels, draft and loop. The next step is the owner's decision: a redesign of the kernel's task structure
+and of the draft, or a different target.
