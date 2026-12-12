@@ -24967,3 +24967,57 @@ host-driven chain; the kernels inside the verify graph are the same ones the def
 **Verdict: progress** (first inside view of the MoE kernel and of the per-layer critical path). Next targets
 are the steps that cost 10 us or more for little arithmetic: the hyper-connection combine (twice per layer),
 the routed experts and the sparse attention.
+
+### 13.ar.550 Wait or work, step by step: the routed experts are near the memory bandwidth, the rest of a layer is latency
+
+Same capture as 13.ar.549 (`runs/native_moe_stamps`, timing build, layer 3, four blocks, eight ranks). Each
+GEMM-like task carries two stage stamps; the tables give medians over all tasks of the node: from the task's
+start to its first stamp (waiting for inputs), between the stamps, from the second stamp to its end, and
+when the last task of the node ends inside the kernel. CPU-only analysis of the saved stamps
+(`stage_split.py`, `moe_skew.py`); no new run.
+
+Attention kernel of layer 3, 51.6 us:
+
+| Step | Waiting for inputs | After the inputs | Ends at |
+| --- | ---: | ---: | ---: |
+| query and key-value projections | 1.5 us | 6.2 us | 7.9 us |
+| query norm | 2.8 | 6.6 | 9.9 |
+| query up-projection (1280 to 4096) | 1.0 | 8.3 (its quantised input lands at 9.9) + 2.1 | 13.2 |
+| sparse attention | 15.6 | 15.7 | 31.1 |
+| output absorption (4096 to 1024) | 0.6 + 20.4 waiting for the attention | 2.8 | 35.2 |
+| output projection (1024 to 5120) | 2.5 + 22.7 waiting | 0.9 | 38.3 |
+| rank sum | - | 3.0 | 40.4 |
+| hyper-connection combine | 6.0 (the other ranks' partials) | 6.5 + 0.7 | 50.7 |
+
+MoE kernel of layer 3, 60.6 us:
+
+| Step | Waiting for inputs | After the inputs | Ends at |
+| --- | ---: | ---: | ---: |
+| router projection, routing, mixing projections | 0.4-3.3 | 3-6 each, in parallel | 3.8, 7.0, 7.6 us |
+| hyper-connection coefficients | 0.6 | 8.9 | 11.0 |
+| input quantisation | 0.3 | 8.6 + 4.1 | 13.0 |
+| mixing projection (512 to 5120, 40 blocks) | 1.7 | 12.6 (its quantised input lands at 13.0) + 1.2 | 15.9 |
+| routed experts, 148 blocks | 8.9 | about 17.5 | 35.2 (99th percentile 41.7) |
+| rank sum | - | 22.5 | 49.3 |
+| hyper-connection combine | 25.2 | 5.6 + 0.6 | 58.4 |
+
+**The routed experts are balanced and fast.** Every rank's last expert task ends within 1.0 us of the
+median rank's (median over the four blocks) and a rank's sum waits 1.8 us after its own last expert. On a
+rank, 113-142 of the 148 blocks run an expert task for more than 20 us: the step uses the whole GPU. The
+expert weights of a layer are about 90-105 MB per rank (about five routed experts and the shared expert at
+about 17.7 MB each, FP4), read in about 17.5 us: 5-6 TB/s, or 70-80 percent of the part's 8 TB/s. Over 39
+MoE layers that is about 0.7 ms per block and it is close to the floor.
+
+**Everything else is latency.** Of the 112 us of a layer without the indexer, about 17 us are the experts.
+The rest is spent in dependent steps whose arithmetic is small: two hyper-connection combines (13 and 11 us,
+of which 6.5 us is the exchange of the normaliser's sums between four parts and 6 us the wait for the other
+ranks), the projection chain before the attention (13 us), the attention itself (15.7 us), the three output
+steps (7 us), the chain before the experts (15.9 us) and the two rank sums.
+
+**Why it could be wrong.** The byte count of the experts is an estimate from the configuration, not a
+measurement; the share of the experts' 17.5 us spent on weights is not separated from dequantisation and
+arithmetic. Timing-build stamps; one layer without the indexer.
+
+**Verdict: progress.** Load balancing of the experts is not a lever. The levers are the latency of the
+dependent small steps, largest first: the two hyper-connection combines (about 24 us per layer), the chain
+before the experts (about 16 us) and the projection chain before the attention (about 13 us).
