@@ -25246,3 +25246,44 @@ at 0.5-0.8 us a layer) was not built; by this result it would not show either.
 **Verdict: negative result.** Neither switch is turned on. Moving single waits by a microsecond or two
 does not change the loop's time: the chain has about twenty hops a layer and each still costs its
 latency. A gain of the size the goal needs has to remove hops or stages, not shave them.
+
+### 13.ar.557 The draft accepts 86 percent of its tokens; a longer chain of the same draft would reach about 6.4 tokens a block, not 16
+
+From the block records of the default run `e2e40_fmlalink_l05ny1zd.ZDcMxX` (`spec_blocks.json`, 130 blocks:
+draft tokens, the target's greedy tokens, the accepted count; CPU only). The draft is a chain of five
+tokens a block.
+
+| Draft position (given all before it accepted) | 1 | 2 | 3 | 4 | 5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Blocks that reach the position | 130 | 113 | 96 | 80 | 73 |
+| Accepted | 0.869 | 0.850 | 0.833 | 0.912 | 0.849 |
+
+Accepted draft tokens a block: 0 in 17 blocks, 1 in 17, 2 in 16, 3 in 7, 4 in 11, 5 in 62; mean 3.26, plus
+the bonus token 4.26 (the measured 424 of 650).
+
+**A longer chain of the same draft.** With the measured rates at each position, and the last position's
+rate beyond them:
+
+| Draft tokens a block | 5 (today) | 7 | 10 | 15 | 20 | 31 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tokens emitted a block | 4.26 | 5.01 | 5.76 | 6.42 | 6.72 | 6.91 |
+
+The return falls fast: five more draft tokens (10 against 5) add 1.5 tokens a block; twenty-six more add
+2.6. With the verify time of 13.ar.553 (at least 7.4 ms at 16 rows and 16.9 ms at 32, before the growth of
+the expert step) and 2.0 ms of other work, a block of 16 rows with a 15-token chain would emit 6.4 tokens
+in at least 9.4 ms: at most 680 tok/s against 552 today; a block of 32 rows would be slower than today.
+The ceiling of about 1,700 tok/s in 13.ar.553 assumed a draft whose every token is accepted; with the
+draft as it is, the ceiling of a wider block is about 700 tok/s.
+
+**After a rejection.** In the 68 blocks with a rejection, the draft's later tokens still equal the
+target's tokens at the same positions in 41-61 percent of cases (position 1: 0.41, position 4: 0.61): a
+rejection is often one wrong token, after which the draft is right again. A draft that offered a second
+candidate at the rejected position, or a tree, could continue from there. Whether the target's token is
+among such candidates is not in these records (`target_topk` is empty in them).
+
+**Why it could be wrong.** One prompt of 130 blocks (the acceptance fixture); the rates beyond the fifth
+position are extrapolated; the time of a 16-row verify in the loop is not measured.
+
+**Verdict: negative result for "widen the block" with the draft as it is.** Tokens a block rise by half at
+most while the verify time rises by at least 45 percent. A wider block pays only with a draft whose
+per-token acceptance is much higher or a tree that covers the target's path after a rejection.
