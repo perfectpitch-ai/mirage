@@ -23704,3 +23704,25 @@ So the smem half of the occupancy redesign reduces to exactly one item: **`SA_SM
 `sparse_attn.cuh` (`SA_OFF_UF` and the V4 staging buffers)**. The GEMM family is already solved by
 `STATIC_RING_STAGES_T16=3`, at whatever cost the shallower weight ring has for its bandwidth -- which the 5 pct
 of peak measured in 13.ar.485 says is likely a net win, but that is a measurement, not an assumption.
+
+### 13.ar.487 sparse_attn's 219 KiB is not a flag: the V4 staging is only 19 KB of it
+
+`SA_SMEM = 224,256 B`, and the switchable part of it is the V4 staging introduced by 13.ar.153:
+
+| term | bytes |
+| --- | --- |
+| `SA_WST_N * SA_WST_ROW` = 32 x 576 | 18,432 |
+| `SA_WST_N * 8` (row scales) | 256 |
+| `2 * SA_WST_N * 8` (pair scales) | 512 |
+| **all of `SA_V4_STAGE`** | **19,200** |
+
+Turning `SA_V4_STAGE=0` would recover 19,200 B, leaving **205,056 B** against the 111,616 B that two CTAs a
+SM allow -- still 1.8x over, and it would restore the dependent global load a row that 13.ar.153 measured as a
+3.7 us regression on the window prologue. The rest of the 219 KiB is structural: O's fp32 tail place
+([16][520] = 33,280 B), the 128 compressed rows of a pair (`128 * SA_CROW` = 36,864 B), and the K/F staging
+around them.
+
+**So the last blocker for 2 CTAs/SM is a genuine re-tile of `sparse_attn`, not a constant.** With 13.ar.486's
+result (the GEMM family halves to 111,616 B on a build flag) this is the whole of the remaining smem half,
+and the only way it closes is a sparse_attn whose per-pair compressed staging and O place are cut for two
+resident CTAs -- a layout change that must be landed with a full gate, never as a flag.
