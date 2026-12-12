@@ -24619,3 +24619,20 @@ All changes are opt-in; the shipped defaults are unchanged. Every throughput fig
 **Reading of the table.** No arm has exceeded the 394 tok/s range and the goal of 2500 tok/s is not met. The tensor-core score lowers the verify median by about 0.15 ms against the control without raising throughput, because throughput is a mean and the slow-block tail moves it (§533): at the measured block median of 9.2 ms the same 96 blocks would be about 460 tok/s. About 3.1 ms of each block is spent outside verify (accepted-prefix KV, draft forward, Engram, Markov, main_x and commit), largely host-side submission, which is what the device chain targets.
 
 **Still open.** (1) Timing of the device chain on a quiet board. (2) The random per-rank stall of 12–24 ms in roughly one block in nine: not data dependent, host thread inside a CUDA sync call; event timing queued in `runs/native_stall_events.9iaw5_9d`. (3) Stock FlashMLA still fails the independent gate at position 28082 (§516); only the staged native-arithmetic reference passes (§517–518). (4) T=8 has operator-level parity only; there is no full-model T=8 run.
+
+### 13.ar.536 Device-chain timing attempt of 14:2x UTC is invalid: another job ran on all eight GPUs
+
+`runs/native_device_chain.rhrt12fo/timing.log`, run `e2e40_fmlalink_riocaf2y.thpfIF`. The gate sampled five seconds of quiet GPU utilization, started, and another eight-process job then occupied every GPU for the run. The recorded numbers (72.54 tok/s, verify median 27.707 ms, block p90 125.381 ms) are contended and are **not** a result for the device chain. The precision checks inside that run remain valid (560/560 IDs, 424/650 accepted).
+
+**Retraction of the timing row, not of the precision result.** Timing admission now takes a 15-second sample and marks a run invalid when the set of other GPU processes changes during it (`runs/native_device_chain3.*/gate.py`). The four-graph build and the three-graph build (`DSV41_DEVICE_CHAIN_MERGE_DRAFT=1`: the draft stages and the pre-verify work captured in one graph, default off) are re-queued there: parallel correctness for the three-graph build first, then one B arm per build on a quiet board.
+
+### 13.ar.537 Three-graph device chain (draft stages and pre-verify work in one graph) passes both correctness gates
+
+`runs/native_device_chain3.sg8tksz1`: `DSV41_SPEC_DEVICE_CHAIN=1 DSV41_DEVICE_CHAIN_MERGE_DRAFT=1`. The pre-verify inputs (anchor token, hash prefix, position) are set before the draft replay; the draft stages and the pre-verify work are captured into one graph, so the device synchronize that separated the two graphs is gone. A block now runs three graphs: verify, post-commit, draft plus pre-verify. Both gates ran concurrently beside another user's eight-GPU job; no timing is taken from them.
+
+| Gate | Result |
+| --- | --- |
+| Independent spec130, first 12 blocks compared with the eager path | 560/560 IDs, 424/650 accepted, 130/130 block records equal to spanbase (`runs/e2e40_fmlalink_to5inmvb.8Nt53x`) |
+| strict80 | 80/80 blocks, 8/8 ranks, six rows each (`runs/e2e40_fmlalink_f1yn9jb5.ShScXg`) |
+
+**Precision qualified for this T6 fixture; throughput not yet measured.** The switch is default-off. B-only timing of the four-graph and the three-graph builds is queued with the stricter admission of §536.
