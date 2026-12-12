@@ -16,6 +16,9 @@
 // The coefficients are hc_coef's (its counter: a thread waits, then they stay in
 // shared memory); R and gamma are loaded before the waits. Then the node's
 // counter += 1.
+// DSV41_HC_ONE_TASK (Python: hc_post_combine_layer; default off): the fallback's grid
+// (1, T, 1) -- ONE task per token does the four parts' work in order inside one CTA
+// (hc_post_combine_one_task, below), with the same outputs.
 #pragma once
 #ifndef HCP_BATCH
 #define HCP_BATCH 1 // 13.ar.219: the Q part sums polled with every load in flight
@@ -584,6 +587,237 @@ __device__ HC_TASK_INLINE void
   }
 }
 
+// (DSV41_HC_ONE_TASK, default off) the fallback's one-task build: grid (1, T, 1), ONE
+// task per token does the four parts' work in order inside one CTA, so the parts' sums
+// of squares never go through ssq (there is no other task to wait for). The same
+// operations in the same order as the four-task code above, so the same bits:
+//   COLS = H / 4 stays the column split of the four-part grid; thread v (< NV = COLS / 8)
+//   holds the 8 columns c = q COLS + 8 v of part q, as task q's thread v does above.
+//   Phase 1, q = 0..3: the mailbox read (the same allreduce_land_* on the same row
+//   address), the combine with its bf16 roundings (R' stored), the squares; each part's
+//   five shuffle steps over its warp (threads >= NV carry 0), lane 0's red_s[warp],
+//   thread 0's in-order sum of the 8: the four-task code's two-level order. The four
+//   parts' totals are added in part order from 0.f; rn = rsqrtf(all / H + eps).
+//   Phase 2, q = 0..3: the mailbox slots are read again (valid until this task's end:
+//   nothing re-arms or overwrites them before it), the combine is repeated, and x is
+//   stored from the same y: the same values.
+//   The coefficient counter is waited for once (acquire); the node's counter += 1 once
+//   (release), as the four tasks' four += 1 left the same target for its consumers.
+//   No dry pass (it stores nothing), no stage stamps, no HCP_SLEEP_NS.
+// Only the configuration this was written for: the fallback (CLUSTER_WIDTH == 0), Q == 1,
+// no STATIC_X_FLAG (H1: one x flag per output partition), no REARM, no HCP_FAST_END /
+// HCP_FAST_REARM (their re-arm is inside the read path), no Lamport mailbox.
+
+// (DSV41_HC_ONE_TASK) part q of the token, for one thread: R loaded, the mailbox read,
+// the combine, R' stored (STORE_ROUT) and (NORM) y = sum_j pre_j R'_j -- the four-task
+// code's operations and order (its plain build: HCP_LOOP, I1_BF16 and I1C_HCP only move
+// values between registers) on the thread's columns c .. c + 7. Under `if (v < NV)`.
+template <size_t S_RANK, int H, int HC, bool NORM, bool CHECK_WORDS, bool FP32_MAILBOX,
+          bool STORE_ROUT = true>
+__device__ __forceinline__ void hcp_one_task_part(G const &g,
+                                                  unsigned char const *row,
+                                                  int v,
+                                                  int c,
+                                                  int t,
+                                                  __nv_bfloat16 const *res,
+                                                  __nv_bfloat16 *rout,
+                                                  float const *coef_s,
+                                                  float (&s)[8],
+                                                  float (&y)[8]) {
+  uint4 ru[HC];
+#pragma unroll
+  for (int i = 0; i < HC; i++) {
+    ru[i] =
+        *reinterpret_cast<uint4 const *>(res + ((size_t)t * HC + i) * H + c);
+  }
+  if constexpr (FP32_MAILBOX) {
+    allreduce_land_fp32<S_RANK>(row, v, s);
+  } else {
+    allreduce_land_bf16<S_RANK, CHECK_WORDS>(g, row, v, s);
+  }
+  float pre[HC], post[HC], comb[HC][HC];
+#pragma unroll
+  for (int j = 0; j < HC; j++) {
+    pre[j] = coef_s[j];
+    post[j] = coef_s[HC + j];
+#pragma unroll
+    for (int i = 0; i < HC; i++) {
+      comb[i][j] = coef_s[2 * HC + i * HC + j];
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < 8; k++) { // the 8 columns
+    s[k] = __bfloat162float(__float2bfloat16(s[k])); // the all-reduced bf16
+  }
+#pragma unroll
+  for (int j = 0; j < HC; j++) {
+    uint4 ou;
+    __nv_bfloat16 *ob = reinterpret_cast<__nv_bfloat16 *>(&ou);
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+      auto rik = [&](int i) {
+        return __bfloat162float(
+            reinterpret_cast<__nv_bfloat16 const *>(&ru[i])[k]);
+      };
+      float a = __fmul_rn(comb[0][j], rik(0));
+#pragma unroll
+      for (int i = 1; i < HC; i++) {
+        a = __fadd_rn(a, __fmul_rn(comb[i][j], rik(i)));
+      }
+      ob[k] = __float2bfloat16(__fadd_rn(__fmul_rn(post[j], s[k]), a));
+      if constexpr (NORM) {
+        y[k] += pre[j] * __bfloat162float(ob[k]);
+      }
+    }
+    if constexpr (STORE_ROUT) {
+      *reinterpret_cast<uint4 *>(rout + ((size_t)t * HC + j) * H + c) = ou;
+    }
+  }
+}
+
+template <size_t SOFF, int H, int HC, bool NORM, bool CHECK_WORDS = false,
+          bool FP32_MAILBOX = false, bool LAMPORT = false>
+__device__ HC_TASK_INLINE void hc_post_combine_one_task(
+    G const &g,
+    float const *coef,
+    uint32_t const *coef_cnt,
+    uint32_t coef_need,
+    __nv_bfloat16 const *res,
+    __nv_bfloat16 *rout,
+    [[maybe_unused]] __nv_bfloat16 const *gamma,
+    [[maybe_unused]] __nv_bfloat16 *x,
+    uint32_t *done_cnt,
+    int t,
+    float norm_eps) {
+  constexpr int ELEM_BYTES = FP32_MAILBOX ? 4 : 2;
+  constexpr size_t S_RANK = (size_t)T * H * ELEM_BYTES;
+  constexpr int PARTS = 4, COLS = H / PARTS, NV = COLS / 8;
+  static_assert(PARTS * COLS == H && COLS % 8 == 0 && NV <= 256,
+                "hc_post_combine_one_task: whole 8-column vectors, one per thread");
+  static_assert(!LAMPORT, "hc_post_combine_one_task: not with a Lamport mailbox");
+  static_assert(!REARM, "hc_post_combine_one_task: not with REARM (the re-arm is "
+                       "inside the read path)");
+#if defined(STATIC_X_FLAG)
+#error "hc_post_combine_one_task: not with STATIC_X_FLAG (H1)"
+#endif
+#if defined(HCP_FAST_END) || defined(HCP_FAST_REARM)
+#error "hc_post_combine_one_task: not with HCP_FAST_END / HCP_FAST_REARM"
+#endif
+  int const v = threadIdx.x, lane = v & 31;
+  // R and gamma of the four parts into L1 ahead of their use (a prefetch holds no
+  // registers; the loads where they are used read the same values)
+  if (v < NV) {
+#pragma unroll
+    for (int q = 0; q < PARTS; q++) {
+      int const c = q * COLS + 8 * v;
+#pragma unroll
+      for (int i = 0; i < HC; i++) {
+        asm volatile("prefetch.global.L1 [%0];" ::"l"(
+            res + ((size_t)t * HC + i) * H + c));
+      }
+      if constexpr (NORM) {
+        asm volatile("prefetch.global.L1 [%0];" ::"l"(gamma + c));
+      }
+    }
+  }
+  __shared__ float coef_s[HC_COEF];
+  __shared__ float red_s[8];
+  __shared__ float rn_s;
+  if (v == 0) {
+    cnt_wait(coef_cnt, coef_need); // acquire: the coefficients of every token
+  }
+  __syncthreads();
+  if (v < 2 * HC + HC * HC) {
+    coef_s[v] = coef[(size_t)t * HC_COEF + v];
+  }
+  __syncthreads();
+  if constexpr (NORM) {
+    float all = 0.f; // thread 0: the parts' totals, in part order
+#pragma unroll 1
+    for (int q = 0; q < PARTS; q++) {
+      int const c = q * COLS + 8 * v;
+      unsigned char const *row =
+          g.rv + SOFF + rg_set() + ((size_t)t * H + (size_t)q * COLS) * ELEM_BYTES;
+      float ss = 0.f; // threads >= NV: 0, as the four-task code's
+      if (v < NV) {
+        float s[8];
+        float y[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        hcp_one_task_part<S_RANK, H, HC, NORM, CHECK_WORDS, FP32_MAILBOX>(
+            g, row, v, c, t, res, rout, coef_s, s, y);
+#pragma unroll
+        for (int k = 0; k < 8; k++) { // the squares of the fp32 sum
+          ss += y[k] * y[k];
+        }
+      }
+#pragma unroll
+      for (int step = 0; step < 5; ++step) {
+        ss += __shfl_xor_sync(0xffffffffu, ss, 16 >> step);
+      }
+      if (lane == 0) {
+        red_s[v >> 5] = ss;
+      }
+      __syncthreads();
+      if (v == 0) {
+        float tot = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+          tot += red_s[w];
+        }
+        all += tot; // in part order
+      }
+      __syncthreads(); // red_s is the next part's
+    }
+    if (v == 0) {
+      rn_s = rsqrtf(all / (float)H + norm_eps);
+    }
+    __syncthreads();
+    float const rn = rn_s;
+#pragma unroll 1
+    for (int q = 0; q < PARTS; q++) {
+      if (v < NV) {
+        int const c = q * COLS + 8 * v;
+        unsigned char const *row =
+            g.rv + SOFF + rg_set() + ((size_t)t * H + (size_t)q * COLS) * ELEM_BYTES;
+        float s[8];
+        float y[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        // the same slots, read again: the same s, the same combine, the same y
+        hcp_one_task_part<S_RANK, H, HC, NORM, CHECK_WORDS, FP32_MAILBOX, false>(
+            g, row, v, c, t, res, rout, coef_s, s, y);
+        float yb[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+          yb[k] = __bfloat162float(__float2bfloat16(y[k]));
+        }
+        uint4 const gm = __ldg(reinterpret_cast<uint4 const *>(gamma + c));
+        __nv_bfloat16 const *gb = reinterpret_cast<__nv_bfloat16 const *>(&gm);
+        uint4 ou;
+        __nv_bfloat16 *ob = reinterpret_cast<__nv_bfloat16 *>(&ou);
+#pragma unroll
+        for (int k = 0; k < 8; k++) { // SGLang's fused norm: one rounding
+          ob[k] = __float2bfloat16(yb[k] * rn * __bfloat162float(gb[k]));
+        }
+        *reinterpret_cast<uint4 *>(x + (size_t)t * H + c) = ou;
+      }
+    }
+  } else {
+#pragma unroll 1
+    for (int q = 0; q < PARTS; q++) {
+      if (v < NV) {
+        int const c = q * COLS + 8 * v;
+        unsigned char const *row =
+            g.rv + SOFF + rg_set() + ((size_t)t * H + (size_t)q * COLS) * ELEM_BYTES;
+        float s[8], y[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        hcp_one_task_part<S_RANK, H, HC, NORM, CHECK_WORDS, FP32_MAILBOX>(
+            g, row, v, c, t, res, rout, coef_s, s, y);
+      }
+    }
+  }
+  __syncthreads();
+  if (v == 0) {
+    cnt_add(done_cnt, 1); // release: this token's columns (once, not four times)
+  }
+}
+
 // hc_post_combine task (part x, token y). SEND: [GPUS][T][H] mailbox;
 // RES: the input streams; COEF: the hc_coef node.
 // PARAMS {H, HC, NORM, norm eps (fp32 bits), optional cluster width (0 or 8), optional data ranks (4 or 5)}.
@@ -651,6 +885,24 @@ __device__ __forceinline__ void run_hc_post_combine(
   // The Lamport reader resets its own slot independently of scratch-buffer REARM.
   static_assert(!LAMPORT || EXCHANGE_SETS >= 3,
                 "Lamport routed mailbox requires at least three exchange generations");
+  // DSV41_HC_ONE_TASK: the fallback's grid (1, T, 1) -- one task per token
+  // (hc_post_combine_one_task); every other grid: the four-task code, as before.
+  constexpr bool ONE_TASK = CLUSTER_WIDTH == 0 && SELF::x == 1;
+  if constexpr (ONE_TASK) {
+    hc_post_combine_one_task<exchange_offset[SEND::buf], H, HC, NORM, GEMM_PUBLISH,
+                             FP32_MAILBOX, LAMPORT>(
+        g,
+        buf_at<float const>(g, COEF::buf),
+        cnt_now(g) + COEF::counter,
+        COEF::x,
+        buf_at<__nv_bfloat16 const>(g, slot_at<BUF_SLOTS, 0>()),
+        buf_at<__nv_bfloat16>(g, slot_at<BUF_SLOTS, 1>()),
+        gamma,
+        x,
+        cnt_now(g) + SELF::counter,
+        tk.y,
+        __int_as_float(PARAMS::v[3]));
+  } else {
   hc_post_combine_task<exchange_offset[SEND::buf], H, HC, Q, NORM,
                        GEMM_PUBLISH, FP32_MAILBOX, CLUSTER_WIDTH, LAMPORT>(
       g,
@@ -680,6 +932,7 @@ __device__ __forceinline__ void run_hc_post_combine(
     }
   }
 #endif
+  }
 }
 
 template <class SELF,

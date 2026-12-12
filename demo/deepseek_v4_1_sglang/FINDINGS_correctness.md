@@ -25370,3 +25370,43 @@ it was not built.
 
 **Verdict: negative result.** Reordering the MoE kernel's queues does not shorten the expert step; the
 step's length is the expert tail of the entry order.
+
+### 13.ar.560 One task per token for the hyper-connection combine is bit-identical and 14 percent slower (negative result)
+
+The combine at the end of each layer kernel runs four tasks per token that exchange their sums of squares
+through global memory (about 10-13 us a kernel, 13.ar.550). A read-only feasibility analysis (no separate entry)
+found that one task per token could do the four parts' work in order with identical results, and estimated
+3-5 us saved a kernel. It was built as the default-off switch `DSV41_HC_ONE_TASK` and measured.
+
+**What was built.** `hc_post_combine.cuh`: a second device function for the grid (1, T, 1). Thread 0 waits
+once for the coefficients. Phase 1 runs the four parts in order (mailbox read, combine, squares, five
+shuffle steps, the eight warp sums in order, the four totals in part order, `rsqrtf`); phase 2 re-reads the
+same mailbox slots and stores `rout` and `x`. One release of the node's counter per token. Guarded by
+`static_assert`s to the fallback mode without `STATIC_X_FLAG`, Lamport or `REARM`. `static_megakernel.py`
+and the MoE plan take the grid from the switch. The default path's source is unchanged.
+
+**Correctness with the switch on.** Independent gate 560/560 IDs, 424/650 accepted; strict80 80/80 blocks
+on all eight ranks. The switch-on and switch-off runs write 8,425 dump files each; all 8,425 are identical
+byte for byte. The switch-off run passed its gate as well.
+
+**Timing.** Idle board (the co-tenant training pipeline had finished by itself; only the idle inference
+service was resident), two interleaved pairs in one session, blocks 16-111, no diagnostics.
+
+| Arm | Run | tok/s | Block median | Block p90 | Verify median |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A default (four tasks a token) | 1 | 549.66 | 7.637 ms | 7.760 ms | 5.597 ms |
+| B `DSV41_HC_ONE_TASK=1` | 1 | 472.39 | 8.908 ms | 9.017 ms | 6.784 ms |
+| A default | 2 | 550.46 | 7.610 ms | 7.863 ms | 5.589 ms |
+| B `DSV41_HC_ONE_TASK=1` | 2 | 473.27 | 8.888 ms | 8.998 ms | 6.786 ms |
+
+B is 14 percent slower: the verify step takes 1.19 ms more, about 30 us a layer.
+
+**Why it is slower.** With four tasks the four parts' mailbox waits overlap; in one task the four parts run
+one after another, twice (the second pass re-reads the mailbox). What the four-task version spends on the
+exchange of four sums (a few microseconds) is less than what the single task loses by serialising the
+landing of the partial sums. The estimate looked only at the exchange.
+
+**Verdict: negative result.** The switch stays off. The code is kept, default off, as the record of the
+experiment; it is the first structural change of this batch that reached a clean timing, and it shows that
+merging tasks of this kernel trades parallel waiting for serial work. Removing hops pays only when the
+merged task does not serialise waits that were overlapping.

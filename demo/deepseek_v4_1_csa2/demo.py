@@ -491,7 +491,10 @@ def build_attn_tail(ws: list, heads: int, out: str, extra_flags: list = None, de
         elif n.name == "hc_coef":
             grids[n.graph_idx] = (T, 1, 1)
         elif n.name == "hc_post_combine":
-            grids[n.graph_idx] = (int(os.environ.get("HC_PARTS", 4)), T, 1)
+            # DSV41_HC_ONE_TASK=1 (default off): the fallback post's grid (1, T, 1), one task per token (hc_post_combine_layer)
+            grids[n.graph_idx] = (1 if (os.environ.get("DSV41_HC_ONE_TASK", "0") == "1"
+                                        and not compiler.in_cluster_pairs(n))
+                                  else int(os.environ.get("HC_PARTS", 4)), T, 1)
         elif nm == "wo_a_part":
             grids[n.graph_idx] = (G * OL // 128, wap, 1)
         elif nm == "hc_mix":
@@ -575,7 +578,10 @@ def build_attn_post(ws: list, out: str, extra_flags: list = None, device: int = 
         elif n.name == "hc_coef":
             grids[n.graph_idx] = (T, 1, 1)
         elif n.name == "hc_post_combine":
-            grids[n.graph_idx] = (int(os.environ.get("HC_PARTS", 4)), T, 1)
+            # DSV41_HC_ONE_TASK=1 (default off): the fallback post's grid (1, T, 1), one task per token (hc_post_combine_layer)
+            grids[n.graph_idx] = (1 if (os.environ.get("DSV41_HC_ONE_TASK", "0") == "1"
+                                        and not compiler.in_cluster_pairs(n))
+                                  else int(os.environ.get("HC_PARTS", 4)), T, 1)
         elif n.name == "gemm_tile":
             grids[n.graph_idx] = (1, 32, 1)
         else:

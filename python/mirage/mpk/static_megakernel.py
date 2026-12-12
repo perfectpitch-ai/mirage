@@ -2473,7 +2473,8 @@ class StaticMegakernel(PersistentKernel):
     ):
         """Task (q, t): columns of token t: the sums over the GPUs, R', and with x the next sublayer's input (tasks of a token
         exchange their sums of squares, so they run at the same time). Its counter counts its tasks. params = [H, HC, NORM,
-        norm_eps (fp32 bits)]."""
+        norm_eps (fp32 bits)]. DSV41_HC_ONE_TASK=1 (default off; outside cluster mode): grid (1, T, 1), one task per token
+        that does the four parts' work itself (the kernel's hc_post_combine_one_task); ssq is then not read."""
         from .compiler import graph_nodes, producer_of
         nodes = graph_nodes(self)
         s, c = producer_of(sent, nodes), producer_of(coef, nodes)
@@ -2492,6 +2493,9 @@ class StaticMegakernel(PersistentKernel):
             self._dtypes("hc_post_combine_layer", x=(x, bfloat16), gamma=(gamma, bfloat16))
             slots += [self._tensor_slot(gamma), self._tensor_slot(x), self._scratch("hc_ssq", T * parts * 4, reset=0xFF)]
         cluster = cluster and norm
+        # DSV41_HC_ONE_TASK=1 (default off): outside cluster mode one task per token (grid (1, T, 1)) does the four
+        # parts' work in one CTA. The scratch keeps its size (the kernel's slot 4 must exist; it is not read).
+        one_task = os.environ.get("DSV41_HC_ONE_TASK", "0") == "1" and not cluster
         data_ranks = int(os.environ.get("DSV41_HCP_DATA_RANKS", "4")) if cluster else 0
         if cluster and (data_ranks not in (4, 5) or H % (data_ranks * 8) or (data_ranks == 5 and H != 5120)):
             raise ValueError(f"hc_post_combine: unsupported partition of H={H} over {data_ranks} data ranks")
@@ -2501,7 +2505,8 @@ class StaticMegakernel(PersistentKernel):
                 and s.info["out_buffer"](s)[1] != 0x8000):
             raise ValueError("Lamport mHC requires a send-only routed sum_store")
         cluster_params = params + [8, data_ranks] if cluster else None
-        self._add_node("hc_post_combine", (8 if cluster else parts, T, 1), block_dim, [sent, residual, coef, output],
+        self._add_node("hc_post_combine", (8 if cluster else (1 if one_task else parts), T, 1), block_dim,
+                       [sent, residual, coef, output],
                        # Each data rank reads H/4; conservatively model every rank as waiting on the full mailbox.
                        [(-1 if cluster else 1, -1, -1), (-1, -1, -1), (-1, -1, -1), (-1, -1, -1)], params,
                        cluster_pair_params=cluster_params,
