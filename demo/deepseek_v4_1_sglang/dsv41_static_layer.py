@@ -1138,7 +1138,7 @@ class StaticMoE(MhcMixin):
             if os.environ.get("DSV41_MOE_LOOKAHEAD", "0") != "0":
                 raise
         out = os.path.join(out_root, f"rank{rank}", f"moe{layer}" + (f"_t{T}" if T != 8 else ""))
-        flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
+        flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split() + os.environ.get("DSV41_MOE_STATIC_FLAGS", "").split()
         if balanced_ep is False:   # (13.ar.333) the draft stages: the plain TP8 MoE, no top-6 EP kernel
             flags = [f for f in flags if f.split("=", 1)[0] != "-DDSV41_MOE_BALANCED_EP"]
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the

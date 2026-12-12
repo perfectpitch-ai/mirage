@@ -23791,3 +23791,30 @@ Cost: one more launch a layer (the fused two-launch plan already exists as `FUSE
 layers, and the measured launch cost is in the microsecond range against a 6.244 ms verify), plus the
 exchange/pool slots the split needs. That trade is worth measuring before rewriting a 3,000-line attention
 node.
+
+### 13.ar.491 the MoE can run ring 3 / two CTAs a SM, but a per-module ring needs the size assert per build
+
+The shipped `FUSE=0` plan already launches attention and MoE as separate kernels, so their shared-memory
+budgets are already independent -- the coupling assumed in 13.ar.490 does not exist. Probed at ring 6 and 3:
+
+| launch, largest node | ring 6 | ring 3 |
+| --- | --- | --- |
+| attention (`smem_sparse_attn`) | 225,280 B | 225,280 B |
+| MoE (`smem_swiglu_moe_experts`) | 226,304 B | **115,712 B** |
+
+115,712 B fits two resident CTAs on a 228 KiB SM, and the MoE is the family that streams the expert weights,
+i.e. the one whose 5 pct of HBM peak (13.ar.485) is the whole problem. `__launch_bounds__(256, 1)` is now
+`__launch_bounds__(256, STATIC_MIN_BLOCKS)` (3 sites in `static_schedule.py`, default 1). Attention cannot
+take ring 3: `gemm_fp8_tile.cuh:1228` asserts the fused act_quant needs those stages.
+
+**The blocker is the size assert, not the kernel.** `layer.cu` ends with
+`static_assert(... && static_mk::SMAX == 6 && ...)`, where the Python copy of `SMAX` is read from
+`DSV41_STATIC_FLAGS` **at import time** (`dsv41_static_layer.py:1916`). Passing a per-module
+`-DSTATIC_RING_STAGES_T16=3` through `StaticMoE`'s `extra_flags` (line 1169) changes the C++ side only, so the
+assert compares 3 against an import-time 6 and the MoE build fails. Mutating the environment around the build
+does not help either -- the constant is already frozen.
+
+**Fix:** emit the assert's `SMAX` (and its siblings) from the flags of *that* build inside
+`compile_static`, not from the module-level constant. Then a per-module ring depth is legal, and the
+`RING=3 + STATIC_MIN_BLOCKS=2` arm -- the first config with a chance of a real speedup on this tree -- can be
+measured.

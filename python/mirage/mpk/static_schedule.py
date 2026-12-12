@@ -258,7 +258,8 @@ def header_code(pk, nodes: Dict[str, dict], num_gpus: int, num_lists: int, profi
             "#include <string>", "#include <vector>", "",
             "// the kernel-wide sizes (config.cuh): tokens per step and GPUs (the graph's: StaticMegakernel.tokens, num_gpus), SMs (the",
             "// schedules' task lists per GPU)",
-            f"#define STATIC_TOKENS {pk.tokens}", f"#define STATIC_GPUS {num_gpus}", f"#define STATIC_SMS {num_lists}", ""] + (
+            f"#define STATIC_TOKENS {pk.tokens}", f"#define STATIC_GPUS {num_gpus}", f"#define STATIC_SMS {num_lists}",
+            f"#define STATIC_MIN_BLOCKS {int(os.environ.get('DSV41_STATIC_MIN_BLOCKS', '1'))}", ""] + (
             # the polls' sleep between rounds (runtime.cuh poll_pause): a layer of few tasks and short chains waits 0 (spin);
             # StaticMegakernel.poll_ns (None: runtime.cuh's defaults)
             [f"#define STATIC_CNT_POLL_NS {int(pk.poll_ns)}",
@@ -387,7 +388,7 @@ def moe_stage_node(nodes: Dict[str, dict]):
 def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_kernel",
                 resume=False, stage_filter=None, slot_lists=None, slot_pdl=False) -> List[str]:
     """layer_kernel:
-        __global__ void __launch_bounds__(256, 1) layer_kernel(const __grid_constant__ static_mk::Maps maps, static_mk::G g, StaticTask const *static_tasks) {
+        __global__ void __launch_bounds__(256, STATIC_MIN_BLOCKS) layer_kernel(const __grid_constant__ static_mk::Maps maps, static_mk::G g, StaticTask const *static_tasks) {
           static_mk::KernelLocals L; static_mk::kernel_begin(g, L);
           StaticTask const *my = static_tasks + blockIdx.x * (static_mk::MAX_TASKS_PER_SM);   // this SM's list
           for (int ti = 0; ti < static_mk::MAX_TASKS_PER_SM; ti++) {
@@ -410,7 +411,7 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_ke
     extra = ", unsigned long long *static_times" if profile else ""
     maps_param = "static_mk::Maps const *static_maps" if MAPS_PTR else "const __grid_constant__ static_mk::Maps maps"
     entry = ("kernel_resume<true>" if slot_pdl else "kernel_resume") if resume else "kernel_begin"
-    lines += [f"__global__ void __launch_bounds__({THREADS}, 1) {name}({maps_param}, static_mk::G g, "
+    lines += [f"__global__ void __launch_bounds__({THREADS}, STATIC_MIN_BLOCKS) {name}({maps_param}, static_mk::G g, "
               f"StaticTask const *static_tasks{extra}) {{"]
     list_id = "blockIdx.x"
     if slot_lists is not None:
