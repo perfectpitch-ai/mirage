@@ -25021,3 +25021,40 @@ arithmetic. Timing-build stamps; one layer without the indexer.
 **Verdict: progress.** Load balancing of the experts is not a lever. The levers are the latency of the
 dependent small steps, largest first: the two hyper-connection combines (about 24 us per layer), the chain
 before the experts (about 16 us) and the projection chain before the attention (about 13 us).
+
+### 13.ar.551 Tokens per step: 6 to 16 tokens costs 45 percent more time, 16 to 32 costs 2.3 times
+
+Question: does the verify chain take much longer with more tokens per step? If not, verifying more draft
+tokens per block would raise the accepted tokens per block at a small cost. `runs/native_tscale`
+(`run8.sh`): the plain decode step (40 layers, no speculative loop, position 27992), 12 steps after 4
+warm-up steps, quiet board, one run per token count.
+
+| Tokens per step | GEMM ring stages | Median step | Min | p90 | Time per token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 6 | 6 (the default) | 2.760 ms | 2.742 ms | 2.777 ms | 0.460 ms |
+| 6 | 4 | 2.794 ms | 2.783 ms | 2.805 ms | 0.466 ms |
+| 16 | 5 | 3.985 ms | 3.963 ms | 4.000 ms | 0.249 ms |
+| 32 | 4 | 9.127 ms | 9.091 ms | 9.141 ms | 0.285 ms |
+| 64 | 3 | does not compile | | | |
+
+From 6 to 16 tokens the step takes 1.45 times the time for 2.67 times the tokens; from 16 to 32 it takes
+2.29 times the time for twice the tokens. Up to 16 tokens a step is still mostly fixed latency per layer
+(69 us a layer at 6 tokens, 100 us at 16); from 16 to 32 something grows with the rows (228 us a layer at
+32). The GEMM ring depth matters little: four stages against six cost 1.3 percent at six tokens.
+
+**Limits met on the way.** At 16 tokens the kernels need 233,472 bytes of shared memory with six GEMM ring
+stages, 1 KB over an SM; five stages fit (`RING` of `run_e2e40.sh`). The harness's two exchange pools are
+sized for six tokens: the main pool's slot is the first region's size and the draft stages' pool has eight
+9 MB slots. `DSV41_E2E_POOL_SLOT` (default 0: unchanged) now sets both slot sizes; 1 MB per token was used.
+At 64 tokens `gemm_fp8_tile.cuh(1228)` fails a static assertion on the fused quantisation's stages.
+
+**Why it could be wrong.** The plain step's rows are one repeated token: every row routes to the same six
+experts, so the MoE kernels read the same weights at every token count and the real growth of the expert
+step with distinct rows is not in these numbers. The step is not the speculative loop: its 2.76 ms at six
+tokens cannot be compared with the loop's verify of about 5 ms, and the difference between the two is not
+explained. One run per token count; the runs agree within 0.1 percent with the earlier runs at six tokens.
+What grows between 16 and 32 tokens was not identified.
+
+**Verdict: progress.** The question is answered for this harness: the chain's time grows sub-linearly up to
+16 tokens per step. Whether a speculative loop can propose and accept enough draft tokens to use that room
+is not measured; the loop's draft, its token tables and the `hand_plan` placement are written for six.

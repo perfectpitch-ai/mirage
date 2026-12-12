@@ -905,7 +905,7 @@ log(f"decode token {dec_tok}{' (golden ids[0])' if dec_tok != ids[-1] else ''}; 
     f"x0 norm {X0.float().norm():.3f} (normed), stream0 norm {emb.float().norm():.3f}")
 
 # one region per layer kernel (attention, MoE) that has an exchange; the first take sets the slot size
-pool = Lm.ExchangePool(GROUP, dev, 2 * a.layers + 4 + (3 * a.layers + 8 if FUSE else 0) + (a.layers if (WO_B_LL and WO_B_POST) else 0) + (a.layers if (WO_B_LL and WO_B_FUSE_POST) else 0) + (a.layers if SA_FLASHMLA_OQ else 0), slot_bytes=(10 << 20) if FUSE else 0)
+pool = Lm.ExchangePool(GROUP, dev, 2 * a.layers + 4 + (3 * a.layers + 8 if FUSE else 0) + (a.layers if (WO_B_LL and WO_B_POST) else 0) + (a.layers if (WO_B_LL and WO_B_FUSE_POST) else 0) + (a.layers if SA_FLASHMLA_OQ else 0), slot_bytes=(10 << 20) if FUSE else int(os.environ.get("DSV41_E2E_POOL_SLOT", "0")))   # DSV41_E2E_POOL_SLOT: larger regions for steps of more than six tokens
 pool.take(int(a.pool_mb * 2**20))
 
 attn, moe = [], []
@@ -1033,7 +1033,7 @@ for L in range(a.layers):
         _dcfg["index_source_layers"] = []
         _dcfg["candidate_source_layer"] = -1
         _dsources = Lm.Sources(_dcfg)
-        _dpool = Lm.ExchangePool(GROUP, dev, 8, slot_bytes=9 << 20)   # (13.ar.293) the draft stages' own exchange regions; a fixed 4 MB slot (the head's logits exchange)
+        _dpool = Lm.ExchangePool(GROUP, dev, 8, slot_bytes=int(os.environ.get("DSV41_E2E_POOL_SLOT", "0")) or (9 << 20))   # (13.ar.293) the draft stages' own exchange regions; a fixed 4 MB slot (the head's logits exchange)
         DRAFT = []
         if RANK == 0:
             log("[draft-dbg] cfg cr=%s kvsrc=%s idxsrc=%s csrc=%s keys=%d" %
