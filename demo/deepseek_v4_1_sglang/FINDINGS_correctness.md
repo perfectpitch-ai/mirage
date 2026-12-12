@@ -23818,3 +23818,28 @@ does not help either -- the constant is already frozen.
 `compile_static`, not from the module-level constant. Then a per-module ring depth is legal, and the
 `RING=3 + STATIC_MIN_BLOCKS=2` arm -- the first config with a chance of a real speedup on this tree -- can be
 measured.
+
+### 13.ar.492 MoE ring 3 + a blanket two-CTA declaration is 22 pct SLOWER on verify
+
+`DSV41_STATIC_MIN_BLOCKS=2 DSV41_MOE_STATIC_FLAGS=-DSTATIC_RING_STAGES_T16=3`, full B arm, gate passed:
+
+| | baseline | ring 3 + min-blocks 2 |
+| --- | --- | --- |
+| `target_verify` | 6.244 ms | **7.646 ms** |
+| block median | 10.379 ms | 11.543 ms |
+| tok/s | 350.8 | **331.7** |
+
+Draft side unchanged (2.020 / 1.194 / 0.645 / 0.566 / 0.336), so the loss is entirely in verify.
+
+**Two things were changed at once and both are suspects** -- this arm conflated them, which is the
+methodological error to correct next time:
+
+1. `STATIC_MIN_BLOCKS` is emitted per generated FILE, and it was set globally, so the attention kernel --
+   whose `sparse_attn` needs 225,280 B and therefore can never host a second CTA -- was forced to 128
+   registers and paid its ~1.6 KB of spill for nothing;
+2. the MoE ring went 6 -> 3, halving its weight prefetch depth; at 5 pct of HBM peak (13.ar.485) the kernel is
+   latency-bound, so a shallower ring is expected to lose even with a second resident CTA.
+
+**Next arm must split them:** ring 3 alone, then min-blocks 2 alone, then both. The code changes that carry
+this are inert by default (`STATIC_MIN_BLOCKS` defaults to 1, `DSV41_MOE_STATIC_FLAGS` is empty), so nothing
+is reverted; the tree keeps the capability and the negative result.

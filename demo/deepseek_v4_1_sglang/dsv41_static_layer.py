@@ -1166,9 +1166,19 @@ class StaticMoE(MhcMixin):
             flags.append("-DSTATIC_X_FLAG")
         _T1 = _t.perf_counter()
         rk = dict(num_gpus=tp, rank=rank, exchange_pool=exchange_pool) if exchange_pool is not None else {}
+        # (13.ar.491) ring_stages() reads this from the environment at codegen time; the C++ side
+        # takes it from the -D in DSV41_MOE_STATIC_FLAGS. Scope both to this build.
+        _moe_ring_old = os.environ.get("STATIC_RING_STAGES_T16")
+        _moe_extra = os.environ.get("DSV41_MOE_STATIC_FLAGS", "")
+        if "-DSTATIC_RING_STAGES_T16=" in _moe_extra:
+            os.environ["STATIC_RING_STAGES_T16"] = _moe_extra.split("-DSTATIC_RING_STAGES_T16=")[1].split()[0]
         self.sk, self.bufs, self.info, self.shared = _build_shared(moe_demo.build, [w], out, extra_flags=flags, device=dev.index,
                                                                    profile=TIMING, x_flag=XFLAG, x_flag_prefill=XFLAG_PREFILL,
                                                                    **rk)   # (bufs: as StaticAttn)
+        if _moe_ring_old is None:
+            os.environ.pop("STATIC_RING_STAGES_T16", None)
+        else:
+            os.environ["STATIC_RING_STAGES_T16"] = _moe_ring_old
         _T2 = _t.perf_counter()
         if os.environ.get("MIRAGE_BUILD_TIMING") == "1":
             print(f"[moe-ph] L{layer}: weights {_T1 - _T0:5.2f}s  shared-build {_T2 - _T1:5.2f}s", flush=True)
