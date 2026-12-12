@@ -25327,3 +25327,46 @@ step's scaling of the verify time and today's 2.0 ms of other work. One prompt.
 near-misses: its per-token accuracy of 86 percent is the limit, and neither a longer chain (13.ar.557) nor a
 tree of up to five candidates makes a wider block clearly worthwhile. The diagnostic switch stays in the
 driver, off by default.
+
+### 13.ar.559 The routed experts' late finish is set by the expert each SM serves, not by the task ahead of it in its queue (negative result)
+
+From the saved stamps of 13.ar.549 (layer 3, MoE kernel, block 17, rank 0; same pattern on the other ranks)
+and the plan code, read only.
+
+| Task ahead of the expert task on the SM | SMs | Expert task starts | Expert task ends |
+| --- | --- | ---: | ---: |
+| top-6 routing | 0-5 | 7.0-7.4 us | 25.8-28.7 us |
+| input quantisation (node 14) | 6-11 | 14.7 | 32.4-33.2 |
+| input quantisation (node 8) | 12-17 | 2.3-2.7 | 28.2-29.0 |
+| router projection | 18-41 | 1.6-2.5 | 25.8-29.5 |
+| projection (node 12) | 42-66 | 6.4-6.6 | 26.1-29.8 |
+| projection (node 18) | 67-106 | 15.9-16.3 | 35.6-45.8 |
+| mixing projection (node 30) | 107-138 | 4.5 | 35.4-42.5 |
+| nothing | 139-141 | 1.2 | 40.9-48.4 |
+| hyper-connection coefficients | 142-147 | 11.2-11.6 | 48.4-49.0 |
+
+**Reading.** A task ahead in the queue delays the expert task's start, as expected (40 SMs start 15 us late
+behind node 18). It does not set its end: SMs 139-141 have nothing ahead, start at 1.2 us and still end at
+41-48 us, while SMs 42-66 end at 26-30 us whether they start at 1.6 or 6.5 us. What sets the end is the
+expert each SM serves: the task gives SM k a contiguous block of the expert entries (`swiglu_moe_experts.cuh`
+620-647), and a second-stage loader waits for the first stage of its own slot (line 425). The last experts to
+finish are therefore a property of the entry order, not of the plan's queue order. This is the expert tail
+already measured in 13.ar.175-188 (slow second-stage jobs, the staircase over SM blocks); the plan cannot
+rebalance it (FINDINGS line 16631: the work is taken from `blockIdx`).
+
+The projection on SMs 67-106 (node 18) is not the routed experts' input: it is the shared expert's output
+projection. The routed experts read the quantised input (ready at 2.5 us) and the routing pairs (7.1 us).
+
+**Where the plan is made.** `demo/deepseek_v4_1_moe/demo.py` 253-337 (`hand_plan`): the front tasks are dealt
+one per SM in a fixed order, the mixing projections go to SMs 107-138, the coefficients to SMs 142-147,
+and the expert task is appended on every SM after whatever is already there. The lists are baked into the
+kernel (`static_schedule.py` 309-325); there is no scheduler at run time.
+
+**One change left, not built.** Moving the six input-quantisation tasks (node 14) from SMs 6-11 to SMs
+132-137 would start those SMs' expert tasks at about 6 us instead of 14.7 us and end them at 24-29 instead
+of 32-33 us. The kernel's end is set by the 48-49 us experts, so the gain on the kernel is estimated at
+0-8 us of 60.6 us and may be nothing. After 13.ar.556 (changes of a few microseconds a layer did not show)
+it was not built.
+
+**Verdict: negative result.** Reordering the MoE kernel's queues does not shorten the expert step; the
+step's length is the expert tail of the entry order.
