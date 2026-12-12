@@ -23908,3 +23908,63 @@ Scoping the declaration to the one launch that can use it recovered 0.43 ms of t
 the MoE's own ring 6 -> 3, i.e. **the shallower weight prefetch costs more than the second resident CTA buys**.
 Two CTAs cannot pay for a halved ring on a kernel at 5 pct of HBM peak: it is latency-bound, and the ring is
 what covers the latency.
+
+### 13.ar.495 RETRACTED: FlashMLA's first-token mismatch was the wrapper summing six query rows, not the MMA
+
+**Retracts the last paragraph of 13.ar.493 and the headline of 13.ar.494.** Both said the FlashMLA arm's
+wrong first token was the arithmetic (bf16 wo_a against the e4m3 MMA). The two arms do not say that:
+
+| arm | configuration | where it goes wrong |
+| --- | --- | --- |
+| `fmla7` | FlashMLA OQ + `DSV41_WO_A_BF16=1` | the **first** generated token |
+| `woabf` | `DSV41_WO_A_BF16=1`, no FlashMLA | ids 0..195 correct, id 196 |
+
+bf16 wo_a on its own gets the first token right, so it cannot be what made the FlashMLA arm's first token
+wrong. The 196-id divergence is real and separately accounted for (13.ar.494: the dequant is exact, the
+bf16 and block-scaled fp8 MMAs accumulate differently); it is a second, later effect, not the cause here.
+
+**The cause is in the host wrapper `FlashMlaWoA`, which was written for one token end to end.** Its query
+preparation is
+
+    parts = self._wq_b.view(torch.float32).view(-1, H_LOCAL * D)
+    self._q_acc.copy_(parts[0]); for p in range(1, parts.shape[0]): self._q_acc.add_(parts[p])
+
+`wq_b_part`'s buffer is `[K parts][T][N]`. At T = 1 the flattened rows are the K parts and the loop sums
+them. At T = 6 they are parts x tokens, so the loop added the **six tokens' queries together** and handed
+FlashMLA their sum. The same single-row assumption is in four more places: one `positions` value and a
+RoPE table baked once at capture, `set_indices` taking row 0's window table (and skipping the copy when the
+table's pointer is unchanged), indices shaped `(1, 1, -1)`, and `self._oq.copy_(live.view(1, GROUP_K))`,
+which broadcasts one output row over all six.
+
+**So no precision problem of FlashMLA itself has been measured.** The first FlashMLA run at T = 6 never
+computed a correct query.
+
+**Both kernels underneath already take several rows**, so the port is in the wrapper only:
+`flash_mla_with_kvcache` takes `q (b, s_q, h, d)` and `indices (b, s_q, topk)` with `-1` for an invalid
+entry and `topk_length (batch_size,)`; `swapab_attention` takes `q [b, h, d]` for b up to `MAX_BATCH`.
+
+**Change:** a rows path (`bind_rows` / `_prep_q_rows` / `_call_rows`), used only when the harness binds it
+at T > 1; the T = 1 path is untouched. Per row it sums the K parts (`parts.view(P, T, N)`), applies the
+query RoPE at that row's own position, and uses that row's own window table. The tables are the layer's
+live device tensors (`window_rows`, `positions`), read inside the CUDA graph, so nothing is baked per
+position and nothing is copied from the host. The window rows are copied into the index tensor in the
+graph; the compressed top-k slots are `(1, T, n)`.
+
+**Open, to be settled by the arm:** whether the rows' candidate K/V (rows 1..5 of a verify block are not
+in the cache until this block writes them) are visible to the host kernel when it runs, and what the
+compressed-row packing costs at six rows. Gate as always: `out == serial[:n]`, acceptance >= 650.
+
+### 13.ar.495b the MoE ring is depth-sensitive: ring 5 costs 11 pct of verify
+
+`DSV41_MOE_STATIC_FLAGS=-DSTATIC_RING_STAGES_T16=5` (one CTA a SM, as shipped), full B arm, gate passed:
+
+| | ring 6 (shipped) | ring 5 | ring 3, one CTA's worth of ring with two declared (13.ar.494b) |
+| --- | --- | --- | --- |
+| `target_verify` | 6.244 ms | **6.939 ms** | 7.213 ms |
+| tok/s | 350.8 | see the arm's readout | 346.2 |
+
+One stage fewer costs 0.70 ms of verify. So the weight ring is **not saturated at six stages**: the
+kernel wants more bytes in flight, not fewer, which is the opposite of what a shallower ring buys. This
+closes the occupancy line by measurement rather than by argument: the ring cannot be deepened (six stages
+already fill the 227 KB a SM has) and cannot be traded for a second CTA (13.ar.492, 13.ar.494b), and the
+kernel is slower either way.

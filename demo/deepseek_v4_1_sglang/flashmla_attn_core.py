@@ -66,6 +66,8 @@ class FlashMlaWoA:
         self._tactic = None
         self._einsum_rope = None
         self._compressed = None
+        self._rows = 1            # (13.ar.495) tokens a call; > 1 after bind_rows
+        self._win = self._pos = None
 
     def enable_stock_einsum(self):
         from sglang.kernels.ops.attention.dsv4 import fused_rope_inplace
@@ -222,7 +224,83 @@ class FlashMlaWoA:
         # sink_src is already fp32 [H] or [H_LOCAL]
         self.sink[:H_LOCAL].copy_(self._sink_src.reshape(-1)[:H_LOCAL])
 
+    def bind_rows(self, window_rows, positions):
+        """T > 1: the rows' tables as LIVE device tensors.
+
+        window_rows [T, W] int32 are rows of the flattened window cache (the layer refills them
+        every block); positions [T] int32 are the rows' absolute RoPE positions. Both are read
+        inside the graph, so nothing is baked and nothing is copied from the host.
+        """
+        T, W = window_rows.shape[0], window_rows.shape[-1]
+        assert W == WLEN and window_rows.dtype == torch.int32, (window_rows.shape, window_rows.dtype)
+        assert positions.dtype == torch.int32 and positions.numel() == T
+        self._rows, self._win, self._pos = T, window_rows, positions.reshape(T)
+        self.q_rows = torch.zeros(1, T, H_PAD, D, dtype=torch.bfloat16, device=self.device)
+        self.indices = torch.zeros(1, T, WLEN, dtype=torch.int32, device=self.device)
+        self.topk_length = torch.full((1,), WLEN, dtype=torch.int32, device=self.device)
+        self._q_acc_rows = torch.empty(T, H_LOCAL * D, dtype=torch.float32, device=self.device)
+        self._re_rows = torch.empty(T, H_LOCAL, RD // 2, dtype=torch.float32, device=self.device)
+        if self._compressed is not None:
+            selected = self._compressed[1]
+            n = selected.numel() // T
+            assert n * T == selected.numel() and n % 128 == 0, (selected.numel(), T)
+            self._extra_slots = torch.arange(n * T, device=self.device, dtype=torch.int32).view(1, T, n)
+            self.extra_indices = torch.empty_like(self._extra_slots)
+            self.extra_topk = torch.full((1,), n, dtype=torch.int32, device=self.device)
+
+    def _prep_q_rows(self):
+        """Per row: sum wq_b's K parts, then the query RoPE at that row's position.
+
+        The same operations in the same order as the single-row `_prep_q` (fp32, K parts added
+        one at a time, the products and sums exactly as there), with a row dimension.
+        """
+        T = self._rows
+        parts = self._wq_b.view(torch.float32).view(-1, H_LOCAL * D)
+        P = parts.shape[0] // T
+        assert P * T == parts.shape[0] and P >= 1, (parts.shape[0], T)
+        acc = self._q_acc_rows
+        parts = parts.view(P, T, -1)
+        acc.copy_(parts[0])
+        for p in range(1, P):
+            acc.add_(parts[p])
+        q = acc.view(T, H_LOCAL, D)
+        fr = self.freqs.index_select(0, self._pos.long())          # [T, 64]
+        c = fr[:, 0::2][:, None, :]                                # [T, 1, RD/2]
+        s_ = fr[:, 1::2][:, None, :]
+        a = q[:, :, -RD::2]
+        b = q[:, :, -RD + 1::2]
+        re = self._re_rows
+        torch.mul(a, c, out=re)
+        re.addcmul_(b, s_, value=-1)                               # a*c - b*s, a and b still original
+        torch.mul(b, c, out=b)
+        b.addcmul_(a, s_, value=1)                                 # b*c + a*s, a still original
+        a.copy_(re)
+        self.q_rows.zero_()
+        self.q_rows[0, :, :H_LOCAL].copy_(q)
+        self.sink.zero_()
+        self.sink[:H_LOCAL].copy_(self._sink_src.reshape(-1)[:H_LOCAL])
+
+    def _call_rows(self, k_cache):
+        assert self._include_oq and self._swapab is None, \
+            "rows path: FlashMLA -> o_q on the window-cache KV"
+        self._prep_q_rows()
+        self.indices[0].copy_(self._win)
+        kw = dict(
+            q=self.q_rows, k_cache=k_cache, block_table=None, cache_seqlens=None, head_dim_v=D,
+            tile_scheduler_metadata=self.meta, softmax_scale=self.scale, causal=False,
+            is_fp8_kvcache=True, indices=self.indices, attn_sink=self.sink,
+            topk_length=self.topk_length, use_legacy=False)
+        if self._compressed is not None:
+            kw["extra_k_cache"] = self._pack_compressed()
+            kw["extra_indices_in_kvcache"] = self.extra_indices
+            kw["extra_topk_length"] = self.extra_topk
+        o, _lse = flash_mla.flash_mla_with_kvcache(**kw)
+        self._oq.copy_(o[0, :self._rows, :H_LOCAL].reshape(self._rows, H_LOCAL * D))
+        return None, None
+
     def _call(self, k_cache, extra_k_cache=None):
+        if self._rows > 1:
+            return self._call_rows(k_cache)
         if self._include_prep:
             self._prep_q()
         WA = self._wa()

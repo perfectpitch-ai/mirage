@@ -2208,7 +2208,10 @@ def _sublayer(i: int) -> None:
             assert _wqb is not None, f"L{i}: wq_b_part missing for SA_FLASHMLA"
             _t0 = time.perf_counter() if (HOSTT and not _CAP) else 0.0
             # indices: small H2D once; q-prep + FlashMLA + fused + mxfp8 live inside the CUDA graph
-            _core.set_indices(ai.w["window_rows"], None)
+            if getattr(_core, "_rows", 1) > 1:
+                pass   # (13.ar.495) the rows' tables are live device tensors, read inside the graph
+            else:
+                _core.set_indices(ai.w["window_rows"], None)
             if HOSTT and not _CAP:
                 _HW["sa_flash_prep"] = _HW.get("sa_flash_prep", 0.0) + time.perf_counter() - _t0
             if _core._kc is None:
@@ -2220,6 +2223,8 @@ def _sublayer(i: int) -> None:
                 _core.bind_prep(_wqb, ai.w["attn_sink"])
                 if SA_FLASHMLA_OQ:
                     _core.bind_oq(ai.w["o_q"])
+                    if T > 1:
+                        _core.bind_rows(ai.w["window_rows"], ai.w["positions"])
                 else:
                     _core.bind_wob(WO_B_WQ[i], WO_B_WS[i], ai.w["partial"].view(T, HID), in_graph=True)
                 # Under parent-graph capture: bake freqs/pos and warm without a child CUDAGraph
