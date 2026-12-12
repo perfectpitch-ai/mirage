@@ -47,7 +47,7 @@ class DraftStageGraph:
             x=moe.w['x_out'];R=moe.w['streams_out'].view(moe.T,4,5120)
         return self.moes[-1].w['logits']
 
-    def run(self,x,R,prepared=False):
+    def run(self,x,R,prepared=False,tail=None):
         # (13.ar.465) prepared=True: the caller already filled x/R
         if not prepared:
             self.x.copy_(x);self.R.view_as(R).copy_(R)
@@ -69,6 +69,21 @@ class DraftStageGraph:
                         open("/tmp/draft_events_rank%s.jsonl" % os.environ.get("LOCAL_RANK", "0"), "a"))
         if _ev:
             self._ev[0].record()
+        # tail: extra device work that depends only on the draft logits (the
+        # pre-verify graph). It is captured after the six stage launches, so the
+        # host does not synchronize between the draft and that work.
+        if tail is not None:
+            if getattr(self,"tail_graph",None) is None:
+                from dsv41_static_layer import set_launch_stream
+                set_launch_stream();self._launch();tail();torch.cuda.synchronize(self.device)
+                self.reset()
+                self.tail_graph=torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self.tail_graph):
+                    set_launch_stream();self._launch();tail()
+                torch.cuda.synchronize(self.device)
+                self.reset()
+            self.tail_graph.replay();torch.cuda.synchronize(self.device)
+            return self.moes[-1].w['logits']
         self.graph.replay();torch.cuda.synchronize(self.device)
         if _ev:
             self._ev[1].record(); self._ev[1].synchronize()

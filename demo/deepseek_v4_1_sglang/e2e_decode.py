@@ -1454,7 +1454,13 @@ for L in range(a.layers):
                                         _draft_graph[0].x, _draft_graph[0].R, dev, T, HC, HID)
                         globals()["__DRAFT_PREP_K"] = _pk
                     _pk.run(_ids)
-                    return _draft_graph[0].run(None, None, prepared=True)
+                    _tail = None
+                    if (globals().get("_DEV_CHAIN") and os.environ.get("DSV41_DEVICE_CHAIN_MERGE_DRAFT", "0") == "1"):
+                        # One graph for the draft stages and the pre-verify work. This
+                        # function receives the last processed position; the block's
+                        # first row is one further.
+                        _tail = _device_chain_prepare(int(_P) + 1)
+                    return _draft_graph[0].run(None, None, prepared=True, tail=_tail)
                 if _draft_graph[0] is None:
                     from draft_stage_graph import DraftStageGraph
                     _draft_graph[0] = DraftStageGraph(_atts, _moes, dev)
@@ -4575,9 +4581,12 @@ if _GEN_N > 0:
                 globals()["_VERIFY_PREP_GRAPH"] = _prep_graph
             if _toks is None:
                 _chain = _get_device_chain(_prep_graph)
-                _prep_graph.pos.fill_(_P)
-                _chain.pre.set_inputs(_DEV_INPUT["anchor"], _DEV_INPUT["prefix"])
-                _chain.pre.run()
+                if os.environ.get("DSV41_DEVICE_CHAIN_MERGE_DRAFT", "0") != "1":
+                    _prep_graph.pos.fill_(_P)
+                    _chain.pre.set_inputs(_DEV_INPUT["anchor"], _DEV_INPUT["prefix"])
+                    _chain.pre.run()
+                # Merged mode: those inputs were set and the pre-verify work was
+                # replayed together with the draft stages, before this call.
                 if os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") == "1":
                     torch.cuda.synchronize(dev)
                     _dl = DRAFT_MOE[-1].w["logits"]
@@ -4926,6 +4935,20 @@ if _GEN_N > 0:
             globals()["_DEV_CHAIN_OBJ"] = _c
             log("[device-chain] ready: precompute=%s" % (_DEV_CHAIN_ON,))
             return _c
+
+        def _device_chain_prepare(_P):
+            """Merged draft + pre-verify graph: inputs of the pre-verify work, set
+            before the draft replay. Returns the work to capture after the draft."""
+            _pg = globals().get("_VERIFY_PREP_GRAPH")
+            if _pg is None:
+                from verify_prep_graph import VerifyPrepGraph
+                _pg = VerifyPrepGraph(_emb_dev, _g0v, cfg["norm_eps"], x, zeros_R,
+                                      attn[0], _gpu_verify_tables, dev, T, HC, HID)
+                globals()["_VERIFY_PREP_GRAPH"] = _pg
+            _c = _get_device_chain(_pg)
+            _pg.pos.fill_(_P)
+            _c.pre.set_inputs(_DEV_INPUT["anchor"], _DEV_INPUT["prefix"])
+            return _c.pre._launch
 
         def _dev_hist_mirror(_P, _n):
             """Host list of processed positions; the rows live in the graph's ring."""
