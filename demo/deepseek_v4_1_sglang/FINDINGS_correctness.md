@@ -23677,3 +23677,30 @@ The target sits at 31 pct of peak, which is an ordinary number for a well-occupi
 goal is not physically implausible; it is blocked entirely by residency, and residency is the two measured
 halves: 255 -> <=128 registers (1624 B spill stores) and 225,280 -> <=113,664 B of shared memory, which
 needs the `sparse_attn` and large `gemm_fp8_tile` tile budgets re-cut (13.ar.484).
+
+### 13.ar.486 the GEMM family halves with a build flag, but the launch reserves the MAX: sparse_attn alone decides occupancy
+
+Per-node probe (13 probes, one compile) with `STATIC_RING_STAGES_T16` at 6 and at 3:
+
+| task | stages 6 | stages 3 |
+| --- | --- | --- |
+| `sparse_attn` | 225,280 B | **225,280 B** |
+| `gemm_fp8_tile` wq_a N=5120 K=1280 | 222,208 B | **111,616 B** |
+| `gemm_fp8_tile` wq_b N=1280 K=4096 | 222,208 B | **111,616 B** |
+| `gemm_fp8_tile` wqkv N=5120 K=512 | 222,208 B | **111,616 B** |
+| `gemm_fp8_tile` wo_a N=4096 K=1024 | 222,208 B | **111,616 B** |
+| `gemm_fp8_tile` wo_b N=1024 K=5120 | 222,208 B | **111,616 B** |
+
+`SMAX = STATIC_RING_STAGES_T16` (config.cuh:72), `FP8_SMEM = SMAX * (FSTAGE + 2*SF_CHUNK)`, so the GEMM
+family is exactly linear in the ring depth: 222,208 = 6 x 36,864 + 1,024, and 111,616 = 3 x 36,864 + 1,024 --
+under the 113,664 B that two CTAs a SM allow. **A build flag alone halves five of the thirteen nodes.**
+
+**But that buys nothing for occupancy yet, and this is the point of the entry.** The dynamic shared memory is
+one number per LAUNCH (`STATIC_SMEM_BYTES`, the max over the nodes), not per task: every CTA of the megakernel
+reserves 225,280 B whichever task it runs, so `sparse_attn` alone pins the whole layer. `SA_SMEM` measures
+224,256 B against its own cap `static_assert(SA_SMEM <= 220 * 1024)` -- it is 1 KiB under a 220 KiB ceiling.
+
+So the smem half of the occupancy redesign reduces to exactly one item: **`SA_SMEM` 224,256 -> <= 111,616 B in
+`sparse_attn.cuh` (`SA_OFF_UF` and the V4 staging buffers)**. The GEMM family is already solved by
+`STATIC_RING_STAGES_T16=3`, at whatever cost the shallower weight ring has for its bandwidth -- which the 5 pct
+of peak measured in 13.ar.485 says is likely a net win, but that is a measurement, not an assumption.
