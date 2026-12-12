@@ -25456,3 +25456,55 @@ acceptance rates; the loop was not run with more than six tokens a block.
 **Verdict: status.** The goal of 2500 tok/s is not met and is not in reach of changes to the present
 kernels, draft and loop. The next step is the owner's decision: a redesign of the kernel's task structure
 and of the draft, or a different target.
+
+### 13.ar.562 Nsight Systems on the default path: 1.3 ms of idle GPU time a block, mostly gaps between about 130 eager kernels outside the verify graph
+
+`runs/native_nsys_default`: the default path (three graphs) under `nsys profile --trace=cuda,nvtx
+--cuda-graph-trace=node`, capture window of 16 blocks, one rank (the eight ranks wrote into one report
+file; any rank serves), `nsys export --type sqlite`, analysis `nsys_gaps.py` and `nsys_sequence.py` in
+that directory. Run beside no other GPU job (the co-tenant training pipeline had finished; the idle
+inference service was resident). The independent gate passed in the run. The profiler adds about
+0.45 ms to a block (8.04 ms against 7.60), so the numbers are shares and locations, not times to report
+as throughput.
+
+| Per block, one rank | Value |
+| --- | ---: |
+| Window | 8.040 ms |
+| GPU busy | 6.716 ms |
+| GPU idle | 1.324 ms |
+| Idle inside the host span `draft_forward_including_refill` | 0.794 ms |
+| Idle inside the host span `target_verify` | 0.349 ms |
+| Idle in gaps under 20 us / 20-100 us / over 100 us | 0.301 / 0.829 / 0.188 ms |
+
+The idle is many small gaps, not a few large ones: 28 gaps a block of about 5.5 us before a
+`vectorized_elementwise_kernel` (0.158 ms), 12 gaps of about 11 us after a `reduce_kernel` (0.133 ms),
+about 37 gaps of 2-5 us before other elementwise kernels (0.09 ms), one gap of 60 us before an NCCL
+all-reduce, one of 60 us before the reset fill kernel. That is the pattern of a host issuing small
+kernels one by one: the GPU finishes each before the next arrives.
+
+Between two verify graphs of one block: 1.06 ms, 127 kernels. Five are graph nodes (217 us of GPU time
+on the GPU). The rest is eager:
+
+| Eager kernel | Calls | GPU time | Idle before it |
+| --- | ---: | ---: | ---: |
+| `reduce_kernel` | 11 | 147 us | 2 us |
+| `static_reset_fill_kernel` | 1 | 108 us | 59 us |
+| NCCL all-reduces (f32, u32) | 1 each | 48 us, 39 us | 61 us, 0 us |
+| `vectorized_elementwise_kernel` | 47 | 46 us | 171 us |
+| `elementwise_kernel` | 34 | 52 us | 23 us |
+| `indexSelectSmallIndex` | 11 | 18 us | 4 us |
+| `_engram_gather_peer_kernel` | 2 | 19 us | 0 us |
+| others | 12 | 13 us | 4 us |
+
+**Reading.** About 2.0 ms a block is spent outside the verify graph. By this trace the GPU is idle
+for 1.3 ms a block, most of it while the host issues about 125 eager launches one by one. Moving those
+launches into graphs, or removing them, is the largest lever left on the host side: up to about a tenth
+of the block. The kernels' arithmetic
+would not change.
+
+**Why it could be wrong.** One capture of 16 blocks with the profiler on; the attribution of the eager
+kernels to code sites is not done yet; the share of each gap that is unavoidable (a value read back
+from the GPU) is not known.
+
+**Verdict: progress** (location and size of the host-side idle). Next: attribute the eager kernels to
+their launch sites and capture the ones that do not depend on values read back from the GPU.
