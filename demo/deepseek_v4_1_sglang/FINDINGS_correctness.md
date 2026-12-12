@@ -25216,3 +25216,33 @@ producer that releases its counter before its last task ends, but not finish 3-8
 
 **Verdict: retracted** (the plain step as a reference speed for the loop). The loop's 112 us a layer is the
 dependency chain's time; making it shorter means removing waits from the chain, not copying the plain step.
+
+### 13.ar.556 Two wait-only build switches pass strict80 and change nothing measurable (negative result)
+
+A read-only code analysis of the dependency waits (13.ar.549-550) proposed five changes; two were not
+usable (one needs eight-block clusters, which cap the plan at 120 SMs; one is written for a single token).
+The other three were estimated at 0.5-2 us a layer each. The two that need no new logic were built as
+default-off build switches and measured in `runs/native_wait_ab`.
+
+| Arm | Switch | tok/s | Block median | Block p90 | Verify median | IDs | Accepted |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| A default | none | 552.41 | 7.597 ms | 7.700 ms | 5.589 ms | 560/560 | 424/650 |
+| B | MoE kernel polls without sleeping (`-DSTATIC_CNT_POLL_NS=0 -DSTATIC_POLL_NS=0`; the attention kernel already does) | 550.84 | 7.629 ms | 7.719 ms | 5.590 ms | 560/560 | 424/650 |
+| C | B plus `FP8_LOADER_ORDER=1`: the first GEMM weight stage is issued before the L2 prefetches of the later stages | 553.34 | 7.588 ms | 7.729 ms | 5.567 ms | 560/560 | 424/650 |
+
+Single runs on an exclusive board, one session, no diagnostics; strict80 passed for B and for C (80/80
+blocks on all eight ranks, run beside the co-tenant jobs before the timing). The arms differ by 0.2-0.5
+percent in throughput and by 0.01-0.04 ms in the medians, inside the spread between runs of this loop
+(548.82 for the default in an earlier session, 552.41 here). The estimate was 1-3 percent.
+
+`gemm_fp8_tile.cuh` keeps the switch `FP8_LOADER_ORDER` (default 0): with it the loop over the stages
+beyond the ring skips the first one and issues its L2 prefetch after the first weight stage. The same
+loads in another order; nothing else changes.
+
+**Why it could be wrong.** One run per arm; a gain of a few tenths of a percent would not show. The third
+proposal (one wait instead of three polled rounds in the output projection's fused quantisation, estimated
+at 0.5-0.8 us a layer) was not built; by this result it would not show either.
+
+**Verdict: negative result.** Neither switch is turned on. Moving single waits by a microsecond or two
+does not change the loop's time: the chain has about twenty hops a layer and each still costs its
+latency. A gain of the size the goal needs has to remove hops or stages, not shave them.

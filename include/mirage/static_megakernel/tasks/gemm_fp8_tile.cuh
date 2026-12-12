@@ -85,6 +85,9 @@ __device__ __forceinline__ void
 #ifndef FP8_STAMP
 #define FP8_STAMP 1
 #endif
+#ifndef FP8_LOADER_ORDER // the first weight stage before the later stages' L2 prefetches (default off)
+#define FP8_LOADER_ORDER 0
+#endif
 #ifndef FP8_POLL_NS // the loader's sleep between reads of x_q's counter
 #define FP8_POLL_NS STATIC_CNT_POLL_NS
 #endif
@@ -109,7 +112,11 @@ __device__ __forceinline__ void
                  uint32_t act_target,
                  uint32_t const *wait0 STAGE_STAMP_PARAM) {
   int const npre = j.nst < SMAX ? j.nst : SMAX;
+#if FP8_LOADER_ORDER // (13.ar.556) stage npre's prefetch follows the first weight stage, below
+  for (int s = npre + (npre > 0 ? 1 : 0); s < j.nst; s++) {
+#else
   for (int s = npre; s < j.nst; s++) {
+#endif
     int const kt = j.kt0 + 2 * s;
     tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);
     tma3_l2(j.wsf, 0, 0, j.rb * j.ktall + kt, EVICT_LAST);
@@ -185,6 +192,13 @@ __device__ __forceinline__ void
     STAGE_STAMP(FP8_STAMP == 1 && s == 0)
     mbar_expect(rt.full0 + 8 * st, tx);
     weights(s, st);
+#if FP8_LOADER_ORDER
+    if (s == 0 && npre > 0 && npre < j.nst) { // (13.ar.556) the first stage's load is out: now its successor's L2 prefetch
+      int const kt = j.kt0 + 2 * npre;
+      tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);
+      tma3_l2(j.wsf, 0, 0, j.rb * j.ktall + kt, EVICT_LAST);
+    }
+#endif
     if (++st == SMAX) {
       st = 0;
       ph ^= 1u;
