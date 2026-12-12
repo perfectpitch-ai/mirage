@@ -24145,3 +24145,477 @@ per block (`majflt`, `minflt`), to settle it.
 **Both arms above ran while another user's job held all eight GPUs** (from 03:11 on 2026-12-12): their
 median blocks were 71.9 and 71.4 ms, so their timings say nothing about speed, only the gate results and
 the slow-block counts do.
+
+### 13.ar.500 FlashMLA OQ T=6: fix the MoE handoff; replace the exact-KV bridge with one fused gather
+
+Configuration: 8×B300, position 27992, token 201, T=6, OQ path with shipped FP8 `wo_a` weights and scales, legacy window KV. The OQ branch ran MoE but published its **inputs** (`xx`, `R`) to the next attention; use the ordinary MoE launch and its `mR`/`mX` handoff instead, including the Engram residual and norm conventions.
+
+| Verification | Result / artifact (under `runs/`) |
+| --- | --- |
+| Short independent serial gate | `e2e40_fmlalink_gw0u7bsl.3XJBF8`: first token 201 → **361** (expected 361), **35/35 IDs** including anchor, 6 blocks, **23/30** accepted |
+| Long independent serial gate | `e2e40_fmlalink_wnxq57ef.w6Ko65`: IDs 0–217 match, first fork at offset 218 (block 43, verify row 2, input position 28209): **24860 vs 3591** |
+| Same-state fork audit | `e2e40_fmlalink_93wbrq8k.EBH9X9/verify_branch_audit.json`: all six full-vocabulary rows bit-exact versus the same FlashMLA implementation run serially, 51/51 recorded commit-state checks equal, rank 0; row 2 logits 30.25 for 24860 and 28.0 for 3591 |
+| Add BF16 rounding before Q RoPE | `e2e40_fmlalink__hufixvb.LQixPv`: first mismatch moves back to offset 16; rejected/reverted |
+| Fix physical compressed row lookup | Per-token page-table row instead of always row 0; synthetic boundary/remap check T=1/6/8 passed. `e2e40_fmlalink_axxa1yqw.l8OhNr` still forks at offset 218 |
+
+**Retractions.** The statement that the compared live layer inputs were identical was based on a stand-in `w["x"]`; the new captures check live argument pointers against kernel bindings. The alleged 596 threshold ties were zero padding beyond the eligible score prefix. Stable descending selection over the 13,996 eligible scores, with tie by position, reproduces all 512 selected IDs in each arm. With the MoE handoff fixed the L2 intersection rises from 410 to 493/512, not to exact equality. The old mismatch diagnostic prints the bonus row (5 in block 43), not the first differing accepted row (2). The same-state audit above gives the correct row's logits. This is not evidence of a wrong top-k implementation or speculative position offset.
+
+On one SM103 device, `flashmla_frozen_operands_7a06bf2a.py` verifies the FP8 path reproduces the saved attention output bitwise before comparing against an FP64 oracle. For L2 row 0 with 128 window + 512 compressed keys fixed, FP8 cache decode has relRMS **0.492%** to the exact operand oracle, BF16 sparse FlashMLA with no compressed KV requantization **0.163%**. At L0 the two kernels output the same 4096 elements bitwise. This does not attribute the later token fork to requantization alone.
+
+Single-card, six live queries, CUDA Graph replay (no weights, TP, or other model layers):
+
+| Operator including preparation | Replay median |
+| --- | ---: |
+| FP8 KV bridge (unfused) | 166.02 µs |
+| Exact BF16 KV bridge (unfused) | 157.80 µs |
+| Exact BF16 KV bridge + fused Triton gather/decode | **68.19 µs**, 2.31× versus unfused BF16 |
+
+ABBA fused run `fmla_unpack_gate.9fM0z9/gate.log`: 24,576/24,576 output entries bit-exact before and after a live remap. Integrated opt-in (`DSV41_SA_FLASHMLA_OQ=1 DSV41_FLASHMLA_EXACT_COMPRESSED=1 DSV41_FLASHMLA_FUSED_KV=1`) verified in `flashmla_integrated.f9zQtj/gate.log`: eager and graph bit-exact; only the remapped row changes, maximum per-row oracle relRMS 0.1741%. `flashmla_op_profile.B6dfbo/` has the Nsight Systems traces: prior unfused BF16 is 66 kernels/replay including 14.34 µs in sparse attention itself. Nsight Compute `flashmla_unpack_ncu.f3fPrT/reports/full_t6.ncu-rep` for the fused gather: 6.24 µs, 38 regs/thread, 0.86 waves/SM, 50.72% achieved occupancy, 0.81% DRAM throughput in that profile. None of these are end-to-end tok/s.
+
+**Verdict: progress, opt-in only.** Full exact-KV TP8 gate did not reach inference after NVLS multicast bind failed (CUDA 401); reproduced with standalone `flashmla_tp8_smoke_7a06bf2a.py`, no model. Turning off NVLS makes the required symmetric-memory multicast pointer unavailable. No changes to system services or other jobs; no full correctness or throughput claim for the new bridge. Re-run the original TP8 gate after multicast works, then strict80 before benchmark qualification.
+
+### 13.ar.501 FlashMLA Q prep and inverse RoPE fusion: 67.65 to 24.61 us on one B300
+
+Opt-in `DSV41_FLASHMLA_FUSED_ROPE=1` alongside exact compressed BF16 attention and the fused KV bridge. Sum Q projection parts in FP32 in part order, apply each row's live RoPE, and store the padded BF16 query. The output kernel applies inverse RoPE and writes the compact tail input directly. Preserve the existing FlashMLA arithmetic, including which products round separately versus use FMA; this is not a claim of arithmetic equivalence to the native megakernel.
+
+| Gate or arm | Result |
+| --- | --- |
+| Single GPU, T=6/T=8, distinct positions, non-identity phases, 3 K parts | Q tensor bit-exact; 24,576/24,576 and 32,768/32,768 attention outputs bit-exact versus the unfused bridge. Eager/graph and live row-2 page + position remap pass. |
+| T=6 CUDA graph ABBA, fixed fixture with fused KV bridge, 7 groups of 128 replays per process | 67.646 / 24.611 / 24.614 / 67.647 us median per replay, **2.75x** for this operator slice. |
+
+Artifacts: `runs/flashmla_rope_regression.lohYvK` and `runs/flashmla_rope_abba.sjSwqW`. Reproducible parity test: `python demo/deepseek_v4_1_sglang/correctness/test_flashmla_kv_bridge.py` on SM103. Timings exclude projection, TP, and all other model layers; T=8 validated for parity, not timed. **Progress, not a decode throughput claim.** Defaults unchanged. Full exact-KV TP8 correctness remains unverified: standalone smoke fails NVLS bind with CUDA 401; the installed PyTorch also rejects explicit `set_backend("CUDA")` (`runs/tp8_cuda_backend.i3IbfE`).
+
+### 13.ar.502 Offline audit of the old FlashMLA fork at position 28209
+
+Compare the logged scores for IDs 3591 and 24860 in `runs/e2e40_t6_serial800.Cwp6jW/serial_audit/p28209.json` (`topk`) and `runs/e2e40_fmlalink_93wbrq8k.EBH9X9/verify_branch_audit.json` (select `position == 28209`, then `serial_top8`). Both records have input ID 361; the second is verify row 2 of block 43.
+
+| Path | logit 3591 | logit 24860 | 3591 minus 24860 |
+| --- | ---: | ---: | ---: |
+| Independent native serial | 29.25 | 29.125 | +0.125 |
+| Old FlashMLA bridge, same-build serial replay | 28.0 | 30.25 | -2.25 |
+
+**Progress (offline only):** The relative score moved by -2.375. The FlashMLA audit's batched and same-state serial logits are bit-exact on this row. These are two histories, not a controlled equal-KV operator comparison; this evidence does not attribute the shift to KV requantization, index selection, or a given layer. It is not a result for the latest exact-compressed path: the latest model-free TP8 repro (`runs/flashmla_tp8_recheck.FRSVKQ/smoke.log`) fails NVLS bind with CUDA 401 before model execution.
+
+### 13.ar.503 TP8 NVLS CUDA 401 isolated to fabric partition initialization
+
+Model-free eight-rank probe, NVLS enabled, same installed PyTorch and CUDA driver 620.70.06. Run `venvs/sglang/bin/python -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=8 runs/flashmla_tp8_smoke_7a06bf2a.py` from the worker project parent with `NCCL_NVLS_ENABLE=1 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NVLS OMP_NUM_THREADS=1`. Select each already-installed NCCL using process-local `LD_PRELOAD`. Both arms ran serially under `runs/gpu_experiment.lock`; GPU compute context lists matched before and after each probe. No launch reached model inference.
+
+| NCCL loaded | First failing NCCL site | Probe status |
+| --- | --- | --- |
+| Wheel 2.30.7+cuda13.3 | `nvlsAllocateMem`, 2 MiB multicast bind, CUDA 401 | exit 1, 0/8 ranks ready |
+| Toolkit 2.32.6+cuda13.5 | `ncclMcGroupBuildPartitions`, CUDA 401 | exit 1, 0/8 ranks ready |
+
+**Verdict: negative result for switching NCCL; infrastructure blocker isolated, not repaired.** Fabric Manager shows `cannot find exporter GPU` for partition 57082 during both probes (08:39:49 and 08:40:02 UTC, 2026-12-12), immediately followed by `All GPUs in the partition need to be reset to recover`. Older FlashMLA ran to a verify block at 06:47 UTC; Fabric Manager's current invocation became active at 06:49:08 UTC, and the earliest matching fabric error found that day was 06:51:19 UTC. This is a timeline, not proof of why the service restarted or of the initial trigger. `nvidia-smi` registration `Completed/Success` does not verify that multicast team creation works. No system changes or co-tenant process actions were taken.
+
+Artifacts: `runs/nvls_library_compare.YooRha/{wheel,toolkit}.log` and `fabric_errors.txt`. Recovery is an operator action: drain the affected partition and recover/reset it, or provide an equivalent healthy TP8 node. Accept recovery only when the unchanged default-library smoke passes all eight ranks: `all_reduce` sum 36, nonzero symmetric-memory multicast pointer on every rank, final barrier completes. Only then resume the full FlashMLA gate; disabling NVLS is not a fix for this decode path.
+
+### 13.ar.504 NVLS multicast restored after GPU reset on the same node
+
+Re-ran the unchanged model-free TP8 probe from §13.ar.503 after the operator reported completing the GPU reset. Default NCCL 2.30.7+cuda13.3, `NCCL_NVLS_ENABLE=1`, no `LD_PRELOAD`; same OS boot. Serialized with `runs/gpu_experiment.lock` at 09:07 UTC. Artifact: `runs/flashmla_tp8_postreset.1hiaip/smoke.log`.
+
+| Check | Result |
+| --- | --- |
+| Default NCCL initialization and all-reduce sum 36 | 8/8 ranks |
+| Nonzero symmetric-memory multicast pointer and final barrier | 8/8 ranks |
+| CUDA 401 / NCCL bind failure | Not observed; exit 0 |
+| GPU compute contexts before and after | None |
+
+**Verdict: fixed for the reproduced NVLS initialization failure.** Restored without switching NCCL libraries or disabling multicast. This is a model-free recovery check only; full exact-KV FlashMLA precision and decode throughput are separate gates.
+
+### 13.ar.505 Exact-compressed FlashMLA reaches TP8 inference but fails independent precision at position 28082
+
+Run `runs/e2e40_fmlalink_4jw0dwi9.ZcG7By` using the standard 130-block gate with `DSV41_SA_FLASHMLA_OQ=1 DSV41_FLASHMLA_EXACT_COMPRESSED=1 DSV41_FLASHMLA_FUSED_KV=1 DSV41_FLASHMLA_FUSED_ROPE=1`, original FP8 projection, post-reset NVLS. The normal build and inference proceeded; error is not CUDA 401. The first token (361) and offsets 0–90 agree, mismatch at offset 91: block 18 (zero-based), verify row 2, position 28082, input 6177. In the aborted run, the saved 19 blocks contain 70 accepted drafts out of 95 proposals, not a full-run acceptance result.
+
+| Path | logit 396 | logit 201 | selected |
+| --- | ---: | ---: | ---: |
+| Independent native serial, `runs/e2e40_t6_serial800.Cwp6jW/serial_audit/p28082.json` | 28.875 | 28.5 | 396 |
+| Candidate FlashMLA, actual failing row | 28.625 | 28.625 | 201 |
+
+**Verdict: negative precision gate.** The BF16 logits tie in the candidate, not the reference. Changing tie-break rules would mask the observed upstream numerical change. This is a different and earlier fork than the old path's 28209; the long gate did not reach 28209. Position and input ID match; prior KV/tensor bytes and arithmetic are not controlled across the two histories. Next replay the exact block with the current same-state branch audit before assigning a cause. No performance qualification or default change.
+
+### 13.ar.506 Block-18 exact-compressed FlashMLA fork reproduces in same-state serial
+
+Re-ran §13.ar.505 settings at the same capacity (`requested_last=28798`) with `DSV41_VERIFY_BRANCH_AUDIT=18`. Artifact: `runs/e2e40_fmlalink_epo482h6.3rY01Z/verify_branch_audit.json`.
+
+| Check (rank-0 recorded report) | Result |
+| --- | --- |
+| Six verified rows, same-state batch vs sequential full-vocabulary logits | 6/6 bit-identical |
+| Layer output checks in same-state replay | No recorded first forks |
+| Valid committed state checks after block | 51/51 equal |
+| Position 28082, input 6177, row 2 | Both select 201; logits for 201 and 396 both 28.625 |
+
+**Progress: this block's error survives serial replay; not evidence of a verify-row mapping bug.** This diagnostic exits after the one block and does not perform strict80's joint all-rank assertion. It does not control historical cache bytes across FlashMLA and native histories. Next compare actual graph-bound layer inputs for equal positions and input tokens in serial trajectories, then isolate the first differing operator on frozen inputs.
+
+### 13.ar.507 First measured fork is within L0 window attention or its projection tail
+
+Matched serial captures at token 6177, position 28082, T=6, capacity 28798, all eight TP ranks. `runs/flashmla_serial_pair28082.xaks2qvc/{run.sh,arm.sh,compare.py,comparison.json}`; native selected 396, candidate 201. Both use FP8 `wo_a` (the loader stores E4M3 payload as `torch.uint8`, with separate E8M0 scale chunks). Native arm passed its serial reference, FlashMLA arm exited at the expected fork.
+
+| Target | Native vs candidate |
+| --- | --- |
+| Actual graph-copied L0 inputs and L0 projection scratch (`x_q`, `wq_a_part`, `qr_q`, `wq_b_part`, `wkv_part`) | Bit-identical on 8/8 ranks |
+| L0 full window backing and sink | Bit-identical on 8/8 ranks |
+| L0 MoE input after attention/post, normalized x and HC residual R | Relative RMS 1.33537% and 0.86592%, respectively, on all ranks |
+| First different backbone layer input | L1 on 8/8 ranks |
+
+**Progress:** the earliest observed output difference appears already within L0 window-only attention or its projection/post tail. Compressed KV/top-k cannot explain that L0 difference; this does not say how much each later layer contributes to the final logit shift. Equal backing bytes are not by themselves a measurement of the effective read indices. The next single-GPU check reconstructs the serial row table from the actual position and harness mapping and compares attention on frozen operands at the native `o_q` quantized boundary, before `wo_a`.
+
+### 13.ar.508 Frozen L0 pre-wo_a replay: native query rounding and key traversal
+
+`runs/flashmla_l0_operator28082.VuYKGM/replay.py`, T=6 production serial row 0, position 28082, eight saved rank operands replayed on one SM103. Same query parts before RoPE, exact same packed window, reconstructed serial row indices, same sink and position. Compare to captured native pre-wo_a E4M3 codes plus per-group E8M0 scale (require both to match). Query-only contract aligns the BF16 rounding before RoPE and native FMA operand order; the reference inverse FMA is also used for the manual arms. The live-q/manual-inverse control reproduced the live bridge counts with the original window order for all ranks.
+
+| Arm | Matching pre-wo_a elements (out of 32768) |
+| --- | ---: |
+| Current bridge | 31653 |
+| Native RoPE arithmetic and BF16 query pre-round, incoming window order | 32484 |
+| Same RoPE contract, native oldest-first window traversal | 32281 |
+
+**Progress, not a complete numerical fix.** Native RoPE plus traversal matched the frozen row on six ranks; two still differ. The source shows native attention visits `wr[W-1-i]` and rounds completed Q before rotating it. The new opt-in `DSV41_FLASHMLA_NATIVE_ORDER=1` ports these contracts without changing the default or the FP8 projections. Full-network effect and later compressed layers still require qualification; this same-operand result is stronger than the earlier ad hoc Q-round-only experiment at a different fork, not a reversal of its E2E outcome.
+
+### 13.ar.509 Correction and live validation of native-order FlashMLA L0 replay
+
+**Retracted:** §13.ar.508 says six ranks match exactly. The exact rank set is **3–7 (5/8)**; ranks 0–2 differ. Aggregate exact codes plus scales with native RoPE and oldest-first is 32,281/32,768, lower than the native-RoPE/newest-first control (32,484/32,768), though both beat the old bridge (31,653/32,768). Traversal alone is not a uniform win and output reduction equivalence is not established.
+
+With `DSV41_FLASHMLA_NATIVE_ORDER=1 DSV41_FLASHMLA_FUSED_ROPE=1`, the actual bridge's Q and window indices exactly match the native arithmetic and order oracle on the eight frozen inputs, and eager/graph output matches the manual oldest-first arm on all ranks. See `runs/flashmla_native_order_gate.UYxBBZ/{live.log,results.json}`. With native-order disabled, the existing compressed-KV T=6 and T=8 eager/graph and remap regression passes (`regression.log`); that test does not qualify native-order compressed numerics. Defaults unchanged.
+
+### 13.ar.510 Native-order bridge fails the independent gate earlier
+
+`runs/e2e40_fmlalink_7qq9qlzu.ikBWqp` with exact compressed KV, fused gather/RoPE and `DSV41_FLASHMLA_NATIVE_ORDER=1`, 130-block independent gate. Startup and token 0 passed. First mismatch: generated offset 16, block 2 row 4, position 28007, input 362, 9359 vs 12947. Candidate scores 27.875 vs 27.5. Serial reference: `runs/e2e40_t6_serial800.Cwp6jW/serial_audit/p28007.json`. Aborted trace contains 8/15 accepted drafts, not a qualified comparison.
+
+**Negative result:** matching Q rounding and window order is not a model precision fix. Keep defaults unchanged; do not use this switch as a qualified candidate. Inspect the first L0 pre-projection difference on frozen inputs by varying only softmax tile normalization and PV probability rounding. The contending service appeared during the full run; do not use any timing from it.
+
+### 13.ar.511 Native per-half online normalization and BF16 P reproduce 32766/32768 L0 activation codes
+
+Same frozen rank operands, position 28082, Q rounded/rotated in native order, exact oldest-first window KV. One-GPU arithmetic probe, `runs/flashmla_l0_pv_rounding.qXpaXD/{replay.py,results.json}`. Compare native pre-wo_a FP8 bytes with scale equality required.
+
+| Normalization | Probability precision for PV | Matches / 32768 |
+| --- | --- | ---: |
+| 128-key global | FP32 | 32063 |
+| 64-key online halves | FP32 | 32063 |
+| 128-key global | BF16 | 32485 |
+| 64-key online halves | BF16 | 32766 |
+
+**Progress:** same inputs and same scale+bias; the combination reproduces all scales and all but two codes (both rank 2). Native `sparse_attn.cuh` does this BF16 rounding after each 64-key half maximum, with an FP32 sum, rescaling accumulated O between halves. This experiment is a torch arithmetic probe, not the shipped FlashMLA kernel or exact MMA reproduction. The next diagnostic matches native m16n8k16 instructions and accumulation order on the same operands; do not claim whole-model precision from this one row.
+
+### 13.ar.512 Frozen L0 replay matches all 32768 pre-wo_a codes with native MMA ordering
+
+Artifacts: `runs/flashmla_l0_mma_exact.nDaFWT/{probe.cu,build.log,replay.py,results.json}`. Standalone `nvcc -O3 -arch=sm_103a`, one B300, production serial row at position 28082 (input 6177), all eight ranks' operands replayed consecutively. Keep the same packed KV decode, oldest-first indices and native query/inverse RoPE contracts as §511. Use the native `mma.sync.aligned.m16n8k16` accumulator sequence, two 64-key online max steps, BF16 P, FP32 denominator and the same sink. No model execution is involved.
+
+| Check | Result |
+| --- | --- |
+| Pre-wo_a FP8 codes plus required matching scales | 32768/32768; all 8 saved ranks |
+| Per-32 E8M0 scales | 1024/1024 |
+| Eager and CUDA Graph raw BF16 O | Bit-identical on all fixtures |
+| Probe QK vs torch FP32 matmul | relRMS 1.329e-7 to 1.580e-7 by rank |
+
+**Progress:** this reproduces the native boundary on the observed failing position, including the two codes left by the torch arithmetic probe in §511. The probe changes QK and PV accumulation together; it does not attribute the last two mismatches exclusively to either instruction sequence. This probe is not a repaired FlashMLA backend, has not been timed, and does not qualify compressed attention or the full model. GPU context lists were unchanged; no system or co-tenant action.
+
+### 13.ar.513 Frozen compressed L2 attention matches native 4096/4096 activation codes
+
+One SM103, production first-step rank-0 operands at position 27992, 128 window and 512 valid compressed keys. The native output from the first-call snapshot matches the producing run's raw FP8 buffer before use as the reference. Replay uses that run's Q projection parts, row-0 window table, selected compressed IDs and row-0 identity page mapping, offline exact E2M1 × E4M3 decode. Compile and launch artifacts: `runs/flashmla_l2_native_split.2l3Rm2/{probe.cu,replay.py,build.log,results.json}`. The generated native L2 specialization has one window plus four compressed 128-key splits; each uses two 64-key online maxima with BF16 P and the native m16n8k16 accumulation. The FP32 numerator and denominator are combined in native split order.
+
+| Gate | Result |
+| --- | --- |
+| Pre-wo_a FP8 codes with matching scales | 4096/4096 |
+| E8M0 scales | 128/128 |
+| Raw BF16 attention output, eager vs graph | Bit-identical |
+
+**Progress:** reproduces compressed arithmetic on this frozen L2 row, not an E2E or performance qualification. Separate opt-in staged reference under `DSV41_FLASHMLA_NATIVE_CORE=1` combines the diagnostic arithmetic with the existing fused KV bridge, native RoPE, and unchanged FP8 projections. It intentionally replaces the stock FlashMLA attention call for diagnostic comparison; its latency is not the earlier stock FlashMLA latency. Full live tables, additional layers and rows require the next gates before deciding what to port or optimize.
+
+### 13.ar.514 Integrated native-arithmetic reference passes T6/T8 on real L0/L2 inputs
+
+`runs/native_oq_live_gate.hsMOtd/{gate.py,operator.log}` runs the actual multi-row bridge with `DSV41_FLASHMLA_NATIVE_CORE=1 DSV41_FLASHMLA_NATIVE_ORDER=1 DSV41_FLASHMLA_EXACT_COMPRESSED=1 DSV41_FLASHMLA_FUSED_KV=1 DSV41_FLASHMLA_FUSED_ROPE=1`. SM103, frozen production L0 at position 28082 (eight ranks' operands) and L2 at 27992 (rank 0 operands); replicate that reference row across T lanes, then change only row 2's position/window and, for L2, its selected-ID mask and page table in place.
+
+| Layer / physical rows | FP8 activation codes with matching per-group scales |
+| --- | ---: |
+| L0 T=6, ranks 0–7 | 196608/196608 |
+| L2 T=6, rank 0 | 24576/24576 |
+| L0 T=8, rank 0 | 32768/32768 |
+| L2 T=8, rank 0 | 32768/32768 |
+
+**Progress:** every arm passes eager/graph and isolated live-row remap, including no changes on other rows. The first harness (`runs/native_oq_live_gate.LW6C6i`) passed L0 but addressed the L2 sink under the wrong dump key, so its L2 failure was in the harness, not CUDA. A repeated-row fixture plus one remap is not the model's six distinct verify rows. This replaces the stock FlashMLA kernel only in the opt-in diagnostic route. No model-level, speed or stock FlashMLA qualification.
+
+### 13.ar.515 Nsight Systems staged reference trace: L2 compute, not KV unpack, dominates
+
+`runs/native_oq_nsys.i7yapozm/{trace.py,trace.nsys-rep,kernels.csv}`; T=6 frozen L2 production fixture. Check exact pre-wo_a codes and scales first; capture 32 CUDA Graph replays with `nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop`. Single SM103, co-tenant context on another GPU. Node-duration sums are not end-to-end time or a measured stock-vs-reference speed comparison.
+
+| Graph kernel | Median traced duration |
+| --- | ---: |
+| QK | 8.896 us |
+| 64-key probabilities | 6.624 us |
+| Split combine | 5.632 us |
+| PV | 4.320 us |
+| KV unpack | 2.848 us |
+| Query and inverse RoPE (64 nodes pooled) | 1.344 us per node |
+
+**Progress:** sum of traced node durations is 32.732 us per replay including small copies. The staged reference establishes a numerical contract, not a throughput change. Validate end-to-end before optimizing its boundaries or porting the arithmetic into stock FlashMLA.
+
+### 13.ar.516 Stock FlashMLA repeats the independent TP8 divergence under light co-tenancy
+
+`runs/flashmla_correctness_pair.c1j1b69e/{run.sh,gate.py,stock.log}`; full 130-block request, untouched stock FlashMLA kernels inside the experimental bridge (exact compressed BF16 sparse attention, stock FP8 window decode, original FP8 projections). `DSV41_FLASHMLA_NATIVE_CORE=0 DSV41_FLASHMLA_NATIVE_ORDER=0`. All eight GPUs sampled 0% before launch, minimum free VRAM 273195 MiB, one idle co-tenant GPU context left untouched. The independent serial prefix and actual acceptance gate are unchanged.
+
+| Check | Result |
+| --- | --- |
+| First token | 361, matches |
+| First divergent ID | Offset 91, block 18 row 2, position 28082; 201 instead of 396 |
+| Failing-row BF16 scores | 201 and 396 both 28.625 |
+| Aborted trace | 19 blocks, 70/95 accepted, not a full acceptance result |
+| After teardown | No same-UID GPU contexts |
+
+**Negative result:** independently reproduces §13.ar.505. Do not count this stock backend as precision qualified, change tie-break, or benchmark the failed path. No strict80 follow-up for this arm. The separate staged native-arithmetic reference is the next arm of the serialized chain; its result must be reported separately.
+
+### 13.ar.517 Staged native-arithmetic reference passes independent serial800/spec130
+
+`runs/flashmla_correctness_pair.c1j1b69e/native.log`, model output and trace in `runs/e2e40_fmlalink_xcijj02x.1G9pJU`. Same shape, fixture, context, and FP8 projection as the stock arm in §516, with `DSV41_FLASHMLA_NATIVE_CORE=1 DSV41_FLASHMLA_NATIVE_ORDER=1`. This is the separate staged CUDA reference, **not a pass for stock FlashMLA**. Full 130 blocks completed.
+
+| Check | Result |
+| --- | --- |
+| Anchor-inclusive ID sequence vs independent serialized output | 560/560 identical |
+| Actual draft acceptance | 424/650, equal to spanbase |
+| `anchor_pos` vs spanbase | 130/130 equal |
+| `anchor_token` vs spanbase | 130/130 equal |
+| `draft_tokens` vs spanbase | 130/130 equal |
+| `target_predict` vs spanbase | 130/130 equal |
+| `correct_drafts` vs spanbase | 130/130 equal |
+| `bonus_token` vs spanbase | 130/130 equal |
+| `accept_len` vs spanbase | 130/130 equal |
+
+**Progress: independent end-to-end precision gate passes.** Native-reference strict80 is a separate gate launched next in the same chain, not yet qualified by this entry. Admission sampled all GPUs at 0% utilization and allowed an idle co-tenant context; no formal timing claim.
+
+### 13.ar.518 Staged native-arithmetic reference passes strict80 on all eight ranks
+
+`runs/e2e40_fmlalink_8lh78411.CS144n/verify_blocks_audit.jsonl`; opt-in settings as §13.ar.517, `DSV41_VERIFY_BRANCH_AUDIT=-3`, T=6, 80 measured correctness blocks. `runs/flashmla_correctness_pair.c1j1b69e/native.strict.log` exits 0. Kept the same independent ID reference while auditing actual committed state and restoring the batched trajectory after each replay.
+
+| Gate | Result |
+| --- | --- |
+| All-rank strict80 | 80/80, each with 8/8 rank checks true |
+| Six full-vocabulary batch vs same-state serial rows and all 40 layer outputs | All pass |
+| Valid committed window/compressed/index/compressor state | All pass |
+| Independent emitted ID prefix in this strict run, including anchor | 362/362 |
+
+**Verdict: staged reference precision qualified for this T=6 fixture**, alongside §13.ar.517's 130-block independent gate and full proposal/acceptance records. Stock FlashMLA remains unqualified (see §516). No default change or performance qualification. GPUs sampled 0% before launch with an idle context on GPU 0; no own CUDA contexts remained after teardown.
+
+### 13.ar.519 Defer diagnostics JSON: 358.2 to 393.5 / 391.4 tok/s on the native path
+
+`/opt/dlami/nvme/saboxu/runs/native_traceio_abba.qwv51vy6`; TP8 B=1/T=6, `DSV41_SPEC_DEFER_TRACE_IO=0` vs `1`, blocks 16–111, 409 emitted tokens, Nsight/NVTX disabled, same resident co-tenant context and preflight at 0% GPU utilization. Candidate writes identical JSON once after the loop instead of serializing the accumulated prefix twice per block. Online independent reference check is unchanged.
+
+| Arm | Tokens/s | Median block (ms) | p90 (ms) |
+| --- | ---: | ---: | ---: |
+| A1 | 358.15 | 10.465 | 15.970 |
+| B1 | 393.52 | 9.357 | 13.214 |
+| B2 | 391.43 | 9.404 | 13.844 |
+
+**Progress:** every completed arm had the same independent 560 IDs, 424/650 real accepts and all 130 proposal/target/accept/bonus records equal. A2 was explicitly cancelled at the user's direction via its exact torchrun PID; no same-UID GPU clients remained. Do not describe this as completed ABBA or a kernel speedup: A1/B1 verify medians were 6.265/6.261 ms. Report the harness I/O improvement, not a change to service arithmetic. Continue with deferred trace I/O for both arms of later native runs.
+
+### 13.ar.520 Native verify entry fence removal is neutral in the first A/B; verify timing breakdown
+
+`runs/native_verify_prep_sync_ab.232ghee0`, A/B differs only in `DSV41_SPEC_SKIP_VERIFY_PREP_SYNC`. Deferred trace I/O in both arms. The device drain in `step()` before the rank barrier, reset, and replay remains. Both pass 560/560 independent IDs, 424/650 accepted, all 130 trace records. No stricter gate or default promotion for this toggle. One idle co-tenant context on GPU 0, preflight utilization 0% on all eight cards.
+
+| Arm | tok/s | Median full block | Median verify | Verify p90 |
+|---|---:|---:|---:|---:|
+| A | 390.25 | 9.315 ms | 6.256 ms | 6.338 ms |
+| B | 390.51 | 9.420 ms | 6.269 ms | 6.333 ms |
+
+**No speed claim:** +0.07% throughput, mixed full-block and verify spans. Repeat only if pursuing this change, with two further A/B pairs under the updated policy. For prioritization, re-join the existing T6 (`/tmp/nsys_base/prof.sqlite`, `/tmp/nsys_node/prof.sqlite`) trace using NVTX rank and CUDA graph device intervals; 16 captured blocks, 8 ranks. Pooled block medians: `target_verify` 6.686 ms, verify-prep graph 0.133 ms, main 40-layer graph 5.120 ms, gap between graph executions 1.183 ms. Gap includes Engram, reset, rank coordination and launch dependencies, not purely idle GPU or additive host work. Rank-0 outside-graph GPU activity union in `target_verify` median 0.376 ms, uncovered median 1.012 ms. Medians are separately evaluated and need not sum. `target_reset` is nested, not additive. Rank-0 f32 barrier and u32 reset rendezvous kernel medians 127.2 and 42.5 us; max 16.778 and 2.395 ms respectively, including rank arrival wait. CUDA API sync time overlaps GPU execution and is not added.
+
+Node trace validates 40 attention (`225280` dynamic shared bytes) and 40 MoE (`226304`) graph nodes each block, alternating. Rank-0 node-duration sums average 3.801 and 3.540 ms, about 52:48, with overlap; not elapsed time. Attention L20 157.84 us, L2 148.50 us, L32 146.32 us vs median layer 83.22 us, all node-trace medians. Neither the layer-kernel split nor the CUDA API time identifies costs of sparse attention, indexer, projection, or intrinsic NCCL bandwidth. Keep graph-level Nsight for wall times, use frozen-operand/operator or in-kernel stage measurements for that next attribution, not distributed kernel replay.
+
+### 13.ar.521 Verify graph boundary details: 94 us input submission, 125 us greedy readback
+
+Re-join rank-0 `target_verify` NVTX to the two CUDA Graphs in `/tmp/nsys_base/prof.sqlite`, 16 blocks. `runs/native_verify_l2_l20_stamps.v5fmx6gq/analysis/verify_boundary_graph_trace.json` saves the per-block start/end-derived intervals. Medians: 93.9 us from verify range entry to prep graph start, 125.2 us from main graph end to verify range exit. Selected CUDA events: head 48-byte H2D actual copy 1.60 us, graph launch API 24.69 us; tail argmax `reduce_kernel` 29.38 us, 48-byte D2H actual copy 3.74 us, D2H submission API 29.05 us, trailing device sync API clipped after graph end 10.44 us. API and GPU events are not additive. The preceding A/B removed a different synchronization (before main graph), so the neutral result does not test the tail.
+
+**Diagnosis, not a measured optimization:** candidate head change is preallocate pinned token-ID staging and copy asynchronously on the verify stream (do not reuse before the copy). Candidate tail is keep FP32/BF16 logits and greedy tie semantics unchanged, graph-capture the same argmax followed by a fixed pinned D2H result and consume it after one completion event. A copy alone or a graph capture does not make the unavoidable CPU dependency overlap; device acceptance/commit can reduce it only if the producer→consumer and all rank publication order are preserved. Even eliminating both entire measured boundary spans would be only about 0.22 ms/block, not a substitute for reducing the main graph's 5.12 ms.
+
+### 13.ar.522 Native T6 verify layer timestamps and first graph-tail readback gate
+
+Native L2/L20 task timestamps: `runs/native_verify_l2_l20_stamps.v5fmx6gq/{result.json,analysis/summary.py}`. Four batches (16/17/32/64) × eight ranks × two layers, 64 samples, original 79 PDL edges. Independent IDs 560/560, 424/650 actual accepts, base trace records match. Schedules and task queues match the uninstrumented control. Times below are median **completion offsets from the first task**, not additive work or isolated durations. Task lifetimes include producer polling. Other tenants were active; these are diagnostic stamps, not throughput.
+
+| End-of-stage offset | L2, us | L20, us |
+| --- | ---: | ---: |
+| Q/KV projection | 19.552 | 20.192 |
+| Indexer score | 64.032 | 66.640 |
+| Indexer top-k | 79.056 | 93.088 |
+| Sparse attention | 94.400 | 104.928 |
+| Output projection and rank sum | 105.184 | 116.608 |
+| mHC / end of tasks | 116.368 | 125.360 |
+
+The larger L20 delay shows up between the score and top-k completion landmarks. Profile L20 top-k with frozen representative inputs before attributing the entire delay to compute; overlapping tasks and waits are not isolated here.
+
+Graph-tail experiment `DSV41_SPEC_GRAPH_ARGMAX=1`: original Torch argmax over six FP32 logit rows, fixed CUDA and pinned CPU int64 IDs, same-stream completion event; old PDL, barriers, reset and CPU accept/commit retained. `runs/native_graph_argmax_gate.vg8tnx44/short.log` passed 8/8 CUDA Graph replays with changing winners in all rows, tied maximum choosing the smaller token ID, poisoned destinations, and unchanged addresses. This did **not** verify the full model graph topology. Initial TP8 admission returned 75 (GPU 1 samples 88%, 87%, 86%, 9%, 17%); no TP8 launch or failure observed on this attempt. Separate bounded continuation `runs/native_graph_argmax_tp8.rqzfs2pk` runs TP8 independent and strict gates before any adjacent A/B. No speed claim or default change yet.
+
+### 13.ar.523 Native graph argmax and pinned readback pass independent and strict80 gates
+
+`runs/native_graph_argmax_tp8_fixed.l5envna3` with `DSV41_SPEC_GRAPH_ARGMAX=1 DSV41_SPEC_ARGMAX_AUDIT=1`, native T6 TP8, deferred diagnostic JSON. Both runs confirmed the capture's full-completion readback dependency and retained 79 programmatic layer edges. Legacy per-row argmax was checked in audit mode on the candidate's actual verify logits. The earlier runner failure was shell template interpolation before inference, not a model error; the corrected runner passed.
+
+| Gate | Evidence |
+| --- | --- |
+| Independent spec130 / serial800 | 560/560 IDs; 424/650 accepted; proposal, target, accept and bonus records equal for all 130 blocks (`runs/e2e40_fmlalink_bei26fjd.Y4O9xJ`) |
+| Candidate-enabled strict80 | 80/80 blocks, all 8 ranks and all 6 rows; strict logits, layer and state checks passed; independent prefix 362/362 (`runs/e2e40_fmlalink_v1q2r7b8.4lEQXR`) |
+
+**Verdict: precision qualified for this T6 fixture; throughput pending.** No default change. Correctness ran with co-tenants present and was not used for timing. The adjacent timing A/B was queued separately and deferred while GPU 1/2 repeatedly reached high utilization (near 100% in sampled intervals). No performance claim or extrapolated savings.
+
+### 13.ar.524 Native graph argmax B-only: precision holds, no throughput win established
+
+`runs/native_graph_argmax_b_only.jy5ep2tt`; only B was run, at the user's request. Native T6, graph argmax and pinned readback on, deferred trace I/O, prep sync preserved, diagnostic argmax audit and Nsight off, blocks 16–111. At admission all GPUs sampled 0% five times with an idle resident context; no same-UID GPU processes remained on teardown. The model run `/opt/dlami/nvme/saboxu/runs/e2e40_fmlalink_k24h_c5m.XjJF5V` passed 560/560 independent IDs, 424/650 real accepts and all 130 block record checks; strict80 already passed separately (§523).
+
+| Metric | Prior A (§520, historical only) | B-only |
+| --- | ---: | ---: |
+| Verify median (ms) | 6.256 | 6.209 |
+| Full block median (ms) | 9.315 | 9.309 |
+| Full block p90 (ms) | 15.912 | 20.238 |
+| Decode tok/s | 390.25 | 377.30 |
+
+**No demonstrated speedup:** verify median is numerically ~47 us lower than the historical control, while full-block median is unchanged and p90 and throughput are worse. These are non-interleaved results and do not independently prove a regression or a win. Keep the candidate off by default, do not re-run A for this experiment, and return to the native verify layer hotspots.
+
+### 13.ar.525 Isolated L20 32K top-k: selection/compaction stalls, not HBM saturation
+
+Artifacts `runs/native_l20_topk_32k_i32.51oodu25/{harness,reports,analysis}`. SM103 B300, BF16 scores with one captured production row at n=27993 plus derived fixture rows, not a full 32K model run. The 32768-capacity fixture extends the production score distribution; tested T=6/8 at both capacities 28928 and 32768. Existing L20 dispatch is one CTA for selection and a separate CTA for the candidate mask per row, not multi-CTA position splitting. The harness invokes the native task bodies with all producer counters ready. The first oracle failure was a harness ABI error: NumPy promoted positions to int64, so device int32 reads saw alternating zeros. Corrected to contiguous int32 with descending distinct positions; all four shapes passed exact IDs and mask bytes against the CPU oracle, including ties and invalid suffix. No kernel change for that fix.
+
+| Isolated 32K role | CTAs | NCU duration | DRAM %% peak | Short scoreboard samples |
+|---|---:|---:|---:|---:|
+| Top-512 T6, dry + real | 6 | 80.70 us | 0.067 | 139/228 total |
+| Top-512 T8, dry + real | 8 | 80.58 us | 0.088 | 182/303 total |
+| Candidate mask T6 | 6 | 20.54 us | 0.263 | 6/52 total |
+
+**Progress / diagnosis:** T6 selection allocates ~2 active warps per scheduler, only ~0.14 eligible warps; 120 of the sampled short-scoreboard stalls were at the two SMEM scans in `it_compact` (indexer_topk.cuh:384,393). These are isolated kernel numbers with NCU cache/replay behavior; the dry and real passes serialize here, whereas dry work can overlap score production in the megakernel. Do not add these durations or attribute all layer time to compaction. Next test an exact, coalesced/SMEM-bank-friendly compaction with unchanged cutoff, compare order/ties and mask bytes, then compare release landmarks inside L2/L20. No tok/s gain measured.
+
+### 13.ar.526 Warp-coalesced top-k compaction wins isolated T6/T8 32K operator A/B
+
+`/opt/dlami/nvme/saboxu/runs/native_l20_topk_warpcompact_ab.kih6ap17/analysis/{oracle,timing}.log`. Same two-pass BF16 radix threshold and output key order. Each warp owns a disjoint consecutive range, counts `>` / `==` via ballot, orders the eight warp prefixes and spends the tie budget in increasing position order. No change to score, candidate mask selection rule, storage, counter publication or sparse attention. `IT_WARP_COMPACT=1` is experimental; old scalar scan is the default. 14 CPU-oracle gate cases passed, including all-tied, masked scores and short valid prefixes; both 28K and 32K shapes, T=6 / T=8. Isolated graph timings below are median of seven batches of 64 replays, producer pre-ready. Other GPUs had co-tenants; test GPU free at preflight.
+
+| Role | T=6 A → B, us | T=8 A → B, us |
+| --- | ---: | ---: |
+| Top-512 real pass, warm | 49.227 → 30.782 | 49.231 → 30.779 |
+| Top-512 dry + real | 75.861 → 55.335 | 75.860 → 55.326 |
+| Candidate-mask CTA | 14.388 → 14.383 | 14.384 → 14.386 |
+
+**Progress:** selection reduces its isolated two-pass time ~27%; mask unchanged. These numbers are not layer savings: in native verify, dry work may overlap score producers, and the persistent schedule also contains communication. Follow-on `/opt/dlami/nvme/saboxu/runs/native_l20_topk_warpcompact_tp8.0xjd76eu` enables the flag only in index-producing attention variants; gate independent tokens and strict80 before an adjacent A/B with deferred I/O and original graph tail. Full T8 decode not qualified by these microbenchmarks.
+
+### 13.ar.527 Native warp top-k compaction passes strict80; B-only throughput 388.33 tok/s
+
+`runs/native_l20_topk_warpcompact_tp8.0xjd76eu`. TP8 native B=1/T=6, graph argmax off, deferred trace I/O, stock verify sync, no Nsight/NVTX during timing. User requested only B for timing; the interrupted A was not repeated and is not used as the comparison below. B preflight showed all eight GPUs at 0% for five samples, one idle co-tenant context, and no own context after teardown. Candidate flags verified in L2/L20 generated nvcc argv. Independent spec130 and B timing both match 560/560 IDs, 424/650 accepted, and all 130 draft/target/accept/bonus records. Separate candidate strict80 showed 80/80 blocks and 8/8 ranks.
+
+| Metric | Historical A (§520 only) | B |
+| --- | ---: | ---: |
+| Verify median, ms | 6.256 | 6.345 |
+| Full block median, ms | 9.315 | 9.516 |
+| Full block p90, ms | 15.912 | 14.446 |
+| Decode tok/s | 390.25 | 388.33 |
+
+**Precision qualified on the native T6 fixture; no measured end-to-end win.** The observed tok/s difference is ~-0.5%, with a lower p90 but higher verify and block medians. The controls are historical, not a matched pair; neither a regression nor a speedup follows. Do not infer that the isolated 20.5-us gain transfers to the layer or that it is intrinsically useless. Keep `DSV41_STATIC_IT_WARP_COMPACT` default-off. Prioritize a separated native sparse-attention/polling gate before another full-model attempt.
+
+### 13.ar.528 Native sparse-attention split stamps and optional per-head max polling
+
+Re-joined the original native L2/L20 task stamps (`/opt/dlami/nvme/saboxu/runs/native_verify_l2_l20_stamps.v5fmx6gq`), 32 observations per layer, 60 sparse CTAs per observation, split 0=window. `SA_STAMP0=1` is **after** list/row wait and compressed gather+unpack where applicable; `SA_STAMP1=5` is staged output after the split softmax/PV and combine. These are not pure compute/poll timings, nor are CTA intervals additive.
+
+| Layer / split | Task start to inputs + staging, median us | Inputs to staged output, median us |
+| --- | ---: | ---: |
+| L2 window | 42.864 | 40.704 |
+| L2 compressed | 73.120 | 10.464 |
+| L20 window | 26.368 | 59.264 |
+| L20 compressed | 77.056 | 8.416 |
+
+In 29/32 L20 samples the last sparse task was a compressed split, with split 1 last in 26. Window split is nevertheless coupled by the combine; the long window interval does not isolate a window compute bottleneck. Next independent diagnostic `/opt/dlami/nvme/saboxu/runs/native_sa_head_poll_l2_l20.8h_mlvjc` sets `SA_HEAD_MAX_POLL=1` **only in L2/L20 timestamp builds**: one lane per 16-thread head polls the same earlier maxima with the same sentinel and ordered fold and broadcasts via width-16 shuffle. Publications, merge, rounding and all P/V arithmetic unchanged. Default off; no measured speedup yet. Compare only schedule-identical gated layer landmarks, not wall throughput under stamps.
+
+### 13.ar.529 One-lane sparse split max polling: independent precision passes, no consistent layer improvement
+
+`/opt/dlami/nvme/saboxu/runs/native_sa_head_poll_l2_l20.8h_mlvjc` enables `SA_HEAD_MAX_POLL=1` only for instrumented L2/L20 in native TP8 T=6. 64 matched schedule samples, all 560/560 independent IDs, 424/650 actual accepts and 130/130 proposal/target/accept/bonus records pass. GPUs sampled idle except one idle context before launch; the historical stamps had different co-tenancy. These are device task window completion landmarks, not additive or standalone durations.
+
+| Completion offset | Prior native stamps (us) | Per-head lane (us) |
+| --- | ---: | ---: |
+| L2 sparse attention | 94.400 | 93.984 |
+| L2 layer tasks end | 116.368 | 115.312 |
+| L20 sparse attention | 104.928 | 105.248 |
+| L20 layer tasks end | 125.360 | 126.256 |
+
+**Negative for observed consistent layer improvement, not an interleaved throughput test.** No strict80 or default promotion for this probe; retain original polling. Next run `/opt/dlami/nvme/saboxu/runs/native_l2_l20_tcscore.tnhntlpf` switches only the native `indexer_score` to the existing `IS_TCGEN05` implementation in L2/L20, reuses the same stamp capture, asserts independent rows/records, and compares score/top-k/layer-end landmarks. Historical correctness §433 is not evidence of performance on the current fixture.
+
+### 13.ar.530 Tensor-core indexer score shortens whole L2/L20 landmarks, precision unchanged
+
+`runs/native_l2_l20_tcscore.tnhntlpf`: existing `IS_TCGEN05` indexer_score path enabled only in the instrumented L2/L20 builds of native TP8 T=6, same stamp capture as §522/§529. 560/560 independent IDs, 424/650 actual accepts, 130/130 proposal/target/accept/bonus records equal; 64 schedule-matched stamp samples.
+
+| Completion offset from first task (median us) | Native MMA (§522) | Tcgen05 score |
+| --- | ---: | ---: |
+| L2 indexer score | 64.032 | 50.720 |
+| L2 indexer top-k | 79.056 | 66.224 |
+| L2 sparse attention | 94.400 | 82.976 |
+| L2 all tasks | 116.368 | 105.376 |
+| L20 indexer score | 66.640 | 45.344 |
+| L20 indexer top-k | 93.088 | 71.504 |
+| L20 sparse attention | 104.928 | 83.760 |
+| L20 all tasks | 125.360 | 105.696 |
+
+**Progress:** layer end moves 11.0 us (L2) and 19.7 us (L20) earlier and every downstream landmark moves with it, unlike the top-k compaction (§527) and split-poll (§529) probes. Confounders: the reference capture had co-tenants and the runs are not interleaved; offsets are task windows under instrumentation, not end-to-end time. Eight index layers exist per verify. Next: enable `DSV41_STATIC_IS_TCGEN05=1` for all index layers, recheck strict80 on the current fixture, then time B only.
+
+### 13.ar.531 Tensor-core indexer score on all eight index layers: strict80 passes, B-only decode
+
+`runs/native_tcscore_tp8.aud0ex3m`; `DSV41_STATIC_IS_TCGEN05=1`, confirmed in the generated nvcc argv of layers 2,8,14,20,24,28,32,36 and absent from L0/L1. Native TP8 B=1/T=6, graph argmax off, warp compaction off, deferred trace I/O, stock verify sync. At timing admission all GPUs sampled 0% with one idle co-tenant context; no own GPU context after teardown. Timing window blocks 16–111, 409 tokens, Nsight/NVTX off.
+
+| Gate / metric | Result |
+| --- | --- |
+| Independent spec130 vs serial800 | 560/560 IDs, 424/650 accepted, 130/130 block records equal |
+| strict80 | 80/80 blocks, 8/8 ranks (`runs/e2e40_fmlalink_0eb872mu.25BYgI`) |
+| Decode throughput, B only | 388.19 tok/s |
+| Verify median | 6.108 ms |
+| Full block median / p90 | 9.228 / 15.299 ms |
+
+Reference points measured the same way on this fixture, not interleaved: native A 390.25 tok/s (§520, verify 6.256 ms), warp-compaction B 388.33 (§527), graph-argmax B 377.30 (§524). The timing run itself completed and passed; a result-file writer in the gate referenced a disabled variable and was read from the saved decode profile instead of rerunning. Keep the option opt-in until an adjacent A/B confirms the gain.
+
+### 13.ar.532 Device chain around verify implemented (opt-in), experiment queued
+
+`DSV41_SPEC_DEVICE_CHAIN=1` (default off; `demo/deepseek_v4_1_sglang/device_chain_graph.py`, hooks in `e2e_decode.py`, device-valued commit kernel in `target_commit_gpu.py`). Three changes:
+
+1. **Post-verify graph.** Target commit, accepted-row main_x, draft-history append, the three draft stages' KV tables and the three prefix-KV writers are one CUDA Graph per accepted-row count n=1..6 (six graphs, selected by n). The main_x GEMM keeps the eager M=n shape, so its arithmetic is unchanged by construction. Position and n are written to two device scalars by the host; there is no per-stage host dispatch or synchronize.
+2. **Pre-verify graph.** The five-step Markov walk, the verify-row ids, the Engram hash/lookup and the verify input/table preparation are one graph. Draft ids stay on the device; the host supplies the anchor token, the n-1 hash-prefix tokens and the position, and reads the ids back once with the verify result it already waits for.
+3. **Verify-graph tail.** main_hidden of layers 37-39 for all rows and its FP8 quantization are computed at the end of the verify graph; the post-verify graph only gathers the accepted rows. After a same-state serial audit that tail is stale, so strict80 recomputes it inside the post-verify graph instead (`DSV41_DEVICE_CHAIN_PRECOMPUTE=0` forces that path).
+
+Bit-exactness is checked two ways when `DSV41_DEVICE_CHAIN_AUDIT=1`: the pre-verify graph's Markov ids, Engram rows and verify input rows against the eager formulas, and the post-verify graph against the eager commit + prefix-KV path (main_x rows, draft KV rings, compressor state), on the first 12 blocks.
+
+**No result yet.** Compiled and `git diff --check` clean; not run on a GPU. Queue `/opt/dlami/nvme/saboxu/runs/native_device_chain.rhrt12fo` (run.sh): 130-block independent gate with audit, strict80 with the chain on, then B-only timing with deferred trace I/O. Each step waits for a qualifying GPU window; `status` records the exit of each step. Another tenant's training job held all eight GPUs when it was queued.
+
+### 13.ar.533 Slow-block tail located by Python-line sampling: random in time, not data dependent
+
+`DSV41_STALL_WATCHDOG=1` (default off) samples each rank's main thread every ~0.5 ms and keeps the innermost three frames plus the first non-torch frame. Runs `runs/e2e40_fmlalink_of33m9e7.Pe1IGw` and `runs/e2e40_fmlalink_5qgtokhu.Ymuw8M` (script `runs/native_stall_watchdog_full.c39xqbtb/analysis.py`), native TP8 T=6 with tensor-core indexer score, 560/560 IDs and 424/650 accepted in both.
+
+**Position is not tied to the workload.** Seven runs of the identical fixture (same tokens and acceptance) have 8-14 slow blocks each (>1.5x median) at almost disjoint block indices: pairwise overlap 0-6 of ~20. Median block time by accepted drafts (0..5) is flat, 9.0-9.5 ms. The tail therefore comes from events that occur at random times (~one per 8-9 blocks), hitting one rank at a time.
+
+**Where the host thread sits in a slow block (17 slow blocks >2.2x median):**
+
+| Form | Blocks | What the sampling shows |
+| --- | --- | --- |
+| One rank's verify wait is long | 19, 37, 42, 83, 97, 128 (16-24.5 ms in the device sync after `step()`), 29 and 84 (13-30 ms waiting for other ranks first) | Only that rank is slow in the block; the others pay at the next rendezvous |
+| Six or seven ranks wait in the draft graph | 20, 38, 43, 79, 96, 98, 126, 129 (11-22 ms each in the sync after the draft graph replay) | The remaining rank is not delayed |
+
+Excluded by this data: Python spinning (the thread is inside a CUDA sync call), CPU quota throttling (`cpu.stat` nr_throttled 0, 192 cores), GPU clock reduction (2032 MHz of 2032, no throttle flags when sampled), and starvation of the sampling thread (about one sample per 0.5 ms except two gaps). No kernel Xid messages. No high-frequency GPU polling process found other than the system DCGM service.
+
+Not yet known: whether the extra time is GPU execution, a GPU-side wait for a peer, or host-side launch latency. Queued `runs/native_stall_events.9iaw5_9d` adds event timing for the reset/rendezvous, the verify graph and the draft graph replay, behind the device-chain experiment. Two stale wait loops of this session from an older experiment were stopped by exact PID.
+
+### 13.ar.534 Device chain (post-commit graph, pre-verify graph, verify-tail precompute) passes both correctness gates
+
+`runs/native_device_chain.rhrt12fo`, `DSV41_SPEC_DEVICE_CHAIN=1`, native TP8 T=6, tensor-core indexer score off, graph argmax off. Both gates ran concurrently with each other and beside another user's eight-GPU job; timings from these runs are not reported.
+
+| Gate | Result |
+| --- | --- |
+| Independent spec130 with the first 12 blocks comparing graph output against the eager path | 560/560 IDs, 424/650 accepted, 130/130 block records equal to spanbase (`runs/e2e40_fmlalink___5ru45k.cod7TZ`) |
+| strict80 | 80/80 blocks, 8/8 ranks, six rows each; independent prefix 362/362 (`runs/e2e40_fmlalink_ryilb71g.bwgXyM`) |
+
+Three defects were found and fixed before the pass, none of them a numerical difference of the new graphs: the audit read compressor state from layers that have none (two attempts: layer 0, then layers 2 and 20; now every layer that owns it); the host copy of the six verify-row tokens was stale under the device chain, so strict80's serial replay was fed placeholder tokens for rows 3-5 while the batched rows were correct (now rebuilt from the device draft ids); and the subagent's own double draft forward.
+
+**Precision qualified for this T6 fixture.** The post-commit graph keeps one capture per accepted row count (1..6) so the main_x product keeps its original row count. No throughput result yet; the B-only timing waits for a quiet board. `DSV41_SPEC_DEVICE_CHAIN` stays default-off.
+
+### 13.ar.535 Status of this batch: what is qualified, what is measured, what is still open
+
+All changes are opt-in; the shipped defaults are unchanged. Every throughput figure below is native TP8 B=1, T=6, blocks 16–111 (409 tokens), profiler off. Except for the first two rows they are single B arms requested by the owner, compared with controls measured the same way on an earlier run, not interleaved pairs.
+
+| Change (switch) | Precision | Decode tok/s | Verify median (ms) | Full block median / p90 (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Native control (§520) | pass | 390.25 | 6.256 | 9.315 / 15.912 |
+| Diagnostic JSON written once after the loop (`DSV41_SPEC_DEFER_TRACE_IO=1`): A1, then B1 and B2 (§519) | pass | 358.15 / 393.52 / 391.43 | 6.265 / 6.261 / — | 10.465 / 9.357 / 9.404 |
+| Remove the verify-entry device sync (`DSV41_SPEC_SKIP_VERIFY_PREP_SYNC=1`, §520) | pass | 390.51 | 6.269 | 9.420 / 14.341 |
+| Graph argmax with pinned readback (`DSV41_SPEC_GRAPH_ARGMAX=1`, §523–524) | strict80 80/80 | 377.30 | 6.209 | 9.309 / 20.238 |
+| Warp-ballot top-k compaction (`DSV41_STATIC_IT_WARP_COMPACT=1`, §526–527) | strict80 80/80 | 388.33 | 6.345 | 9.516 / 14.446 |
+| Tensor-core indexer score on the eight index layers (`DSV41_STATIC_IS_TCGEN05=1`, §530–531) | strict80 80/80 | 388.19 | 6.108 | 9.228 / 15.299 |
+| Device chain: post-commit graph, pre-verify graph, verify-tail precompute (`DSV41_SPEC_DEVICE_CHAIN=1`, §534) | spec130 and strict80 pass | not measured | not measured | not measured |
+
+**Reading of the table.** No arm has exceeded the 394 tok/s range and the goal of 2500 tok/s is not met. The tensor-core score lowers the verify median by about 0.15 ms against the control without raising throughput, because throughput is a mean and the slow-block tail moves it (§533): at the measured block median of 9.2 ms the same 96 blocks would be about 460 tok/s. About 3.1 ms of each block is spent outside verify (accepted-prefix KV, draft forward, Engram, Markov, main_x and commit), largely host-side submission, which is what the device chain targets.
+
+**Still open.** (1) Timing of the device chain on a quiet board. (2) The random per-rank stall of 12–24 ms in roughly one block in nine: not data dependent, host thread inside a CUDA sync call; event timing queued in `runs/native_stall_events.9iaw5_9d`. (3) Stock FlashMLA still fails the independent gate at position 28082 (§516); only the staged native-arithmetic reference passes (§517–518). (4) T=8 has operator-level parity only; there is no full-model T=8 run.
