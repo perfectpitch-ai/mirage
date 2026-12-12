@@ -25093,3 +25093,42 @@ of one layer, each with the timing build; the per-task numbers of 13.ar.550 desc
 **Verdict: progress.** The loop's verify is not twice the plain step for one reason. The next measurement
 that could separate real work from removable waiting is the same stamp capture on the loop with the eight
 ranks' timelines aligned per step.
+
+### 13.ar.553 Ceiling of the current kernels: about 1,700 tok/s with a perfect draft of 16 or 32 tokens; 2500 needs both a faster layer and a wide draft
+
+An estimate from measured numbers, not a measurement of the speculative loop at more than six tokens
+per block (which cannot run yet, 13.ar.551).
+
+Assumptions, each with its source:
+- verify of six tokens in the loop: 5.1 ms (the graph of 13.ar.497; 5.6 ms in the block profile);
+- how a step's time grows with tokens: 1.45 times at 16 tokens and 3.31 times at 32, measured on the plain
+  step (13.ar.551). These factors are lower bounds for the loop: the plain step's rows are one repeated
+  token, so its routed experts read the same weights at every token count;
+- the loop's other work per block: 2.0 ms (block 7.65 ms less verify 5.6 ms, 13.ar.547);
+- a perfect draft: every row of the step is accepted, so a block emits as many tokens as the step has rows.
+
+| Tokens per block | Verify, lower bound | Block, lower bound | Upper bound on tok/s |
+| --- | ---: | ---: | ---: |
+| 6 (today) | 5.1 ms | 7.1 ms | 845 (measured with the real draft: 4.26 tokens a block, 549) |
+| 16 | 7.4 ms | 9.4 ms | 1,700 |
+| 32 | 16.9 ms | 18.9 ms | 1,690 |
+
+With distinct rows the expert step grows as well (at 16 tokens up to 96 experts against 36; the expert step
+is already near the memory bandwidth at six tokens, 13.ar.550). That is not measured; if it added 0.7 ms at
+16 tokens and 2 ms at 32, the bounds would be 1,580 and 1,530. A real draft accepts fewer rows than a
+perfect one: the current chain accepts 4.26 of its 6 rows, and a longer chain would accept a smaller share.
+
+**Reading.** With the kernels as they are, even a draft whose every token is accepted stays near 1,700 tok/s,
+and 2500 is above that. The layer in the loop takes 112 us (13.ar.549); the plain step runs the same kernels
+in 58 us (13.ar.552). At 58 us a layer a 16-token step would take about 3.4 ms (2.3 ms at six
+tokens times the 1.45 of the plain step), plus the experts' growth, and a block about 5.5-6 ms: 2,700-2,900
+tok/s with a perfect draft, 2,000-2,200 if three rows in four are accepted. So the target needs both: the
+loop's layer brought close to the plain step's time, and a draft that fills 16 rows with a high acceptance.
+Neither exists today.
+
+**Why it could be wrong.** The scaling factors come from a different harness; the expert growth and the
+acceptance of a wide draft are estimates; the 2.0 ms of other work could shrink.
+
+**Verdict: estimate.** The goal of 2500 tok/s is not reachable by widening the draft alone, nor by
+shortening the layer alone at six tokens per block. The two have to be done together, and the first
+measurement that would make the estimate firm is the loop's verify time at 16 distinct tokens.
