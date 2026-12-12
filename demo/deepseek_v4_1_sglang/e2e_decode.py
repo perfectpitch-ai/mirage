@@ -53,6 +53,11 @@ if _np_mode not in ("", "0", "off") and os.path.exists("/sys/devices/system/node
     else:
         print("[numa-policy] set_mempolicy(%s, node %d) rc %d" % (_np_mode, _np_node, _np_rc), flush=True)
 
+# Diagnostic (FINDINGS 13.ar.549), default off: with the timing build (DSV41_STATIC_TIMING=1) write the
+# per-task timestamps of the attention kernel and the MoE kernel of these layers after the listed blocks.
+_STAMP_BLOCKS = {int(x) for x in os.environ.get("DSV41_VERIFY_STAMP_DUMP", "").split(",") if x.strip().isdigit()}
+_STAMP_LAYERS = [int(x) for x in os.environ.get("DSV41_VERIFY_STAMP_LAYERS", "2,3,20").split(",") if x.strip().isdigit()]
+
 import torch
 import numpy as _np
 
@@ -5493,6 +5498,16 @@ if _GEN_N > 0:
                     _branch_input_snapshot = {"positions": positions.detach().cpu()}
                     _branch_input_snapshot["compressor_state0"] = {str(_li): _sa.w["cmp_state"][0].detach().cpu() for _li,_sa in enumerate(attn) if "cmp_state" in _sa.w}
                 _out = _block_launch(None if _DEV_CHAIN else _bt, _P)
+                if _STAMP_BLOCKS and _s in _STAMP_BLOCKS:
+                    from mirage.mpk.static_harness import Harness as _TimingHarness
+                    for _li in _STAMP_LAYERS:
+                        for _kind, _layer in (("attn", attn[_li]), ("moe", moe[_li])):
+                            _th = _TimingHarness(_layer.sk)
+                            _rep = dict(block=_s, position=_P, rank=RANK, kind=_kind, layer=_li,
+                                        schedule=os.path.join(_layer.out, "schedules", "schedule_gpu%d.json" % RANK),
+                                        timing=_th.timing()[0], tasks=_th.task_times()[0])
+                            with open(os.path.join(a.out, "verify_stamps_b%d_l%d_k%s_r%d.json" % (_s, _li, _kind, RANK)), "w") as _fh:
+                                json.dump(_rep, _fh, separators=(",", ":"))
                 if _DEV_CHAIN:
                     # The draft ids stayed on the device; the host reads them once,
                     # together with the verify result it already waited for.

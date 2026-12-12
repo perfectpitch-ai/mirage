@@ -24913,3 +24913,57 @@ measurement on this board.
 **Verdict: negative result for the single-task idea.** The next lever is a design decision: shorten the
 heavy tasks one by one, or split the kernel into a heavy and a light part that can share an SM. Neither is
 measured.
+
+### 13.ar.549 Per-task timestamps of the attention and MoE kernels: one layer is a chain of short steps, 112 us without and 180 us with the indexer
+
+`runs/native_moe_stamps` (stamps, `report.txt`), default path with the host-driven chain
+(`DSV41_SPEC_DEVICE_CHAIN=0`), timing build (`DSV41_STATIC_TIMING=1`), new diagnostic
+`DSV41_VERIFY_STAMP_DUMP=16,17,32,64 DSV41_VERIFY_STAMP_LAYERS=2,3,20` (default off), quiet board, 192 stamp
+files over four blocks, eight ranks and three layers. Independent gate in the same run: 560/560 IDs, 424/650
+accepted. A task's start stamp is taken when the block picks the task up, so a task's lifetime includes the
+time it polls for its inputs; the end offsets are what order the chain.
+
+Kernel span, median over 32 samples:
+
+| Layer | Attention kernel | MoE kernel | Sum |
+| --- | ---: | ---: | ---: |
+| 3 (no indexer) | 51.2 us | 59.0 us | 110 us |
+| 2 (indexer) | 115.0 us | 64.6 us | 180 us |
+| 20 (indexer) | 126.6 us | 57.6 us | 184 us |
+
+32 layers at 110 us and eight at about 180 us give 5.0 ms, which is the verify time of the loop; the two
+kernels of a layer do not overlap. The whole remaining cost is this chain.
+
+Layer 3, block 17, rank 0. End of each step in microseconds from the first task:
+
+| Attention kernel (51.6 us) | ends | MoE kernel (60.6 us) | ends |
+| --- | ---: | --- | ---: |
+| input quantisation | 1.7 | router projection (384 outputs) | 4.4 |
+| query and key-value projection (5120 to 1280), key-value projection (5120 to 512) | 7.5, 9.9 | top-6 routing | 7.1 |
+| query norm, key-value post | 9.5, 11.8 | hyper-connection mixing projection | 17.8 |
+| query up-projection (1280 to 4096) | 13.0 | input quantisation | 14.7 |
+| sparse attention (60 blocks) | **30.0** | routed experts, one block per SM (148) | **49.0** |
+| output absorption (20480 to 128; 4096 to 1024) | 10.1, 34.2 | | |
+| output projection (1024 to 5120, 80 blocks) | 38.0 | | |
+| rank sum | 40.2 | rank sum | 50.8 |
+| hyper-connection combine | 51.6 | hyper-connection combine | 60.6 |
+
+Layer 2 adds, between the projections and the sparse attention: indexer score (90 blocks) ending at 63.5 us
+and indexer top-k ending at 78.4 us; the sparse attention then ends at 93.7 us and the output projection at
+102.3 us. The hyper-connection coefficient task takes 12.5 us in the attention kernel and 9.8 us in the MoE
+kernel although its arithmetic is small.
+
+**Reading.** No single step dominates a layer. The chain is: projections (13 us), attention (17 us after its
+inputs), three dependent output steps (21 us), then a router and mixing chain (18 us), experts (31 us after
+their inputs) and a rank sum and combine (11 us). Work per step is tiny (for example the output projection
+moves under 1 MB of weights per rank); most of each step's lifetime is pipeline latency and polling.
+
+**Why it could be wrong.** Timing-build kernels stamp every task. The default build averages about 128 us
+per layer by the graph total (5.1-5.6 ms over 40 layers) against 124 us for the layers measured here, so
+the stamps cost little in total and the step order and times can be read as those of the default within a
+few percent. One block and rank are listed; the span medians cover 32 samples. The diagnostic ran with the
+host-driven chain; the kernels inside the verify graph are the same ones the default device chain replays.
+
+**Verdict: progress** (first inside view of the MoE kernel and of the per-layer critical path). Next targets
+are the steps that cost 10 us or more for little arithmetic: the hyper-connection combine (twice per layer),
+the routed experts and the sparse attention.
