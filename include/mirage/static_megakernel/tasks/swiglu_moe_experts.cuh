@@ -117,6 +117,25 @@
 #error "SWIGLU_STAGE1_SPREAD=1 needs SWIGLU_EXPERT_TWO_RANGE=1 (the second-stage range a CTA falls back to)"
 #endif
 
+#ifndef SWIGLU_STAGE2_TICKET
+// (stage2_ticket) default OFF; needs SWIGLU_EXPERT_TWO_RANGE = 1. 1: the second-stage (W2) entries are no longer a CTA's
+// static cut of the plan's W2 order [n13, nentries) by CTA rank. Each serving CTA takes them one at a time from a second
+// ticket when it is ready to serve one -- after its last first-stage item, or right away when it had none -- in the
+// plan's order: entry n13 + i goes to the CTA whose claim returns i. The ticket is an atomic +1 on the node's counter
+// word W2NEXT + 1 (this node uses CNT, W2NEXT and CHQ.. only), zeroed by the launch's resets like every counter.
+// Exactly n_w2 + ncta_s claims happen in a launch (n_w2 entries, then one failing claim a serving CTA); the one that
+// returns the last value stores 0, so the word ends the launch at 0.
+// The set of entries and each entry's work are unchanged; only which CTA serves a W2 entry, and when, changes. A W2
+// entry waits (per slot counter) only on W13 items. A CTA claims a W2 entry only once it will never get a W13 item
+// again (every W13 item is by then claimed), and each W13 item is served by its claimer before any W2 entry of its
+// own; a W13 item waits for nothing another CTA holds. So no CTA waits, inside a W2 entry, for an item held by a CTA
+// that is itself waiting: no new wait cycle. Same tiles, same arithmetic, one writer a routed row: bit-identical.
+#define SWIGLU_STAGE2_TICKET 0
+#endif
+#if SWIGLU_STAGE2_TICKET && !SWIGLU_EXPERT_TWO_RANGE
+#error "SWIGLU_STAGE2_TICKET=1 needs SWIGLU_EXPERT_TWO_RANGE=1 (the W2 entries are a range of their own only with it)"
+#endif
+
 #ifndef MOE_SLEEP_NS
 // (13.ar.175) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every expert task, before its SM counts
 // its rows. 13.ar.173 measured that sum_store ends every MoE launch after waiting on this node's counter, and the task
@@ -687,7 +706,15 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #endif
 
   // (13.ar.185) hand the block and its first entry's family back to the task, which prints them next to the phases.
-#if SWIGLU_STAGE1_SPREAD
+#if SWIGLU_STAGE2_TICKET
+  // (stage2_ticket) both stages are claimed, or served in the first stage's static block, at run time; the block handed
+  // back is the plan's second-stage span, which every serving CTA draws from
+  if (threadIdx.x == 0) {
+    if (out_lo) *out_lo = served ? n13 : nentries;
+    if (out_hi) *out_hi = nentries;
+    if (out_f) *out_f = served && n13 < nentries ? 1 : -1;
+  }
+#elif SWIGLU_STAGE1_SPREAD
   // (stage1_spread) this CTA's first-stage items are claimed at run time (take, below), so the block handed back is
   // its second-stage range; a first-stage item the CTA claims is served before it
   if (threadIdx.x == 0) {
@@ -816,6 +843,29 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         w2q7[qpos][2] = e.b;
         mbar_arrive(rt.qfull7_0 + 8 * qpos);
       };
+#if SWIGLU_STAGE2_TICKET
+      // (stage2_ticket) the next second-stage entry of the plan's order [n13, nentries), one claim a CTA ready to serve
+      // one; none left (or a CTA that serves nothing): QE_END. The claim is this thread's (warp 0 lane 0), a relaxed
+      // atomic on the node's W2NEXT + 1 word. A launch makes n_w2 + ncta_s claims; the last one returns n_w2 + ncta_s - 1
+      // after every other claim of the launch, and puts the word back to 0 (the next launch's resets zero it as well).
+      uint32_t *const w2tick = g.cnt + RES::W2NEXT + 1;
+      bool w2_open = served;
+      auto w2_take = [&](QueueEntry &o) {
+        if (w2_open) {
+          int const i = (int)atom_inc_lane0(w2tick);
+          if (i == n_w2 + ncta_s - 1) {
+            atomicExch(w2tick, 0u);
+          }
+          if (i < n_w2) {
+            entry_of(n13 + i, o);
+            return;
+          }
+          w2_open = false;
+        }
+        o.kind = QE_END; // no second-stage entry left: this CTA's issuer loop stops here
+        o.a = o.b = 0;
+      };
+#endif
 #if SWIGLU_STAGE1_SPREAD
       // (stage1_spread) a first-stage item while a claim still returns one, otherwise this CTA's second-stage range
       // [idx2_lo, idx2_hi). The claim is warp 0 lane 0's (this thread), a relaxed atomic on the node's W2NEXT word.
@@ -836,6 +886,9 @@ __device__ __forceinline__ void run_dynamic(G const &g,
             atomicExch(g.cnt + RES::W2NEXT, 0u);
           }
         }
+#if SWIGLU_STAGE2_TICKET
+        w2_take(o); // (stage2_ticket) this CTA will get no first-stage item again: its second-stage entries come from the ticket
+#else
         if (idx2 < idx2_hi) {
           entry_of(idx2, o);
           idx2++;
@@ -843,9 +896,14 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           o.kind = QE_END;   // no second-stage entry left: this CTA's issuer loop stops here
           o.a = o.b = 0;
         }
+#endif
       };
 #elif SWIGLU_EXPERT_TWO_RANGE
+#if SWIGLU_STAGE2_TICKET
+      int idx = idx_lo; // this CTA's W13 entries [idx_lo, idx_hi) up to n13, then second-stage entries from the ticket
+#else
       int idx = idx_lo, idx2 = idx2_lo;   // this CTA's W13 entries [idx_lo, idx_hi), then its W2 range [idx2_lo, idx2_hi)
+#endif
       auto take = [&](QueueEntry &o) {
         // (native_expert_tail) a W13 entry while this CTA has one (range (a), the plan's order inside it), otherwise
         // the next W2 entry of range (b). The W13 range is exhausted before the first W2 entry is taken, so this CTA
@@ -853,6 +911,11 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         if (idx < idx_hi && idx < n13) {
           entry_of(idx, o);
           idx++;
+#if SWIGLU_STAGE2_TICKET
+        } else {
+          w2_take(o); // (stage2_ticket) range (b) is the shared ticket instead of this CTA's static cut
+        }
+#else
         } else if (idx2 < idx2_hi) {
           entry_of(idx2, o);
           idx2++;
@@ -860,6 +923,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           o.kind = QE_END;   // both ranges are served: this CTA's issuer loop stops here
           o.a = o.b = 0;
         }
+#endif
       };
 #else
       int idx = idx_lo;   // this CTA's entries [idx_lo, idx_hi), in the plan's order

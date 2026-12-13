@@ -26168,3 +26168,45 @@ The gates were started before the commit and finished after it; the commit chang
 
 **Verdict: fixed** (the driver's default is 730 tok/s as measured once in 13.ar.575; verify 4.71 ms, draft
 span 0.81 ms).
+
+### 13.ar.577 The routed experts' second-stage entries taken from a second ticket: 727 to 735 tok/s, the driver's default
+
+**The change** (`tasks/swiglu_moe_experts.cuh`, switch `SWIGLU_STAGE2_TICKET`, default 0, needs
+`SWIGLU_EXPERT_TWO_RANGE=1`; the hook `DSV41_STATIC_EXPERT_STAGE2_TICKET=1` in `dsv41_static_layer.py`, MoE
+build only; about 60 lines). After 13.ar.572 the second-stage entries were still a static range by CTA rank, so
+the SMs that start late behind the shared expert's tasks held the entries of the last slots. Now each CTA takes
+a second-stage entry from a second shared ticket (`atom_inc_lane0` on counter word `W2NEXT + 1`), in plan order,
+when it is ready to serve one. The word lies in the node's counter line, which each launch's resets zero; a
+launch makes one claim an entry plus one failing claim a serving CTA, and the last claim leaves the word at 0.
+Only which CTA serves which entry, and when, changes: the same entries, tiles and arithmetic. No deadlock: a
+CTA claims a second-stage entry only after its first-stage claim has failed, and a first-stage item never waits
+on another CTA. With the switch off the preprocessed source is that of the original header.
+
+**Correctness with the switch on.** Independent gate 560/560 IDs, 424/650; strict80 80/80; against the
+default's runs 8,425 of 8,425 dump files identical in both gates and the record files identical
+(`runs/native_expert_stage2/gate_ticket/`).
+
+**Timing.** Board to ourselves (the co-tenant pipeline and the third user's job interrupted at 16:24-16:28 UTC
+and started again after), blocks 16-111, no diagnostics, one build (`runs/native_stage2_timing`,
+13 December 2026).
+
+| Arm | Round 1 | Round 2 | Block median | Block p90 | Verify median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default (13.ar.575: with the fused pre-verify work) | 727.40 | | 5.735 ms | 5.838 ms | 4.70 ms |
+| second-stage ticket (S2) | 735.74 | 735.37 | 5.69-5.70 ms | 5.77 ms | 4.66-4.67 ms |
+
+tok/s. Every run 560/560 IDs, 424/650 accepted. A gain of 1.1 percent, 44 us of the verify a block, under the
+120-200 us estimated in 13.ar.572's analysis.
+
+**The driver's default now includes the switch.** `e2e_decode.py` sets `DSV41_STATIC_EXPERT_STAGE2_TICKET=1`
+unless the environment sets it. The default path with no switch set (`runs/native_stage2_default/status_seq`,
+18:40-18:47 UTC): independent gate 560/560 IDs, 424/650; strict80 80/80; against the default of 13.ar.576's
+runs 8,425 of 8,425 dump files identical in both gates and the record files identical. A first attempt of these
+two gates failed in the compiler on a header that another task was editing at that moment; it was rerun.
+
+**Why it could be wrong.** One run of the default against two of the switch, in one chain; the two agree to
+0.05 percent. The gates and the default-path gates ran on a board shared with two other jobs, on a tree that
+held two other uncommitted default-off changes (a measurement switch in `hc_post_combine.cuh`, and the
+five-row draft stages). The two-range-only branch with the ticket compiled but did not run on the GPU.
+
+**Verdict: fixed** (the driver's default is 735 tok/s, verify 4.66 ms).

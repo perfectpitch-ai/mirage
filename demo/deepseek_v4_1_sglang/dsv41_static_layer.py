@@ -1215,6 +1215,13 @@ class StaticMoE(MhcMixin):
         if os.environ.get("DSV41_STATIC_EXPERT_STAGE1_SPREAD", "0") != "0":
             flags.append("-DSWIGLU_EXPERT_TWO_RANGE=1")
             flags.append("-DSWIGLU_STAGE1_SPREAD=1")
+        # (stage2_ticket) DSV41_STATIC_EXPERT_STAGE2_TICKET=1: the expert node's second-stage (W2) entries are taken one at a
+        # time from a second shared ticket by each CTA when it is ready to serve one, instead of a static cut by CTA rank
+        # (tasks/swiglu_moe_experts.cuh SWIGLU_STAGE2_TICKET, default off); it needs the two ranges, so that flag is added
+        # with it. MoE build only. Same entries, tiles and arithmetic: only which CTA serves a second-stage entry, and when.
+        if os.environ.get("DSV41_STATIC_EXPERT_STAGE2_TICKET", "0") != "0":
+            flags.append("-DSWIGLU_EXPERT_TWO_RANGE=1")
+            flags.append("-DSWIGLU_STAGE2_TICKET=1")
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the
         # kernel always runs its TP start barrier). The serving build resets only 3 buffers per launch and leaves the
         # 7 by_reader ones to their readers, so whatever the harness wrote into them is consumed once.
