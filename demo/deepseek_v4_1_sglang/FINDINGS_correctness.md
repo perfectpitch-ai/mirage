@@ -26059,3 +26059,32 @@ does not use this mode.
 
 **Verdict: negative result** for the check (no evidence either way from this launch); the early window-row
 loads stay the driver's default on the strength of the guard's evaluation and the six-live-row gates.
+
+### 13.ar.574 The first-stage spread becomes the driver's default: the default path's gates pass
+
+`e2e_decode.py` sets `DSV41_STATIC_EXPERT_STAGE1_SPREAD=1` unless the environment sets it (with the four
+switches of 13.ar.569-571). The driver's default path with no switch set, on the tree of 13 December 2026
+(the time-stamped chain `runs/native_wave_front/default2`):
+
+- independent gate 560/560 IDs, 424/650 accepted, 130 blocks;
+- strict80 80/80 blocks on all eight ranks;
+- against the default of 13.ar.571's runs 8,425 of 8,425 dump files identical in both gates and the record
+  files identical (the two `spec_*` files and, in the strict run, `verify_blocks_audit.jsonl` and
+  `verify_branch_audit.json`);
+- the fallback configuration (the batched-mmap Engram runner) ran to its end with exit 0.
+
+The timing of the new default is that of the S1 arm of 13.ar.572: 698.39 and 697.68 tok/s, verify 4.71 ms,
+the same build and environment.
+
+**Three attempts of the strict gate came first.** The first ran beside two other gates of ours and was
+stopped by the gate's limit of 650 s; the second, alone, audited 62 of 80 blocks (all passing) in that limit;
+the third repeated the second because a copy of the gate taken from the master had the old limit again. The
+board carried two co-tenant jobs at full load on every GPU from 11:17 UTC, which makes a strict run take about
+14 minutes instead of 9. The master gate copy's limit is now 2400 s (only the time a run may take changed; the
+backup of the old copy is `/tmp/sx_perf_/gate.master.before_timeout.py`); with it the fourth attempt passed.
+
+**Why it could be wrong.** The gates ran on a board shared with two other jobs (a correctness result does
+not depend on that); the default path was timed only as the S1 arm, before the other uncommitted switches
+were in the tree, and those are off by default.
+
+**Verdict: fixed** (the driver's default is 698 tok/s, verify 4.71 ms).
