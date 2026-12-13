@@ -130,6 +130,20 @@ constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
 #ifndef SA_V4_USTAGE
 #define SA_V4_USTAGE 1
 #endif
+#ifndef SA_WINDOW_EARLY
+// (native_window_early) default off: SA_WINDOW_EARLY=1 issues a window task's older rounds (every round but the last:
+// K at list positions 0 .. 95, the cache rows of the positions 32 .. 127 before the token's) at the task's start, before
+// the kv wait, and only the last round (list positions 96 .. 126: the rows the verify's other tokens stage this launch)
+// after it. The same loads, bytes, dequantisation and stores; only their issue time moves. The older rounds hold only
+// rows of earlier launches when a launch's tokens are at most 32 consecutive positions (a verify block's 6).
+// (native_window_early guard) A launch whose rows write a row among those the early rounds load -- a padded row
+// (its kv_post targets the table's padding location), or a row of another request's token in the same launch --
+// keeps the original order: the window task checks the tables before its first round (sa_early_n, below).
+#define SA_WINDOW_EARLY 0
+#endif
+#if SA_WINDOW_EARLY && !defined(KVP_LOC_FROM_POS)
+#define KVP_LOC_FROM_POS 1 // kv_post.cuh's own default, for a translation unit that includes this header first
+#endif
 constexpr int SA_WST_ROW = 576, // a V4 row: 448 B of fp8, then 128 B of bf16 RoPE
     SA_WST_N = 32;              // 8 warps x 4 rows a round
 constexpr int SA_CPAGE = 128;    // rows of a compressed page table's entry
@@ -1542,30 +1556,22 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       }
     }
   }
-#ifdef SA_SHARED_RING
-  // (fix 2026-12-10, 13.ar.278) A VERIFY'S STAGED ROWS MAKE wr[1..] THIS LAUNCH'S TOO. The loop below loads
-  // wr[1 .. W-2] as "earlier launches' rows" -- correct for a decode step, whose only same-launch row is wr[0]
-  // -- and the kv wait lives further down, right before wr[0]'s own load. A verify block stages several rows in
-  // one launch, so row t reads peers' staged KV through wr[1..]: without this wait those loads race the peer's
-  // kv_post (measured: with both rows' KV bytes verified correct, row 1 exact and row 2 off by 0.398 relRMS in
-  // L0's attention). Wait for every row's kv_post HERE, before any window row is loaded.
-  if (tid == 0) {
-    for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);
-    if constexpr (NC > 0 && CCNODE) {
-      // same defect on the compressed side: row t reads compressed rows peers ckv_post wrote this launch
-      for (int _tt = 0; _tt < T; ++_tt) cnt_wait(cc_cnt + _tt, 1);
-    }
-  }
-  __syncthreads();
+#if SA_WINDOW_EARLY
+  // (native_window_early) the rounds before the kv wait: all but the last one (the draft's tail keeps the old order:
+  // its ring is the drafter's own). One copy of a round's code: the loop runs the early rounds, waits at the top of
+  // the first round after them, and a task without rounds (not a window task) takes the wait alone.
+  constexpr int SA_EARLY_R =
+      DRAFT_TAIL == 0 ? (SA_WROUND_HALF ? 0 : (key1 - key0) / 32 - 1) : 0;
+  static_assert(T <= 32, "sparse_attn: SA_WINDOW_EARLY, a launch's rows are its first 32 list positions at most");
+#else
+  constexpr int SA_EARLY_R = 0;
 #endif
 // K at list positions 0 .. W - 2 (earlier launches' rows): warp w positions
 // w, w + 8, ..; lane l columns 16 l .. 16 l + 15 (scale byte l / 2); 0 for
 // the unwritten slots. 4 rounds of 4 rows (a round's loads in flight
 // together) on one copy of the code (unroll 1): this code runs once, cold,
 // and its instruction fetch is most of its time
-#pragma unroll 1
-  for (int h = key0 / 32; !V4_TILE && win &&
-       h < key0 / 32 + (SA_WROUND_HALF ? 1 : (key1 - key0) / 32); h++) {
+  auto sa_window_round = [&](int h) {
     uint4 v[4];
     uint32_t s[4];
     // (13.ar.91) SA_V4_PIPE: this round's 4 rows' loads issued before any of them is converted. As one row at a time
@@ -1675,7 +1681,88 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         reinterpret_cast<uint4 *>(dst)[1] = make_uint4(0, 0, 0, 0);
       }
     }
+  };
+#if SA_WINDOW_EARLY
+  // SA_WINDOW_EARLY: the wait no longer precedes every window row -- the early rounds above it read older rows only
+  // (native_window_early guard) ... only when none of the rows they load is written in this launch. The early rounds
+  // (h < SA_EARLY_R, of any split) load, for every row t' of the launch, the cache rows wr[t'][j] with j in
+  // [W - 32 SA_EARLY_R, W - 1] (list positions below 32 SA_EARLY_R; lo only removes some). This launch's kv_post
+  // tasks write one row each: with KVP_LOC_FROM_POS the row tt W + p[tt] % W, otherwise the table's window_loc[tt],
+  // which this task has no pointer to -- there the row of position p[tt], which is wr[tt][0] wherever the table keeps
+  // its contract (wr[0] is the token's own row, as the comment at the table's read says; a padded row of the serving
+  // fill has 0 for both). Any such row among the loaded ones: sa_early_n = 0, the original order (the wait, then
+  // every round). The tables are the same for every task, so the choice is the same for all of a launch.
+  int sa_early_n = 0;
+  if constexpr (SA_EARLY_R > 0) {
+    if (win && !V4_TILE) {
+      constexpr int SA_EJ = 32 * SA_EARLY_R; // a row's list positions the early rounds load
+      int sa_bad = 0;
+      for (int e = tid; e < T * SA_EJ; e += 256) {
+        int const r = wrows[(size_t)(e / SA_EJ) * W + (W - SA_EJ) + e % SA_EJ];
+        for (int tt = 0; tt < T; ++tt) {
+          int const own = wrows[(size_t)tt * W];
+#if KVP_LOC_FROM_POS
+          sa_bad |= (r == own) | (r == tt * W + pos[tt] % W);
+#else
+          sa_bad |= (r == own);
+#endif
+        }
+      }
+      sa_early_n = __syncthreads_and(sa_bad == 0) ? SA_EARLY_R : 0;
+    }
   }
+  auto sa_kv_wait = [&] {
+#ifdef SA_SHARED_RING
+  // (fix 2026-12-10, 13.ar.278) A VERIFY'S STAGED ROWS MAKE wr[1..] THIS LAUNCH'S TOO. The loop below loads
+  // wr[1 .. W-2] as "earlier launches' rows" -- correct for a decode step, whose only same-launch row is wr[0]
+  // -- and the kv wait lives further down, right before wr[0]'s own load. A verify block stages several rows in
+  // one launch, so row t reads peers' staged KV through wr[1..]: without this wait those loads race the peer's
+  // kv_post (measured: with both rows' KV bytes verified correct, row 1 exact and row 2 off by 0.398 relRMS in
+  // L0's attention). Wait for every row's kv_post HERE, before any window row is loaded.
+  if (tid == 0) {
+    for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);
+    if constexpr (NC > 0 && CCNODE) {
+      // same defect on the compressed side: row t reads compressed rows peers ckv_post wrote this launch
+      for (int _tt = 0; _tt < T; ++_tt) cnt_wait(cc_cnt + _tt, 1);
+    }
+  }
+  __syncthreads();
+#endif
+  };
+#pragma unroll 1
+  for (int h = key0 / 32; !V4_TILE && win &&
+       h < key0 / 32 + (SA_WROUND_HALF ? 1 : (key1 - key0) / 32); h++) {
+    if (h == key0 / 32 + sa_early_n) { // sa_early_n rounds before the wait (0: the original order)
+      sa_kv_wait();
+    }
+    sa_window_round(h);
+  }
+  if (V4_TILE || !win) {
+    sa_kv_wait();
+  }
+#else
+#ifdef SA_SHARED_RING
+  // (fix 2026-12-10, 13.ar.278) A VERIFY'S STAGED ROWS MAKE wr[1..] THIS LAUNCH'S TOO. The loop below loads
+  // wr[1 .. W-2] as "earlier launches' rows" -- correct for a decode step, whose only same-launch row is wr[0]
+  // -- and the kv wait lives further down, right before wr[0]'s own load. A verify block stages several rows in
+  // one launch, so row t reads peers' staged KV through wr[1..]: without this wait those loads race the peer's
+  // kv_post (measured: with both rows' KV bytes verified correct, row 1 exact and row 2 off by 0.398 relRMS in
+  // L0's attention). Wait for every row's kv_post HERE, before any window row is loaded.
+  if (tid == 0) {
+    for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);
+    if constexpr (NC > 0 && CCNODE) {
+      // same defect on the compressed side: row t reads compressed rows peers ckv_post wrote this launch
+      for (int _tt = 0; _tt < T; ++_tt) cnt_wait(cc_cnt + _tt, 1);
+    }
+  }
+  __syncthreads();
+#endif
+#pragma unroll 1
+  for (int h = key0 / 32 + SA_EARLY_R; !V4_TILE && win &&
+       h < key0 / 32 + (SA_WROUND_HALF ? 1 : (key1 - key0) / 32); h++) {
+    sa_window_round(h);
+  }
+#endif
   // sa_bf16k: the compressed rows dequantized once per token, while q is on
   // its way: task (t, g) the pairs c = g, g + H / 16,
   // .. of token t's list (H 64: one each) -> kbf [T][NC][SA_QLD] bf16 (rows

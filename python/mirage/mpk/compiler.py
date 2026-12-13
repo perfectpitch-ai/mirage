@@ -160,6 +160,8 @@ def gpu_tasks(pk, nodes: List[Node], gpu: int, num_gpus: int) -> List[Task]:
     node only its part of grid x (latent_down grid (28, 8, 1): GPU 0 gets positions (0..2, 0..7, 0); owned_positions)."""
     tasks = []
     for n in nodes:
+        if n.info.get("ghost"):
+            continue   # (DSV41_STATIC_QUANT_IN_COMBINE) a node with no task here: the kernel before wrote its buffer
         lo, hi = owned_positions(n, n.grid[0], gpu, num_gpus)
         tensors = n.inputs + n.outputs
         # Slot-written tensors may differ in shape from the producer's graph output.
@@ -246,10 +248,13 @@ def lists_of_gpu(tasks: List[Task], nodes: List[Node], plan_lists: List[list], n
     for n in nodes:
         if n.graph_idx in per_sm_node and n.grid[0] != num_sms:
             raise ValueError(f"node {n.graph_idx} ({n.name}): one task per SM needs grid x = {num_sms}, it has {n.grid[0]}")
+    ghost = {n.graph_idx for n in nodes if n.info.get("ghost")}   # no task of this kernel: a plan entry of it is dropped
     lists, sm_of = [], {}
     for sm in range(num_sms):
         sm_list = []
         for node, pos in plan_lists[sm]:
+            if node in ghost:
+                continue   # (DSV41_STATIC_QUANT_IN_COMBINE) the plan was made from the node's grid; it has no task here
             if (node, tuple(pos)) not in by_pos:
                 raise ValueError(f"GPU {gpu} SM {sm}: the plan lists task {tuple(pos)} of node {node}, "
                                  f"which is not a task of this GPU")

@@ -406,6 +406,12 @@ __device__ __forceinline__ void run_act_quant(Maps const &,
                                               KernelLocals &L,
                                               StaticTask const &tk,
                                               bool warm = true) {
+  // (DSV41_STATIC_QUANT_IN_COMBINE) counter < 0: a node with no task in any list -- the previous kernel's
+  // hc_post_combine writes its buffer (tasks/hc_post_combine.cuh HCP_WRITE_XQ) -- so nothing below is
+  // instantiated for it (it reads no tensor of this kernel)
+  if constexpr (SELF::counter < 0) {
+    return;
+  } else {
   constexpr int K = PARAMS::v[0];
   constexpr int I = param_or0<PARAMS, 1>(); // SwiGLU: gate's width; 0: none
   static_assert(I > 0 || K % 512 == 0,
@@ -413,8 +419,10 @@ __device__ __forceinline__ void run_act_quant(Maps const &,
                 "(16 columns per thread, 8 threads per block)");
   static_assert(SELF::x == T && SELF::z == 1 && K % SELF::y == 0,
                 "act_quant: grid (T, column slices)");
+  // (DSV41_STATIC_QUANT_IN_COMBINE) counter < 0: a node with no tasks -- the previous kernel's hc_post_combine
+  // writes its buffer (tasks/hc_post_combine.cuh HCP_WRITE_XQ) -- so this function never runs for it
   static_assert(SELF::buf >= 0 && exchange_bytes[SELF::buf] == 0 &&
-                    SELF::counter >= 0,
+                    SELF::counter >= -1,
                 "act_quant: its output in this GPU's memory, a counter of its "
                 "tasks");
   if constexpr (I > 0) { // h = SwiGLU of the gate | up K parts
@@ -464,6 +472,7 @@ __device__ __forceinline__ void run_act_quant(Maps const &,
         tk.x,
         tk.y,
         warm STAGE_STAMP_ARG(L.stage_stamps));
+  }
   }
 }
 

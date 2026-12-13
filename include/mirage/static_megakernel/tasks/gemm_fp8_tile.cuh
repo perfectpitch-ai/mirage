@@ -103,7 +103,11 @@ __device__ __forceinline__ void
 // barrier), so that their TMA loads come from L2. act_cnt == nullptr (fused
 // act_quant): the weights only, no wait (the task's warps 2..5 make x_q in
 // shared memory, fp8_fused_act)
-template <bool STAGE_READY, int MX_TILES = 0>
+// XQ_PREV (DSV41_STATIC_QUANT_IN_COMBINE): x_q and its scale chunks were written by the PREVIOUS kernel's
+// hc_post_combine (this kernel's act_quant of x has no tasks): nothing to wait for here -- the CTA's
+// griddepcontrol.wait (kernel_begin) is past, so those stores are visible; the proxy fence stays. The
+// activation stages are issued as with a producer (the stage's full transaction count)
+template <bool STAGE_READY, int MX_TILES = 0, bool XQ_PREV = false>
 __device__ __forceinline__ void
     load_fp8_job(Fp8Job const &j,
                  uint32_t base,
@@ -137,7 +141,7 @@ __device__ __forceinline__ void
   int const g0 = g;
   int st = g % SMAX;
   uint32_t ph = ((g / SMAX) - 1) & 1; // `empty` parity, advanced with g
-  uint32_t const tx = act_cnt ? FP8_STAGE_TX : FP8_W_TX;
+  uint32_t const tx = (act_cnt || XQ_PREV) ? FP8_STAGE_TX : FP8_W_TX;
   auto weights = [&](int s, int st_) {
     uint32_t const full = rt.full0 + 8 * st_;
     int const kt = j.kt0 + 2 * s;
@@ -204,8 +208,9 @@ __device__ __forceinline__ void
       ph ^= 1u;
     }
   }
-  if (act_cnt) {
+  if (act_cnt || XQ_PREV) {
     if constexpr (!STAGE_READY && MX_TILES == 0) {
+      if constexpr (!XQ_PREV) {
 #ifdef DSV41_SA_QPOLL_DEBUG
       int spin1 = 0;
 #endif
@@ -217,6 +222,7 @@ __device__ __forceinline__ void
                  (int)blockIdx.x);
         }
 #endif
+      }
       }
       STAGE_STAMP(FP8_STAMP == 2)
       asm volatile("fence.proxy.async.global;" ::: "memory");
@@ -232,7 +238,7 @@ __device__ __forceinline__ void
     STAGE_STAMP(FP8_STAMP == 1 && s == 0)
     mbar_expect(rt.full0 + 8 * st, tx);
     weights(s, st);
-    if (act_cnt) {
+    if (act_cnt || XQ_PREV) {
       activations(s, st);
     }
     if (++st == SMAX) {
@@ -323,7 +329,7 @@ __device__ __forceinline__ void pub_group16(G const &g, size_t off,
   }
 }
 
-template <bool STAGE_READY, int MX_TILES = 0>
+template <bool STAGE_READY, int MX_TILES = 0, bool XQ_PREV = false>
 __device__ __noinline__ int
     gemm_fp8_task(G const &g,
                   Fp8Job const j,
@@ -348,7 +354,7 @@ __device__ __noinline__ int
             par = (ACC_STAGES == 4 ? (wt >> 2) : acc_round(wt)) & 1;
   if (warp == 0) {
     if (lane == 0) {
-      load_fp8_job<STAGE_READY, MX_TILES>(
+      load_fp8_job<STAGE_READY, MX_TILES, XQ_PREV>(
           j, base, rg, act_cnt, act_target, wait0 STAGE_STAMP_ARG(stamp));
     }
   } else if (warp == 1 || warp == 6) {
@@ -1034,6 +1040,11 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                 GR = PARAMS::v[3],
                 WAFTER = param_or0<PARAMS, 4>(), // weights_after's counter + 1
       FUSED = param_or0<PARAMS, 5>();            // act_quant in the task
+  // (DSV41_STATIC_QUANT_IN_COMBINE) an act_quant node of x with NO counter (counter < 0): it has no tasks in
+  // this kernel, the previous kernel's hc_post_combine wrote its buffer (XQ_PREV; tasks/hc_post_combine.cuh
+  // HCP_WRITE_XQ): the loader waits for nothing (the CTA's griddepcontrol.wait is past). The wo_b warp /
+  // cluster paths below ask for a counted producer, as before
+  constexpr bool XQ_PREV = !FUSED && ACT::counter < 0; // (the fused ACT: a GEMM in slots, no counter either)
   constexpr int SWIGLU_LIMIT_BITS = param_or0<PARAMS, 8>();
   constexpr bool SHARED_FOLD = SWIGLU_LIMIT_BITS != 0;
   static_assert(!SHARED_FOLD || (FUSED && T == 1 && GPUS == 8 &&
@@ -1125,18 +1136,22 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                   "map slots");
     constexpr bool MX_ACT = T == 1 && ACT::v[0] == COMBINE_SLOTS &&
                             param_or0<ACT, 5>() == 1 && param_or0<ACT, 2>() == GR * K;
-    static_assert(ACT::counter >= 0 && ACT::buf >= 0 &&
+    static_assert((ACT::counter >= 0 || XQ_PREV) && ACT::buf >= 0 &&
                       (MX_ACT || (ACT::x == T &&
                                   (ACT::v[0] == GR * K || ACT::v[0] * ACT::v[1] == GR * K))),
                   "x_q: an act_quant, q_norm or sparse_attn node's output of "
                   "width G K, its tasks counted");
   }
+  static_assert(!XQ_PREV || (ACT::v[0] == GR * K && ACT::x == T),
+                "x_q from the previous kernel: an act_quant of x of width G K");
   constexpr int MX_TILES = !FUSED && T == 1 && GR == 1 &&
                            param_or0<ACT, 5>() == 1 && param_or0<ACT, 6>() == 1 &&
                            param_or0<ACT, 2>() == K ? K / 128 : 0;
   constexpr bool STAGE_READY = !FUSED && T == 1 && GR == 1 && K == 4096 &&
                                ACT::x == 1 && ACT::y == 1 && ACT::z > 1 &&
                                ACT::v[0] == 8 && param_or0<ACT, 8>() == 5;
+  static_assert(!XQ_PREV || (MX_TILES == 0 && !STAGE_READY),
+                "x_q from the previous kernel: the per-task counter wait, not the tile or stage waits");
   Fp8Job const j = fp8_job_of<SELF, PARAMS, MAP_SLOTS>(maps, tk);
   // (12.62.112, hop) buf_slots[1] = the K parts' scratch: this node's LAST K
   // part publishes its tile's bf16 sums into the exchange buffer (SELF::buf),
@@ -1166,7 +1181,7 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
   int const warp = threadIdx.x >> 5;
   auto task = [&]() {
     int const rg =
-        gemm_fp8_task<STAGE_READY, MX_TILES>(g,
+        gemm_fp8_task<STAGE_READY, MX_TILES, XQ_PREV>(g,
                       j,
                       L.base,
                       L.tb,
@@ -1179,7 +1194,7 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                       N,
                       g.cnt + (SELF::counter < 0 ? 0 : SELF::counter),
                       tk.y,
-                      FUSED ? nullptr : g.cnt + ACT::counter,
+                      (FUSED || XQ_PREV) ? nullptr : g.cnt + ACT::counter,
                       ACT::x * ACT::y * ACT::z,
                       WAFTER > 0 ? g.cnt + (WAFTER - 1)
                                  : nullptr,

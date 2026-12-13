@@ -63,9 +63,11 @@ _STAMP_N = [0]                                            # steps taken by the p
 #   DSV41_STATIC_EXPERT_TWO_RANGE  the routed experts' second-stage jobs are spread over all 148 SMs instead of
 #                                  piling up on the 74 that have no first-stage work (same arithmetic per job)
 #   DSV41_STATIC_IS_TCGEN05        the indexer score of the eight index layers on tensor cores
-# Set before any kernel is built. DSV41_STATIC_SA_WINDOW_EARLY (the window split's older rows loaded before
-# its wait) is not a default: launches with padded rows or with more than one request are not covered by the gates.
-for _name in ("DSV41_STATIC_EXPERT_TWO_RANGE", "DSV41_STATIC_IS_TCGEN05"):
+#   DSV41_STATIC_SA_WINDOW_EARLY   the window split of the sparse attention loads its older rows before its
+#                                  wait; a runtime guard in the task keeps the original order for a launch whose
+#                                  rows write one of those rows (padded rows, several requests a batch)
+# Set before any kernel is built (FINDINGS 13.ar.569-570).
+for _name in ("DSV41_STATIC_EXPERT_TWO_RANGE", "DSV41_STATIC_IS_TCGEN05", "DSV41_STATIC_SA_WINDOW_EARLY"):
     os.environ.setdefault(_name, "1")
 
 import torch

@@ -106,7 +106,7 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     mpk.topk_route_layer(input=logit_part, bias=a("gate_bias"), output=pairs, routed_scaling_factor=ROUTE_SCALE,
                          score_func="sqrtsoftplus", valid_rows=rows, idle_row0=rows is not None)   # top 6, sorted by id
     x_q = nt((T, HID), uint8, "x_q")
-    mpk.act_quant_layer(input=a("x"), output=x_q)                                                   # x -> e4m3, per 32
+    mpk.act_quant_layer(input=a("x"), output=x_q, ghost=bool(w.pop("xq_ghost", False)))   # x -> e4m3, per 32 (popped: w becomes the kernel's tensors; xq_ghost: the kernel before's post wrote it)
     sgu_part = nt((T, 2 * I), float32, "sgu_part")
     mpk.gemm_fp8_tile_layer(input=x_q, weight=a("sgu_weight"), weight_scales=a("sgu_scales"), output=sgu_part)
     shared_fold = os.environ.get("DSV41_MOE_MEGA_SHARED_FOLD", "0") == "1"
@@ -305,8 +305,9 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     # Engram gate) dealt token by token, so that a token's tasks land on different SMs in the same order on every SM
     conc = {n.graph_idx for n in nodes if n.info.get("concurrent_along_axis") == 0} if T > 8 else set()
 
+    _ghost = {n.graph_idx for n in nodes if n.info.get("ghost")}   # no task in this kernel (its buffer is the kernel before's)
     def tasks(name):
-        ts = [(idx, (x, y, 0)) for idx in grids if names[idx] == name for x in range(grids[idx][0]) for y in range(grids[idx][1])]
+        ts = [(idx, (x, y, 0)) for idx in grids if names[idx] == name and idx not in _ghost for x in range(grids[idx][0]) for y in range(grids[idx][1])]
         return sorted(ts, key=lambda tk: (tk[1][1], tk[1][0])) if ts and ts[0][0] in conc else ts
     order = [tk for name in ("pairs", "hs_q", "x_q", "logit_part", "sgu_part", "sd_part") for tk in tasks(name)]
     if T > 8 and len(order) > sms + (sms - 16):   # (11-21, T = 64: the front's tasks fill more than two rounds) round robin

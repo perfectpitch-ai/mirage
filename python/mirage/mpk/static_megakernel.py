@@ -671,6 +671,7 @@ class StaticMegakernel(PersistentKernel):
         block_dim: tuple = (256, 1, 1),
         swiglu_limit: float = None,   # x = SwiGLU of a gemm_fp8_tile's gate | up K parts, clamped at this limit (below)
         poll: bool = False,   # (11-20) x a graph tensor 0xFF before the launch, written in it (engram_rows): polled, re-armed
+        ghost: bool = False,  # (DSV41_STATIC_QUANT_IN_COMBINE) no task: the kernel before's hc_post_combine writes this buffer
     ):
         """Task (t, y) = token t, columns [y K / C, (y + 1) K / C) (default C = 1 for x a graph input, K / 2048 for a GEMM's K
         parts): DeepSeek-V4.1's act_quant of row t (per 32 columns a power-of-2 scale, e8m0), into the node's buffer
@@ -696,6 +697,24 @@ class StaticMegakernel(PersistentKernel):
             self._add_node("act_quant", (T, 1, 1), block_dim, [input, output], [(0, -1, -1), (0, -1, -1)],
                            [KO, I, float_bits(swiglu_limit)], out_buffer=lambda n: (zq_bytes(T, KO), -1, False), counters=1,
                            cost_inputs=[0], dry=True)
+            return
+        if ghost:
+            # (DSV41_STATIC_QUANT_IN_COMBINE) x_q is written by the kernel before: the hc_post_combine that writes x also
+            # quantizes it (tasks/hc_post_combine.cuh HCP_WRITE_XQ), into this node's buffer. So the node keeps its output
+            # buffer (its consumers' maps and pointer) and has NO tasks and NO counter here (counter < 0 in the kernel:
+            # gemm_fp8_tile and swiglu_moe_experts then wait for nothing -- the CTA's griddepcontrol.wait is past).
+            # x stays an input of the node (the graph's record; the node never runs)
+            assert p is None and not poll, "act_quant_layer: ghost with x a graph input (written by the kernel before)"
+            self._dtypes("act_quant_layer", input=(input, bfloat16), output=(output, uint8))
+            assert input.num_dims == 2 and output.num_dims == 2 and (output.dim(0), output.dim(1)) == (T, K)
+            # the grid is that of the by-pointer act_quant (a plan may still regrid it: whole warps of 512 columns)
+            self._add_node("act_quant", (T, 1, 1), block_dim, [input, output], [(0, 1, -1), (0, 1, -1)], [K],
+                           changeable_grid_dims={1: (512, 1, None)},
+                           out_buffer=lambda n: (zq_bytes(T, K), -1, False), counters=0,
+                           buf_slots=[self._tensor_slot(input)])
+            # (the x slot is never read by the kernel: it keeps "x" a tensor this kernel's host can rebind, which
+            # the chain does for every kernel -- dsv41_static_layer._bind_x)
+            self._static_nodes[self.kn_graph.get_num_operators() - 1]["ghost"] = True
             return
         if poll:   # (x written by engram_rows' multicast stores: polled, no wait on a node)
             assert p is None or p.name == "engram_rows", "act_quant_layer: poll with x a graph tensor or engram_rows' output"
@@ -842,6 +861,7 @@ class StaticMegakernel(PersistentKernel):
             out_buffer = lambda n: (GPUS * T * N * element_bytes, 0xFF, True)  # re-armed by hc_post_combine
         if warp_mxfp8:
             assert publish and not fused and groups == 1 and (p.name == "act_quant" or mx_epilogue) and tap is None
+            assert not (p is not None and p.info.get("ghost")), "gemm_fp8_tile_layer: warp MXFP8 wo_b with a counted x_q"
             # Graph dimensions stay logical; the device reads fragment-packed weight bytes.
             map_slots = []
         else:
@@ -856,7 +876,10 @@ class StaticMegakernel(PersistentKernel):
         if weights_after is not None:
             nodes = graph_nodes(self)
             pa = producer_of(weights_after, nodes)
-            assert pa is not None and pa.info["counter"] >= 0, "weights_after: a node's output, the node with a counter"
+            if pa is not None and pa.info.get("ghost"):
+                weights_after = None   # (DSV41_STATIC_QUANT_IN_COMBINE) x_q has no task here: no "after its first task"
+            else:
+                assert pa is not None and pa.info["counter"] >= 0, "weights_after: a node's output, the node with a counter"
             # the wait is no dependency the compiler sees: that node must be an ancestor (every plan the deadlock check
             # accepts then runs its tasks before this node's)
             seen, todo = set(), [input]
@@ -2470,6 +2493,8 @@ class StaticMegakernel(PersistentKernel):
         parts: int = 8,         # tasks per token, each H / parts columns outside cluster mode
         block_dim: tuple = (256, 1, 1),
         cluster: bool = False,
+        xq: DTensor = None,   # (DSV41_STATIC_QUANT_IN_COMBINE) the NEXT kernel's x_q buffer [zq_bytes(T, H)] uint8, a graph
+                              # tensor: the post also writes act_quant's x_q of its x there (its 6th buffer slot, params[6] = 1)
     ):
         """Task (q, t): columns of token t: the sums over the GPUs, R', and with x the next sublayer's input (tasks of a token
         exchange their sums of squares, so they run at the same time). Its counter counts its tasks. params = [H, HC, NORM,
@@ -2492,6 +2517,10 @@ class StaticMegakernel(PersistentKernel):
         if norm:
             self._dtypes("hc_post_combine_layer", x=(x, bfloat16), gamma=(gamma, bfloat16))
             slots += [self._tensor_slot(gamma), self._tensor_slot(x), self._scratch("hc_ssq", T * parts * 4, reset=0xFF)]
+            if xq is not None:
+                assert xq.num_dims == 1 and xq.dim(0) == zq_bytes(T, H), "hc_post_combine_layer: xq is act_quant's layout of x"
+                self._dtypes("hc_post_combine_layer", xq_out=(xq, uint8))
+                slots.append(self._tensor_slot(xq))
         cluster = cluster and norm
         # DSV41_HC_ONE_TASK=1 (default off): outside cluster mode one task per token (grid (1, T, 1)) does the four
         # parts' work in one CTA. The scratch keeps its size (the kernel's slot 4 must exist; it is not read).
@@ -2500,6 +2529,9 @@ class StaticMegakernel(PersistentKernel):
         if cluster and (data_ranks not in (4, 5) or H % (data_ranks * 8) or (data_ranks == 5 and H != 5120)):
             raise ValueError(f"hc_post_combine: unsupported partition of H={H} over {data_ranks} data ranks")
         params = [H, HC, int(norm), float_bits(norm_eps)]
+        if xq is not None:
+            assert not cluster, "hc_post_combine_layer: x_q from the fallback post (HCP_WRITE_XQ: no cluster mode)"
+            params = params + [0, 0, 1]   # params[6] = 1: this post also writes the next kernel's x_q
         if (os.environ.get("DSV41_MOE_LAMPORT", "0") == "1" and s.name == "sum_store"
                 and len(s.params) > 1 and s.params[1] > 0 and sent.dtype == bfloat16
                 and s.info["out_buffer"](s)[1] != 0x8000):
@@ -2660,10 +2692,13 @@ class StaticMegakernel(PersistentKernel):
         coef = self.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
         self.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
         norm = "gamma_next" in w
+        # (DSV41_STATIC_QUANT_IN_COMBINE) the layer builder puts an "xq_out" tensor in w when the next kernel takes
+        # its x_q from this post (dsv41_static_layer._xq_prepare): the post writes it besides x
+        xq = a("xq_out") if (norm and torch.is_tensor(w.get("xq_out"))) else None
         self.hc_post_combine_layer(sent=sent, residual=a("streams"), coef=coef, output=a("streams_out"),
                                    x=a("x_out") if norm else None, gamma=a("gamma_next") if norm else None,
                                    parts=8 if cluster and norm else int(os.environ.get("HC_PARTS", 4)),
-                                   cluster=cluster)
+                                   cluster=cluster, xq=xq)
         self.max_bufs = len(self._bufs)
 
     def dsv41_mhc_stats_nodes(self, a, w: dict):

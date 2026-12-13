@@ -1176,8 +1176,10 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
                     param_or0<PAIRS, 6>() == 1,
                 "swiglu_moe_experts: its output rows, its counter, the pairs "
                 "of topk_route's DeepSeek-V4 gate");
+  // (DSV41_STATIC_QUANT_IN_COMBINE) an act_quant node with NO counter: no tasks in this kernel, x_q written
+  // by the previous kernel's hc_post_combine; visible after the CTA's griddepcontrol.wait: no wait here
   static_assert(XQ::buf >= 0 && exchange_bytes[XQ::buf] == 0 &&
-                    XQ::counter >= 0,
+                    XQ::counter >= 0 || (XQ::buf >= 0 && XQ::counter < 0),
                 "swiglu_moe_experts: x_q, act_quant's node buffer");
   using RES = SwigluSlotsOf<SELF, PARAMS, BUF_SLOTS, MAP_SLOTS, XQ, PAIRS>;
   int const sm_id = L.sm_id;
@@ -1204,7 +1206,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   }
 #if !SWIGLU_FRONT_HOIST
   if (threadIdx.x == 0) { // x_q: all act_quant tasks (acquire)
-    cnt_wait(g.cnt + XQ::counter, XQ::x * XQ::y * XQ::z);
+    if constexpr (XQ::counter >= 0) {
+      cnt_wait(g.cnt + XQ::counter, XQ::x * XQ::y * XQ::z);
+    }
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
     ph[1] = gtime(); // x_q ready
 #endif
@@ -1335,7 +1339,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
     if (threadIdx.x == 0) ring_reinit(false, RES::MEGA_GEMM2_PIPE ? 2 : 1);
     L.gl = L.gi0 = L.gi1 = 0;
     if (threadIdx.x == 0) {
-      cnt_wait(g.cnt + XQ::counter, XQ::x * XQ::y * XQ::z);
+      if constexpr (XQ::counter >= 0) {
+        cnt_wait(g.cnt + XQ::counter, XQ::x * XQ::y * XQ::z);
+      }
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
       ph[1] = gtime(); // x_q ready
 #endif

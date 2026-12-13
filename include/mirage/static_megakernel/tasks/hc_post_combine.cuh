@@ -33,8 +33,50 @@
 
 #include "../core.cuh"
 #include "hc_pre.cuh"
+#ifdef HCP_WRITE_XQ
+// (DSV41_STATIC_QUANT_IN_COMBINE, default off) x_q from the post: the next kernel's opening act_quant of x has no
+// tasks there, and this post writes what it would have written -- act_quant.cuh's formula (per 32 columns a power-of-2
+// scale, e4m3 values; the scale chunks after x_q) on the bf16 x values this task stores -- into the next kernel's x_q
+// buffer (a graph tensor of this kernel, bound to that buffer). A task part holds H / Q columns, a whole number of
+// 128-column blocks (H = 5120, Q = 4: 1280), and a thread 8 columns: a 32-column group is 4 lanes of a warp.
+#include "act_quant.cuh"
+#ifdef STATIC_X_FLAG
+#error "HCP_WRITE_XQ: not with STATIC_X_FLAG (H1: the next kernel's x_q readers are not among its x readers)"
+#endif
+#endif
 
 namespace static_mk {
+
+#ifdef HCP_WRITE_XQ
+// the 8 columns c .. c + 7 of token t (the bf16 x this thread stores, `xv`), columns [0, 8) of a 32-column group
+// g = c / 32 lane 4 g + (c % 32) / 8 of its warp: x_q's 8 bytes, and by the first 6 lanes of each 128-column block
+// the scale lines act_quant's task t writes (xq_scale_line). The same arithmetic on the same bf16 values as
+// act_quant_task: amax over the thread's 8, then over the group's 4 lanes (a maximum: the order is free), the
+// exponent, the e4m3 values; the scale word from the 4 groups' first lanes (xq_scale_word<16>). Every lane of the
+// warp calls it (its shuffles), whole warps only
+template <int K>
+__device__ __forceinline__ void hcp_write_xq8(unsigned char *xq, int c, int t, uint4 const &xv) {
+  static_assert(K % 128 == 0, "hcp_write_xq8: whole 128-column blocks");
+  __nv_bfloat16 const *xb = reinterpret_cast<__nv_bfloat16 const *>(&xv);
+  float v[8];
+  float amax = 0.f;
+#pragma unroll
+  for (int k = 0; k < 8; k++) {
+    v[k] = __bfloat162float(xb[k]);
+    amax = fmaxf(amax, fabsf(v[k]));
+  }
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1)); // the group's 4 lanes
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+  int const ex = xq_exponent(amax);
+  *reinterpret_cast<uint2 *>(xq + (size_t)t * K + c) =
+      make_uint2(xq_pack4(v, ex), xq_pack4(v + 4, ex));
+  uint32_t const s4 = xq_scale_word<16>(ex); // 16 threads: a 128-column block
+  int const j = (c >> 3) & 15;               // the thread's place in its block
+  if (j < XQ_LINES) {
+    xq_scale_line(xq, K, c >> 7, t, j, j == 0 ? s4 : 0u);
+  }
+}
+#endif
 
 // measurement only (-DHC_NOINLINE): the task's body as a function of its own, so
 // that its registers and code are not part of the kernel's one function
@@ -107,7 +149,8 @@ __device__ __forceinline__ void hcp_cluster_sync() {
 }
 
 template <size_t SOFF, int H, int HC, int Q, bool NORM, bool CHECK_WORDS = false,
-          bool FP32_MAILBOX = false, int CLUSTER_WIDTH = 0, bool LAMPORT = false>
+          bool FP32_MAILBOX = false, int CLUSTER_WIDTH = 0, bool LAMPORT = false,
+          bool XQ = false>
 __device__ HC_TASK_INLINE void
     hc_post_combine_task(G const &g,
                          float const *coef,
@@ -118,6 +161,7 @@ __device__ HC_TASK_INLINE void
                          __nv_bfloat16 const *gamma,
                          __nv_bfloat16 *x,
                          float *ssq,
+                         unsigned char *xq, // (XQ) the next kernel's x_q buffer, act_quant's layout of width H
                          uint32_t *done_cnt,
                          int q,
                          int t,
@@ -544,6 +588,11 @@ __device__ HC_TASK_INLINE void
       }
       if (real) {
         *reinterpret_cast<uint4 *>(x + (size_t)t * H + c) = ou;
+#ifdef HCP_WRITE_XQ
+        if constexpr (XQ) { // x_q of these 8 columns, from the bf16 x just stored
+          hcp_write_xq8<H>(xq, c, t, ou);
+        }
+#endif
       }
     }
     if (v == 0 && real) {
@@ -676,7 +725,7 @@ __device__ __forceinline__ void hcp_one_task_part(G const &g,
 }
 
 template <size_t SOFF, int H, int HC, bool NORM, bool CHECK_WORDS = false,
-          bool FP32_MAILBOX = false, bool LAMPORT = false>
+          bool FP32_MAILBOX = false, bool LAMPORT = false, bool XQ = false>
 __device__ HC_TASK_INLINE void hc_post_combine_one_task(
     G const &g,
     float const *coef,
@@ -686,6 +735,7 @@ __device__ HC_TASK_INLINE void hc_post_combine_one_task(
     __nv_bfloat16 *rout,
     [[maybe_unused]] __nv_bfloat16 const *gamma,
     [[maybe_unused]] __nv_bfloat16 *x,
+    [[maybe_unused]] unsigned char *xq, // (XQ) as hc_post_combine_task's
     uint32_t *done_cnt,
     int t,
     float norm_eps) {
@@ -797,6 +847,11 @@ __device__ HC_TASK_INLINE void hc_post_combine_one_task(
           ob[k] = __float2bfloat16(yb[k] * rn * __bfloat162float(gb[k]));
         }
         *reinterpret_cast<uint4 *>(x + (size_t)t * H + c) = ou;
+#ifdef HCP_WRITE_XQ
+        if constexpr (XQ) {
+          hcp_write_xq8<H>(xq, c, t, ou);
+        }
+#endif
       }
     }
   } else {
@@ -868,12 +923,24 @@ __device__ __forceinline__ void run_hc_post_combine(
   __nv_bfloat16 const *gamma = nullptr;
   __nv_bfloat16 *x = nullptr;
   float *ssq = nullptr;
+  unsigned char *xq = nullptr;
   if constexpr (NORM) {
     gamma = buf_at<__nv_bfloat16 const>(g, slot_at<BUF_SLOTS, 2>());
     x = buf_at<__nv_bfloat16>(g, slot_at<BUF_SLOTS, 3>());
     if constexpr (CLUSTER_WIDTH == 0) {
       ssq = buf_at<float>(g, slot_at<BUF_SLOTS, 4>());
     }
+  }
+  // (DSV41_STATIC_QUANT_IN_COMBINE) params[6] = 1: this post also writes the next kernel's x_q (HCP_WRITE_XQ);
+  // its buffer is the node's 6th buffer slot. The fallback post only (one with x: NORM)
+  constexpr bool XQ = param_or0<PARAMS, 6>() != 0;
+#ifndef HCP_WRITE_XQ
+  static_assert(!XQ, "hc_post_combine: x_q from the post needs -DHCP_WRITE_XQ");
+#endif
+  static_assert(!XQ || (NORM && CLUSTER_WIDTH == 0),
+                "hc_post_combine: x_q is written by the post that writes x (the fallback post)");
+  if constexpr (XQ) {
+    xq = buf_at<unsigned char>(g, slot_at<BUF_SLOTS, 5>());
   }
   // GEMM publishers describe N in parameter 2; sum_store has only N and optional RK.
   constexpr bool GEMM_PUBLISH = param_or0<SEND, 2>() == H;
@@ -890,7 +957,7 @@ __device__ __forceinline__ void run_hc_post_combine(
   constexpr bool ONE_TASK = CLUSTER_WIDTH == 0 && SELF::x == 1;
   if constexpr (ONE_TASK) {
     hc_post_combine_one_task<exchange_offset[SEND::buf], H, HC, NORM, GEMM_PUBLISH,
-                             FP32_MAILBOX, LAMPORT>(
+                             FP32_MAILBOX, LAMPORT, XQ>(
         g,
         buf_at<float const>(g, COEF::buf),
         cnt_now(g) + COEF::counter,
@@ -899,12 +966,13 @@ __device__ __forceinline__ void run_hc_post_combine(
         buf_at<__nv_bfloat16>(g, slot_at<BUF_SLOTS, 1>()),
         gamma,
         x,
+        xq,
         cnt_now(g) + SELF::counter,
         tk.y,
         __int_as_float(PARAMS::v[3]));
   } else {
   hc_post_combine_task<exchange_offset[SEND::buf], H, HC, Q, NORM,
-                       GEMM_PUBLISH, FP32_MAILBOX, CLUSTER_WIDTH, LAMPORT>(
+                       GEMM_PUBLISH, FP32_MAILBOX, CLUSTER_WIDTH, LAMPORT, XQ>(
       g,
       buf_at<float const>(g, COEF::buf),
       cnt_now(g) + COEF::counter,
@@ -914,6 +982,7 @@ __device__ __forceinline__ void run_hc_post_combine(
       gamma,
       x,
       ssq,
+      xq,
       cnt_now(g) + SELF::counter,
       tk.x,
       tk.y,

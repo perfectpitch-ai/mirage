@@ -479,6 +479,52 @@ XFLAG_ATTN = XFLAG and os.environ.get("DSV41_X_FLAG_ATTN", "0") != "0"
 # DSV41_X_FLAG_ATTN_BIND=0: stage B's builds (the attention's modes in its kernel), the attention left unbound (it waits
 # for the MoE's grid as before): stage A alone in the binary of stage A + B, for a same-binary arm
 XFLAG_ATTN_BIND = os.environ.get("DSV41_X_FLAG_ATTN_BIND", "1") != "0"
+# (DSV41_STATIC_QUANT_IN_COMBINE=1, default off) x_q from the post. Every layer kernel opens with an act_quant of its
+# input x (the kernel before's hc_post_combine wrote x) and closes with a hc_post_combine that writes the next kernel's
+# x. Under the switch the post also quantizes the x it writes -- act_quant's formula on the same bf16 values, into
+# the NEXT kernel's x_q buffer -- and that kernel's opening act_quant has no task: its first GEMMs read x_q after the
+# CTA's griddepcontrol.wait (the kernel before ended) instead of waiting for the act_quant tasks. The kernels build with
+# -DHCP_WRITE_XQ (tasks/hc_post_combine.cuh); each pair is wired by _xq_prepare / _xq_link below: a kernel built with
+# x written by its post offers its x_q ("xq_out", a stand-in tensor of its own); the next kernel of the other kind
+# built after it (the chain's order: attention L, MoE L, attention L + 1, ...) takes the offer: it drops its act_quant
+# and the offerer's "xq_out" is rebound to its x_q node buffer. A kernel with no offer keeps its act_quant (the first
+# layer, a layer after an Engram host that derives x on the host, the draft stages (name_prefix), the head layer's MoE).
+# Not with DSV41_X_FLAG (the x_q readers would have to be x readers) or the fused layer (built from these graphs).
+QIC = os.environ.get("DSV41_STATIC_QUANT_IN_COMBINE", "0") == "1"
+_XQ_PENDING = []   # [(layer, kind)] whose post writes the next kernel's x_q and that no kernel has taken yet
+
+
+def _xq_bytes():
+    from mirage.mpk.static_megakernel import zq_bytes
+    return zq_bytes(T, HID)
+
+
+def _xq_prepare(w: dict, kind: str, xq_next: bool, name_prefix, dev):
+    """Before a kernel's build. xq_next: its post writes the next kernel's x, and that kernel (if it is built to take
+    x_q from the post) gets x_q from here too -> w["xq_out"]. Returns the layer whose x_out this kernel reads as x when
+    that layer's post writes x_q as well (then w["xq_ghost"]: this kernel's act_quant of x has no task), else None."""
+    if not QIC or name_prefix is not None:
+        return None
+    xq_from = _XQ_PENDING.pop() if _XQ_PENDING else None
+    if xq_from is not None and (xq_from[1] == kind or "xq_out" not in xq_from[0].w):
+        _XQ_PENDING.append(xq_from)   # not this kernel's producer (a chain built in another order): the act_quant stays
+        xq_from = None
+    if xq_next:
+        w["xq_out"] = torch.zeros(_xq_bytes(), dtype=torch.uint8, device=dev)   # re-bound to the next kernel's x_q by _xq_link
+    if xq_from is not None:
+        w["xq_ghost"] = True
+    return xq_from[0] if xq_from is not None else None
+
+
+def _xq_link(layer, kind: str, xq_from, w: dict):
+    """After the build (w: the kernel's tensors, layer.w is set after this): this kernel's post's x_q goes to the next
+    kernel (it takes the offer); with xq_from, that layer's post writes this kernel's x_q: its "xq_out" tensor slot is
+    bound to this kernel's x_q node buffer."""
+    if xq_from is not None:
+        xq_from._rb("xq_out", layer.bufs[0]["x_q"].data_ptr())
+        assert xq_from.binds.get("xq_out") == layer.bufs[0]["x_q"].data_ptr(), "xq_out: no tensor slot of that name"
+    if QIC and "xq_out" in w:
+        _XQ_PENDING.append((layer, kind))
 XFLAG_BIND = os.environ.get("DSV41_X_FLAG_BIND", "1") != "0"
 # stage C (DSV41_XFLAG_XLAYER=1): the same flag protocol between two FUSED layers. A fused layer's intra-layer
 # attention->MoE x stays a graph edge inside the one kernel (see the assert in StaticFusedLayer.__init__), but its
@@ -768,6 +814,9 @@ class StaticAttn(MhcMixin):
         if XFLAG:
             assert mhc and "-DSTATIC_NO_START_BARRIER" in flags, "DSV41_X_FLAG: mHC in the kernels, a serving build"
             flags.append("-DSTATIC_X_FLAG")
+        if QIC:   # (DSV41_STATIC_QUANT_IN_COMBINE) this kernel's post may write the next kernel's x_q
+            assert not XFLAG, "DSV41_STATIC_QUANT_IN_COMBINE: not with DSV41_X_FLAG"
+            flags.append("-DHCP_WRITE_XQ=1")
         if self.draft_full_context:
             flags.append("-DDSV41_DRAFT_FULL_CONTEXT=1")
         # the index layers' scores by tcgen05 MMAs (tasks/indexer_score.cuh IS_TCGEN05, from mirage-opt: the same y bits, 1.4 to
@@ -804,6 +853,9 @@ class StaticAttn(MhcMixin):
         sa_dry = os.environ.get("SA_DRY")
         if os.environ.get("DSV41_SA_DRY_IDX", "0") != "0" and self.variant in ("full_r2", "full_r1", "reindex"):
             os.environ["SA_DRY"] = "1"
+        # (DSV41_STATIC_QUANT_IN_COMBINE) this attention's post writes the MoE's x (mHC): it offers x_q; its own act_quant of
+        # x goes when the MoE before offered x_q
+        _xq_from = _xq_prepare(w, "attn", xq_next=bool(mhc), name_prefix=name_prefix, dev=dev)
         try:
             xk = dict(x_flag=True, x_flag_prefill=XFLAG_PREFILL) if XFLAG_ATTN else {}   # (stage B: the attention reads)
             self.sk, self.bufs, self.info, self.shared = _build_shared(attn_demo.build, [w], self.variant, ratio, csrc, 64 // tp,
@@ -815,6 +867,7 @@ class StaticAttn(MhcMixin):
             else:
                 os.environ["SA_DRY"] = sa_dry
         self.w = w
+        _xq_link(self, "attn", _xq_from, w)
         self.exchange_view = getattr(exchange_pool, "last_view", None)   # (DSV41_E2E_HOP: the sum_store exchange)
         self.out, self.flags, self.csrc = out, flags, csrc   # (StaticFusedLayer builds its graph from these)
         if SHARE:
@@ -1173,6 +1226,9 @@ class StaticMoE(MhcMixin):
         if head:   # its GEMM tasks behind the experts prefill their weights before the wait; the post's x (generic stores)
             # before the GEMM's TMA reads (tasks/gemm_tile.cuh)
             flags += ["-DGEMM_RELAID_PREFILL", "-DGEMM_ACT_PROXY_FENCE"]
+        if QIC:   # (DSV41_STATIC_QUANT_IN_COMBINE) this kernel's post may write the next kernel's x_q
+            assert not XFLAG, "DSV41_STATIC_QUANT_IN_COMBINE: not with DSV41_X_FLAG"
+            flags.append("-DHCP_WRITE_XQ=1")
         if PROF_SHARE:
             flags.append("-DSTATIC_STAMP_REBIND")
         if XFLAG:
@@ -1189,9 +1245,14 @@ class StaticMoE(MhcMixin):
             os.environ["DSV41_STATIC_MIN_BLOCKS"] = os.environ["DSV41_MOE_MIN_BLOCKS"]
         if "-DSTATIC_RING_STAGES_T16=" in _moe_extra:
             os.environ["STATIC_RING_STAGES_T16"] = _moe_extra.split("-DSTATIC_RING_STAGES_T16=")[1].split()[0]
+        # (DSV41_STATIC_QUANT_IN_COMBINE) the attention's post wrote this MoE's x: its act_quant of x goes when that
+        # attention offered x_q; with norm_next this MoE's post writes the next attention's x and offers x_q (not the
+        # head layer's: the LM head reads x, never x_q)
+        _xq_from = _xq_prepare(w, "moe", xq_next=bool(mhc and norm_next and not head), name_prefix=name_prefix, dev=dev)
         self.sk, self.bufs, self.info, self.shared = _build_shared(moe_demo.build, [w], out, extra_flags=flags, device=dev.index,
                                                                    profile=TIMING, x_flag=XFLAG, x_flag_prefill=XFLAG_PREFILL,
                                                                    **rk)   # (bufs: as StaticAttn)
+        _xq_link(self, "moe", _xq_from, w)
         if _moe_mb_old is None:
             os.environ.pop("DSV41_STATIC_MIN_BLOCKS", None)
         else:
@@ -1240,7 +1301,8 @@ class StaticMoE(MhcMixin):
         v.steps, v.binds, v.live_rows = 0, {}, rows
         rk = dict(num_gpus=self.build_kw["num_gpus"], rank=self.build_kw["rank"], exchange_pool=exchange_pool) \
             if exchange_pool is not None else {}
-        v.sk, v.bufs, v.info, v.shared = _build_shared(moe_demo.build, [self.w], self.out + f"_r{rows}",
+        vw = {k: val for k, val in self.w.items() if k != "xq_ghost"}   # (QUANT_IN_COMBINE) this build's act_quant stays: no link
+        v.sk, v.bufs, v.info, v.shared = _build_shared(moe_demo.build, [vw], self.out + f"_r{rows}",
                                                        extra_flags=self.flags, device=self.dev_index, profile=TIMING,
                                                        x_flag=XFLAG, x_flag_prefill=XFLAG_PREFILL, valid_rows=rows, **rk)
         if SHARE:

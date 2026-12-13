@@ -237,7 +237,7 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         return t[k]
     nt = lambda dims, dtype, name: mpk.new_tensor(dims=dims, dtype=dtype, name=name)
     x_q, qr_q = nt((T, HID), uint8, "x_q"), nt((T, QL), uint8, "qr_q")
-    mpk.act_quant_layer(input=a("x"), output=x_q)                                                   # x -> e4m3, per 32
+    mpk.act_quant_layer(input=a("x"), output=x_q, ghost=bool(w.pop("xq_ghost", False)))   # x -> e4m3, per 32 (popped: w becomes the kernel's tensors; xq_ghost: the kernel before's post wrote it)
     wq_a_part = nt((T, QL), float32, "wq_a_part")
     mpk.gemm_fp8_tile_layer(input=x_q, weight=a("wq_a_weight"), weight_scales=a("wq_a_scales"), output=wq_a_part)
     mpk.q_norm_layer(input=wq_a_part, gamma=a("q_norm_weight"), output=qr_q)                       # qr -> e4m3
@@ -719,6 +719,8 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     conc |= {n.graph_idx for n in nodes if n.info.get("concurrent_along_axis") == 1}
     tasks = [(idx, (x, y, z)) for idx in sorted(grids) for x in range(grids[idx][0]) for y in range(grids[idx][1])
              for z in range(grids[idx][2])]
+    _ghost = {n.graph_idx for n in nodes if n.info.get("ghost")}   # no task in this kernel (its buffer is the kernel before's)
+    tasks = [tk for tk in tasks if tk[0] not in _ghost]
     tasks = sorted(tasks, key=lambda tk: (tk[0], tk[1][1], tk[1][0], tk[1][2])
                    if tk[0] in conc or tk[0] in publishers else (tk[0],) + tk[1])
     sa = next((idx for idx, name in names.items() if name == "o_q"), None)

@@ -25829,3 +25829,70 @@ in principle discard counts another SM has already added when an SM arrives late
 shown it. D's precondition was read from the code, not tested on a padded or multi-request launch.
 
 **Verdict: fixed** (verify 5.33 to 5.00 ms at identical outputs; 664 tok/s with the new default, 675 with D).
+
+### 13.ar.570 The early window-row loads get a runtime guard and become a default: 662 to 672 tok/s; the input quantisation written by the previous kernel adds 0.65 percent and stays opt-in
+
+**Guard for the early window-row loads** (`DSV41_STATIC_SA_WINDOW_EARLY`, the switch D of 13.ar.569;
+`sparse_attn.cuh`, about 33 added lines). The window task now checks, at every launch, every cache row that
+its three early rounds load against the row each token of the launch writes (the first entry of the
+token's row of the window table; with `KVP_LOC_FROM_POS` also the position-derived row). On any match it
+waits first and then loads all four rounds, the original order; otherwise it issues the early rounds
+before the wait, the order verified in 13.ar.569. The condition is computed in the kernel from the window
+table and the positions; the host provides nothing.
+
+Rows written and rows read by the early rounds, by table path of the driver (all with `KVP_LOC_FROM_POS=0`):
+
+| Table path | Row written for row t | Rows the three early rounds read |
+| --- | --- | --- |
+| Spec verify, GPU tables | `W + t` (128 and above) | rows below 128 |
+| Spec verify, host tables | live rows `W + t`; padded rows `7W + t` | live rows below 128; with padded rows also `W + t'`, a row a live row writes |
+| Plain step and generation mode | the token's own row | the tokens' own rows of earlier positions |
+| Serving fill | live rows `swa_out_cache_loc`; padded rows row 0 | live rows' rows |
+
+**The driver's default now includes the switch.** `e2e_decode.py` sets `DSV41_STATIC_SA_WINDOW_EARLY=1`
+unless the environment sets it (with the two switches of 13.ar.569). The default path with no switch set:
+independent gate 560/560 IDs, 424/650 accepted; strict80 80/80 blocks on all eight ranks; against the
+default of 13.ar.569's runs 8,425 of 8,425 dump files identical in both the independent and the strict
+run; the fallback configuration (the batched-mmap Engram runner) emits the first 124 tokens of the serial
+reference and the same block records as the earlier fallback run; a plain decode step with the switch off
+and on has identical dumps (8,425 of 8,425).
+
+**Not tested: a launch with padded rows.** The two runs first taken for that check were plain decode
+steps with six live rows. The padded-row case rests on the guard's condition and the table above.
+
+**The input quantisation written by the previous kernel** (`DSV41_STATIC_QUANT_IN_COMBINE=1`, opt-in;
+`hc_post_combine.cuh`, `act_quant.cuh`, `gemm_fp8_tile.cuh`, `swiglu_moe_experts.cuh`, the graph builder
+and the two plans). Each kernel opened with an `act_quant` task that quantises its input (six rows of
+5120 bf16 values) to FP8; the first projection GEMM waited for it. The scale is per token and per
+32-column block (e8m0), so one combine part (1280 columns) can produce it without an exchange between
+parts: under the switch the combine writes the quantised rows and their scale chunks with the same helper
+functions on the bf16 values it has just stored, the quantisation node keeps its buffer and loses its
+tasks, and the first GEMM of the next kernel waits for nothing in its own kernel (each CTA's
+`griddepcontrol.wait` covers the previous kernel's stores). The combine does about 60 more instructions a
+thread. With the switch on: independent gate 560/560 IDs, 424/650; strict80 80/80; against the default's
+runs 8,425 of 8,425 dump files identical in both gates, among them the 640 quantised-input buffers. The
+new path serves 37 of the 40 attention kernels and all 40 MoE kernels (layers 0, 1 and 14 keep their
+quantisation task). It stays opt-in: under the switch the `replay()` prefill mode would read a stale
+quantised input, and in the gates only row 0 of the quantised input carries live data.
+
+**Timing.** Board to ourselves (the co-tenant pipeline script was interrupted before the chain and started
+again after it), two interleaved rounds, blocks 16-111, no diagnostics.
+
+| Arm | Round 1 | Round 2 | Block median | Block p90 | Verify median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default of 13.ar.569 (earlier runs) | 659.49 | 664.12 | 6.32-6.34 ms | 6.40-6.55 ms | 5.00-5.01 ms |
+| default now: plus the early window-row loads with their guard | 671.21 | 672.54 | 6.24 ms | 6.32-6.33 ms | 4.91-4.92 ms |
+| default now plus the quantisation in the combine | 676.53 | 676.50 | 6.19 ms | 6.28 ms | 4.88 ms |
+
+tok/s. Every run 560/560 IDs, 424/650 accepted, no slow block. The guard costs about 0.4 percent: the
+same switch without it measured 674.95 and 673.87 in 13.ar.569. The quantisation in the combine saves
+about 40-50 us a block of the 170 estimated.
+
+**Why it could be wrong.** Two rounds each. The guard assumes that the row a token writes is the first
+entry of its row of the window table, which holds on every path of the driver by the table above; a
+diagnostic mode that pins the written row (`DSV41_E2E_FORCE_LOC`) defeats it. The padded-row launch has
+not been run. The quantisation in the combine was not tested with `DSV41_X_FLAG`, `DSV41_SHARE_MODULES`,
+the fused layer, cluster mode or `rows_variant` (the switch is refused or ignored there).
+
+**Verdict: fixed** for the guarded early loads, the driver's default (672 tok/s, verify 4.92 ms);
+progress for the quantisation in the combine (opt-in, 677 tok/s).

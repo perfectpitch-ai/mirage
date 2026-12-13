@@ -376,7 +376,7 @@ host launches. `2` puts the step resets and their rank rendezvous into the
 graphs (618.86 and 618.13 tok/s; not the default for the same reason).
 **No 2500 tok/s result is claimed.**
 
-**Kernel switches of the verify step (2026-12-13, FINDINGS 13.ar.565-569).** The
+**Kernel switches of the verify step (2026-12-13, FINDINGS 13.ar.565-570).** The
 verify chain was broken down by operator (the nine small matrix operators
 of a layer use 0.5-2.2 percent of the memory bandwidth; the routed experts
 run near it). Two kernel changes keep every output bit-identical (8,425 dump
@@ -388,8 +388,16 @@ Clean single runs on an exclusive board, same window: 659.49, 664.12, 662.22
 and 662.61 tok/s with the default (block median 6.32 ms, p90 6.40-6.55 ms,
 verify 5.00 ms) against 630.43-631.65 tok/s before. A third switch, the window
 split's older rows loaded before its wait (`DSV41_STATIC_SA_WINDOW_EARLY`),
-adds about 1.7 percent (674.95 and 673.87 tok/s) and is opt-in: launches with
-padded rows or several requests a batch are not covered by the gates.
+is also the driver's default since FINDINGS 13.ar.570: a runtime guard in the
+task keeps the original order whenever a row of the launch is among the rows
+loaded early, so padded rows and several requests a batch fall back by
+construction (a padded-row launch itself has not been run). Clean single runs
+on an exclusive board with it: 671.21 and 672.54 tok/s (block median 6.24 ms,
+p90 6.32-6.33 ms, verify 4.92 ms). An opt-in fourth switch lets the previous
+kernel's combine write the next kernel's quantised input
+(`DSV41_STATIC_QUANT_IN_COMBINE`): 676.53 and 676.50 tok/s, outputs
+bit-identical; it stays opt-in because under it the `replay()` prefill mode
+would read a stale quantised input.
 **No 2500 tok/s result is claimed.**
 
 Precision on the default path with no switch set: independent spec130
