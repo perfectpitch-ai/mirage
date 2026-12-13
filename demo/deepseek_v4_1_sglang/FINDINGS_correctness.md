@@ -26271,3 +26271,29 @@ timing build sets it). A build that stores 16-bit marks traps, which is recorded
 
 **Verdict: fixed** (the driver's default is 756 tok/s, verify 4.52 ms); the step's own 3.5 us before the
 change is still unexplained.
+
+### 13.ar.579 A second change to the combine (a staggered poll of the four parts' squares) passes both gates; not timed
+
+`tasks/hc_post_combine.cuh`, `HCP_SS_STAGGER`, default off, the fallback mode only. After the block barrier the
+four parts of a token exchange their sums of squares; the change lets warp 0 poll instead of thread 0 alone,
+issues the first round of loads right after the barrier, and a second round after a short fixed delay. The same
+words are read, checked against the sentinel and added in part order from zero: the outputs are bit-identical,
+and no round is issued later than before.
+
+What the reading of the step after the barrier (about 2.4 us in both kernels, 13.ar.578) found: the squares,
+their warp reduction and thread 0's add of the warp sums need the stream values and so the other GPUs' sums;
+the normalisation's products cannot be formed before the norm factor is known without changing the bits; the
+barrier before the counter's release must stay. Only the polling of the exchange could change.
+
+Correctness with the switch on: independent gate 560/560 IDs, 424/650; strict80 80/80; against the default's
+runs 8,425 of 8,425 dump files identical in both gates and the record files identical
+(`runs/native_combine_stamps/fix2/` or the task's run directory beside it).
+
+**Not timed.** The expected gain is at most a fraction of one poll round, about 0.1 to 0.35 us a combine
+(0.01 to 0.03 ms a block), below the run-to-run spread of about 0.2 percent; the switch stays opt-in.
+
+**One incident.** The first version of this change waited for the task's own sum before the line that stored
+it, so its full gate spun on all eight GPUs from 20:46 to 21:12 UTC; it was stopped by exact PIDs of that run
+only. Gates of that task now run under an eight-minute watchdog.
+
+**Verdict: progress** (a gated, unmeasured opt-in switch).

@@ -195,6 +195,29 @@ __device__ __forceinline__ void hcp_cnt_add_relaxed(uint32_t *c, uint32_t v) {
 #if defined(HCP_LOOP) && HCP_EPI_EARLY
 #error "HCP_EPI_EARLY: not with HCP_LOOP"
 #endif
+// (13.ar.579) -DHCP_SS_STAGGER=1 (default off; the fallback mode only): the token's four sums of squares are
+// polled by warp 0 instead of thread 0 alone, in two rounds in flight at once. Round A (lanes 0 .. Q - 1, one
+// part each) is issued as soon as the block barrier has passed, before thread 0 adds the warp sums and stores
+// its own; round B (lanes Q .. 2Q - 1) HCP_SS_SPIN loop iterations later, about half a load's latency. A sum
+// that becomes visible between two of the usual rounds (one latency apart) is seen up to half a round sooner.
+// The words are the same ones the serial poll would read, each checked against 0xFFFFFFFF, and they are added
+// in part order from 0.f: the same bits. No new wait: a round is never issued later than the serial poll's.
+#ifndef HCP_SS_STAGGER
+#define HCP_SS_STAGGER 0
+#endif
+#ifndef HCP_SS_SPIN
+#define HCP_SS_SPIN 200
+#endif
+#if HCP_SS_STAGGER
+template <int N>
+__device__ __forceinline__ void hcp_spin() { // N dependent empty instructions: a short, fixed delay
+  unsigned x = (unsigned)threadIdx.x;
+#pragma unroll 1
+  for (int i = 0; i < N; i++) {
+    asm volatile("" : "+r"(x));
+  }
+}
+#endif
 // All eight ranks rendezvous twice: publish the four local partials, then
 // protect their lifetime until every DSM read has finished.
 __device__ __forceinline__ void hcp_cluster_sync() {
@@ -584,7 +607,7 @@ __device__ HC_TASK_INLINE void
       } else if (v == 0) {
         rn_s = rsqrtf(1.f / (float)H + norm_eps);
       }
-    } else if (v == 0) {
+    } else if (HCP_SS_STAGGER ? v < 32 : v == 0) { // (HCP_SS_STAGGER: warp 0 polls, below)
       float tot = 0.f;
 #pragma unroll
       for (int w = 0; w < 8; w++) {
@@ -592,6 +615,15 @@ __device__ HC_TASK_INLINE void
       }
       float all = 1.f;
       if (real) {
+#if HCP_SS_STAGGER
+        uint32_t wa = 0xFFFFFFFFu, wb = 0xFFFFFFFFu; // round A's word of part lane; round B's of part lane - Q
+        uint32_t up[Q];
+        if (lane < Q) { // round A, at once: the other parts' words on their way while lane 0 stores its own
+          wa = cnt_ld(reinterpret_cast<uint32_t const *>(ssq + (size_t)t * Q + lane));
+        }
+        if (lane == 0)
+#endif
+        {
 #if defined(HCP_SSQ) && HCP_SSQ == 2 // measurement: the store as an atomic exchange
         atomicExch(reinterpret_cast<unsigned *>(ssq + (size_t)t * Q + q),
                    __float_as_uint(tot));
@@ -602,8 +634,37 @@ __device__ HC_TASK_INLINE void
         __threadfence();
 #endif
         HCP_MARK(2)
+        }
+#if HCP_SS_STAGGER
+        hcp_spin<HCP_SS_SPIN>();
+        for (;;) {
+          if (lane >= Q && lane < 2 * Q) { // round B
+            wb = cnt_ld(reinterpret_cast<uint32_t const *>(ssq + (size_t)t * Q + (lane - Q)));
+          }
+          bool done = true;
+#pragma unroll
+          for (int p = 0; p < Q; p++) {
+            uint32_t const a = __shfl_sync(0xffffffffu, wa, p);
+            uint32_t const b = __shfl_sync(0xffffffffu, wb, Q + p);
+            up[p] = a != 0xFFFFFFFFu ? a : b;
+            done = done && up[p] != 0xFFFFFFFFu;
+          }
+          if (done) {
+            break;
+          }
+          if (lane < Q) { // round A again, now: its result is tested after round B's issue
+            wa = cnt_ld(reinterpret_cast<uint32_t const *>(ssq + (size_t)t * Q + lane));
+          }
+          hcp_spin<HCP_SS_SPIN>();
+        }
+#endif
         all = 0.f;
-#ifdef HCP_VPOLL
+#if HCP_SS_STAGGER
+#pragma unroll
+        for (int p = 0; p < Q; p++) { // in part order: the same on every GPU
+          all += __uint_as_float(up[p]);
+        }
+#elif defined(HCP_VPOLL)
         // the token's Q sums as 16-B vectors, all loads of a round in flight
         // together (cnt_ld: one round trip a part)
         static_assert(Q % 4 == 0, "HCP_VPOLL: the parts in fours");
@@ -662,8 +723,10 @@ __device__ HC_TASK_INLINE void
         }
 #endif
       }
-      rn_s = rsqrtf(all / (float)H + norm_eps);
-      if (real) {
+      if (lane == 0) {
+        rn_s = rsqrtf(all / (float)H + norm_eps);
+      }
+      if (real && lane == 0) {
         HCP_MARK(3) // timing build: every part's squares in
       }
     }
