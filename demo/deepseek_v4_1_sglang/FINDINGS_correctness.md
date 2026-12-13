@@ -25755,3 +25755,20 @@ rendezvous. The first rendezvous, which waits for the slowest rank after the ver
 runs of one arm (0.16 and 0.09 percent) here, small as it is.
 
 **Verdict: fixed** (the default since this entry; 631 tok/s).
+
+### 13.ar.568 Rank 0's flushed log line a block costs about one microsecond; buffering it is not worth a change (negative result)
+
+After 13.ar.566 rank 0 was the rank that arrived last at every collective (10-40 us behind the others),
+and its per-block `log("[spec] block ...")` (printed and flushed inside the loop) was one of the
+differences. The line was buffered until the end of the loop (`DSV41_SPEC_LOG_BUFFERED`) and the change
+was put through the gates and a timing chain (`runs/native_logbuf`).
+
+- Host cost of the line, measured on the host with the same text: 0.9-1.0 us flushed to `/dev/null`,
+  1.1-1.6 us through a pipe. A block takes 6.65 ms, so the line is 0.02 percent of it.
+- strict80 with the change: 80/80 blocks on all eight ranks. The independent gate and three of the
+  four timing runs were refused by the gate's admission because the co-tenant baseline evaluation started
+  on all eight GPUs at 04:12 UTC during the chain; the one timing run that was admitted measured
+  631.42 tok/s against 630.50 and 631.06 for the committed default.
+
+**Verdict: negative result; the change is reverted.** Rank 0's lateness at the collectives is not
+caused by this line.
