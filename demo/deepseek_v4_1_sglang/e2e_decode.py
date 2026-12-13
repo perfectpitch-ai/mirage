@@ -1404,7 +1404,8 @@ for L in range(a.layers):
             # DSV41_SPEC_EAGER_GRAPHS=3: in the steady state the next step's bump and reset go on the stream
             # behind the draft graph, before run() waits for it (_eager3_target_reset)
             return _draft_graph[0].run(None, None, prepared=True, tail=_tail, head=_hk.launch,
-                                       after_tail=(_eager3_target_reset if _EAGER3["on"] else None))
+                                       after_tail=(_eager3_target_reset if _EAGER3["on"] else None),
+                                       reset_queued=_eager3_draft_reset_queued())
 
         def _draft_forward(_toks, _P):
             """(13.ar.294) THE DSPARK DRAFT FORWARD: x = the per-token normed embed, the streams R = the embed over hc;
@@ -3039,6 +3040,16 @@ def _eager3_draft_rendezvous():
         dist.all_reduce(_rd, op=dist.ReduceOp.SUM)
     else:
         torch.cuda.current_stream().synchronize()
+
+
+def _eager3_draft_reset_queued():
+    """DSV41_SPEC_EAGER_GRAPHS=3: True once, after the loop queued the draft modules' reset fill and its rank
+    rendezvous behind the verify graph (_eager3_post_verify)."""
+    if (_EAGER3["on"] and os.environ.get("DSV41_EAGER3_DRAFT_RESET_ONCE", "1") == "1"
+            and globals().get("_EAGER3_DRAFT_RESET_DONE")):
+        globals()["_EAGER3_DRAFT_RESET_DONE"] = False
+        return True
+    return False
 
 
 def _eager3_take(name):
@@ -4818,6 +4829,7 @@ if _GEN_N > 0:
             _c.post.run(_k + 1, _P, _k)
             _draft_graph[0].reset_fill()
             _draft_graph[0].reset_drain()
+            globals()["_EAGER3_DRAFT_RESET_DONE"] = True   # the draft graph's run() does not repeat it
             return _k
 
         def _eager3_verify_replay():

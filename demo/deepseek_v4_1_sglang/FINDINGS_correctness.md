@@ -25723,3 +25723,35 @@ skew between the ranks. Level 2 (collectives inside the graphs, 618 tok/s at 13.
 with it.
 
 **Verdict: fixed** (a further 2.3 percent at identical outputs; 626 tok/s against 550 before 13.ar.564).
+
+### 13.ar.567 At level 3 the draft modules were reset twice a block; once is 0.8 percent faster
+
+After 13.ar.566 about 80 us of idle a block remained in front of the draft graph, at the draft reset's
+rank rendezvous. Reading the code showed the reset made twice: level 3 queues the draft modules' reset
+fill and its rendezvous right after the verify graph (`_eager3_post_verify`), and `DraftStageGraph.run`
+then queued them again in front of the draft graph, where the second rendezvous waits for the slowest rank
+with nothing behind it on the stream. Nothing runs between the two that writes what the fill resets (the
+head graph writes the stages' input tables, which the first fill precedes in either order).
+
+**Change.** `DraftStageGraph.run` takes `reset_queued`: the loop sets a flag after it queued the reset
+and `run()` skips its own once (the launches that capture the graphs still reset).
+`DSV41_EAGER3_DRAFT_RESET_ONCE=0` restores the second reset.
+
+**Correctness (default path, the change on).** Independent gate 560/560 IDs, 424/650 accepted; strict80
+80/80 blocks on all eight ranks; against the committed default's run (`e2e40_fmlalink_400rkjy4.ZQINHV`)
+8,425 of 8,425 dump files identical byte for byte and both record files identical.
+
+**Timing.** Idle board, two interleaved rounds, blocks 16-111, no diagnostics. `runs/native_reset_once`.
+
+| Arm | Round 1 | Round 2 | Block median | Block p90 | Verify median | Draft span |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| reset twice (earlier behaviour) | 626.18 | 625.19 | 6.71-6.73 ms | 6.78-6.80 ms | 5.34 ms | 1.15-1.17 ms |
+| reset once | 630.50 | 631.06 | 6.65 ms | 6.74 ms | 5.33 ms | 1.10 ms (round 1) |
+
+tok/s. The saving is about 60 us a block, all in the draft phase: one fill of about 34 us and one
+rendezvous. The first rendezvous, which waits for the slowest rank after the verify graph, remains.
+
+**Why it could be wrong.** Two rounds; a 0.8 percent difference is four times the spread between two
+runs of one arm (0.16 and 0.09 percent) here, small as it is.
+
+**Verdict: fixed** (the default since this entry; 631 tok/s).

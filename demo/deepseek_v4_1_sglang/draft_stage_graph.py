@@ -58,7 +58,9 @@ class DraftStageGraph:
             x=moe.w['x_out'];R=moe.w['streams_out'].view(moe.T,4,5120)
         return self.moes[-1].w['logits']
 
-    def run(self,x,R,prepared=False,tail=None,head=None,after_tail=None):
+    def run(self,x,R,prepared=False,tail=None,head=None,after_tail=None,reset_queued=False):
+        # reset_queued (DSV41_SPEC_EAGER_GRAPHS=3): the caller already put this block's reset fill and its
+        # rendezvous on the stream, so they are not repeated here (the capture launches still reset)
         # (13.ar.465) prepared=True: the caller already filled x/R
         # DSV41_SPEC_EAGER_GRAPHS: head is the device work the host path does before this call (the stages'
         # tables, the draft input kernel, the pre-verify inputs). It is captured as a graph of its own and
@@ -78,7 +80,7 @@ class DraftStageGraph:
             self.head_graph.replay()
             head=None
         _first=(tail is None and self.graph is None) or (tail is not None and getattr(self,"tail_graph",None) is None)
-        if not self.graph_reset or _first:
+        if (not self.graph_reset or _first) and not reset_queued:
             self.reset()
         if self.graph is None:
             # Real warm launch before capture must obey same reset protocol.

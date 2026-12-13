@@ -365,7 +365,9 @@ first step of the default (block median 6.86-6.88 ms) against 548.19 and
 FINDINGS 13.ar.566, also takes the accepted count from pinned copies and
 queues the post-verify graph, the draft reset and the step's barrier and
 reset on the stream ahead of the host's bookkeeping: 623.72, 626.01 and
-625.87 tok/s (block median 6.71-6.72 ms, p90 6.79-6.89 ms), with the same
+625.87 tok/s. Since FINDINGS 13.ar.567 the draft reset runs once a block
+instead of twice: 630.50 and 631.06 tok/s (block median 6.65 ms, p90
+6.74 ms; 626.18 and 625.19 for the earlier behaviour), with the same
 gates and 8,425 dump files identical to level 1. It orders collectives on
 the stream in a new way and has run on an idle board only (ten complete
 runs), not in a long session or with a large skew between the ranks;
