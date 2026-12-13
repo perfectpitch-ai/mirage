@@ -849,6 +849,29 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
             _place(tk, _lightest(len(hcp) + i))
         for i, tk in enumerate(coef):
             _place(tk, _lightest(len(hcp) + len(mix) + i))
+    # DSV41_STATIC_INDEXER_ONE_WAVE=1 (off unless set; the driver e2e_decode.py sets it): the indexer score tasks that sit behind another score task of their SM
+    # (the second wave: on the default TP8 T = 6 build 26 of the 102, on 26 SMs) move, one each, to the SMs whose list holds
+    # only sparse_attn's task, ahead of it, so that every score task runs in one wave and indexer_topk (it waits for all of
+    # them) starts about one score task earlier. Only the order on an SM's list changes: the same tasks and positions, inputs
+    # and arithmetic, so the outputs are bit-identical. A score task depends on the nodes before sparse_attn only (q_idx,
+    # wp_part, index_k, all on the SMs after sparse_attn's), and everything that waits for sparse_attn is behind its score
+    # task there, so no wait closes a circle (compile_plan's check_deadlock_free runs as for any plan). sparse_attn's task
+    # on these SMs starts about one score task later; its start (the window rows' L2 prefetch, the early window rounds, the
+    # dry pass) and its polls of the counters move with it. A layer without an indexer keeps today's lists.
+    if os.environ.get("DSV41_STATIC_INDEXER_ONE_WAVE", "0") == "1":
+        score = next((n.graph_idx for n in nodes if n.name == "indexer_score"), None)
+        if score is not None:
+            waiting = [sm for sm in range(sms) if len(lists[sm]) == 1 and lists[sm][0][0] == sa]
+            second = []
+            for sm, lst in enumerate(lists):
+                hit = [k for k, tk in enumerate(lst) if tk[0] == score]
+                for k in reversed(hit[1:]):   # the later ones of an SM, in SM order
+                    second.append((sm, k))
+            # No more tasks move than there are waiting SMs; at a longer context the rest stay on their SM.
+            second = second[:len(waiting)]
+            moved = [lists[sm].pop(k) for sm, k in second]
+            for sm, tk in zip(waiting, moved):
+                lists[sm].insert(0, tk)
     return {"grids": grids, "lists": [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]}
 
 

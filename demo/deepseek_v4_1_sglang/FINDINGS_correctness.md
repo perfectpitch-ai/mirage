@@ -25896,3 +25896,68 @@ the fused layer, cluster mode or `rows_variant` (the switch is refused or ignore
 
 **Verdict: fixed** for the guarded early loads, the driver's default (672 tok/s, verify 4.92 ms);
 progress for the quantisation in the combine (opt-in, 677 tok/s).
+
+### 13.ar.571 The indexer score in one wave becomes a default (671 to 675-679 tok/s); arming the first expert loads early is 4 percent slower and is withdrawn
+
+**The indexer score in one wave** (`DSV41_STATIC_INDEXER_ONE_WAVE=1`, `demo/deepseek_v4_1_csa2/demo.py`, the
+end of `hand_plan`; about 20 lines). On the layers with an indexer the 96 to 102 score tasks ran in two
+waves: 50 SMs had one, 26 had two, and 72 SMs (the 60 sparse-attention CTAs and the top-k CTAs) only
+waited. Under the switch every score task that is not the first of its SM is moved, one each, to the
+front of an SM whose list held only the sparse-attention task. On layer 20 the 26 second-wave tasks (token
+4's chunks 8-16 and all of token 5's) now run first on SMs 0-25; 8 tasks move on layers 2, 8 and 14 and
+20 on layers 24, 28, 32 and 36; layers without an indexer are untouched. Only the order on an SM's list
+changes: every task, its inputs, its dependencies and its arithmetic are the same. The sparse-attention
+task on those 26 SMs now starts later; before its own inputs are ready it only prefetches window rows,
+reads the frequencies and the sink and runs its dry pass, and its real pass could not start before the
+top-k anyway. The plan's deadlock check (`check_deadlock_free` in `write_schedule`) passes on every list; a
+variant that put a token-5 score task behind that token's sparse-attention task is rejected ("173 of 553
+tasks wait for each other in a circle").
+
+**Correctness with the switch on:** independent gate 560/560 IDs, 424/650 accepted; strict80 80/80 blocks
+on all eight ranks; against the default's runs 8,425 of 8,425 dump files identical in both gates, the two
+record files identical; the 256 plans without an indexer byte-identical, the 64 with one differing only
+in the moved tasks (`runs/native_indexer_wave/g_full/cmp.txt`, `cmp_plans.txt`, `layout_l20_{old,new}.txt`).
+
+**The first expert loads armed early** (`SWIGLU_EARLY_W13`, tried and withdrawn, not committed). The
+7 us between the expert node's inputs being ready and its first first-stage load (13.ar.565) is not a
+wait for inputs: a CTA that enters at 13.9 us with both inputs ready stamps its first stage at 21.3 us
+(`native_moe_stamps_late`, block 17, layer 3). It is the task's front after the routing pairs are read
+(the table build with six barriers, two more barriers, the queue publish) and the flight of the first
+load. The change let thread 0 arm the first three stages of its CTA's first entry right after its own
+copy of the scale chunks, before that front; the same loads into the same shared memory, the same
+arithmetic. Gates: 560/560, 424/650; strict80 80/80; 8,425 of 8,425 dump files identical in both gates.
+
+**Timing.** Board to ourselves (`run_metrex_ft_pipeline.sh` interrupted at 09:04 UTC and started again at
+09:21 UTC, 13 December 2026), two interleaved rounds A, IW, EW, blocks 16-111, no diagnostics
+(`runs/native_wave_front`).
+
+| Arm | Round 1 | Round 2 | Block median | Block p90 | Verify median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default of 13.ar.570 (A) | 671.28 | 671.58 | 6.24 ms | 6.31-6.34 ms | 4.91 ms |
+| plus the indexer score in one wave (IW) | 675.29 | 678.50 | 6.18-6.19 ms | 6.26-6.31 ms | 4.86-4.88 ms |
+| plus the first expert loads armed early (EW) | 642.77 | 643.41 | 6.53 ms | 6.62 ms | 5.20 ms |
+
+tok/s. Every run 560/560 IDs, 424/650 accepted, no slow block. The one-wave plan saves 40-50 us of the
+verify a block (0.6 and 1.0 percent), a third of the 150 us estimated in 13.ar.565. The early expert
+loads cost about 290 us of the verify a block, about 7 us a layer: the helper thread waits for its own
+copy and reads the pairs before the barrier that joins the front, which lengthens the front it meant to
+shorten. That reading is by inspection of the code, not measured; the cause of neither gap was followed
+up. The EW source was reverted; no switch for it remains in the tree.
+
+**The driver's default now includes the one-wave plan.** `e2e_decode.py` sets `DSV41_STATIC_INDEXER_ONE_WAVE=1`
+unless the environment sets it (with the three switches of 13.ar.569-570). Default path with no switch
+set: independent gate 560/560 IDs, 424/650; strict80 80/80; against the default of 13.ar.570's runs
+8,425 of 8,425 dump files identical in both gates and both record files identical; the fallback
+configuration (the batched-mmap Engram runner) ran to its end with exit 0
+(`runs/native_wave_front/default`). The timing of the IW arm is the timing of the new default: the same
+build and environment.
+
+**Why it could be wrong.** Two rounds each. The one-wave plan was timed at one context length (about
+28K tokens); at other lengths the number of score tasks per token changes, and the move takes as many
+SMs as there are second-wave tasks and no more; after the gates and the timing the move was capped at the number of
+the waiting SMs (72) so that a longer context cannot drop a task, which gives the lists that were gated and
+timed whenever there are fewer second-wave tasks than waiting SMs (no run at a longer context was made).
+The fallback run was checked by its exit code only.
+
+**Verdict: fixed** for the indexer score in one wave, the driver's default (675-679 tok/s, verify
+4.87 ms); **negative result** for arming the first expert loads early (643 tok/s, withdrawn).

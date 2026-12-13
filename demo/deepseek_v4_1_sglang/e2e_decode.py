@@ -66,8 +66,12 @@ _STAMP_N = [0]                                            # steps taken by the p
 #   DSV41_STATIC_SA_WINDOW_EARLY   the window split of the sparse attention loads its older rows before its
 #                                  wait; a runtime guard in the task keeps the original order for a launch whose
 #                                  rows write one of those rows (padded rows, several requests a batch)
-# Set before any kernel is built (FINDINGS 13.ar.569-570).
-for _name in ("DSV41_STATIC_EXPERT_TWO_RANGE", "DSV41_STATIC_IS_TCGEN05", "DSV41_STATIC_SA_WINDOW_EARLY"):
+#   DSV41_STATIC_INDEXER_ONE_WAVE  on the layers with an indexer the second-wave indexer score tasks run first
+#                                  on the SMs that only held the sparse attention task (the order on an SM's task
+#                                  list changes; every task, its inputs and its arithmetic stay the same)
+# Set before any kernel is built (FINDINGS 13.ar.569-571).
+for _name in ("DSV41_STATIC_EXPERT_TWO_RANGE", "DSV41_STATIC_IS_TCGEN05", "DSV41_STATIC_SA_WINDOW_EARLY",
+              "DSV41_STATIC_INDEXER_ONE_WAVE"):
     os.environ.setdefault(_name, "1")
 
 import torch
