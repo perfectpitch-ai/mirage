@@ -26210,3 +26210,64 @@ held two other uncommitted default-off changes (a measurement switch in `hc_post
 five-row draft stages). The two-range-only branch with the ticket compiled but did not run on the GPU.
 
 **Verdict: fixed** (the driver's default is 735 tok/s, verify 4.66 ms).
+
+### 13.ar.578 The combine's own arithmetic is the time after the landing: computing its sum-free part before the wait becomes the default (735 to 756 tok/s)
+
+**Measured on the board to ourselves** (capture of 18:47 UTC, 13 December 2026; four marks a combine task
+behind the default-off `HCP_PACK` in `tasks/hc_post_combine.cuh`; blocks 16, 17, 32 and 64, layers 3, 10, 20
+and 31, eight ranks; the later blocks are no slower than the first, so all four are kept). From the first
+thread's landing (medians, p10..p90 in brackets):
+
+| Step | Attention kernel | MoE kernel |
+| --- | ---: | ---: |
+| To every active warp landed | 0.00 us (-0.10..0.45) | -0.03 us |
+| To thread 0's four streams stored | 3.42 us (3.01..4.38) | 3.65 us (3.26..4.38) |
+| To after the block barrier | 0.42 us (0.22..0.54) | 0.16 us |
+| To the task's end | 2.50 us (1.73..3.55) | 2.37 us (1.57..3.55) |
+
+The landing thread's own combine (the sum of comb[i][j] times R_i[k] over the eight inputs, the rounding, the
+norm accumulation and the four stores) is the longest step in 89-94 percent of tasks. So the reading of
+13.ar.565 ("mostly waiting for the other ranks and the exchange between the four parts") is retracted: the
+wait for the other ranks ends at the landing, the late-landing threads cost nothing, and the four parts'
+exchange after the barrier is the second step. Not determined: why the step takes about 3.5 us, since the MoE
+kernel does not spill registers and has run the same code in its dry pass.
+
+**Why there are four marks and not eight.** Any build that stores the marks as 16-bit words into the two stamp
+slots of a task stops with "illegal instruction" at the first step: with only the two marks the ordinary
+timing build records, and with a true 16-bit register operand written through inline PTX. The cause was not
+found; the marks are four 32-bit fields.
+
+**The change** (`HCP_EPI_EARLY`, default 0 in the header; the driver sets `DSV41_STATIC_HC_EPI_EARLY=1`, and
+`dsv41_static_layer.py` adds the define to the attention and the MoE build; about 35 lines). The sum of
+comb[i][j] times R_i[k] for the four streams is computed before the task waits for the other GPUs' sums; after
+the landing remain the final multiply-add, the rounding, the norm accumulation and the stores. The same
+multiplications and additions on the same values in the same order, only earlier: the outputs are
+bit-identical. No wait is added. On the shared board the step fell from about 3.5 to about 1.45 us and the
+task's start to its landing grew (the poll of the other GPUs' sums begins later).
+
+**Correctness with the switch on.** Independent gate 560/560 IDs, 424/650; strict80 80/80; against the
+default's runs 8,425 of 8,425 dump files identical in both gates and the record files identical
+(`runs/native_combine_stamps/fix/`).
+
+**Timing.** Board to ourselves (the third user's job interrupted; it is relaunched from outside the host and
+came back once during the clearing and once during a run, which was discarded and repeated), two valid rounds,
+blocks 16-111, no diagnostics (`runs/native_epi_timing`).
+
+| Arm | Round 1 | Round 2 | Block median | Block p90 | Verify median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default (13.ar.577) | 734.56 | | 5.700 ms | 5.779 ms | 4.67 ms |
+| early epilogue (E) | 755.83 | 756.08 | 5.54 ms | 5.60-5.64 ms | 4.52 ms |
+
+tok/s. Every run 560/560 IDs, 424/650 accepted; no job of another user was on the GPUs after the three runs.
+
+**The driver's default now includes the switch.** The default path with no switch set
+(`runs/native_hce_default/status_seq`, 20:11-20:20 UTC, a board shared with another job): independent gate
+560/560 IDs, 424/650; strict80 80/80; against the default of 13.ar.577's runs 8,425 of 8,425 dump files
+identical in both gates and the record files identical.
+
+**Why it could be wrong.** One run of the default against two of the switch, in one chain; the two agree to
+0.03 percent. The header also carries the default-off measurement switch `HCP_PACK` (compiled out unless a
+timing build sets it). A build that stores 16-bit marks traps, which is recorded here and not explained.
+
+**Verdict: fixed** (the driver's default is 756 tok/s, verify 4.52 ms); the step's own 3.5 us before the
+change is still unexplained.

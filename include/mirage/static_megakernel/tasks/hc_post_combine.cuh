@@ -116,6 +116,49 @@ __device__ __forceinline__ void hcp_write_xq8(unsigned char *xq, int c, int t, u
   if ((p) == HCP_STAMP1) {                                                     \
     STAGE_STAMP_AT(1)                                                          \
   }
+// (13.ar.576) MEASUREMENT ONLY (-DHCP_PACK=1, a timing build; default 0: nothing is compiled): the
+// two 64-bit slots of a combine task as 4 fields of 32 bits, a time in ns mod 2^32 (the difference of
+// two fields as an unsigned 32-bit number is right), so that one launch records four marks after the
+// landing instead of two. Field f holds mark HCP_M<f>; default: 0 thread 0's columns landed (mark 0), 1
+// every active warp's landing (mark 7: each warp's lane 0 counts its landing in shared memory; the last
+// one stamps), 2 thread 0's four streams stored (mark 5), 3 after the CTA barrier (mark 1). One 32-bit
+// store a field, by one thread. (8 fields of 16 bits were tried first: every such build stopped with
+// "illegal instruction" at the first step, with or without a true 16-bit register operand, while the
+// 64-bit stores of the timing build at the same addresses never did; cause not found.) Only the timing
+// build has the slots.
+#ifndef HCP_PACK
+#define HCP_PACK 0
+#endif
+// HCP_LAND_MARK (0 to leave out the landing count and its mark)
+#ifndef HCP_LAND_MARK
+#define HCP_LAND_MARK 1
+#endif
+#define HCP_LAND_ON (HCP_PACK && defined(STATIC_TIMING_BUILD) && HCP_LAND_MARK)
+#if HCP_PACK && defined(STATIC_TIMING_BUILD)
+#ifndef HCP_M0
+#define HCP_M0 0
+#endif
+#ifndef HCP_M1
+#define HCP_M1 7
+#endif
+#ifndef HCP_M2
+#define HCP_M2 5
+#endif
+#ifndef HCP_M3
+#define HCP_M3 1
+#endif
+#define HCP_PACK_AT(f, p)                                                      \
+  if ((p) == HCP_M##f) {                                                       \
+    asm volatile("" ::: "memory");                                             \
+    reinterpret_cast<unsigned *>(stamp)[f] = (unsigned)gtime();                \
+  }
+#undef HCP_MARK
+#define HCP_MARK(p)                                                            \
+  if (stamp) {                                                                 \
+    HCP_PACK_AT(0, (p)) HCP_PACK_AT(1, (p)) HCP_PACK_AT(2, (p))                \
+        HCP_PACK_AT(3, (p))                                           \
+  }
+#endif
 
 // -DHCP_FAST_END (11-19, default off): the task's end without its trailing
 // waits. A thread re-arms its GPUs' slots right after it has read them (each
@@ -141,6 +184,17 @@ __device__ __forceinline__ void hcp_cnt_add_relaxed(uint32_t *c, uint32_t v) {
 }
 #endif
 
+// (13.ar.577) -DHCP_EPI_EARLY (default off): the part of each output that does not depend on the
+// GPUs' sums, a[j][k] = sum_i comb[i][j] R_i[k] in the same order of operations, is formed BEFORE the
+// wait for the mailbox (the thread would otherwise sit in the poll with nothing to do); after the
+// landing only bf16(post_j s_k + a_jk), the norm's accumulation and the stores remain. The same
+// operations on the same values in the same order: the same bits. No new wait. Not with HCP_LOOP.
+#ifndef HCP_EPI_EARLY
+#define HCP_EPI_EARLY 0
+#endif
+#if defined(HCP_LOOP) && HCP_EPI_EARLY
+#error "HCP_EPI_EARLY: not with HCP_LOOP"
+#endif
 // All eight ranks rendezvous twice: publish the four local partials, then
 // protect their lifetime until every DSM read has finished.
 __device__ __forceinline__ void hcp_cluster_sync() {
@@ -202,6 +256,15 @@ __device__ HC_TASK_INLINE void
   int const c = q * COLS + 8 * v;
   unsigned char const *row =
       g.rv + SOFF + rg_set() + ((size_t)t * H + (size_t)q * COLS) * ELEM_BYTES;
+#if defined(I1C_HCP) && HCP_EPI_EARLY
+  uint4 ru[HC]; // (HCP_EPI_EARLY) R here, as the other kernels hold it: its partial sums are formed before the wait
+  if (v < NV) {
+#pragma unroll
+    for (int i = 0; i < HC; i++) {
+      ru[i] = *reinterpret_cast<uint4 const *>(res + ((size_t)t * HC + i) * H + c);
+    }
+  }
+#endif
 #ifdef I1C_HCP
   // I1c (11-19; -DI1C_HCP, the index layers' attention kernels only: their
   // allocation spilled these, the others' did not): R and gamma are only
@@ -235,6 +298,9 @@ __device__ HC_TASK_INLINE void
   __shared__ float red_s[8];
   __shared__ float rn_s;
   __shared__ float cluster_ss;
+#if HCP_LAND_ON
+  __shared__ unsigned hcp_landed; // (HCP_PACK measurement) the warps that have landed
+#endif
   // warm = false (this node's first task on the SM): a dry pass of the same
   // code on stand-ins, with no waits or stores, while the sums are on their way
 #pragma unroll 1
@@ -258,6 +324,11 @@ __device__ HC_TASK_INLINE void
     }
 #endif
   }
+#if HCP_LAND_ON
+  if (v == 0) {
+    hcp_landed = 0; // (HCP_PACK measurement) before the barrier below
+  }
+#endif
   __syncthreads();
   if (v < 2 * HC + CB) {
     coef_s[v] = real ? coef[(size_t)t * HC_COEF + v] : 0.f;
@@ -284,6 +355,23 @@ __device__ HC_TASK_INLINE void
         comb[i][j] = coef_s[2 * HC + i * HC + j];
       }
     }
+#if HCP_EPI_EARLY
+    float ea[HC][8];
+#pragma unroll
+    for (int j = 0; j < HC; j++) {
+#pragma unroll
+      for (int k = 0; k < 8; k++) {
+        float a = __fmul_rn(comb[0][j], __bfloat162float(
+                                     reinterpret_cast<__nv_bfloat16 const *>(&ru[0])[k]));
+#pragma unroll
+        for (int i = 1; i < HC; i++) {
+          a = __fadd_rn(a, __fmul_rn(comb[i][j], __bfloat162float(
+                                         reinterpret_cast<__nv_bfloat16 const *>(&ru[i])[k])));
+        }
+        ea[j][k] = a;
+      }
+    }
+#endif
     float s[8];
     if (real) {
       if constexpr (FP32_MAILBOX) {
@@ -316,6 +404,15 @@ __device__ HC_TASK_INLINE void
         s[k] = 0.f;
       }
     }
+#if HCP_LAND_ON
+    if (real && lane == 0) { // measurement: mark 7, every active warp's landing
+      unsigned const n = atomicAdd(&hcp_landed, 1u) + 1u;
+      if (n == (unsigned)(NV / 32)) {
+        HCP_MARK(7)
+      }
+    }
+    __syncwarp();
+#endif
     if (v == HCP_V && real) {
       HCP_MARK(0)
     } // timing build: the thread's 8 columns of every GPU landed
@@ -330,7 +427,7 @@ __device__ HC_TASK_INLINE void
       HCP_MARK(20 + 2 * (pass + HCP_EXTRA_DRY))
     }
     float y[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#ifdef I1C_HCP
+#if defined(I1C_HCP) && !HCP_EPI_EARLY
     uint4 ru[HC]; // (I1c: prefetched at the task's start)
 #pragma unroll
     for (int i = 0; i < HC; i++) {
@@ -393,11 +490,15 @@ __device__ HC_TASK_INLINE void
           return __bfloat162float(
               reinterpret_cast<__nv_bfloat16 const *>(&ru[i])[k]);
         };
+#if HCP_EPI_EARLY
+        float const a = ea[j][k]; // formed before the wait: the same operations, the same order
+#else
         float a = __fmul_rn(comb[0][j], rik(0));
 #pragma unroll
         for (int i = 1; i < HC; i++) {
           a = __fadd_rn(a, __fmul_rn(comb[i][j], rik(i)));
         }
+#endif
         ob[k] = __float2bfloat16(__fadd_rn(__fmul_rn(post[j], s[k]), a));
         if constexpr (NORM) {
           y[k] += pre[j] * __bfloat162float(ob[k]);

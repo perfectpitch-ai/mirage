@@ -491,6 +491,7 @@ XFLAG_ATTN_BIND = os.environ.get("DSV41_X_FLAG_ATTN_BIND", "1") != "0"
 # layer, a layer after an Engram host that derives x on the host, the draft stages (name_prefix), the head layer's MoE).
 # Not with DSV41_X_FLAG (the x_q readers would have to be x readers) or the fused layer (built from these graphs).
 QIC = os.environ.get("DSV41_STATIC_QUANT_IN_COMBINE", "0") == "1"
+HCE = os.environ.get("DSV41_STATIC_HC_EPI_EARLY", "0") == "1"   # the combine's early epilogue (13.ar.578)
 _XQ_PENDING = []   # [(layer, kind)] whose post writes the next kernel's x_q and that no kernel has taken yet
 
 
@@ -817,6 +818,10 @@ class StaticAttn(MhcMixin):
         if QIC:   # (DSV41_STATIC_QUANT_IN_COMBINE) this kernel's post may write the next kernel's x_q
             assert not XFLAG, "DSV41_STATIC_QUANT_IN_COMBINE: not with DSV41_X_FLAG"
             flags.append("-DHCP_WRITE_XQ=1")
+        if HCE:   # (DSV41_STATIC_HC_EPI_EARLY) the combine forms the part of its output that needs no other
+            # GPU's sum before its wait for the sums (tasks/hc_post_combine.cuh HCP_EPI_EARLY; the same
+            # multiply and add operations in the same order, only earlier)
+            flags.append("-DHCP_EPI_EARLY=1")
         if self.draft_full_context:
             flags.append("-DDSV41_DRAFT_FULL_CONTEXT=1")
         # the index layers' scores by tcgen05 MMAs (tasks/indexer_score.cuh IS_TCGEN05, from mirage-opt: the same y bits, 1.4 to
@@ -1243,6 +1248,10 @@ class StaticMoE(MhcMixin):
         if QIC:   # (DSV41_STATIC_QUANT_IN_COMBINE) this kernel's post may write the next kernel's x_q
             assert not XFLAG, "DSV41_STATIC_QUANT_IN_COMBINE: not with DSV41_X_FLAG"
             flags.append("-DHCP_WRITE_XQ=1")
+        if HCE:   # (DSV41_STATIC_HC_EPI_EARLY) the combine forms the part of its output that needs no other
+            # GPU's sum before its wait for the sums (tasks/hc_post_combine.cuh HCP_EPI_EARLY; the same
+            # multiply and add operations in the same order, only earlier)
+            flags.append("-DHCP_EPI_EARLY=1")
         if PROF_SHARE:
             flags.append("-DSTATIC_STAMP_REBIND")
         if XFLAG:

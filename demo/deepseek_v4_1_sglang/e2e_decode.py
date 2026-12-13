@@ -78,11 +78,15 @@ _STAMP_N = [0]                                            # steps taken by the p
 #   DSV41_STATIC_EXPERT_STAGE2_TICKET  the routed experts' second-stage entries are taken in plan order from a
 #                                       second shared ticket by each SM when it is ready (only which SM serves
 #                                       which entry changes; the outputs are bit-identical)
-# Set before any kernel is built (FINDINGS 13.ar.569-577).
+#   DSV41_STATIC_HC_EPI_EARLY       the hyper-connection combine computes the part of its output that needs no
+#                                     other GPU's sum before it waits for the sums (the same operations in the
+#                                     same order, only earlier; the outputs are bit-identical)
+# Set before any kernel is built (FINDINGS 13.ar.569-578).
 for _name in ("DSV41_STATIC_EXPERT_TWO_RANGE", "DSV41_STATIC_IS_TCGEN05", "DSV41_STATIC_SA_WINDOW_EARLY",
               "DSV41_STATIC_INDEXER_ONE_WAVE", "DSV41_STATIC_EXPERT_STAGE1_SPREAD",
               "DSV41_SPEC_PREVERIFY_FUSED",
-              "DSV41_STATIC_EXPERT_STAGE2_TICKET"):
+              "DSV41_STATIC_EXPERT_STAGE2_TICKET",
+              "DSV41_STATIC_HC_EPI_EARLY"):
     os.environ.setdefault(_name, "1")
 
 import torch

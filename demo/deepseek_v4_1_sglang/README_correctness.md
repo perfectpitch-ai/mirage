@@ -376,7 +376,7 @@ host launches. `2` puts the step resets and their rank rendezvous into the
 graphs (618.86 and 618.13 tok/s; not the default for the same reason).
 **No 2500 tok/s result is claimed.**
 
-**Kernel switches of the verify step (2026-12-13, FINDINGS 13.ar.565-577).** The
+**Kernel switches of the verify step (2026-12-13, FINDINGS 13.ar.565-578).** The
 verify chain was broken down by operator (the nine small matrix operators
 of a layer use 0.5-2.2 percent of the memory bandwidth; the routed experts
 run near it). Two kernel changes keep every output bit-identical (8,425 dump
@@ -414,6 +414,9 @@ fused preparation).
 The routed experts also take their second-stage entries in plan order from a second shared ticket
 (`DSV41_STATIC_EXPERT_STAGE2_TICKET`, default since FINDINGS 13.ar.577): 735.74 and 735.37 tok/s
 against 727.40 (verify 4.66 ms), outputs bit-identical.
+The hyper-connection combine computes the part of its output that needs no other GPU's sum before it
+waits for the sums (`DSV41_STATIC_HC_EPI_EARLY`, default since FINDINGS 13.ar.578): 755.83 and
+756.08 tok/s against 734.56 (verify 4.52 ms), outputs bit-identical.
 **No 2500 tok/s result is claimed.**
 
 Precision on the default path with no switch set: independent spec130
