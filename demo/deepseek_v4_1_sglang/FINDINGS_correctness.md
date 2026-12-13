@@ -25603,3 +25603,69 @@ found, and the head is a graph of its own replayed in the host path's order. Abo
 remains between the verify graph and the post-verify graph.
 
 **Verdict: fixed.** 11 percent over the earlier default at identical outputs.
+
+### 13.ar.565 Verify by operator: where the 5.5 ms go and how far each operator is from its bound
+
+From the saved per-task timestamps of the real loop (`runs/native_moe_stamps_late/stamps`, timing build;
+`verify_ops.py` there; CPU only). For every graph node the median of its own time over four blocks, eight
+ranks and the layers of each set: the node's end minus the later of its inputs' ends and its own start.
+Operators that run in parallel are all counted, so the sums exceed the kernel spans. Weight traffic per
+rank from the node's K and N and the TP8 split; the share of the 8 TB/s of a B300 is that traffic divided
+by the operator's own time.
+
+**A layer without the indexer: attention kernel 50.7 us, MoE kernel 60.1 us.**
+
+| Operator | Own time | Weights a rank | Bandwidth used |
+| --- | ---: | ---: | ---: |
+| Attention kernel: | | | |
+| sparse attention (60 blocks) | 17.6 us | about 2 MB of selected rows | latency-bound |
+| key-value projection 5120 to 512 | 8.6 us | 0.33 MB | 0.04 TB/s, 0.5 pct |
+| query projection 5120 to 1280 | 5.9 us | 0.82 MB | 0.14 TB/s, 1.7 pct |
+| output absorption 4096 to 1024 | 4.1 us | 0.52 MB | 0.13 TB/s, 1.6 pct |
+| query up-projection 1280 to 4096 | 3.7 us | 0.66 MB | 0.18 TB/s, 2.2 pct |
+| output projection 1024 to 5120 | 3.7 us | 0.66 MB | 0.18 TB/s, 2.2 pct |
+| hyper-connection coefficient projection | 6.2 us | 0.66 MB | 0.11 TB/s, 1.3 pct |
+| hyper-connection combine | 9.5 us | - | - |
+| key-value post, query norm, rank sum, input quantisation | 2.0-2.3 us each | - | - |
+| MoE kernel: | | | |
+| routed experts (148 blocks) | 33 us from their input to the last one (13.ar.550) | about 80-105 MB | 2.4-3.2 TB/s, 30-40 pct |
+| hyper-connection combine | 10.2 us | - | - |
+| mixing projection 20480 to 128 | 6.2 us | 0.66 MB | 0.11 TB/s, 1.3 pct |
+| quantisation of the shared expert's input | 5.5 us | - | - |
+| mixing projection 5120 to 640 | 5.2 us | 0.41 MB | 0.08 TB/s, 1.0 pct |
+| router projection 5120 to 384 | 4.4 us | 0.49 MB | 0.11 TB/s, 1.4 pct |
+| shared expert output projection 512 to 5120 | 3.5 us | 0.33 MB | 0.09 TB/s, 1.2 pct |
+| top-6 routing, quantisation, rank sum | 1.9-2.7 us each | - | - |
+
+**A layer with the indexer (eight of them): attention kernel 126.1 us.** The indexer adds: indexer score
+47.4 us (102 blocks), indexer top-k 26.5 us, index-key projection and post 12 us, compressor 3 us; the
+sparse attention itself takes 12.1 us there.
+
+**Reading.** In a verify of about 5.5 ms (32 layers at 111 us, eight at 185 us, the last layer's MoE kernel
+longer by its language-model head):
+1. The nine small matrix operators of a layer move 0.3-0.8 MB each and use 0.5-2.2 percent of the memory
+   bandwidth; their time is a fixed latency (a K loop of five stages and more per block, a pipeline fill,
+   an epilogue and a release), 3.5-8.6 us each. About 35 us of a layer's 111 us are on their path: about
+   1.4 ms of the verify, a quarter. They are the largest and the least bounded part.
+2. The routed experts take about 33 us a layer, 1.3 ms: the only operator near a bound (memory). Their
+   tail (the last expert task ends 14 us after the median one) is the improvable part, about 0.4 ms.
+3. The sparse attention takes 17.6 us a layer without the indexer, 0.7 ms, for about 2 MB of rows read:
+   latency-bound; more blocks per task were measured as a loss (13.ar.113).
+4. The indexer chain costs 74 us on each of eight layers, 0.6 ms: score and top-k are scans with small
+   traffic.
+5. The two hyper-connection combines take about 20 us a layer, 0.8 ms: mostly waiting for the other ranks
+   and the exchange between four parts; making it one task was slower (13.ar.560).
+
+**What each allows under bit-identical outputs.** The small matrix operators can be fused into their
+neighbours or given a shorter latency without changing the order of their additions; splitting their K
+loop over more blocks changes the order of the additions and is not bit-identical. The expert tail can be
+balanced (the same arithmetic per slice). The sparse attention and the indexer need a change inside their
+tasks that keeps each head's order of operations. The combine needs a different idea than 13.ar.560.
+
+**Why it could be wrong.** Own times are medians over 32 samples of a timing build; a node's "own time"
+still contains its internal waits (polling a producer's release, the ring's hand-offs); the weight traffic
+ignores activations and KV; the experts' bytes are an estimate from the configuration.
+
+**Verdict: progress** (first operator table of the verify with its distance from the bound). Next: Nsight
+Compute on one small matrix operator, the sparse attention and the indexer score with frozen inputs, to
+name the latency each spends its time on.
