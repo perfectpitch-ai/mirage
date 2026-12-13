@@ -376,7 +376,7 @@ host launches. `2` puts the step resets and their rank rendezvous into the
 graphs (618.86 and 618.13 tok/s; not the default for the same reason).
 **No 2500 tok/s result is claimed.**
 
-**Kernel switches of the verify step (2026-12-13, FINDINGS 13.ar.565-571).** The
+**Kernel switches of the verify step (2026-12-13, FINDINGS 13.ar.565-574).** The
 verify chain was broken down by operator (the nine small matrix operators
 of a layer use 0.5-2.2 percent of the memory bandwidth; the routed experts
 run near it). Two kernel changes keep every output bit-identical (8,425 dump
@@ -401,9 +401,10 @@ would read a stale quantised input.
 Another switch of the plan (`DSV41_STATIC_INDEXER_ONE_WAVE`, default since FINDINGS 13.ar.571) runs
 the second-wave indexer score tasks first on the SMs that only held the sparse attention task:
 675.29 and 678.50 tok/s against 671.28 and 671.58 (verify 4.87 ms), outputs bit-identical.
-An opt-in switch of the routed experts (`DSV41_STATIC_EXPERT_STAGE1_SPREAD`, FINDINGS 13.ar.572)
-hands their first-stage items to every SM that starts on time: 698.39 and 697.68 tok/s
-against 674.55 and 678.86 (verify 4.71 ms), outputs bit-identical.
+The driver's default since FINDINGS 13.ar.572 and 13.ar.574 lets the routed experts take their
+first-stage items one each from a shared ticket (`DSV41_STATIC_EXPERT_STAGE1_SPREAD`), so every SM
+that starts on time serves one: 698.39 and 697.68 tok/s against 674.55 and 678.86 (verify 4.71 ms),
+outputs bit-identical; the default path with it passes both gates and the byte comparison.
 **No 2500 tok/s result is claimed.**
 
 Precision on the default path with no switch set: independent spec130
