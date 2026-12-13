@@ -27,6 +27,9 @@ class PreVerify:
         self.dt = torch.zeros(self.n_draft, dtype=torch.int64, device=dev)
         self.slog = torch.empty(self.n_draft, logits.shape[-1], dtype=torch.float32, device=dev)
         self.graph = None
+        # DSV41_SPEC_EAGER_GRAPHS: the draft ids also go to a pinned host buffer inside the graph, so the
+        # host reads them after the draft graph without a launch and a synchronising copy.
+        self.pin_dt = None
 
     def set_inputs(self, anchor, hash_prefix):
         assert 0 <= len(hash_prefix) <= self.prefix.numel()
@@ -66,6 +69,15 @@ class PreVerify:
                     self.spec_eg.tables[layer].lookup(hashes[:, i].contiguous()).reshape(count, -1))
         self.prep.pos.copy_(self.pos_dev)
         self.prep._launch()
+        if self.pin_dt is not None:
+            self.pin_dt.copy_(self.dt, non_blocking=True)
+
+    def set_inputs_host(self, anchor, hash_prefix):
+        """DSV41_SPEC_EAGER_GRAPHS: only the host half of set_inputs. The graph copies the pinned prefix to the
+        device and fills anchor / plen from the pinned staging buffer (DraftHead)."""
+        self.pin_prefix.zero_()
+        if hash_prefix:
+            self.pin_prefix[self.prefix.numel() - len(hash_prefix):] = torch.as_tensor(hash_prefix, dtype=torch.int64)
 
     def run(self):
         if self.graph is None:
@@ -80,7 +92,8 @@ class PreVerify:
 
 
 class PostVerify:
-    def __init__(self, commit, drafts, writers, kv_buffers, w_proj, mn_w, eps, rows, width, qd6=None, sources=None):
+    def __init__(self, commit, drafts, writers, kv_buffers, w_proj, mn_w, eps, rows, width, qd6=None, sources=None,
+                 pinned=False):
         dev = w_proj.device
         self.commit, self.drafts, self.writers, self.kv = commit, drafts, writers, kv_buffers
         self.w_proj, self.mn_w, self.eps, self.width = w_proj, mn_w, eps, width
@@ -97,6 +110,9 @@ class PostVerify:
         self.hist = torch.empty(256, w_proj.shape[0], dtype=torch.bfloat16, device=dev)
         self.hcnt = torch.zeros(1, dtype=torch.int64, device=dev)
         self.graphs = {}
+        # DSV41_SPEC_EAGER_GRAPHS (pinned=True): position and k reach the graph through one pinned pair that
+        # the graph copies to the device, instead of two host launches before every replay.
+        self.pin = torch.zeros(2, dtype=torch.int32, pin_memory=True) if pinned else None
 
     def _fill_qd6(self):
         hid = self.mx.shape[1]
@@ -108,6 +124,9 @@ class PostVerify:
 
     def _launch(self, n):
         dev = self.pos.device
+        if self.pin is not None:
+            self.pos_dev.copy_(self.pin[0:1], non_blocking=True)
+            self.k_dev.copy_(self.pin[1:2], non_blocking=True)
         if not self.precomputed:
             self._fill_qd6()
         mx = self.qd6[:n] @ self.w_proj.t()
@@ -141,8 +160,12 @@ class PostVerify:
         """n accepted rows (k+1) at `position`. Returns True when the work was
         done by an eager launch (first use of this n), False when by a replay."""
         assert 1 <= n <= self.mx.shape[0]
-        self.pos_dev.fill_(int(position))
-        self.k_dev.fill_(int(k))
+        if self.pin is not None:
+            self.pin[0] = int(position)      # the previous replay has completed: _block_launch synchronised
+            self.pin[1] = int(k)
+        else:
+            self.pos_dev.fill_(int(position))
+            self.k_dev.fill_(int(k))
         for d in self.drafts:
             d.tables_shared = True
         graph = self.graphs.get(n)

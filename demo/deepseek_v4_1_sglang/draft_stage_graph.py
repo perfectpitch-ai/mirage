@@ -15,6 +15,9 @@ class DraftStageGraph:
         self.x=torch.empty_like(atts[0].w['x'])
         self.R=torch.empty_like(atts[0].w['streams']).view(atts[0].T,4,5120)
         self.graph=None
+        # DSV41_SPEC_EAGER_GRAPHS=2: reset() is captured as the graph's first nodes, so a replay does not
+        # run it on the host first (the first, warm-up launch still does).
+        self.graph_reset=False
         self.reset_owner=atts[0]
         # Full mode0 includes all exchange generations, unlike unsafe mode2.
         blob=b''.join(m.sk.reset_export(0) for m in [*atts,*moes])
@@ -47,11 +50,28 @@ class DraftStageGraph:
             x=moe.w['x_out'];R=moe.w['streams_out'].view(moe.T,4,5120)
         return self.moes[-1].w['logits']
 
-    def run(self,x,R,prepared=False,tail=None):
+    def run(self,x,R,prepared=False,tail=None,head=None):
         # (13.ar.465) prepared=True: the caller already filled x/R
+        # DSV41_SPEC_EAGER_GRAPHS: head is the device work the host path does before this call (the stages'
+        # tables, the draft input kernel, the pre-verify inputs). It is captured as a graph of its own and
+        # replayed first, so the order on the stream is the host path's: head, reset, stage launches. It is
+        # NOT put in front of the stages inside their graph: measured, the draft logits are then all NaN
+        # although every input the head writes is bit-equal to the host path's (DSV41_SPEC_EAGER_GRAPHS).
         if not prepared:
             self.x.copy_(x);self.R.view_as(R).copy_(R)
-        self.reset()
+        if head is not None:
+            if getattr(self,"head_graph",None) is None:
+                from dsv41_static_layer import set_launch_stream
+                set_launch_stream();head();torch.cuda.synchronize(self.device)
+                self.head_graph=torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self.head_graph):
+                    set_launch_stream();head()
+                torch.cuda.synchronize(self.device)
+            self.head_graph.replay()
+            head=None
+        _first=(tail is None and self.graph is None) or (tail is not None and getattr(self,"tail_graph",None) is None)
+        if not self.graph_reset or _first:
+            self.reset()
         if self.graph is None:
             # Real warm launch before capture must obey same reset protocol.
             from dsv41_static_layer import set_launch_stream
@@ -59,7 +79,9 @@ class DraftStageGraph:
             self.reset()
             self.graph=torch.cuda.CUDAGraph()
             with torch.cuda.graph(self.graph):
-                set_launch_stream();self._launch()
+                set_launch_stream()
+                if self.graph_reset:self.reset()
+                self._launch()
             torch.cuda.synchronize(self.device)
             self.reset()
         _ev = os.environ.get("DSV41_VERIFY_GPU_EVENTS", "0") == "1"
@@ -79,7 +101,9 @@ class DraftStageGraph:
                 self.reset()
                 self.tail_graph=torch.cuda.CUDAGraph()
                 with torch.cuda.graph(self.tail_graph):
-                    set_launch_stream();self._launch();tail()
+                    set_launch_stream()
+                    if self.graph_reset:self.reset()
+                    self._launch();tail()
                 torch.cuda.synchronize(self.device)
                 self.reset()
             self.tail_graph.replay();torch.cuda.synchronize(self.device)
@@ -92,3 +116,63 @@ class DraftStageGraph:
             self._ev[1].record(); self._ev[1].synchronize()
             self._ev[2].write('{"replay_ms": %.3f}\n' % self._ev[0].elapsed_time(self._ev[1])); self._ev[2].flush()
         return self.moes[-1].w['logits']
+
+
+class DraftHead:
+    """DSV41_SPEC_EAGER_GRAPHS: the device work in front of the draft stage launches, as one graph of its own.
+
+    The same values the host path writes, in the same places: the draft rows' positions, the three stages'
+    positions / window_loc / window_rows / draft_rows / draft_history_len, the draft input kernel (it reads
+    the ids buffer), and the pre-verify graph's inputs (position, anchor token, hash prefix, prefix length).
+    The host writes one pinned int64 row per block -- [P, anchor, hash-prefix length, history length] --
+    and (PreVerify.set_inputs_host) the pinned hash prefix; the graph copies both to the device first.
+    Everything after those copies is the host path's arithmetic on integers, so the values are the same.
+
+    P is the last processed position: the draft rows sit at P+1 .. P+T, the window lists the ring rows of
+    P .. P-127, and the verify rows of the block at P+1 on. The class writes what the host path writes;
+    DraftStageGraph.run replays it as its own graph ahead of the draft graph (see there why not inside).
+    """
+    NOISE = 128799
+
+    def __init__(self, prep_kernel, atts, T, w_tab, pre, dev):
+        self.pk, self.atts, self.pre, self.prep = prep_kernel, list(atts), pre, pre.prep
+        self.T, self.W = int(T), int(w_tab)
+        self.pin = torch.zeros(4, dtype=torch.int64, pin_memory=True)
+        self.stage = torch.zeros_like(self.pin, device=dev)
+        self.pos = torch.zeros(self.T, dtype=torch.int32, device=dev)
+        self.one_T = torch.arange(1, self.T + 1, dtype=torch.int64, device=dev)
+        self.hist = torch.arange(self.W, dtype=torch.int64, device=dev)
+        self.dloc = torch.arange(self.W, self.W + self.T, dtype=torch.int32, device=dev)
+        self.drows = torch.arange(self.W, self.W + 5, dtype=torch.int32, device=dev).expand(self.T, -1)
+        self.pre.pin_dt = torch.zeros(self.pre.n_draft, dtype=torch.int64, pin_memory=True)
+
+    def set_host(self, P, anchor, hash_prefix, history_len):
+        """Host only. The previous draft graph has completed (its replay is followed by a synchronize)."""
+        self.pin[0] = int(P)
+        self.pin[1] = int(anchor)
+        self.pin[2] = len(hash_prefix)
+        self.pin[3] = int(history_len)
+        self.pre.set_inputs_host(anchor, hash_prefix)
+
+    def launch(self):
+        T, W = self.T, self.W
+        self.stage.copy_(self.pin, non_blocking=True)
+        P = self.stage[0:1]
+        # _pos = torch.arange(P + 1, P + 1 + T, dtype=int32)
+        self.pos.copy_(P + self.one_T)
+        one_history = ((P - self.hist) % W).to(torch.int32)
+        for a in self.atts:
+            a.w["positions"].copy_(self.pos)
+            a.w["window_loc"][:T].copy_(self.dloc)
+            a.w["window_rows"][:T].copy_(one_history)
+            a.w["draft_rows"].copy_(self.drows)
+            a.w["draft_history_len"].copy_(self.stage[3])
+        # the draft input: ids = [anchor, NOISE * (T-1)]; the kernel writes the graph's x and R
+        self.pk.ids.fill_(self.NOISE)
+        self.pk.ids[0:1].copy_(self.stage[1:2])
+        self.pk.launch()
+        # the pre-verify inputs (_device_chain_prepare / PreVerify.set_inputs)
+        self.prep.pos.copy_(P + 1)
+        self.pre.anchor.copy_(self.stage[1:2])
+        self.pre.prefix.copy_(self.pre.pin_prefix, non_blocking=True)
+        self.pre.plen.copy_(self.stage[2:3])

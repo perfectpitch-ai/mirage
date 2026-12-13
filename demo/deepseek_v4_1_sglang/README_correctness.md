@@ -351,9 +351,24 @@ Clean single runs on an exclusive board without diagnostics, same window:
 were 462.94-483.92 tok/s. The step that the balancer delays inside the
 synchronize call is not identified; only the effect of the policy is measured.
 
+**Eager launches moved into the graphs (2026-12-13, FINDINGS 13.ar.562-564).**
+About 130 small kernels a block were still launched one by one around
+the three graphs; the GPU idled about 1.3 ms a block waiting for them. The
+driver now captures them (`DSV41_SPEC_EAGER_GRAPHS`, default `1`): the draft
+side's input preparation as a graph before the draft graph, the verify rows'
+argmax and its host copy at the end of the verify graph, and the inputs of
+the post-verify graph through pinned buffers. Same arithmetic, same outputs:
+8,425 dump files byte-identical to the earlier default. Clean single runs on
+an exclusive board, same window: 611.24, 612.33 and 610.65 tok/s with the
+default (block median 6.86-6.88 ms, p90 6.94-6.96 ms) against 548.19 and
+550.82 tok/s for the earlier default. `2` also puts the step resets and
+their rank rendezvous into the graphs (618.86 and 618.13 tok/s; not run
+under a long session or a large rank skew, so not the default); `0`
+restores the host launches. **No 2500 tok/s result is claimed.**
+
 Precision on the default path with no switch set: independent spec130
 560/560 IDs and 424/650 accepted, strict80 80/80 blocks on all eight ranks,
-and all 130 proposal/target/accept/bonus records equal to the earlier default.
+and all 130 proposal/target/accept/bonus records equal to the earlier default. The same holds with the eager launches in the graphs (FINDINGS 13.ar.564).
 
 ## Branch
 

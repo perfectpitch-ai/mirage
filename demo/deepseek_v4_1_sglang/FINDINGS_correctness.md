@@ -25550,3 +25550,56 @@ the code, not tested.
 **Verdict: negative result.** The only legal form, appending the front after the post inside the
 attention kernel, can save at most the 1.3 us between the kernels. The idle SMs of the attention kernel
 cannot be used by any work that keeps the layer's arithmetic.
+
+### 13.ar.564 Fixed: the eager launches around the three graphs go into the graphs; 550 to 611 tok/s, outputs bit-identical
+
+Following 13.ar.562 (1.3 ms of idle GPU time a block, mostly gaps between eager launches). The switch
+`DSV41_SPEC_EAGER_GRAPHS`, now the default at "1".
+
+**What the launches were (switch off, rank 0, 15 blocks, profiler on).** 54 eager launches a block. The
+largest sites by the idle time before them: the draft forward's embedding, stream broadcast and an input
+norm that the next kernel never reads (10 launches, 223 us of idle); the three draft stages' tables
+(15 launches, 176 us); the step's resets, entry barrier and rendezvous (7 launches, 239 us); ring row
+indices and constants (6 launches, 144 us); the verify rows' argmax and its copy to the host (66 us); the
+draft reset and its rendezvous (92 us).
+
+**What "1" does.** It removes the dead norm chain and captures, as graphs: the draft side's input
+preparation (a graph of its own before the draft graph: positions, the stages' tables, the draft input
+kernel, the pre-verify inputs), the verify rows' argmax and its copy to a pinned host buffer at the end of
+the verify graph, the draft ids' copy to pinned memory at the end of the pre-verify work, and the
+post-verify graph's position and accepted-count inputs through one pinned pair. Each moved piece is the
+same integer or copy arithmetic reading the same numbers. "2" adds the step resets with their rank
+rendezvous to the graphs; "0" restores the host launches.
+
+**Correctness.** Switch "1" and "2": independent gate 560/560 IDs, 424/650 accepted; strict80 80/80
+blocks on all eight ranks; 8,425 of 8,425 dump files identical byte for byte to a switch-off run, and
+`spec_blocks.json` and `spec_output_ids.json` identical. With "1" as the default and no switch set:
+independent gate 560/560, 424/650 and strict80 80/80 again; the run log shows `[eager-graphs] on (1)`.
+The configuration without the device chain (the batched-mmap Engram runner): the draft head graph reports
+itself off there; its 24 blocks emit the first 124 tokens of the serial reference, equal to today's
+default-path output, and its block records equal the first 24 of the earlier fallback run (13.ar.540).
+
+**Timing.** Idle board (no other GPU job except the idle inference service), two interleaved rounds in
+one session, blocks 16-111, no diagnostics.
+
+| Arm | Round 1 | Round 2 | Block median | Block p90 | Verify median | Outside verify |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| switch 0 (the earlier default) | 548.19 | 550.82 | 7.62-7.67 ms | 7.77-7.78 ms | 5.58-5.60 ms | 2.04-2.07 ms |
+| switch 1 | 611.24 | 612.33 | 6.86-6.88 ms | 6.96 ms | 5.51-5.52 ms | 1.35-1.36 ms |
+| switch 2 | 618.86 | 618.13 | 6.79 ms | 6.87 ms | 5.43 ms | 1.36 ms |
+
+tok/s. With "1" as the default and no switch set, one further clean run: 610.65 tok/s, block median
+6.871 ms, p90 6.947 ms. Under the profiler the eager launches fell from 54 to 9 a block ("2": 1) and the
+idle GPU time from 1.375 ms to 0.551 ms ("2": 0.367 ms).
+
+**Why "1" is the default and not "2".** "2" is 1.1 percent faster and puts the rank rendezvous (NCCL
+all-reduces) inside the graphs. Its gates pass, but it has not been run under a long session or a large
+skew between the ranks; a collective captured in a graph is the kind of thing that fails there.
+
+**Why it could be wrong.** Two rounds. The capture path needs the T=6 device-chain configuration. One
+piece was not moved: the draft head captured inside the draft graph in front of the stage kernels made
+the draft logits all NaN although every input it wrote equalled the host path's; the cause was not
+found, and the head is a graph of its own replayed in the host path's order. About 90 us of host Python
+remains between the verify graph and the post-verify graph.
+
+**Verdict: fixed.** 11 percent over the earlier default at identical outputs.

@@ -46,7 +46,12 @@ class DraftPrep:
         self.T, self.HC, self.HID, self.blk = int(T), int(HC), int(HID), blk
         self.ids = torch.zeros(self.T, dtype=torch.long, device=device)
 
-    def run(self, ids):
-        self.ids.copy_(torch.as_tensor(ids, dtype=torch.long).reshape(-1))
+    def launch(self):
+        """The kernel alone, with the ids buffer as it is (DSV41_SPEC_EAGER_GRAPHS: the ids are filled on the
+        device inside the draft graph). Same launch, same arguments as run()."""
         _prep[(self.T,)](self.emb, self.ids, self.g, self.x, self.R,
                          self.HID, self.HC, self.eps, self.blk)
+
+    def run(self, ids):
+        self.ids.copy_(torch.as_tensor(ids, dtype=torch.long).reshape(-1))
+        self.launch()

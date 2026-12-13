@@ -1371,6 +1371,38 @@ for L in range(a.layers):
         _draft_graph = [None]
         _draft_graph_mode = os.environ.get("DSV41_DRAFT_GRAPH", "0") == "1"
 
+        def _draft_forward_graphed(_toks, _P):
+            """DSV41_SPEC_EAGER_GRAPHS: _draft_forward's draft-graph + prep-kernel + merged pre-verify path,
+            with its host launches captured as one graph replayed ahead of the draft graph
+            (draft_stage_graph.DraftHead; same order on the stream: this work, reset, stage launches).
+            _draft_forward on that path still builds the embedding, the stream broadcast and the input norm
+            on the host; nothing reads them there (the prep kernel writes the graph's x and R), so they are
+            not built here."""
+            _hist_positions = [p for p, _ in _DHIST if p <= int(_P)]
+            _keep = _hist_positions[-_W_TAB:]
+            assert _keep == list(range(int(_P) - len(_keep) + 1, int(_P) + 1))
+            _atts, _moes = DRAFT, DRAFT_MOE
+            if _draft_graph[0] is None:
+                from draft_stage_graph import DraftStageGraph
+                _draft_graph[0] = DraftStageGraph(_atts, _moes, dev)
+                _draft_graph[0].graph_reset = _EAGER_GRAPHS_2
+            _pk = globals().get("__DRAFT_PREP_K")
+            if _pk is None:
+                from draft_prep_kernel import DraftPrep
+                _pk = DraftPrep(_emb_dev, AN0_W, cfg["norm_eps"],
+                                _draft_graph[0].x, _draft_graph[0].R, dev, T, HC, HID)
+                globals()["__DRAFT_PREP_K"] = _pk
+            _hk = globals().get("__DRAFT_HEAD")
+            if _hk is None:
+                _tail = _device_chain_prepare(int(_P) + 1)      # builds the pre-verify graph and the chain
+                from draft_stage_graph import DraftHead
+                _hk = DraftHead(_pk, _atts, T, _W_TAB, _get_device_chain(globals()["_VERIFY_PREP_GRAPH"]).pre, dev)
+                globals()["__DRAFT_HEAD"] = _hk
+            # the host half: one pinned row and the pinned hash prefix; the graph does the rest
+            _hk.set_host(int(_P), int(_toks[0]), _DEV_INPUT["prefix"], len(_keep))
+            _tail = _device_chain_prepare(int(_P) + 1)
+            return _draft_graph[0].run(None, None, prepared=True, tail=_tail, head=_hk.launch)
+
         def _draft_forward(_toks, _P):
             """(13.ar.294) THE DSPARK DRAFT FORWARD: x = the per-token normed embed, the streams R = the embed over hc;
             three stages of attn -> moe chained through the modules' y; the last stage's moe carries the shared head.
@@ -1378,6 +1410,8 @@ for L in range(a.layers):
             windows are empty, a degraded drafter; the loop's correctness is unaffected."""
             # (13.ar.350) REBUILD the ring from the processed-position history before this block's draft
             _draft_refill()
+            if _EAGER_GRAPHS_DRAFT and _draft_graph_mode:
+                return _draft_forward_graphed(_toks, _P)
             # (13.ar.311) THE OFFICIAL S QUERY OFFSET: the draft rows sit at start_pos+1 .. start_pos+block (the MTP
             # convention: the row at a position predicts the token at that position), one ahead of our block s first row.
             _pos = torch.arange(_P + 1, _P + 1 + T, dtype=torch.int32, device=dev)
@@ -2948,6 +2982,51 @@ _DEV_CHAIN_ON = (_dev_chain_default() == "1"
                  and os.environ.get("DSV41_DEVICE_CHAIN_PRECOMPUTE", "1") == "1")
 _QD6_BUF = None
 
+# DSV41_SPEC_EAGER_GRAPHS (default 1 since 13.ar.564; "0" turns it off): the small eager launches around the
+# three graphs of a block go into
+# the graphs. Every tensor the loop emits or commits keeps its value: each moved piece is the same integer or
+# copy arithmetic reading the same numbers, only the host dispatch disappears. "1" captures (a) the draft
+# side's input preparation as a graph replayed ahead of the draft graph (DraftHead: positions, the stages'
+# tables, the draft input kernel, the pre-verify inputs), (b) the verify rows' argmax and its copy to the
+# host at the end of the verify graph, (c) the draft ids' copy to the host at the end of the pre-verify
+# work, and (d) the post-verify graph's position / accepted-count inputs through a pinned pair.
+_EAGER_GRAPHS = os.environ.get("DSV41_SPEC_EAGER_GRAPHS", "1")   # default 1: 611-612 against 548-551 tok/s (13.ar.564)
+_EAGER_GRAPHS_ON = _EAGER_GRAPHS != "0"
+_EAGER_ARGMAX = None      # (device int64 [rows], pinned int64 [rows]): the verify graph's tail fills both
+# "2" adds the two step resets with their rank rendezvous: the draft graph opens with its reset fill and
+# all-reduce, the verify graph with the step's entry barrier (an all-reduce of ones, the collective
+# torch's barrier performs), the target reset fill and its rendezvous. step() then skips its host barrier
+# and reset before a replay. Only for the plain serving path: the step diagnoses that re-pin, re-capture or
+# replay the graph outside the loop keep the host-side sequence.
+_EAGER_GRAPHS_2 = (_EAGER_GRAPHS == "2"
+                   and os.environ.get("DSV41_DRAFT_DEVICE_RESET", "0") == "1"
+                   and os.environ.get("DSV41_E2E_STEP_RESET", "1") == "1"
+                   and not os.environ.get("DSV41_VERIFY_GPU_EVENTS")
+                   and not os.environ.get("DSV41_E2E_EXTRA_REPLAYS")
+                   and not os.environ.get("DSV41_E2E_RECAPTURE_EACH")
+                   and not os.environ.get("DSV41_E2E_RECAP_AFTER_INPUTS")
+                   and not os.environ.get("DSV41_E2E_PIN_GEN")
+                   and not os.environ.get("DSV41_E2E_STEP_GEN_PIN")
+                   and not os.environ.get("DSV41_NCU_MOE_OPERANDS")
+                   and not os.environ.get("DSV41_STALL_WATCHDOG"))
+_EAGER_BARRIER = None
+
+
+def _eager_verify_head():
+    """First nodes of the verify graph (DSV41_SPEC_EAGER_GRAPHS=2): what step() otherwise does on the host
+    before the replay, in the same order."""
+    if os.environ.get("DSV41_E2E_STEP_BARRIER") and WORLD > 1:
+        dist.all_reduce(_EAGER_BARRIER, op=dist.ReduceOp.SUM)
+    _reset_step_modules()
+
+
+def _eager_argmax_tail():
+    """End of the verify graph: torch.argmax(logits[:rows], dim=1) and its copy to pinned memory, the same
+    kernel and values as the host path's torch.argmax(...).cpu()."""
+    _logits, _gpu, _host = _EAGER_ARGMAX
+    torch.argmax(_logits[:_gpu.shape[0]], dim=1, out=_gpu)
+    _host.copy_(_gpu, non_blocking=True)
+
 
 def _dev_chain_qd_tail():
     """main_hidden of layers 37-39 for every row and its act_quant, at the end of
@@ -2974,6 +3053,15 @@ def capture_graph() -> None:
         assert not _GRAPH_ARGMAX_REQUESTED, "device chain and graph argmax are separate experiments"
         global _QD6_BUF
         _QD6_BUF = torch.empty(T, 3 * HID, dtype=torch.float32, device=dev)
+    if _EAGER_GRAPHS_ON:
+        # DSV41_SPEC_EAGER_GRAPHS: the verify rows' argmax + host copy as the graph's last nodes
+        global _EAGER_ARGMAX, _EAGER_BARRIER
+        _EAGER_ARGMAX = (moe[-1].w["logits"], torch.empty(6, dtype=torch.int64, device=dev),
+                         torch.zeros(6, dtype=torch.int64, pin_memory=True))
+        assert not _GRAPH_ARGMAX_REQUESTED and T == 6
+        if _EAGER_GRAPHS_2:
+            assert len(_SEGS) == 1, "DSV41_SPEC_EAGER_GRAPHS=2 needs one verify graph"
+            _EAGER_BARRIER = torch.ones(1, dtype=torch.float32, device=dev)
     if _GRAPH_ARGMAX_REQUESTED:
         if not (GRAPH and GRAPH_PDL and not (FUSE or SA_FLASHMLA or SA_MEGA_DSM or HOP_ON
                                              or MEGA_GRAPH_SLOTS or MEGA_PROJECTION_SLOTS)
@@ -3021,6 +3109,8 @@ def capture_graph() -> None:
             _segment(lo, hi)
         if _GRAPH_ARGMAX_REQUESTED:
             _argmax_tail()
+        if _EAGER_GRAPHS_ON:
+            _eager_argmax_tail()
         if os.environ.get("DSV41_CAPTURE_GATE_LOG", "0") == "1":
             log("[capture-gate] warmup enqueued; waiting for device completion")
         torch.cuda.synchronize(dev)
@@ -3036,6 +3126,8 @@ def capture_graph() -> None:
                 _refresh_entry(lo)   # (12.62.68) outside the graph: the entry's contents, not a copy op
             with torch.cuda.graph(g):
                 _SX, _SR = _seg_entry(lo)
+                if k == 0 and _EAGER_GRAPHS_2:
+                    _eager_verify_head()
                 if k == 0 and GRAPH_RESET:
                     _reset_gen()
                 _segment(lo, hi)
@@ -3043,6 +3135,8 @@ def capture_graph() -> None:
                     _argmax_tail()
                 if _DEV_CHAIN_ON and k == len(_SEGS) - 1:
                     _dev_chain_qd_tail()
+                if _EAGER_GRAPHS_ON and k == len(_SEGS) - 1:
+                    _eager_argmax_tail()
             _G.append(g)
     finally:
         _CAP = False
@@ -3308,7 +3402,10 @@ def step():
     # can read the previous step's positions and window rows, which is exactly a frozen decode loop.
     if _POS_ADV or _GEN_PENDING[0] or _GEN_N > 0:
         torch.cuda.synchronize(dev)
-    if os.environ.get("DSV41_E2E_STEP_BARRIER") and WORLD > 1:
+    # DSV41_SPEC_EAGER_GRAPHS=2: with a graph to replay, the barrier and the reset are its first nodes
+    # (_eager_verify_head); without one (the eager step) they run here as before.
+    _eager_head_in_graph = _EAGER_GRAPHS_2 and bool(_G)
+    if os.environ.get("DSV41_E2E_STEP_BARRIER") and WORLD > 1 and not _eager_head_in_graph:
         # (rebuild 2026-12-10) the ranks must enter the step together. full_decode.py's header says it plainly:
         # with one process a rank and launch_stream, "nothing on the host lines the ranks up, so a rank can be at
         # launch n+1 while a peer is still at n. sum_store then writes exchange set ..." -- and the exchange
@@ -3316,7 +3413,8 @@ def step():
         # rank's own streams only; this orders the ranks.
         dist.barrier()
     Lm.set_launch_stream()                   # (all 80 launches are on this step's stream: cached, see _launch)
-    _reset_step_modules()
+    if not _eager_head_in_graph:
+        _reset_step_modules()
     _vev_now = globals().get("_vev")
     if _vev_now and "mid" in _vev_now:
         _vev_now["mid"].record()
@@ -4799,8 +4897,13 @@ if _GEN_N > 0:
                                         environment={k:v for k,v in os.environ.items() if k.startswith(("DSV41_MOE_","DSV41_MEGA_","STATIC_RING_"))},
                                         routed_rows=moe[_li].sk.read(0,"buf:routed_rows")),_dst)
             if os.environ.get("DSV41_SPEC_BATCH_ARGMAX", "0") == "1":
-                _predictions = (_GRAPH_ARGMAX[2].tolist() if _GRAPH_ARGMAX_REQUESTED
-                                else torch.argmax(_GEN_LOGITS[:_NB], dim=1).cpu().tolist())
+                if _EAGER_GRAPHS_ON:
+                    # DSV41_SPEC_EAGER_GRAPHS: the verify graph's tail took the argmax and copied it to pinned
+                    # memory; step() above has waited for the graph
+                    _predictions = _EAGER_ARGMAX[2].tolist()
+                else:
+                    _predictions = (_GRAPH_ARGMAX[2].tolist() if _GRAPH_ARGMAX_REQUESTED
+                                    else torch.argmax(_GEN_LOGITS[:_NB], dim=1).cpu().tolist())
                 if os.environ.get("DSV41_SPEC_ARGMAX_AUDIT", "0") == "1":
                     _old = [int(torch.argmax(_GEN_LOGITS[_t]).item()) for _t in range(_NB)]
                     assert _predictions == _old, "batched argmax differs from per-row greedy tie break"
@@ -4944,6 +5047,19 @@ if _GEN_N > 0:
 
         _DEV_CHAIN = _dev_chain_default() == "1"
         _DEV_INPUT = {}
+        _EAGER_GRAPHS_DRAFT = (_EAGER_GRAPHS_ON and _DEV_CHAIN
+                               and os.environ.get("DSV41_DEVICE_CHAIN_MERGE_DRAFT", "1") == "1"
+                               and os.environ.get("DSV41_DRAFT_FULL_CONTEXT", "0") == "1"
+                               and os.environ.get("DSV41_DRAFT_PREP_KERNEL", "1") == "1"
+                               and os.environ.get("DSV41_DRAFT_TABLES_GPU", "1") == "1"
+                               and os.environ.get("DSV41_E2E_TFORCE", "0") == "0"
+                               and os.environ.get("DSV41_E2E_DRAFT_CTL", "0") == "0"
+                               and os.environ.get("DSV41_DRAFT_AUDIT", "0") != "1")
+        if _EAGER_GRAPHS_ON and RANK == 0:
+            log("[eager-graphs] on (%s): verify argmax tail, post-verify pinned inputs; draft head graph %s; "
+                "resets and step barrier inside the graphs %s"
+                % (_EAGER_GRAPHS, "on" if _EAGER_GRAPHS_DRAFT else "off (not this configuration)",
+                   _EAGER_GRAPHS_2))
 
         def _hash_prefix_list():
             """The n-1 tokens before the verify rows: the same suffix as the tail
@@ -4992,7 +5108,7 @@ if _GEN_N > 0:
             _pre = PreVerify(_spec_eg, EG_EMB, a.layers, globals()["_MW1"], globals()["_MW2"],
                              DRAFT_MOE[-1].w["logits"], T, prep, prep.pos)
             _post = PostVerify(_gpu_commit, DRAFT, _DRAFT_KV_WRITERS, _kv, W_PROJ, MN_W, cfg["norm_eps"],
-                               T, _W_TAB, globals().get("_QD6_BUF"), _sources)
+                               T, _W_TAB, globals().get("_QD6_BUF"), _sources, pinned=_EAGER_GRAPHS_ON)
             _c = SimpleNamespace(pre=_pre, post=_post)
             globals()["_DEV_CHAIN_OBJ"] = _c
             log("[device-chain] ready: precompute=%s" % (_DEV_CHAIN_ON,))
@@ -5008,6 +5124,8 @@ if _GEN_N > 0:
                                       attn[0], _gpu_verify_tables, dev, T, HC, HID)
                 globals()["_VERIFY_PREP_GRAPH"] = _pg
             _c = _get_device_chain(_pg)
+            if _EAGER_GRAPHS_DRAFT:
+                return _c.pre._launch   # DSV41_SPEC_EAGER_GRAPHS: the draft graph's head (DraftHead) writes these inputs
             _pg.pos.fill_(_P)
             _c.pre.set_inputs(_DEV_INPUT["anchor"], _DEV_INPUT["prefix"])
             return _c.pre._launch
@@ -5514,7 +5632,8 @@ if _GEN_N > 0:
                 if _DEV_CHAIN:
                     # The draft ids stayed on the device; the host reads them once,
                     # together with the verify result it already waited for.
-                    _draft = _DEV_CHAIN_OBJ.pre.dt.tolist()
+                    _draft = (_DEV_CHAIN_OBJ.pre.pin_dt if _EAGER_GRAPHS_DRAFT
+                              else _DEV_CHAIN_OBJ.pre.dt).tolist()
                     # The graph assembled the six verify rows from these draft ids on
                     # the device; rebuild the host copy with the same rule so the
                     # same-state serial audit, the trace and the emitted list see
