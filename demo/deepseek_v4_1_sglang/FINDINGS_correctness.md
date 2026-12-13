@@ -26023,3 +26023,39 @@ entries, which matters less now that they carry no first-stage item.
 
 **Verdict: fixed** (698 tok/s, verify 4.71 ms). The switch is measured; making it the driver's default
 follows with its own default-path gates.
+
+### 13.ar.573 The padded-row launch cannot check the early window-row loads: the single-launch diagnostic mode is not repeatable with the switch off
+
+**What was run.** The launch with padded rows that the driver offers is the single verify launch
+`DSV41_E2E_VERIFY_TOK=361,38783,33251` (three live rows, three padded rows; the speculative loop always uses six
+live rows and never pads). The tables the kernel read, saved by a wrapper without a source change
+(`runs/native_padded_rows/<tag>/vtok_tables_rank0.npz`), prove the padding: the window locations are
+`[128, 129, 130, 899, 900, 901]`, so the padded rows write `7W + t`, and the log says "verify forward over 3
+rows". Seven runs: the early window-row loads off (`off3`, `off3b`, `off3c`), on (`on3`, `on3b`), and off
+with the input rows zeroed after the capture by the driver's `DSV41_E2E_ZERO_X_POSTCAP=1` (`off3z1`,
+`off3z2`). Every run exited 0 except `off3z1`, which stopped with "CUDA error: an illegal memory access was
+encountered" before the padded step's outputs, with the switch off.
+
+**Result.** The launch's 114 output files (`gen_*.npy`) differ between every pair of runs, 97 to 106 files a
+pair: the three runs with the switch off differ among themselves (102 and 102 files), the two with it on
+differ (100), and the same-switch differences are as large as those across the switch. No run produces the
+golden continuation (38783, 33251, 1698). The first pair's first difference is at layer 1's MoE output, row
+2 (a padded row), with 1.76e25 in one run. The 8,425 dump files of the plain six-row steps before the
+launch were identical in the first pair. So the mode is not repeatable with the switch off, and the
+difference first seen between on and off (161 files) is not evidence against the switch.
+
+**The guard on this launch.** Evaluated on the saved tables (`/tmp/sx_padded/guard_eval.py`), the guard's
+condition of 13.ar.570 is true: it takes each row's first list entry as the row that row writes, and a
+padded row's list is `W + t` throughout. Both switch-on runs therefore waited first and loaded all four
+rounds afterwards, the original order. The rows actually written (128-130 and 899-901) are not among the
+rows the early rounds read, so no early round could have read a row this launch writes with either order.
+This corrects the reading of the first attempt at this check, which said the condition could not be true.
+
+**What remains open.** Why the single-launch mode with padded rows is not repeatable (uninitialised data of
+the padded rows is the candidate; the zeroed runs did not settle it because one crashed and the other was
+run once), whether it was repeatable before today's changes, the cause of the illegal memory access, and
+launches with several requests a batch and the serving fill, which were not run. The driver's decode loop
+does not use this mode.
+
+**Verdict: negative result** for the check (no evidence either way from this launch); the early window-row
+loads stay the driver's default on the strength of the guard's evaluation and the six-live-row gates.
