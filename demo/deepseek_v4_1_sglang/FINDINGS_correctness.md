@@ -26334,3 +26334,75 @@ in this form; the source was reverted.
 both are below the default by far more than the spread.
 
 **Verdict: negative result** (withdrawn; the default stays 756-758 tok/s).
+
+### 13.ar.581 Verify by operator at 756 tok/s: an exclusive capture of the current default, and the levers ranked by measured size
+
+**Measured** on the board to ourselves (23:08-23:12 UTC, 13 December 2026; the timing build's stamps, blocks
+16, 17, 32 and 64, layers 3, 10, 20, 31, 38 and 39, eight ranks; eager-graphs level 1 because the stamp
+diagnostic forces it, so the run's own block is 5.75 ms against the default's 5.53; gate in the same run
+560/560, 424/650). Kernel spans agree across the four blocks and the ranks (no rank more than 8 percent from
+the median in any of the 48 block-layer-kernel cells). In blocks 17 and 32 the MoE kernels are 4 us longer in
+every layer, in about 13 expert CTAs that end late (routing, most likely). Artifacts:
+`runs/native_profile_756/`.
+
+**Operator table** (own time in us, median over the blocks, ranks and layers of each set; the weights a rank
+are those of the Nsight notes of 13 December, eight times those of 13.ar.565):
+
+| Operator | No indexer | Indexer layer | Last layer | Weights a rank | Share of 8 TB/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| attention kernel | 45.9 | 92.9 | 45.4 | | |
+| input quantisation | 1.9 | 1.8 | 1.8 | | |
+| query projection 5120-1280 | 6.0 | 5.6 | 6.0 | 6.8 MB | 14 pct |
+| query norm | 2.0 | 2.3 | 2.0 | | |
+| query up-projection 1280-4096 | 3.8 | 5.5 | 3.8 | 5.4 MB | 18 pct |
+| key-value projection 5120-512 | 8.8 | 9.6 | 8.6 | 2.7 MB | 3 pct |
+| key-value post | 2.3 | 2.6 | 2.4 | | |
+| indexer score (102 CTAs) | | 14.2 | | | |
+| indexer top-k (12 CTAs) | | 26.7 | | | |
+| indexer query, key projection | | 3.8, 5.5 | | 5.4 MB | 12 pct |
+| sparse attention (60 CTAs) | 14.4 | 14.1 | 14.2 | about 2 MB of rows | latency-bound |
+| output absorption 4096-1024 | 4.1 | 4.3 | 4.0 | 4.3 MB | 13 pct |
+| output projection 1024-5120 | 3.8 | 6.0 | 3.8 | 5.4 MB | 18 pct |
+| rank sum | 1.8 | 1.4 | 1.6 | | |
+| hyper-connection combine | 7.8 | 7.2 | 7.7 | | |
+| MoE kernel | 45.7 | 45.2 | 79.1 | | |
+| router projection 5120-384 | 4.3 | 4.2 | 4.0 | 3.9 MB | 11 pct |
+| top-6 routing | 2.7 | 2.8 | 2.8 | | |
+| routed experts (148 CTAs) | 29.2 | 27.0 | 31.2 | about 84 MB | 36 pct |
+| rank sum | 2.1 | 2.1 | 2.1 | | |
+| hyper-connection combine | 7.6 | 9.1 | 7.4 | | |
+| language-model head (127 CTAs) | | | 27.7 | 167 MB | 75 pct |
+
+**The critical path of a layer without the indexer (layer 10).** Attention kernel 45.9 us: input quantisation
+1.9, query projection 6.0, query norm 2.0, query up-projection 3.8, sparse attention 14.4, output absorption 4.1,
+output projection 3.8, rank sum 1.8, combine 7.8. MoE kernel 45.7 us: router projection 4.3, top-6 routing 2.7,
+routed experts 29.2, rank sum 2.1, combine 7.6. With the indexer (layer 20) the attention kernel is 92.9 us:
+the indexer chain about 50 (score 14.2, top-k 26.7, its two projections 9.3), sparse attention 14.1, the other
+small steps 28.5, the tail 10.9. In the two kernels of layer 10, 20 percent of the SM-time has no task and a
+further 21 percent is a task waiting before its first stage stamp.
+
+**Three facts that change earlier readings.**
+- The routed experts: the routing is known 7.0 us after the node starts and the first weights land 7.7 us
+  later (6.7-8.3 over 192 launches), following the routing instant: a front without arithmetic, about 0.30 ms a
+  block. From there a first-stage CTA runs 19.0 us. The tail (the last CTA after the median) is 0.6-0.9 us in
+  blocks 16 and 64 and 4-4.5 us in blocks 17 and 32, against the 14 us of 13.ar.565.
+- The combine: its own inputs are ready 2.4-3.9 us before the landing (the ranks' own sums are ready 1-5 us
+  apart), and 4.0-4.3 us pass after the landing. So 13.ar.565's "mostly waiting for the other ranks" and
+  13.ar.578's "its own arithmetic" are each about half of it.
+- The 80 kernel spans and 79 gaps of 2.2 us sum to 4.42 ms against the verify's 4.52.
+
+**Levers by measured size (a block):** the routed experts 1.18 ms, of which the improvable parts are the 7.7 us
+front (0.30 ms) and the tail (0.03 ms, 0.17 ms in blocks like 17 and 32); the small matrix operators on the
+path 1.11 ms (21.6 us in each attention kernel without the indexer and the 7.0 us router front; 3-18 percent of
+the bandwidth); the rank sums and combines 0.79 ms; the draft span 0.81 ms; the sparse attention 0.56 ms; the
+indexer chain 0.40 ms, of which the top-k alone 0.21; the kernel-to-kernel gaps 0.17 ms.
+
+**Not determinable from stamps:** what the 7.7 us after the routing and the 3.5 us between the combine's
+landing and its reading of the four parts' squares consist of; why the small operators take 4-9 us for 3-7 MB
+(a stage lands about every 1 us in the kernel against 0.3 us in the isolated replica); whether the late CTAs
+of blocks 17 and 32 come from the routing; the draft span's composition.
+
+**Why it could be wrong.** One capture of four blocks; a timing build with level-1 host work; the weights are
+from the checkpoint's shapes, not measured traffic.
+
+**Verdict: progress** (the table the next levers are chosen from).
