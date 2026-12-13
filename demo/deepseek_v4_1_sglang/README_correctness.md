@@ -351,24 +351,32 @@ Clean single runs on an exclusive board without diagnostics, same window:
 were 462.94-483.92 tok/s. The step that the balancer delays inside the
 synchronize call is not identified; only the effect of the policy is measured.
 
-**Eager launches moved into the graphs (2026-12-13, FINDINGS 13.ar.562-564).**
+**Eager launches moved into the graphs (2026-12-13, FINDINGS 13.ar.562-566).**
 About 130 small kernels a block were still launched one by one around
 the three graphs; the GPU idled about 1.3 ms a block waiting for them. The
-driver now captures them (`DSV41_SPEC_EAGER_GRAPHS`, default `1`): the draft
+driver now captures them (`DSV41_SPEC_EAGER_GRAPHS`, default `3`): the draft
 side's input preparation as a graph before the draft graph, the verify rows'
 argmax and its host copy at the end of the verify graph, and the inputs of
 the post-verify graph through pinned buffers. Same arithmetic, same outputs:
 8,425 dump files byte-identical to the earlier default. Clean single runs on
 an exclusive board, same window: 611.24, 612.33 and 610.65 tok/s with the
-default (block median 6.86-6.88 ms, p90 6.94-6.96 ms) against 548.19 and
-550.82 tok/s for the earlier default. `2` also puts the step resets and
-their rank rendezvous into the graphs (618.86 and 618.13 tok/s; not run
-under a long session or a large rank skew, so not the default); `0`
-restores the host launches. **No 2500 tok/s result is claimed.**
+first step of the default (block median 6.86-6.88 ms) against 548.19 and
+550.82 tok/s for the earlier default. Level `3`, the default since
+FINDINGS 13.ar.566, also takes the accepted count from pinned copies and
+queues the post-verify graph, the draft reset and the step's barrier and
+reset on the stream ahead of the host's bookkeeping: 623.72, 626.01 and
+625.87 tok/s (block median 6.71-6.72 ms, p90 6.79-6.89 ms), with the same
+gates and 8,425 dump files identical to level 1. It orders collectives on
+the stream in a new way and has run on an idle board only (ten complete
+runs), not in a long session or with a large skew between the ranks;
+`DSV41_SPEC_EAGER_GRAPHS=1` returns to the first step and `0` restores the
+host launches. `2` puts the step resets and their rank rendezvous into the
+graphs (618.86 and 618.13 tok/s; not the default for the same reason).
+**No 2500 tok/s result is claimed.**
 
 Precision on the default path with no switch set: independent spec130
 560/560 IDs and 424/650 accepted, strict80 80/80 blocks on all eight ranks,
-and all 130 proposal/target/accept/bonus records equal to the earlier default. The same holds with the eager launches in the graphs (FINDINGS 13.ar.564).
+and all 130 proposal/target/accept/bonus records equal to the earlier default. The same holds with the eager launches in the graphs, at level 1 (FINDINGS 13.ar.564) and at level 3 (FINDINGS 13.ar.566).
 
 ## Branch
 

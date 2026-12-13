@@ -25669,3 +25669,57 @@ ignores activations and KV; the experts' bytes are an estimate from the configur
 **Verdict: progress** (first operator table of the verify with its distance from the bound). Next: Nsight
 Compute on one small matrix operator, the sparse attention and the indexer score with frozen inputs, to
 name the latency each spends its time on.
+
+### 13.ar.566 Level 3 of the eager graphs: the host bookkeeping leaves the path between the graphs; 611 to 625 tok/s, outputs bit-identical
+
+`DSV41_SPEC_EAGER_GRAPHS=3`, now the default. Built on the attribution of the idle time left at level 1
+(one rank, profiler on, about 520 us a block): 147 us before the first kernel of the post-verify graph
+(Python from the verify drain to that launch: the argmax read, the draft bookkeeping, rank 0's log lines,
+audit checks); about 180 us before the first eager kernels of the next step (bookkeeping, loop and
+function entries); 44 us before the step barrier; 57 us before the reset fill; about 80 us behind the
+draft reset's rendezvous.
+
+**What "3" does** (default off before this entry; conditions: the device-chain configuration, a device
+draft reset, the step barrier, no diagnostic that replays or re-captures; otherwise it is level 1).
+- The accepted count is taken from the two pinned copies the graphs wrote, and the post-verify graph,
+  the draft reset fill and its rank rendezvous are launched at once after the verify graph; the loop's
+  bookkeeping runs under them.
+- The step's entry barrier becomes an all-reduce queued behind the draft graph (it completes when every
+  rank's draft graph with its pre-verify tail is complete); the target reset fill, its rendezvous and the
+  generation bump are queued behind that. `step()` skips the host barrier, the drain and the reset once.
+- The host waits for the draft graph by event instead of draining the device. No collective is captured
+  in a graph.
+- A first version put the step reset behind the draft graph with only the draft-reset rendezvous in
+  front of it; that rendezvous does not prove that the peers' pre-verify tails (which read this rank's
+  Engram KV) are done, and it hung at block 1 on all eight ranks. The all-reduce behind the draft graph
+  is the fix.
+
+**Correctness.** Level 3: independent gate 560/560 IDs, 424/650 accepted; strict80 80/80 blocks on all
+eight ranks; against a level-1 run 8,425 of 8,425 dump files identical byte for byte in the independent
+run and again in the strict run, and `spec_blocks.json`, `spec_output_ids.json`,
+`verify_blocks_audit.jsonl` identical. With "3" as the default and no switch set: 560/560, 424/650 and
+80/80 again, the run log shows `[eager-graphs] on (3)`; the configuration without the device chain falls
+back to level 1 and emits the same first 124 tokens as the serial reference and the earlier fallback run.
+
+**Timing.** Idle board, two interleaved rounds, blocks 16-111, no diagnostics.
+
+| Arm | Round 1 | Round 2 | Block median | Block p90 | Verify median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| level 1 (the default of 13.ar.564) | 610.45 | 611.04 | 6.87-6.88 ms | 6.95 ms | 5.52-5.53 ms |
+| level 3 | 623.72 | 626.01 | 6.71-6.72 ms | 6.79-6.89 ms | 5.33 ms |
+
+tok/s. With level 3 as the default and no switch set, one further clean run: 625.87 tok/s, block median
+6.713 ms, p90 6.787 ms. Under the profiler the idle time a block fell from 509-559 us to 296-340 us; the
+idle before the eager kernels from 182 to 14 us, before the reset fills from 77 to 20 us, before the step
+barrier from 44 to 0; the idle before the post-verify graph from 147 to 97 us; about 80 us of the draft
+reset's rendezvous is now visible.
+
+**Why it is the default.** 2.3 percent over level 1 in both rounds, with every gate and the byte
+comparison equal; the default was set at the owner's standing instruction to enable by default.
+
+**Why it could be wrong.** Two rounds. The level orders collectives on the stream in a new way: it
+passed ten complete runs (six gates and four timings) on an idle board, not a long session or a large
+skew between the ranks. Level 2 (collectives inside the graphs, 618 tok/s at 13.ar.564) is not combined
+with it.
+
+**Verdict: fixed** (a further 2.3 percent at identical outputs; 626 tok/s against 550 before 13.ar.564).

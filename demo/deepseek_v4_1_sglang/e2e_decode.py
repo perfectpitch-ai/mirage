@@ -1401,7 +1401,10 @@ for L in range(a.layers):
             # the host half: one pinned row and the pinned hash prefix; the graph does the rest
             _hk.set_host(int(_P), int(_toks[0]), _DEV_INPUT["prefix"], len(_keep))
             _tail = _device_chain_prepare(int(_P) + 1)
-            return _draft_graph[0].run(None, None, prepared=True, tail=_tail, head=_hk.launch)
+            # DSV41_SPEC_EAGER_GRAPHS=3: in the steady state the next step's bump and reset go on the stream
+            # behind the draft graph, before run() waits for it (_eager3_target_reset)
+            return _draft_graph[0].run(None, None, prepared=True, tail=_tail, head=_hk.launch,
+                                       after_tail=(_eager3_target_reset if _EAGER3["on"] else None))
 
         def _draft_forward(_toks, _P):
             """(13.ar.294) THE DSPARK DRAFT FORWARD: x = the per-token normed embed, the streams R = the embed over hc;
@@ -2886,7 +2889,7 @@ def _pdl_edges(g, *, cross_layer_edges=0, verify_argmax=False) -> None:
         log("[pdl] failed (%r)" % (e,))
 
 
-def _reset_step_modules():
+def _reset_step_modules(rendezvous=True):
     """Reset all executed target modules, on the current launch stream, before a whole-chain pass."""
     if os.environ.get("DSV41_E2E_STEP_RESET", "0") != "0":
         # (rebuild 2026-12-10) ONE RESET PER STEP, on the launch stream, before any of the step s launches: the
@@ -2931,14 +2934,15 @@ def _reset_step_modules():
         # queued on the launch stream behind the reset kernel, so this rank s part of it can only complete after its
         # reset has, and the collective completes only when every rank contributed -- i.e. when every rank s reset is
         # done. The host barrier this replaces showed multi-millisecond spikes from rank skew (13.ar.252-254).
-        _rdt = globals().get("_RST_RDV")
-        if _rdt is None:
-            _rdt = torch.zeros(1, dtype=torch.int32, device=dev)
-            globals()["_RST_RDV"] = _rdt
-        if WORLD > 1:
-            dist.all_reduce(_rdt, op=dist.ReduceOp.SUM)
-        else:
-            torch.cuda.current_stream().synchronize()
+        if rendezvous:   # DSV41_SPEC_EAGER_GRAPHS=3: or by the caller right behind a replayed fill
+            _rdt = globals().get("_RST_RDV")
+            if _rdt is None:
+                _rdt = torch.zeros(1, dtype=torch.int32, device=dev)
+                globals()["_RST_RDV"] = _rdt
+            if WORLD > 1:
+                dist.all_reduce(_rdt, op=dist.ReduceOp.SUM)
+            else:
+                torch.cuda.current_stream().synchronize()
         _t2r = time.perf_counter()
         _t3r = _t2r
         if RANK == 0 and os.environ.get("DSV41_E2E_STEP_RESET_TIME"):
@@ -2982,7 +2986,7 @@ _DEV_CHAIN_ON = (_dev_chain_default() == "1"
                  and os.environ.get("DSV41_DEVICE_CHAIN_PRECOMPUTE", "1") == "1")
 _QD6_BUF = None
 
-# DSV41_SPEC_EAGER_GRAPHS (default 1 since 13.ar.564; "0" turns it off): the small eager launches around the
+# DSV41_SPEC_EAGER_GRAPHS (default 3 since 13.ar.566; "1" the first step, "0" off): the small eager launches around the
 # three graphs of a block go into
 # the graphs. Every tensor the loop emits or commits keeps its value: each moved piece is the same integer or
 # copy arithmetic reading the same numbers, only the host dispatch disappears. "1" captures (a) the draft
@@ -2990,7 +2994,7 @@ _QD6_BUF = None
 # tables, the draft input kernel, the pre-verify inputs), (b) the verify rows' argmax and its copy to the
 # host at the end of the verify graph, (c) the draft ids' copy to the host at the end of the pre-verify
 # work, and (d) the post-verify graph's position / accepted-count inputs through a pinned pair.
-_EAGER_GRAPHS = os.environ.get("DSV41_SPEC_EAGER_GRAPHS", "1")   # default 1: 611-612 against 548-551 tok/s (13.ar.564)
+_EAGER_GRAPHS = os.environ.get("DSV41_SPEC_EAGER_GRAPHS", "3")   # default 3 (13.ar.566): 624-626 tok/s; 1: 611-612; 0: 548-551
 _EAGER_GRAPHS_ON = _EAGER_GRAPHS != "0"
 _EAGER_ARGMAX = None      # (device int64 [rows], pinned int64 [rows]): the verify graph's tail fills both
 # "2" adds the two step resets with their rank rendezvous: the draft graph opens with its reset fill and
@@ -3010,6 +3014,43 @@ _EAGER_GRAPHS_2 = (_EAGER_GRAPHS == "2"
                    and not os.environ.get("DSV41_NCU_MOE_OPERANDS")
                    and not os.environ.get("DSV41_STALL_WATCHDOG"))
 _EAGER_BARRIER = None
+
+
+def _eager3_step_rendezvous():
+    """DSV41_SPEC_EAGER_GRAPHS=3: the step reset's rank rendezvous (13.ar.255) for a replayed reset fill: the
+    same all-reduce on the same tensor as _reset_step_modules, on the stream behind the fill."""
+    _rdt = globals()["_RST_RDV"]
+    if WORLD > 1:
+        dist.all_reduce(_rdt, op=dist.ReduceOp.SUM)
+    else:
+        torch.cuda.current_stream().synchronize()
+
+
+def _eager3_draft_rendezvous():
+    """DSV41_SPEC_EAGER_GRAPHS=3: the barrier step() does in front of the verify graph, as a device-ordered
+    all-reduce queued behind the draft graph: it completes only when every rank's draft graph (with its
+    pre-verify tail, which reads the peers' Engram KV) is complete, so the step reset behind it -- the target
+    modules' fill and the Engram KV's empty sentinel -- never runs while a peer still reads this rank's."""
+    _rd = globals().get("_EAGER3_DRAFT_RDV")
+    if _rd is None:
+        _rd = torch.zeros(1, dtype=torch.int32, device=dev)
+        globals()["_EAGER3_DRAFT_RDV"] = _rd
+    if WORLD > 1:
+        dist.all_reduce(_rd, op=dist.ReduceOp.SUM)
+    else:
+        torch.cuda.current_stream().synchronize()
+
+
+def _eager3_take(name):
+    """DSV41_SPEC_EAGER_GRAPHS=3: True once, after the loop put the named piece of step() on the stream ahead
+    of it (the flag is cleared here, so exactly the next step() skips it)."""
+    if globals().get(name):
+        globals()[name] = False
+        return True
+    return False
+
+
+_EAGER3 = {"on": False, "audit": False}   # DSV41_SPEC_EAGER_GRAPHS=3 for this configuration (set in main)
 
 
 def _eager_verify_head():
@@ -3322,10 +3363,13 @@ def step():
     _STEP_NO[0] += 1
     # (13.ar.18) DIAGNOSIS: DSV41_E2E_STEP_GEN_PIN keeps the generation constant, so the step's device state no
     # longer advances; the question it answers is whether the step alternation is carried by the generation at all.
-    if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
-        STEP_GEN.add_(1)   # (12.59.6) every rank the same value: the 3-generation kv reads gen % 3
-    if STEP_GEN_OFF is not None:   # (12.59.10) the gate's index, deliberately off: the sentinel's negative control
-        STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
+    if _eager3_take("_EAGER3_GEN_DONE"):   # DSV41_SPEC_EAGER_GRAPHS=3: the loop put both on the stream ahead
+        pass
+    else:
+        if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
+            STEP_GEN.add_(1)   # (12.59.6) every rank the same value: the 3-generation kv reads gen % 3
+        if STEP_GEN_OFF is not None:   # (12.59.10) the gate's index, deliberately off: the sentinel's negative control
+            STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
     """One decode step: the layers' launches in order (the last MoE's kernel also runs the head), as 3 graph replays
     joined by the 2 host-side Engram derivations."""
     global _SX, _SR
@@ -3400,12 +3444,15 @@ def step():
     # The generation loop writes the step's state on the caller's stream (positions, the window table's
     # pinned copy, x) and then replays the graph on the LAUNCH stream: without an ordering the replay
     # can read the previous step's positions and window rows, which is exactly a frozen decode loop.
-    if _POS_ADV or _GEN_PENDING[0] or _GEN_N > 0:
+    if (_POS_ADV or _GEN_PENDING[0] or _GEN_N > 0) and not globals().get("_EAGER3_RESET_DONE"):
+        # DSV41_SPEC_EAGER_GRAPHS=3: nothing of this step was enqueued here (the loop put the bump and the
+        # reset on this stream ahead), so the drain would only wait for the reset fill
         torch.cuda.synchronize(dev)
     # DSV41_SPEC_EAGER_GRAPHS=2: with a graph to replay, the barrier and the reset are its first nodes
     # (_eager_verify_head); without one (the eager step) they run here as before.
     _eager_head_in_graph = _EAGER_GRAPHS_2 and bool(_G)
-    if os.environ.get("DSV41_E2E_STEP_BARRIER") and WORLD > 1 and not _eager_head_in_graph:
+    if (os.environ.get("DSV41_E2E_STEP_BARRIER") and WORLD > 1 and not _eager_head_in_graph
+            and not _eager3_take("_EAGER3_DRAFT_RDV_DONE")):   # DSV41_SPEC_EAGER_GRAPHS=3: its device-ordered stand-in was queued
         # (rebuild 2026-12-10) the ranks must enter the step together. full_decode.py's header says it plainly:
         # with one process a rank and launch_stream, "nothing on the host lines the ranks up, so a rank can be at
         # launch n+1 while a peer is still at n. sum_store then writes exchange set ..." -- and the exchange
@@ -3413,7 +3460,7 @@ def step():
         # rank's own streams only; this orders the ranks.
         dist.barrier()
     Lm.set_launch_stream()                   # (all 80 launches are on this step's stream: cached, see _launch)
-    if not _eager_head_in_graph:
+    if not _eager_head_in_graph and not _eager3_take("_EAGER3_RESET_DONE"):   # DSV41_SPEC_EAGER_GRAPHS=3: already on the stream
         _reset_step_modules()
     _vev_now = globals().get("_vev")
     if _vev_now and "mid" in _vev_now:
@@ -4723,11 +4770,88 @@ if _GEN_N > 0:
 
         _skip_verify_prep_sync = os.environ.get("DSV41_SPEC_SKIP_VERIFY_PREP_SYNC", "0") == "1"
 
+        def _eager3_target_reset():
+            """DSV41_SPEC_EAGER_GRAPHS=3: step()'s generation bump, its step reset and the reset's rank
+            rendezvous, on the stream right behind the draft graph (DraftStageGraph.run calls this before it
+            waits for the draft graph; at the first block, whose graphs are captured there, the loop calls it
+            right after). The reset fill and the rendezvous then run under the loop's bookkeeping and step()'s
+            own host work in front of the verify graph, instead of after them. The same statements in the same
+            order on the stream as step() uses, behind the barrier's device-ordered stand-in
+            (_eager3_draft_rendezvous). step() skips the barrier and all three once. From the second block on
+            the fill is one captured replay of the same launches."""
+            if globals().get("_EAGER3_GEN_DONE"):
+                return                                   # already on the stream for this step
+            _eager3_draft_rendezvous()                   # every rank's draft graph and tail are complete
+            if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
+                STEP_GEN.add_(1)
+            if STEP_GEN_OFF is not None:
+                STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
+            globals()["_EAGER3_GEN_DONE"] = True
+            _g = globals().get("_EAGER3_RESET_GRAPH")
+            if _g is None:
+                _EAGER3["reset_fn"]()                    # this block: eager, rendezvous included, as step() does it
+                _g = torch.cuda.CUDAGraph()              # the same launches, without the rendezvous, as one replay
+                with torch.cuda.graph(_g):
+                    _EAGER3["reset_fn"](rendezvous=False)
+                torch.cuda.synchronize(dev)
+                globals()["_EAGER3_RESET_GRAPH"] = _g
+            else:
+                _g.replay()
+                _eager3_step_rendezvous()
+            globals()["_EAGER3_RESET_DONE"] = True
+            globals()["_EAGER3_DRAFT_RDV_DONE"] = True   # step() skips its barrier once (the stand-in is ahead)
+
+        def _eager3_post_verify(_P, _out, _draft, _precomputed):
+            """DSV41_SPEC_EAGER_GRAPHS=3, plain serving path: the first launches after the verify graph.
+            The accepted count comes from the two pinned copies the graphs wrote (the verify rows' argmax,
+            the draft ids), by the same comparison as the loop's; the post-verify graph of that count is
+            replayed at once, then the draft modules' reset fill and its rank rendezvous: the fill must be
+            complete on every rank before any rank's draft graph, and every rank's verify graph is complete
+            before any rank queues its fill (the draft graph of the same block has crossed ranks with every
+            rank since), so the rendezvous can sit here, right after the verify graph. The loop's bookkeeping
+            then runs under these. Returns k."""
+            _k = 0
+            while _k < len(_draft) and _out[_k] == _draft[_k]:
+                _k += 1
+            _c = _get_device_chain(globals().get("_VERIFY_PREP_GRAPH"))
+            _c.post.precomputed = _precomputed
+            _c.post.run(_k + 1, _P, _k)
+            _draft_graph[0].reset_fill()
+            _draft_graph[0].reset_drain()
+            return _k
+
+        def _eager3_verify_replay():
+            """DSV41_SPEC_EAGER_GRAPHS=3: step() on the plain path once the bump, the step reset with its
+            rendezvous and the barrier are on the stream ahead: the statements of step() that remain there --
+            the step counter, the launch stream, the two timing events of the extra-replay diagnosis -- and the
+            replay. Used only when nothing else in step() could act (see the level's conditions)."""
+            _eager3_take("_EAGER3_GEN_DONE")            # what step() would skip, cleared as step() clears it
+            _eager3_take("_EAGER3_DRAFT_RDV_DONE")
+            _eager3_take("_EAGER3_RESET_DONE")
+            _STEP_NO[0] += 1
+            Lm.set_launch_stream()
+            _fe0, _fe1 = torch.cuda.Event(True), torch.cuda.Event(True)
+            for _g in _G:
+                _g.replay()
+
         def _block_launch(_toks, _P):
             """One launch verifying _toks (rows 0.._NB-1) at positions _P..: returns the rows' argmax."""
             _pre_t = time.perf_counter()
             assert _toks is None or len(_toks) == _NB
             assert _P + T <= attn[0].w["freqs_cis"].shape[0], "RoPE capacity exhausted before verify block"
+            if (_EAGER3["on"] and globals().get("_EAGER3_RESET_DONE")
+                    and not _GEN_PENDING[0] and not _POS_ADV
+                    and (TABLES is None or _gpu_verify_tables is not None)):
+                # DSV41_SPEC_EAGER_GRAPHS=3: nothing to prepare (the merged draft graph did it), and the bump,
+                # the step reset with its rendezvous and the barrier are on the stream ahead (the loop put them
+                # there); a drain here would only wait for the reset fill
+                globals()["_SPEC_GPU_TABLES_ACTIVE"] = _gpu_verify_tables is not None
+                try:
+                    _eager3_verify_replay()
+                finally:
+                    globals()["_SPEC_GPU_TABLES_ACTIVE"] = False
+                torch.cuda.synchronize(dev)
+                return [int(v) for v in _EAGER_ARGMAX[2].tolist()]   # the graph's tail filled the pinned copy
             # (fix 13.ar.288) DO NOT set _GEN_PENDING: step() then runs positions.add_(1) (the gen loop's own
             # advance), and the rows would be verified at p+1 -- the measured symptom was the row 0 of a block
             # reading an even position (no ckv fire, an empty group row, the state slots parity-flipped).
@@ -5329,6 +5453,44 @@ if _GEN_N > 0:
             assert [int(dec_tok)] + _emitted == _stock_teacher_ids[:len(_emitted)+1]
             _SPEC_N = len(_stock_teacher_blocks)
             if RANK == 0:log("[stock-teacher] DIAGNOSTIC_ONLY %d blocks from P%d; target predictions recorded, stock tokens forced for next prefix" % (_SPEC_N,_p0+1))
+        # DSV41_SPEC_EAGER_GRAPHS=3 (13.ar.565), only for the plain serving path with the draft head graph and
+        # the draft reset's device-ordered rendezvous. A block then runs: verify graph; the post-verify graph,
+        # the draft reset fill and its rendezvous as the first launches after it, under the loop's bookkeeping;
+        # the draft head graph and the draft graph; then, on the stream right behind the draft graph (before
+        # the host even waits for it), the step barrier's device-ordered stand-in (an all-reduce that completes
+        # when every rank's draft graph is), the next step's generation bump, step reset and its rendezvous,
+        # under the loop's bookkeeping and the replay's own host work; the verify graph. Every launch is the
+        # same launch in the same order of guarantees, except that the draft reset fill moves in front of the
+        # draft head graph (the head writes the stages' tables and the graph's inputs, which the fill does not
+        # touch: the eager path wrote them before its reset too), the step barrier becomes a collective queued
+        # behind the draft graph instead of a blocking host call, and step() is reduced to the replay. Diagnoses that replay, re-pin or audit the graph between the loop's launches
+        # keep the level-1 host sequence (the strict gate's branch audit keeps the early post-verify launch:
+        # it runs after the audit's last barrier).
+        _EAGER3["audit"] = int(os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1")) != -1
+        _EAGER3["reset_fn"] = _reset_step_modules   # the function itself (the profiler wraps the global name later)
+        _EAGER3["on"] = bool(
+            _EAGER_GRAPHS == "3" and _EAGER_GRAPHS_DRAFT and WORLD > 1
+            and os.environ.get("DSV41_DRAFT_DEVICE_RESET", "0") == "1"
+            and bool(os.environ.get("DSV41_E2E_STEP_BARRIER"))
+            and os.environ.get("DSV41_SPEC_BATCH_ARGMAX", "0") == "1"
+            and os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") != "1"
+            and not _VEVENTS and not _GRAPH_ARGMAX_REQUESTED
+            and not os.environ.get("DSV41_NCU_MOE_OPERANDS")
+            and not os.environ.get("DSV41_E2E_EXTRA_REPLAYS") and not os.environ.get("DSV41_E2E_RECAPTURE_EACH")
+            and not os.environ.get("DSV41_E2E_RECAP_AFTER_INPUTS") and not os.environ.get("DSV41_E2E_PIN_GEN")
+            and not os.environ.get("DSV41_E2E_STEP_GEN_PIN") and not os.environ.get("DSV41_STALL_WATCHDOG")
+            and not os.environ.get("DSV41_E2E_DUMPS") and not os.environ.get("DSV41_E2E_DLDUMP")
+            and not os.environ.get("DSV41_SPEC_DRAFT_RANK") and not os.environ.get("DSV41_SPEC_LOGIT_AUDIT")
+            and float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0")) == 0
+            and not _STAMP_BLOCKS and _stock_teacher_blocks is None
+            # step() has nothing else to do on this path (its remaining statements are _eager3_verify_replay)
+            and not CLR_IDX and not DEBUG and DRIFT_US is None
+            and not (HOP_ON and HOP is not None and HOP_RESET)
+            and not os.environ.get("DSV41_E2E_FORCE_POS") and not os.environ.get("DSV41_E2E_FORCE_LOC")
+            and not os.environ.get("DSV41_E2E_HEAD_SYNC") and not os.environ.get("DSV41_E2E_BUF_PROBE"))
+        if RANK == 0:
+            log("[eager-graphs] level 3 (early post-verify launch, draft reset in front of the head graph, "
+                "barrier stand-in and step reset behind the draft graph) %s" % ("on" if _EAGER3["on"] else "off"))
         _decode_prof = None
         if os.environ.get("DSV41_DECODE_PROFILE", "0") == "1":
             assert _stock_teacher_blocks is None, "measure free-running spec, not teacher-prefix replay"
@@ -5489,6 +5651,8 @@ if _GEN_N > 0:
                     # rows sit at _p0+1.. (row 0 = the bonus token at _P), whose main_x KV was just seeded. The old
                     # argument _P put every row one position too far and read an unseeded anchor row.
                     _dl = _draft_forward([_emitted[-1]] * T, _p0)
+                    if _EAGER3["on"]:
+                        _eager3_target_reset()   # DSV41_SPEC_EAGER_GRAPHS=3: done inside run() from the second block on
                     if _DEV_CHAIN:
                         pass   # the draft forward above already ran; Markov stays on the device
                     else:
@@ -5619,6 +5783,12 @@ if _GEN_N > 0:
                     _branch_input_snapshot = {"positions": positions.detach().cpu()}
                     _branch_input_snapshot["compressor_state0"] = {str(_li): _sa.w["cmp_state"][0].detach().cpu() for _li,_sa in enumerate(attn) if "cmp_state" in _sa.w}
                 _out = _block_launch(None if _DEV_CHAIN else _bt, _P)
+                _eager3_launched = False
+                if _EAGER3["on"] and not _EAGER3["audit"]:
+                    # DSV41_SPEC_EAGER_GRAPHS=3: the post-verify graph, the draft reset and its rendezvous
+                    # now; the bookkeeping below runs under them
+                    _eager3_launched = True
+                    _eager3_post_verify(_P, _out, _DEV_CHAIN_OBJ.pre.pin_dt.tolist(), _DEV_CHAIN_ON)
                 if _STAMP_BLOCKS and _s in _STAMP_BLOCKS:
                     from mirage.mpk.static_harness import Harness as _TimingHarness
                     for _li in _STAMP_LAYERS:
@@ -5804,6 +5974,11 @@ if _GEN_N > 0:
                     _rk = [int((_sl.float() > _sl[int(_out[j])]).sum().item()) for j, _sl in enumerate(_sl_all)]
                     with open(os.path.join(a.out, "draft_rank.jsonl"), "a") as _fh:
                         _fh.write(json.dumps(dict(block=_s, draft=[int(x) for x in _draft][:len(_rk)], target=[int(x) for x in _out][:len(_rk)], rank=_rk)) + "\n")
+                if _EAGER3["on"] and not _eager3_launched:
+                    # DSV41_SPEC_EAGER_GRAPHS=3 after a branch audit: its replays are undone and the ranks
+                    # are lined up (the audit's last barrier); the same launches as the plain path
+                    _eager3_launched = True
+                    _eager3_post_verify(_P, _out, _draft, _DEV_CHAIN_ON and _branch_mode == -1)
                 _row_topk = []
                 if (os.environ.get("DSV41_SPEC_LOGIT_AUDIT") or _spec_ref_ids is not None and
                         os.environ.get("DSV41_SPEC_DEFER_TOPK", "0") != "1"):
@@ -5865,7 +6040,8 @@ if _GEN_N > 0:
                         _state = [(l, attn[l].w["cmp_state"].clone()) for l in _cmp_layers]
                     else:
                         _dev_hist_mirror(_P, _k + 1)
-                    _chain.post.run(_k + 1, _P, _k)
+                    if not _eager3_launched:   # DSV41_SPEC_EAGER_GRAPHS=3: already replayed above
+                        _chain.post.run(_k + 1, _P, _k)
                     if _audit:
                         torch.cuda.synchronize(dev)
                         _ok = (torch.equal(_chain.post.mx[:_k + 1], _ref)

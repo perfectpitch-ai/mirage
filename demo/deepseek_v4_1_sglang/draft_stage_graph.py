@@ -26,7 +26,15 @@ class DraftStageGraph:
         torch.cuda.synchronize(device)
 
     def reset(self):
+        self.reset_fill()
+        self.reset_drain()
+
+    def reset_fill(self):
+        """The reset fill of every stage module, on the current stream."""
         self.reset_owner.sk.reset_fire(torch.cuda.current_stream(self.device).cuda_stream)
+
+    def reset_drain(self):
+        """Every rank's reset fill has landed before any rank continues on its stream."""
         # Conservative first experiment. Device collective can replace this pair
         # only after independent long gate proves exactness.
         if os.environ.get("DSV41_DRAFT_DEVICE_RESET", "0") == "1":
@@ -50,7 +58,7 @@ class DraftStageGraph:
             x=moe.w['x_out'];R=moe.w['streams_out'].view(moe.T,4,5120)
         return self.moes[-1].w['logits']
 
-    def run(self,x,R,prepared=False,tail=None,head=None):
+    def run(self,x,R,prepared=False,tail=None,head=None,after_tail=None):
         # (13.ar.465) prepared=True: the caller already filled x/R
         # DSV41_SPEC_EAGER_GRAPHS: head is the device work the host path does before this call (the stages'
         # tables, the draft input kernel, the pre-verify inputs). It is captured as a graph of its own and
@@ -106,7 +114,19 @@ class DraftStageGraph:
                     self._launch();tail()
                 torch.cuda.synchronize(self.device)
                 self.reset()
-            self.tail_graph.replay();torch.cuda.synchronize(self.device)
+            self.tail_graph.replay()
+            if after_tail is None:
+                torch.cuda.synchronize(self.device)
+            else:
+                # DSV41_SPEC_EAGER_GRAPHS=3: the step barrier's stand-in, then the next step's generation bump
+                # and step reset (with its rank rendezvous) go on the stream right behind the draft graph,
+                # before the host waits; the wait is for the draft graph alone (an event recorded in front of
+                # them), so they run under the host's bookkeeping instead of after it
+                if getattr(self,"_e3_ev",None) is None:
+                    self._e3_ev=torch.cuda.Event()
+                self._e3_ev.record(torch.cuda.current_stream(self.device))
+                after_tail()
+                self._e3_ev.synchronize()
             if _ev:
                 self._ev[1].record(); self._ev[1].synchronize()
                 self._ev[2].write('{"replay_ms": %.3f}\n' % self._ev[0].elapsed_time(self._ev[1])); self._ev[2].flush()
