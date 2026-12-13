@@ -97,6 +97,26 @@
 #define SWIGLU_EXPERT_TWO_RANGE 0
 #endif
 
+#ifndef SWIGLU_STAGE1_SPREAD
+// (stage1_spread) default OFF; needs SWIGLU_EXPERT_TWO_RANGE = 1 (the second range a CTA falls back to). 1: the
+// first-stage (W13) items are no longer a CTA's contiguous block of the plan order. Each serving CTA takes them one at
+// a time from a ticket (an atomic +1 on the node's counter word W2NEXT, zeroed by the launch's resets like every
+// counter): item i goes to the CTA whose claim returns i. A CTA that starts on time therefore holds one item while
+// the late CTAs arrive, and a late CTA gets at most what is left, before any CTA holds a third; with 0 a CTA serves
+// every item of its block back to back (two in the analysed plan, 150 items on 148 CTAs) and the last items sit on
+// the SMs that started last. The claim of the next item is
+// taken in the middle of the current one (the existing take() position), so an item's issue is not delayed by it.
+// When a claim returns n13 or more, every first-stage item is claimed, each by a CTA that serves it before any
+// second-stage entry of its own, and this CTA moves to its second-stage range exactly as with TWO_RANGE: a W2
+// entry waits (per slot counter) only on W13 items, so no new wait cycle. Exactly n13 + ncta_s claims happen in a
+// launch; the one that returns the last value stores 0, so the word ends the launch at 0 as it did before.
+// Same items, same tiles, same arithmetic, one writer a routed row and an h_q group: bit-identical.
+#define SWIGLU_STAGE1_SPREAD 0
+#endif
+#if SWIGLU_STAGE1_SPREAD && !SWIGLU_EXPERT_TWO_RANGE
+#error "SWIGLU_STAGE1_SPREAD=1 needs SWIGLU_EXPERT_TWO_RANGE=1 (the second-stage range a CTA falls back to)"
+#endif
+
 #ifndef MOE_SLEEP_NS
 // (13.ar.175) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every expert task, before its SM counts
 // its rows. 13.ar.173 measured that sum_store ends every MoE launch after waiting on this node's counter, and the task
@@ -667,17 +687,31 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #endif
 
   // (13.ar.185) hand the block and its first entry's family back to the task, which prints them next to the phases.
+#if SWIGLU_STAGE1_SPREAD
+  // (stage1_spread) this CTA's first-stage items are claimed at run time (take, below), so the block handed back is
+  // its second-stage range; a first-stage item the CTA claims is served before it
+  if (threadIdx.x == 0) {
+    if (out_lo) *out_lo = idx2_lo;
+    if (out_hi) *out_hi = idx2_hi;
+    if (out_f) *out_f = idx2_lo >= idx2_hi ? -1 : 1;
+  }
+#else
   if (threadIdx.x == 0) {
     if (out_lo) *out_lo = idx_lo;
     if (out_hi) *out_hi = idx_hi;
     if (out_f) *out_f = idx_lo >= idx_hi ? -1 : (idx_lo < n13 ? 0 : (idx_lo < n13 + n2e ? 1 : 2));
   }
+#endif
 #if SWIGLU_DEBUG_ENTRIES
   if (threadIdx.x == 0) {
+#if SWIGLU_STAGE1_SPREAD
+    int w13 = -1, w2 = 0; // the first-stage items are claimed at run time: not countable here
+#else
     int w13 = 0, w2 = 0;
     for (int i = idx_lo; i < idx_hi; i++) {
       if (i < n13) w13++; else if (i < nentries) w2++;
     }
+#endif
 #if SWIGLU_EXPERT_TWO_RANGE
     for (int i = idx2_lo; i < idx2_hi; i++) { // the second range holds W2 entries only
       if (i >= n13 && i < nentries) w2++;
@@ -782,7 +816,35 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         w2q7[qpos][2] = e.b;
         mbar_arrive(rt.qfull7_0 + 8 * qpos);
       };
-#if SWIGLU_EXPERT_TWO_RANGE
+#if SWIGLU_STAGE1_SPREAD
+      // (stage1_spread) a first-stage item while a claim still returns one, otherwise this CTA's second-stage range
+      // [idx2_lo, idx2_hi). The claim is warp 0 lane 0's (this thread), a relaxed atomic on the node's W2NEXT word.
+      int idx2 = idx2_lo;
+      bool w13_open = served; // a CTA past the cap (or skipped) serves nothing and makes no claim
+      auto take = [&](QueueEntry &o) {
+        if (w13_open) {
+          int const i = (int)atom_inc_lane0(g.cnt + RES::W2NEXT);
+          if (i < n13) {
+            entry_of(i, o);
+            return;
+          }
+          // every first-stage item is claimed: the claims of a launch are n13 + ncta_s (one failing claim a serving
+          // CTA), so the last one is this and no other claim follows it. Put the word back to 0 for the next launch
+          // (its resets zero it as well).
+          w13_open = false;
+          if (i == n13 + ncta_s - 1) {
+            atomicExch(g.cnt + RES::W2NEXT, 0u);
+          }
+        }
+        if (idx2 < idx2_hi) {
+          entry_of(idx2, o);
+          idx2++;
+        } else {
+          o.kind = QE_END;   // no second-stage entry left: this CTA's issuer loop stops here
+          o.a = o.b = 0;
+        }
+      };
+#elif SWIGLU_EXPERT_TWO_RANGE
       int idx = idx_lo, idx2 = idx2_lo;   // this CTA's W13 entries [idx_lo, idx_hi), then its W2 range [idx2_lo, idx2_hi)
       auto take = [&](QueueEntry &o) {
         // (native_expert_tail) a W13 entry while this CTA has one (range (a), the plan's order inside it), otherwise

@@ -1208,6 +1208,13 @@ class StaticMoE(MhcMixin):
         # the header, the attention builds do not get the flag.
         if os.environ.get("DSV41_STATIC_EXPERT_TWO_RANGE", "0") != "0":
             flags.append("-DSWIGLU_EXPERT_TWO_RANGE=1")
+        # (stage1_spread) DSV41_STATIC_EXPERT_STAGE1_SPREAD=1: the expert node's first-stage (W13) items are taken one at a
+        # time from a ticket (tasks/swiglu_moe_experts.cuh SWIGLU_STAGE1_SPREAD, default off), so every CTA that starts on
+        # time serves one before any serves a second; it needs the two ranges above, so that flag is added with it.
+        # MoE build only. Same items, tiles and arithmetic: only which CTA serves a first-stage item changes.
+        if os.environ.get("DSV41_STATIC_EXPERT_STAGE1_SPREAD", "0") != "0":
+            flags.append("-DSWIGLU_EXPERT_TWO_RANGE=1")
+            flags.append("-DSWIGLU_STAGE1_SPREAD=1")
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the
         # kernel always runs its TP start barrier). The serving build resets only 3 buffers per launch and leaves the
         # 7 by_reader ones to their readers, so whatever the harness wrote into them is consumed once.

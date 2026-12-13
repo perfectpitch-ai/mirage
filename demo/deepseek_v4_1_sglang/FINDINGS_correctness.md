@@ -25961,3 +25961,65 @@ The fallback run was checked by its exit code only.
 
 **Verdict: fixed** for the indexer score in one wave, the driver's default (675-679 tok/s, verify
 4.87 ms); **negative result** for arming the first expert loads early (643 tok/s, withdrawn).
+
+### 13.ar.572 The routed experts' first-stage items taken one each by every CTA that starts on time: 675-679 to 698 tok/s
+
+**The change** (`DSV41_STATIC_EXPERT_STAGE1_SPREAD=1`, `tasks/swiglu_moe_experts.cuh`: the switch
+`SWIGLU_STAGE1_SPREAD` needs `SWIGLU_EXPERT_TWO_RANGE=1`; the hook in `dsv41_static_layer.py` adds the define to
+the MoE build only; about 30 lines). The routed-expert node reads about 84 MB of weights a rank a layer, which
+needs 10.4 us at 8 TB/s, and took 36-41 us: its time follows the number of ring stages, not the bytes (a
+first-stage item of 20 stages takes 7.0 us, a second-stage entry of 16 stages about 6.2 us), and half of the
+148 CTAs held all the first-stage items (two each) while the other half held none; twelve SMs start 5.5-7 us
+late behind the shared expert's tasks and held the last items (analysis of the stamps of 13 December,
+`runs/native_experts_analysis/`). Before: each CTA served a contiguous block of the first-stage entry order,
+then a second-stage range cut over all CTAs. Now: while first-stage items remain, warp 0 lane 0 takes one
+from a shared ticket (`atom_inc_lane0` on an unused counter word of the node's line); a CTA whose claim
+fails moves to its unchanged second-stage range. A dynamic ticket was chosen because the late SMs are set by
+the plan and differ between builds. Shared memory is unchanged.
+
+**Why the outputs are bit-identical.** A first-stage item depends only on its weights and the quantised
+input; every element of a routed row has exactly one writing second-stage tile; every CTA builds the same
+routing record. Only which CTA serves which item, and when, changes.
+
+**Why no deadlock.** The only wait across CTAs is a second-stage entry waiting for its first-stage item's
+rows. A CTA takes a second-stage entry only after a claim of its own has failed, which means every
+first-stage item is already claimed by a CTA that serves it before any of that CTA's second-stage entries;
+serving a first-stage item never waits on another CTA. The ticket word lies in the node's counter line,
+which each launch's resets zero; a launch makes one claim a first-stage item plus one for each CTA that finds
+none left, and the claim that takes the last item leaves the word at 0.
+
+**Correctness with the switch on.** Independent gate 560/560 IDs, 424/650 accepted; strict80 80/80 blocks on
+all eight ranks; against the default's runs 8,425 of 8,425 dump files identical in both gates and the record
+files identical (`runs/native_expert_stage1/`).
+
+**Timing.** Board to ourselves, two interleaved rounds, blocks 16-111, no diagnostics
+(`runs/native_wave_front`, 11:03-11:15 UTC, 13 December 2026).
+
+| Arm | Round 1 | Round 2 | Block median | Block p90 | Verify median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default (A) | 674.55 | 678.86 | 6.19-6.20 ms | 6.27-6.29 ms | 4.86 ms |
+| first-stage items spread (S1) | 698.39 | 697.68 | 6.02 ms | 6.10 ms | 4.71 ms |
+
+tok/s. Every run 560/560 IDs, 424/650 accepted, no slow block. The node's saving is 155 us of the verify a
+block (3.2 percent), under the 240-320 us estimated: the stamps the estimate rested on were taken before the
+two-range change of 13.ar.569 had already shortened the tail.
+
+**The first attempt of this timing aborted, and the abort disturbed the co-tenant's job (10:41-10:48 UTC).**
+The co-tenant's pipeline script, on receiving the interrupt, starts its training once more about 20 s later
+and is then killed, so that relaunch is orphaned and keeps the GPUs. The stop tool interrupted only the
+processes it had enumerated, reported the GPUs not clear, and the chain's abort path started the pipeline
+again: the co-tenant's training ran twice at once for about four minutes. The copy started by that restart
+was stopped by its exact PIDs (an interrupt first); the co-tenant's own relaunch was left running. The tool
+now watches for relaunches for at least 30 s after an interrupt and interrupts them too, and no longer
+starts a pipeline whose training is already running. With that, the second attempt interrupted the orphaned
+relaunch, measured, and started the pipeline once (nine GPU jobs of the co-tenant afterwards).
+
+**Why it could be wrong.** Two rounds each, taken while uncommitted default-off edits of two other changes
+were in the tree (the baseline's 674.55 and 678.86 match the default of 13.ar.571). The assignment now varies
+with the CTAs' arrival order from run to run; the outputs are identical by the argument above and by two
+gates, not by a run that showed a different assignment. A layer with 36 distinct experts would put a third
+first-stage item on the earliest CTAs. The second-stage order is still static: the late SMs hold the last
+entries, which matters less now that they carry no first-stage item.
+
+**Verdict: fixed** (698 tok/s, verify 4.71 ms). The switch is measured; making it the driver's default
+follows with its own default-path gates.
