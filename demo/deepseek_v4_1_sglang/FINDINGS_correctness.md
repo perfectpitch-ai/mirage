@@ -25508,3 +25508,45 @@ from the GPU) is not known.
 
 **Verdict: progress** (location and size of the host-side idle). Next: attribute the eager kernels to
 their launch sites and capture the ones that do not depend on values read back from the GPU.
+
+### 13.ar.563 Moving the MoE kernel's front into the attention kernel is not possible with identical outputs (negative result, read only)
+
+Idea: the MoE kernel of a layer starts only when the attention kernel ends, and during the attention
+kernel's sparse attention about 88 of the 148 SMs hold waiting tasks. The MoE kernel's front (router
+projection, routing, input quantisation, mixing projections, hyper-connection coefficients: about 11-16 us)
+was thought to depend only on the layer input, so it could run in that window. A read-only analysis of the
+code and of the saved stamps (layer 3, block 17, rank 0) says otherwise.
+
+**The front reads the attention kernel's last task.** The attention's `hc_post_combine` writes the next
+sublayer's input from the attention's rank sums (`static_megakernel.py` 2652-2667; `gamma_next` is the next
+layer's norm weight, `dsv41_static_layer.py` 748-750). The router and the input quantisation read that `x`
+(`deepseek_v4_1_moe/demo.py` 104, 109), the mixing projections read its `streams` (`demo.py` 147), and the
+front's tasks carry the flag of that post (`demo.py` 379-393). It is written at 50.7 us of the attention
+kernel's 51 us. The stamps agree: those MoE tasks have no producer inside the MoE kernel and wait for the
+attention post's flag.
+
+**What the idle SMs could hold.** From 0 to 32 us every SM holds a task; from 14 to 32 us 60 SMs run the
+sparse attention and the other 88 hold the output tasks that wait for it. Free SM-time is only at the
+tail: 60 SMs for 32-37 us and 124 SMs for 41-51 us, about 1,400 SM-us. The front needs about 360-530
+SM-us, so capacity is not the limit; the dependency is.
+
+**The front is not the MoE kernel's critical path either.** The routed experts start at 1.3 us and wait
+only for the routing (ready at 6.8 us); the slowest ends at 47.1 us. A front that cost nothing would
+shorten the MoE kernel by about 5-7 us, not by its own 11-16 us. The gap between the two kernels is
+1.3 us on layers 3, 20 and 39.
+
+**Earlier results that point the same way.** A whole-layer fusion exists (`StaticFusedLayer`,
+`dsv41_static_layer.py` 1738) and was closed because it was slower: 4,367 and 4,734 us against about
+2,740 us for two launches (13.ar.120). Hoisting the routing task failed (12.62.61-62). Overlapping on the
+post's flag measured as noise (line 10904). Launch boundaries cost 3.4 percent of a step (13.ar.115).
+
+**The idle window's other uses are taken.** More sparse-attention CTAs lose: the task's time is a per-CTA
+fixed cost (13.ar.113: 41 percent loss; 12.62.104 for one head a task). Weight prefetch into L2 is
+already in place (13.ar.213).
+
+**Why it could be wrong.** One layer and one block were read for the timeline; the dependency was read in
+the code, not tested.
+
+**Verdict: negative result.** The only legal form, appending the front after the post inside the
+attention kernel, can save at most the 1.3 us between the kernels. The idle SMs of the attention kernel
+cannot be used by any work that keeps the layer's arithmetic.
