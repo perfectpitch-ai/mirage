@@ -26297,3 +26297,40 @@ it, so its full gate spun on all eight GPUs from 20:46 to 21:12 UTC; it was stop
 only. Gates of that task now run under an eight-minute watchdog.
 
 **Verdict: progress** (a gated, unmeasured opt-in switch).
+
+### 13.ar.580 Bigger stages for the routed experts (two ring slots behind one barrier pair): 2.4 percent slower, withdrawn
+
+**The change** (`tasks/swiglu_moe_experts.cuh`, switch behind `DSV41_STATIC_EXPERT_BIG_STAGE=1`, tried and
+withdrawn, not committed). The node's ring is six stages of 34,816 B in 215 KB of shared memory
+(`config.cuh:69-87`); one stage cannot grow (a weight tensor map moves at most 32 KB and a seventh stage needs
+36 KB more), so the try paired neighbouring stages: a big stage was two ring slots behind the first slot's
+barriers, the ring three big stages deep in the same memory, one handshake for two old stages. Each issuer
+still consumed the same old stages by parity, so every accumulator saw the same K pieces in the same order
+with the same scales: bit-identical by construction.
+
+**Correctness with the switch on:** independent gate 560/560 IDs, 424/650; strict80 80/80; against the
+default's runs 8,425 of 8,425 dump files identical in both gates and the record files identical
+(`runs/native_expert_stages/`). The first version hung in the first step (a warp still armed the odd stages a
+second time into the same barriers); two runs of it were stopped by their watchdogs, by the PIDs of those runs.
+
+**Timing.** Board to ourselves (the third user's job interrupted; it came back once during the clearing and
+once during a run, which was discarded and repeated), blocks 16-111, no diagnostics
+(`runs/native_bigstage_timing`, 22:32-22:48 UTC, 13 December 2026).
+
+| Arm | Round 1 | Round 2 | Block median | Verify median |
+| --- | ---: | ---: | ---: | ---: |
+| default (13.ar.578) | 757.53 | | 5.533 ms | 4.52 ms |
+| paired stages (B) | 739.45 | 738.59 | 5.66 ms | 4.62 ms |
+
+tok/s. Every run 560/560 IDs, 424/650 accepted.
+
+**Reading.** The paired stages are 2.4 percent slower end to end, 0.10 ms of the verify a block. With three
+handshakes in flight instead of six, a consumer waits for the second half of a pair before its first matrix
+multiplies, so less of the load overlaps the arithmetic: the node's time is not set by the handshake alone.
+The premise of the estimate in 13.ar.572 (about half of 0.35-0.39 us a stage is the handshake) does not hold
+in this form; the source was reverted.
+
+**Why it could be wrong.** One run of the default against two of the switch; the two agree to 0.1 percent and
+both are below the default by far more than the spread.
+
+**Verdict: negative result** (withdrawn; the default stays 756-758 tok/s).
