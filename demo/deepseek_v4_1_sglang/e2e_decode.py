@@ -69,12 +69,16 @@ _STAMP_N = [0]                                            # steps taken by the p
 #   DSV41_STATIC_INDEXER_ONE_WAVE  on the layers with an indexer the second-wave indexer score tasks run first
 #                                  on the SMs that only held the sparse attention task (the order on an SM's task
 #                                  list changes; every task, its inputs and its arithmetic stay the same)
-#   DSV41_STATIC_EXPERT_STAGE1_SPREAD  the routed experts first-stage items are taken one each from a shared
-#                                       ticket by every SM that starts on time (only which SM serves which item
-#                                       changes; the outputs are bit-identical)
-# Set before any kernel is built (FINDINGS 13.ar.569-572).
+#   DSV41_STATIC_EXPERT_STAGE1_SPREAD  the routed experts' first-stage items are taken one each from a shared
+#                                  ticket by every CTA that starts on time (only which CTA serves which item changes;
+#                                  outputs bit-identical; FINDINGS 13.ar.572)
+#   DSV41_SPEC_PREVERIFY_FUSED    the verify-input preparation at the end of the draft graph is a few fused kernels
+#                                  instead of about 136 small ones (every value written is the same bits;
+#                                  ignored, with a log line, where the draft head graph does not run)
+# Set before any kernel is built (FINDINGS 13.ar.569-575).
 for _name in ("DSV41_STATIC_EXPERT_TWO_RANGE", "DSV41_STATIC_IS_TCGEN05", "DSV41_STATIC_SA_WINDOW_EARLY",
-              "DSV41_STATIC_INDEXER_ONE_WAVE", "DSV41_STATIC_EXPERT_STAGE1_SPREAD"):
+              "DSV41_STATIC_INDEXER_ONE_WAVE", "DSV41_STATIC_EXPERT_STAGE1_SPREAD",
+              "DSV41_SPEC_PREVERIFY_FUSED"):
     os.environ.setdefault(_name, "1")
 
 import torch
@@ -1417,13 +1421,39 @@ for L in range(a.layers):
                 _hk = DraftHead(_pk, _atts, T, _W_TAB, _get_device_chain(globals()["_VERIFY_PREP_GRAPH"]).pre, dev)
                 globals()["__DRAFT_HEAD"] = _hk
             # the host half: one pinned row and the pinned hash prefix; the graph does the rest
-            _hk.set_host(int(_P), int(_toks[0]), _DEV_INPUT["prefix"], len(_keep))
+            if _HEAD_IN_POST["on"] and _HEAD_IN_POST["armed"]:
+                # DSV41_SPEC_HEAD_IN_POSTVERIFY: the previous block's post-verify graph ended with the head's work,
+                # from the same four numbers (_eager3_post_verify); the tail graph replays alone
+                _HEAD_IN_POST["armed"] = False
+                if os.environ.get("DSV41_SPEC_HEAD_IN_POSTVERIFY_CHECK", "0") == "1":
+                    _pin = _hk.pin.tolist()
+                    assert _pin == [int(_P), int(_toks[0]), len(_DEV_INPUT["prefix"]), len(_keep)], (
+                        "head in post-verify: the block's head numbers differ", _pin, (int(_P), int(_toks[0]),
+                        len(_DEV_INPUT["prefix"]), len(_keep)))
+                    _pp = _hk.pre.pin_prefix[_hk.pre.prefix.numel() - len(_DEV_INPUT["prefix"]):].tolist()
+                    assert _pp == [int(v) for v in _DEV_INPUT["prefix"]], "head in post-verify: the hash prefix differs"
+                _head = None
+            else:
+                _hk.set_host(int(_P), int(_toks[0]), _DEV_INPUT["prefix"], len(_keep))
+                _head = _hk.launch
             _tail = _device_chain_prepare(int(_P) + 1)
             # DSV41_SPEC_EAGER_GRAPHS=3: in the steady state the next step's bump and reset go on the stream
             # behind the draft graph, before run() waits for it (_eager3_target_reset)
-            return _draft_graph[0].run(None, None, prepared=True, tail=_tail, head=_hk.launch,
-                                       after_tail=(_eager3_target_reset if _EAGER3["on"] else None),
-                                       reset_queued=_eager3_draft_reset_queued())
+            _r = _draft_graph[0].run(None, None, prepared=True, tail=_tail, head=_head,
+                                     after_tail=(_eager3_target_reset if _EAGER3["on"] else None),
+                                     reset_queued=_eager3_draft_reset_queued())
+            if _SPEC_GRAPH_NODES and not globals().get("_GRAPH_NODES_LOGGED"):
+                # DSV41_SPEC_GRAPH_NODES=1: once, the number of nodes a capture of the pre-verify work alone holds
+                # on the default path and on this run's path (preverify_fused.graph_nodes_of)
+                globals()["_GRAPH_NODES_LOGGED"] = True
+                from preverify_fused import graph_nodes_of
+                _c = _get_device_chain(globals()["_VERIFY_PREP_GRAPH"])
+                _tail_now = _device_chain_prepare(int(_P) + 1)
+                log("[graph-nodes] the pre-verify work after the six stage launches: default path %s nodes; this run's "
+                    "path %s nodes (DSV41_SPEC_PREVERIFY_FUSED=%d, DSV41_SPEC_MARKOV_KERNEL=%s)"
+                    % (graph_nodes_of(_c.pre._launch), graph_nodes_of(_tail_now), int(_SPEC_PREVERIFY_FUSED),
+                       _SPEC_MARKOV_KERNEL))
+            return _r
 
         def _draft_forward(_toks, _P):
             """(13.ar.294) THE DSPARK DRAFT FORWARD: x = the per-token normed embed, the streams R = the embed over hc;
@@ -3033,6 +3063,27 @@ _EAGER_GRAPHS_2 = (_EAGER_GRAPHS == "2"
                    and not os.environ.get("DSV41_NCU_MOE_OPERANDS")
                    and not os.environ.get("DSV41_STALL_WATCHDOG"))
 _EAGER_BARRIER = None
+# DSV41_SPEC_PREVERIFY_FUSED=1 (default off): the pre-verify work at the end of the draft tail graph (the Markov
+# steps' add and argmax, the verify rows, the Engram hash ids and lookups, the six input rows) in a few kernels
+# instead of about a hundred torch launches; the same values are written (preverify_fused.py). Only for the
+# graph path with the draft head graph (_EAGER_GRAPHS_DRAFT); ignored elsewhere and said so in the log.
+_SPEC_PREVERIFY_FUSED = os.environ.get("DSV41_SPEC_PREVERIFY_FUSED", "0") == "1"
+# DSV41_SPEC_GRAPH_NODES=1: a diagnostic that logs, once, how many nodes a capture of the pre-verify work alone
+# holds on the default path and on this run's path.
+_SPEC_GRAPH_NODES = os.environ.get("DSV41_SPEC_GRAPH_NODES", "0") == "1"
+# DSV41_SPEC_HEAD_IN_POSTVERIFY=1 (default off): the draft head graph's work is the end of the post-verify graph
+# (draft_head_postverify.py); the draft tail graph then follows the reset fill directly. Only for the plain
+# serving path at level 3 of the eager graphs (_EAGER3["on"]); ignored elsewhere and said so in the log.
+# DSV41_SPEC_HEAD_IN_POSTVERIFY_CHECK=1: that path also computes the head's four numbers the default way a block
+# later and asserts they are the ones the graph used.
+_SPEC_HEAD_IN_POSTVERIFY = os.environ.get("DSV41_SPEC_HEAD_IN_POSTVERIFY", "0") == "1"
+# DSV41_SPEC_MARKOV_KERNEL=1 (default off): the five Markov steps of the pre-verify work are five kernel launches
+# (preverify_fused.py: the product over the head, the add, the argmax and the next row in one kernel) in torch.mv's
+# own order of additions, so bit-identical. "2" is a faster order that is not bit-identical. Works with or without
+# DSV41_SPEC_PREVERIFY_FUSED; only for the graph path with the draft head graph; ignored elsewhere.
+_SPEC_MARKOV_KERNEL = os.environ.get("DSV41_SPEC_MARKOV_KERNEL", "0")   # "1": exact order; "2": the faster order
+assert _SPEC_MARKOV_KERNEL in ("0", "1", "2"), "DSV41_SPEC_MARKOV_KERNEL: 0, 1 or 2"
+_HEAD_IN_POST = {"on": False, "armed": False, "wrapped": False}
 
 
 def _eager3_step_rendezvous():
@@ -4844,11 +4895,39 @@ if _GEN_N > 0:
                 _k += 1
             _c = _get_device_chain(globals().get("_VERIFY_PREP_GRAPH"))
             _c.post.precomputed = _precomputed
+            if _HEAD_IN_POST["on"]:
+                _head_into_post_verify(_c, _P, _out, _k)
             _c.post.run(_k + 1, _P, _k)
             _draft_graph[0].reset_fill()
             _draft_graph[0].reset_drain()
             globals()["_EAGER3_DRAFT_RESET_DONE"] = True   # the draft graph's run() does not repeat it
             return _k
+
+        def _head_into_post_verify(_c, _P, _out, _k):
+            """DSV41_SPEC_HEAD_IN_POSTVERIFY=1: the draft head graph's work becomes the end of the post-verify
+            graph (draft_head_postverify.py). The next block's head inputs are known here, from the verify result:
+            its last processed position is _P + k (rows _P.._P+k are accepted), its anchor the bonus _out[_k] (the
+            accepted drafts are _out[:_k]), its hash prefix that of the emitted list as it will be after this block,
+            its history length the number of processed positions up to P, at most the ring width (what
+            _dev_hist_mirror will record). The host writes them where DraftHead.set_host writes them; the graph
+            copies them to the device and runs DraftHead.launch's statements. _draft_forward_graphed then finds the
+            head done for the block that follows."""
+            _hk = globals().get("__DRAFT_HEAD")
+            assert _hk is not None, "the draft head exists: the first block's draft forward ran before its verify"
+            _Pn = _P + _k
+            _hist = [p for p, _ in _DHIST if p < _P] + list(range(_P, _Pn + 1))
+            _keep = _hist[-_W_TAB:]
+            assert _keep == list(range(_Pn - len(_keep) + 1, _Pn + 1)), (_P, _k, _keep[:1], _keep[-1:])
+            _hk.set_host(_Pn, int(_out[_k]), _hash_prefix_list(list(_emitted) + [int(v) for v in _out[:_k + 1]]),
+                         len(_keep))
+            _hk.last_host = (int(_Pn), int(_out[_k]), len(_keep))
+            _HEAD_IN_POST["armed"] = True
+            if not _HEAD_IN_POST["wrapped"]:
+                from draft_head_postverify import wrap_post_verify
+                wrap_post_verify(_c.post, _hk)
+                _HEAD_IN_POST["wrapped"] = True
+                log("[head-in-postverify] on: the draft head's work is the end of the post-verify graph; the draft "
+                    "graph replays the tail alone")
 
         def _eager3_verify_replay():
             """DSV41_SPEC_EAGER_GRAPHS=3: step() on the plain path once the bump, the step reset with its
@@ -5214,16 +5293,23 @@ if _GEN_N > 0:
                 "resets and step barrier inside the graphs %s"
                 % (_EAGER_GRAPHS, "on" if _EAGER_GRAPHS_DRAFT else "off (not this configuration)",
                    _EAGER_GRAPHS_2))
+            if (_SPEC_PREVERIFY_FUSED or _SPEC_MARKOV_KERNEL != "0") and RANK == 0 and not _EAGER_GRAPHS_DRAFT:
+                log("[preverify-fused] requested (DSV41_SPEC_PREVERIFY_FUSED=%d, DSV41_SPEC_MARKOV_KERNEL=%d) but "
+                    "ignored: both need the device chain with the draft head graph (DSV41_SPEC_EAGER_GRAPHS and "
+                    "DSV41_DRAFT_GRAPH), which this configuration does not run"
+                    % (int(_SPEC_PREVERIFY_FUSED), int(_SPEC_MARKOV_KERNEL)))
 
-        def _hash_prefix_list():
+        def _hash_prefix_list(_emitted_of=None):
             """The n-1 tokens before the verify rows: the same suffix as the tail
-            path of _spec_engram_candidates."""
+            path of _spec_engram_candidates. _emitted_of: the emitted list to read
+            (DSV41_SPEC_HEAD_IN_POSTVERIFY: the list as it will be after this block)."""
             assert _spec_eg is not None and _spec_eg_oracle is None
             assert os.environ.get("DSV41_SPEC_ENGRAM_TAIL", "1") == "1"
             _tail_n = _spec_eg.layout.max_ngram_size - 1
             _k, _prefix = _tail_n, []
-            if _k and len(_emitted) > 1:
-                _take = list(_emitted[-min(_k, len(_emitted) - 1) - 1:-1])
+            _em = _emitted if _emitted_of is None else _emitted_of
+            if _k and len(_em) > 1:
+                _take = list(_em[-min(_k, len(_em) - 1) - 1:-1])
                 _prefix = _take
                 _k -= len(_take)
             if _k:
@@ -5279,10 +5365,28 @@ if _GEN_N > 0:
                 globals()["_VERIFY_PREP_GRAPH"] = _pg
             _c = _get_device_chain(_pg)
             if _EAGER_GRAPHS_DRAFT:
+                if _SPEC_PREVERIFY_FUSED or _SPEC_MARKOV_KERNEL != "0":
+                    return _preverify_fused_launch(_c)
                 return _c.pre._launch   # DSV41_SPEC_EAGER_GRAPHS: the draft graph's head (DraftHead) writes these inputs
             _pg.pos.fill_(_P)
             _c.pre.set_inputs(_DEV_INPUT["anchor"], _DEV_INPUT["prefix"])
             return _c.pre._launch
+
+        def _preverify_fused_launch(_c):
+            """DSV41_SPEC_PREVERIFY_FUSED / DSV41_SPEC_MARKOV_KERNEL: the tail graph's pre-verify work as
+            preverify_fused.PreVerifyFused writes it (see there)."""
+            _f = globals().get("__PV_FUSED")
+            if _f is None:
+                from preverify_fused import PreVerifyFused
+                _f = PreVerifyFused(_c.pre, rest_fused=_SPEC_PREVERIFY_FUSED, markov_kernel=_SPEC_MARKOV_KERNEL)
+                globals()["__PV_FUSED"] = _f
+                log("[preverify-fused] markov kernel %s; rest fused %s: the tail graph's pre-verify work is %s"
+                    % (("on, %s order (one kernel a step)" % ("torch.mv's" if _f.markov_kernel == 1 else "the faster, "
+                        "different")) if _f.markov_kernel else "off (torch.mv + one kernel a step)",
+                       "on" if _f.rest_fused else "off (the default path's torch operations)",
+                       ("1 rows/hash kernel, %d Engram lookups, 1 input-norm kernel, the tables and the draft-id copy"
+                        % len(_f.lookups)) if _f.rest_fused else "the default path's torch operations"))
+            return _f.launch
 
         def _dev_hist_mirror(_P, _n):
             """Host list of processed positions; the rows live in the graph's ring."""
@@ -5521,6 +5625,13 @@ if _GEN_N > 0:
         if RANK == 0:
             log("[eager-graphs] level 3 (early post-verify launch, draft reset in front of the head graph, "
                 "barrier stand-in and step reset behind the draft graph) %s" % ("on" if _EAGER3["on"] else "off"))
+        # DSV41_SPEC_HEAD_IN_POSTVERIFY needs the level-3 path (the post-verify graph is replayed right after the
+        # verify graph, from _eager3_post_verify, with the draft head graph); elsewhere it is ignored
+        _HEAD_IN_POST["on"] = bool(_SPEC_HEAD_IN_POSTVERIFY and _EAGER3["on"])
+        if _SPEC_HEAD_IN_POSTVERIFY and RANK == 0:
+            log("[head-in-postverify] requested (DSV41_SPEC_HEAD_IN_POSTVERIFY=1): %s"
+                % ("on" if _HEAD_IN_POST["on"] else "ignored: this configuration does not run the eager graphs at "
+                   "level 3 with the draft head graph"))
         _decode_prof = None
         if os.environ.get("DSV41_DECODE_PROFILE", "0") == "1":
             assert _stock_teacher_blocks is None, "measure free-running spec, not teacher-prefix replay"

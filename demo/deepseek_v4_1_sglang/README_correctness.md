@@ -376,7 +376,7 @@ host launches. `2` puts the step resets and their rank rendezvous into the
 graphs (618.86 and 618.13 tok/s; not the default for the same reason).
 **No 2500 tok/s result is claimed.**
 
-**Kernel switches of the verify step (2026-12-13, FINDINGS 13.ar.565-574).** The
+**Kernel switches of the verify step (2026-12-13, FINDINGS 13.ar.565-575).** The
 verify chain was broken down by operator (the nine small matrix operators
 of a layer use 0.5-2.2 percent of the memory bandwidth; the routed experts
 run near it). Two kernel changes keep every output bit-identical (8,425 dump
@@ -405,6 +405,12 @@ The driver's default since FINDINGS 13.ar.572 and 13.ar.574 lets the routed expe
 first-stage items one each from a shared ticket (`DSV41_STATIC_EXPERT_STAGE1_SPREAD`), so every SM
 that starts on time serves one: 698.39 and 697.68 tok/s against 674.55 and 678.86 (verify 4.71 ms),
 outputs bit-identical; the default path with it passes both gates and the byte comparison.
+On the draft side the driver's default fuses the verify-input preparation at the end of the draft
+graph (`DSV41_SPEC_PREVERIFY_FUSED`, FINDINGS 13.ar.575): 730.16 tok/s against 695.84 (draft span
+0.81 ms), outputs bit-identical. Two opt-in switches of the same work measured no gain: the draft
+head moved into the post-verify graph (`DSV41_SPEC_HEAD_IN_POSTVERIFY`, 691.52 tok/s) and one kernel
+a Markov step in torch.mv's order (`DSV41_SPEC_MARKOV_KERNEL`, 698.40 alone, 717.6-718.6 with the
+fused preparation).
 **No 2500 tok/s result is claimed.**
 
 Precision on the default path with no switch set: independent spec130

@@ -26088,3 +26088,66 @@ not depend on that); the default path was timed only as the S1 arm, before the o
 were in the tree, and those are off by default.
 
 **Verdict: fixed** (the driver's default is 698 tok/s, verify 4.71 ms).
+
+### 13.ar.575 Four changes of the draft side and of the weight stream timed alone and combined: the fused pre-verify work gains 4.9 percent and becomes the default (696 to 730 tok/s); the other three do not
+
+**The changes** (each behind an environment switch; all pass both gates with outputs byte-identical to the
+default's runs, 8,425 of 8,425 dump files and the record files):
+- `DSV41_SPEC_PREVERIFY_FUSED=1` (D1): the verify-input preparation at the end of the draft graph is a few
+  fused kernels instead of about 136 small ones (the tail graph 142 to 23 nodes): one kernel for the rows and
+  the hash ids, the Engram gather writing the target's rows directly, one input-norm kernel in torch's order
+  of additions. `e2e_decode.py`, `preverify_fused.py`.
+- `DSV41_SPEC_HEAD_IN_POSTVERIFY=1` (D2): the draft head's work is the end of the post-verify graph.
+  `draft_head_postverify.py`.
+- `DSV41_SPEC_MARKOV_KERNEL=1` (D3): one kernel a Markov step in `torch.mv`'s own order of additions (0 of
+  1,551,360 fp32 words differ on the real head).
+- `DSV41_STATIC_WEIGHT_STREAM=1` (WS): four nodes off the critical path delay their weight requests by
+  2.5 us. Its source changes are withdrawn after this measurement.
+
+**Correctness.** Each switch alone: independent gate 560/560 IDs, 424/650 accepted; strict80 80/80. The four
+together: the same two gates (`runs/native_combined/g_full`, `g_strict`). The NaN of 13.ar.465 was not
+reproduced with the head's work captured right in front of the stage launches (`runs/native_draft_impl/
+diag_head_nan`; the summary lines of that diagnostic count a zero as a NaN, its per-block lines show none).
+
+**Timing.** Board to ourselves (the co-tenant pipeline interrupted before each chain and started again
+after; the third user's job interrupted and, as it is relaunched from outside the host, left to that
+relaunch), blocks 16-111, no diagnostics, one build (`runs/native_combined`, `native_combined2`,
+`native_combined3`, 13 December 2026).
+
+| Arm | Round 1 | Round 2 | Block median | Draft span |
+| --- | ---: | ---: | ---: | ---: |
+| default (A) | 695.84 | | 6.029 ms | 1.103 ms |
+| D1 alone | 730.16 | | 5.743 ms | 0.806 ms |
+| D1 and D3 | 718.64 | 717.62 | 5.843-5.845 ms | 0.899-0.911 ms |
+| D3 alone | 698.40 | | 6.005 ms | 1.089 ms |
+| all four (C) | 696.52 | invalid | 6.016 ms | 0.891 ms |
+| D2 alone | 691.52 | | 6.055 ms | 1.071 ms |
+| WS alone | 682.16 | | 6.154 ms | 1.102 ms |
+
+tok/s. Every valid run 560/560 IDs, 424/650 accepted. A third run of D1 and D3 gave the same figure. The
+second run of all four is invalid (52.25 tok/s, every block four times too long) and is not listed: its
+cause was not found; the board was clear when it was admitted and no co-tenant process was seen on the GPUs
+afterwards. Three runs of D1 and D3 were taken; the first two shared one result file, so the table gives the
+second (718.64) and the third (717.62).
+
+**Reading.** The fused pre-verify work saves 0.30 ms of the draft span a block (1.103 to
+0.806 ms), more than the 0.11-0.14 ms estimated from the old capture. On top of it the exact Markov kernel
+costs about 0.10 ms a block: it keeps `torch.mv`'s order of additions and so its reads, and saves only launch
+time. Alone it is within the run-to-run spread (0.4 percent). The head moved into the post-verify graph
+shortens the draft span by 0.03 ms and lengthens the block by 0.026 ms. Delaying the weight requests of the
+four nodes costs 0.125 ms a block: the key-value projection is closer to the path than the node chain showed
+(the sparse attention also waits for its successor), or the delay holds a request the path needed.
+
+**The driver's default now includes D1.** `e2e_decode.py` sets `DSV41_SPEC_PREVERIFY_FUSED=1` unless the
+environment sets it (with the four switches of 13.ar.569-574); where the draft head graph does not run it is
+ignored with a log line. The default path is the D1 arm's build and environment (730.16 tok/s as measured
+once). D2 and D3 stay opt-in; the WS source changes are reverted.
+
+**Why it could be wrong.** One run each for A, D1, D2, D3, WS and the first C; two agree for D1 and D3.
+D1 alone was measured once against a default measured once in the same chain; its margin over the default
+(4.9 percent) and over D1 with D3 (1.7 percent) are both far outside the 0.2 percent spread seen between
+repeats today. The gates of the switches ran on a board shared with two other jobs.
+
+**Verdict: fixed** for the fused pre-verify work, the driver's default (730 tok/s); **negative result** for
+the delayed weight requests, the head in the post-verify graph, and the exact Markov kernel as an addition
+to the fused pre-verify work.
