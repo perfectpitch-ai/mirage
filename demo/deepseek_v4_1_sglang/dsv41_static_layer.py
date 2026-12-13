@@ -777,6 +777,11 @@ class StaticAttn(MhcMixin):
             flags.append("-DIT_WARP_COMPACT=1")
         if os.environ.get("DSV41_STATIC_IS_TCGEN05", "0") != "0" and self.variant not in ("swa", "reuse"):
             flags.append("-DIS_TCGEN05")
+        # (native_window_early) DSV41_STATIC_SA_WINDOW_EARLY=1: the attention kernels' window task issues its older window rounds
+        # (all but the last: rows of earlier launches) at its start, before the kv wait, and only the last round after it
+        # (tasks/sparse_attn.cuh SA_WINDOW_EARLY). Default off: without the flag the kernel's code is the same (SASS compared).
+        if os.environ.get("DSV41_STATIC_SA_WINDOW_EARLY", "0") != "0":
+            flags.append("-DSA_WINDOW_EARLY=1")
         # I1c (11-19; default off): DSV41_I1C=1 builds the index layers' attention kernels (DSV41_I1C_VARIANTS) with
         # -DI1C_HCP: the post's R and gamma prefetched into L1 instead of held in registers across the all-reduce wait
         # (tasks/hc_post_combine.cuh; the same values). DSV41_I1C=2 adds -DI1C_SA for full_r2 and full_r1: sparse_attn's
@@ -1145,6 +1150,11 @@ class StaticMoE(MhcMixin):
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split() + os.environ.get("DSV41_MOE_STATIC_FLAGS", "").split()
         if balanced_ep is False:   # (13.ar.333) the draft stages: the plain TP8 MoE, no top-6 EP kernel
             flags = [f for f in flags if f.split("=", 1)[0] != "-DDSV41_MOE_BALANCED_EP"]
+        # (native_expert_tail) DSV41_STATIC_EXPERT_TWO_RANGE=1: the expert node's W2 entries cut evenly over every CTA
+        # (tasks/swiglu_moe_experts.cuh SWIGLU_EXPERT_TWO_RANGE, default off). This build only: the MoE kernels read
+        # the header, the attention builds do not get the flag.
+        if os.environ.get("DSV41_STATIC_EXPERT_TWO_RANGE", "0") != "0":
+            flags.append("-DSWIGLU_EXPERT_TWO_RANGE=1")
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the
         # kernel always runs its TP start barrier). The serving build resets only 3 buffers per launch and leaves the
         # 7 by_reader ones to their readers, so whatever the harness wrote into them is consumed once.

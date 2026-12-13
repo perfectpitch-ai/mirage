@@ -376,9 +376,25 @@ host launches. `2` puts the step resets and their rank rendezvous into the
 graphs (618.86 and 618.13 tok/s; not the default for the same reason).
 **No 2500 tok/s result is claimed.**
 
+**Kernel switches of the verify step (2026-12-13, FINDINGS 13.ar.565-569).** The
+verify chain was broken down by operator (the nine small matrix operators
+of a layer use 0.5-2.2 percent of the memory bandwidth; the routed experts
+run near it). Two kernel changes keep every output bit-identical (8,425 dump
+files equal in each of four gate runs) and are on by default in the driver:
+the routed experts' second-stage jobs are spread over all 148 SMs
+(`DSV41_STATIC_EXPERT_TWO_RANGE`), and the indexer score of the eight index
+layers runs on tensor cores (`DSV41_STATIC_IS_TCGEN05`); "0" turns either off.
+Clean single runs on an exclusive board, same window: 659.49, 664.12, 662.22
+and 662.61 tok/s with the default (block median 6.32 ms, p90 6.40-6.55 ms,
+verify 5.00 ms) against 630.43-631.65 tok/s before. A third switch, the window
+split's older rows loaded before its wait (`DSV41_STATIC_SA_WINDOW_EARLY`),
+adds about 1.7 percent (674.95 and 673.87 tok/s) and is opt-in: launches with
+padded rows or several requests a batch are not covered by the gates.
+**No 2500 tok/s result is claimed.**
+
 Precision on the default path with no switch set: independent spec130
 560/560 IDs and 424/650 accepted, strict80 80/80 blocks on all eight ranks,
-and all 130 proposal/target/accept/bonus records equal to the earlier default. The same holds with the eager launches in the graphs, at level 1 (FINDINGS 13.ar.564) and at level 3 (FINDINGS 13.ar.566).
+and all 130 proposal/target/accept/bonus records equal to the earlier default. The same holds with the eager launches in the graphs, at level 1 (FINDINGS 13.ar.564) and at level 3 (FINDINGS 13.ar.566). The same holds with the two kernel switches of the verify step on by default (FINDINGS 13.ar.569).
 
 ## Branch
 

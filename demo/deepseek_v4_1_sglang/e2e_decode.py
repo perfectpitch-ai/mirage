@@ -59,6 +59,15 @@ _STAMP_BLOCKS = {int(x) for x in os.environ.get("DSV41_VERIFY_STAMP_DUMP", "").s
 _STAMP_LAYERS = [int(x) for x in os.environ.get("DSV41_VERIFY_STAMP_LAYERS", "2,3,20").split(",") if x.strip().isdigit()]
 _STAMP_N = [0]                                            # steps taken by the plain decode step
 
+# Kernel switches of the verify step (FINDINGS 13.ar.569), on by default in this driver; "0" turns each off:
+#   DSV41_STATIC_EXPERT_TWO_RANGE  the routed experts' second-stage jobs are spread over all 148 SMs instead of
+#                                  piling up on the 74 that have no first-stage work (same arithmetic per job)
+#   DSV41_STATIC_IS_TCGEN05        the indexer score of the eight index layers on tensor cores
+# Set before any kernel is built. DSV41_STATIC_SA_WINDOW_EARLY (the window split's older rows loaded before
+# its wait) is not a default: launches with padded rows or with more than one request are not covered by the gates.
+for _name in ("DSV41_STATIC_EXPERT_TWO_RANGE", "DSV41_STATIC_IS_TCGEN05"):
+    os.environ.setdefault(_name, "1")
+
 import torch
 import numpy as _np
 

@@ -25772,3 +25772,60 @@ was put through the gates and a timing chain (`runs/native_logbuf`).
 
 **Verdict: negative result; the change is reverted.** Rank 0's lateness at the collectives is not
 caused by this line.
+
+### 13.ar.569 Two kernel changes of the verify step are bit-identical and faster: 631 to 664 tok/s together; 675 with a third
+
+Three changes from the operator table of 13.ar.565, each behind a default-off build switch, each checked
+with the independent gate, strict80 and a byte comparison of all 8,425 dump files against the committed
+default's runs. Two of them are the driver's defaults since this entry.
+
+**B. The routed experts' second stage over all 148 SMs** (`DSV41_STATIC_EXPERT_TWO_RANGE`,
+`swiglu_moe_experts.cuh`). Every SM used to serve one contiguous block of the expert entries: all
+first-stage jobs first, then the second-stage ones. 74 SMs had only second-stage jobs, each taking 7-9 us in
+sequence, so the last expert task ended 13 us after the median one and the rank sum and the combine waited
+for it. Now every SM keeps its first-stage block and then takes second-stage jobs from a range cut evenly
+over all 148 SMs. Each output row is assigned by one writer (`racc[...] = w_s[e_] * vt`, keyed by slot,
+tile, row and routing entry), nothing is keyed by the SM, and a second-stage wait only blocks the SM that
+holds it. Stamps (layer 3, block 17, ranks 0-3, timing build): the expert node's last task ends at 42.2-
+43.9 us against 47.1-47.9 us, and the MoE kernel at 53.8-57.2 us against 60.6-62.0 us; layer 20 the same.
+
+**C. The indexer score on tensor cores** (`DSV41_STATIC_IS_TCGEN05`, the switch of 13.ar.530-531, until now
+default off and never timed in an interleaved comparison): 647.36 tok/s alone against 631.65 for the default
+in the same session; verify 5.17 ms against 5.32 ms.
+
+**D. The window split's older rows loaded before its wait** (`DSV41_STATIC_SA_WINDOW_EARLY`,
+`sparse_attn.cuh`; not a default; its kernel code is committed together with its runtime guard,
+because the guard was still being written when this entry was committed). The window task used to wait for all six key-value counters before
+loading any of its 128 rows, in four dependent rounds. The first three rounds hold list positions 0-95
+(cache rows 32-127), which this launch never writes (`kv_post` writes only the staging rows at 128 and
+above); they are now issued at task start and only the last round after the wait. Proved for the verify
+blocks of this loop, including the first block and the two ring wraps the run covers. Not covered:
+launches with padded rows (fewer than six live tokens) and batches with more than one request, which is why
+it stays opt-in.
+
+**Timing.** The board to ourselves (the co-tenant pipeline scripts were interrupted before each chain and
+started again after it), blocks 16-111, no diagnostics. One round for B and C alone; two interleaved rounds
+for the combinations.
+
+| Arm | tok/s | Block median | Block p90 | Verify median |
+| --- | ---: | ---: | ---: | ---: |
+| default before this entry | 631.65 (one round); 630.43, 630.89 (two rounds) | 6.65 ms | 6.73-6.74 ms | 5.32-5.33 ms |
+| B alone | 648.60 | 6.47 ms | 6.55 ms | 5.16 ms |
+| C alone | 647.36 | 6.49 ms | 6.57 ms | 5.17 ms |
+| B + C (the default since this entry) | 659.49, 664.12 | 6.32-6.34 ms | 6.40-6.55 ms | 5.00-5.01 ms |
+| B + C + D (opt-in) | 674.95, 673.87 | 6.21-6.22 ms | 6.30 ms | 4.89-4.90 ms |
+
+Every run: 560/560 IDs, 424/650 accepted, no slow block. The combinations pass the independent gate and
+strict80 (80/80 blocks on all eight ranks) and their dumps are identical to the default's: 8,425 of 8,425
+files in each of the four gate runs.
+
+**Why B and C are the default and D is not.** B and C were verified on every path the gates exercise. D
+has two uncovered cases (padded rows, several requests a batch); a run with fewer than six live rows could
+read a row that a padded row writes in the same launch.
+
+**Why it could be wrong.** Single runs for B alone and C alone; two for the combinations. B moves work
+between SMs: an existing habit of the task, that every SM zeroes a per-slot counter array at entry, could
+in principle discard counts another SM has already added when an SM arrives late; no gate or timing run has
+shown it. D's precondition was read from the code, not tested on a padded or multi-request launch.
+
+**Verdict: fixed** (verify 5.33 to 5.00 ms at identical outputs; 664 tok/s with the new default, 675 with D).

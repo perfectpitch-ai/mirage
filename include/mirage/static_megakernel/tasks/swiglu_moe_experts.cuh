@@ -85,6 +85,18 @@
 #define SWIGLU_DEBUG_ENTRIES 0
 #endif
 
+#ifndef SWIGLU_EXPERT_TWO_RANGE
+// (native_expert_tail) default OFF. 0: one contiguous block of the plan's entry order per CTA, all W13 entries first
+// and then the W2 entries (the shipped behaviour). 1: every CTA has two ranges, served in this order -- (a) its W13
+// entries exactly as with 0 (the same [idx_lo, idx_hi) cut of the plan order, stopped at n13), then (b) a cut of the
+// plan's W2 entries [n13, nentries) evenly over all serving CTAs. With 0 the W2 entries fall on the CTAs whose block
+// reaches past n13, which then run 1-3 W2 jobs after their W13 work while the other CTAs idle. The set of entries and
+// each entry's work are unchanged; only which CTA serves a W2 entry changes. A W2 entry waits (per slot counter) only
+// on W13 entries, and every W13 entry keeps its home CTA, which serves it before any W2 entry: no new wait cycle.
+// Same tiles, same arithmetic: a routed row racc[t][kk][ot*128 + row] has exactly one writing entry.
+#define SWIGLU_EXPERT_TWO_RANGE 0
+#endif
+
 #ifndef MOE_SLEEP_NS
 // (13.ar.175) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every expert task, before its SM counts
 // its rows. 13.ar.173 measured that sum_store ends every MoE launch after waiting on this node's counter, and the task
@@ -645,6 +657,14 @@ __device__ __forceinline__ void run_dynamic(G const &g,
   int const served = !skip && rank < ncta_s;
   int const idx_lo = served ? (int)((long long)rank * nentries / ncta_s) : nentries;
   int const idx_hi = served ? (int)((long long)(rank + 1) * nentries / ncta_s) : nentries;
+#if SWIGLU_EXPERT_TWO_RANGE
+  // (native_expert_tail) the second range: the plan's W2 entries [n13, nentries), n_w2 of them, cut evenly over the
+  // ncta_s serving CTAs in the plan's order. The bounds rank * n_w2 / ncta_s are non-decreasing in rank and the last
+  // is n_w2, so the ranges are disjoint and cover every W2 entry exactly once, whatever n_w2 is against the grid.
+  int const n_w2 = nentries - n13;
+  int const idx2_lo = served ? n13 + (int)((long long)rank * n_w2 / ncta_s) : nentries;
+  int const idx2_hi = served ? n13 + (int)((long long)(rank + 1) * n_w2 / ncta_s) : nentries;
+#endif
 
   // (13.ar.185) hand the block and its first entry's family back to the task, which prints them next to the phases.
   if (threadIdx.x == 0) {
@@ -658,6 +678,11 @@ __device__ __forceinline__ void run_dynamic(G const &g,
     for (int i = idx_lo; i < idx_hi; i++) {
       if (i < n13) w13++; else if (i < nentries) w2++;
     }
+#if SWIGLU_EXPERT_TWO_RANGE
+    for (int i = idx2_lo; i < idx2_hi; i++) { // the second range holds W2 entries only
+      if (i >= n13 && i < nentries) w2++;
+    }
+#endif
     printf("[swigluent] sm=%d cta=%d entries %d..%d n=%d w13=%d w2=%d (n13=%d n2e=%d t1=%d nentries=%d)\n",
            (int)(blockIdx.x % NSM), (int)blockIdx.x, idx_lo, idx_hi, idx_hi - idx_lo,
            w13, w2, n13, n2e, t1, nentries);
@@ -757,6 +782,24 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         w2q7[qpos][2] = e.b;
         mbar_arrive(rt.qfull7_0 + 8 * qpos);
       };
+#if SWIGLU_EXPERT_TWO_RANGE
+      int idx = idx_lo, idx2 = idx2_lo;   // this CTA's W13 entries [idx_lo, idx_hi), then its W2 range [idx2_lo, idx2_hi)
+      auto take = [&](QueueEntry &o) {
+        // (native_expert_tail) a W13 entry while this CTA has one (range (a), the plan's order inside it), otherwise
+        // the next W2 entry of range (b). The W13 range is exhausted before the first W2 entry is taken, so this CTA
+        // is never blocked in a W2 slot wait while another CTA waits on a W13 entry of its own.
+        if (idx < idx_hi && idx < n13) {
+          entry_of(idx, o);
+          idx++;
+        } else if (idx2 < idx2_hi) {
+          entry_of(idx2, o);
+          idx2++;
+        } else {
+          o.kind = QE_END;   // both ranges are served: this CTA's issuer loop stops here
+          o.a = o.b = 0;
+        }
+      };
+#else
       int idx = idx_lo;   // this CTA's entries [idx_lo, idx_hi), in the plan's order
       auto take = [&](QueueEntry &o) {
         if (idx < idx_hi) {
@@ -767,6 +810,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           o.a = o.b = 0;
         }
       };
+#endif // SWIGLU_EXPERT_TWO_RANGE
       QueueEntry e;
       take(e);
       publish(e, qn);
