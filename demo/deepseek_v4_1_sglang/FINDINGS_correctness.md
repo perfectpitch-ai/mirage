@@ -26151,3 +26151,20 @@ repeats today. The gates of the switches ran on a board shared with two other jo
 **Verdict: fixed** for the fused pre-verify work, the driver's default (730 tok/s); **negative result** for
 the delayed weight requests, the head in the post-verify graph, and the exact Markov kernel as an addition
 to the fused pre-verify work.
+
+### 13.ar.576 The default path with the fused pre-verify work passes both gates and the byte comparison
+
+The driver's default since 13.ar.575 (`DSV41_SPEC_PREVERIFY_FUSED=1`, the other draft-side switches off),
+run from commit `2e44657` on a board shared with two other jobs (`runs/native_wave_front/default`, 15:10-15:33
+UTC, 13 December 2026):
+
+- independent gate 560/560 IDs, 424/650 accepted, 130 blocks;
+- strict80 80/80 blocks on all eight ranks;
+- against the default of 13.ar.574's runs 8,425 of 8,425 dump files identical in both gates and the record
+  files identical;
+- the fallback configuration (the batched-mmap Engram runner) ran to its end with exit 0.
+
+The gates were started before the commit and finished after it; the commit changed only that default.
+
+**Verdict: fixed** (the driver's default is 730 tok/s as measured once in 13.ar.575; verify 4.71 ms, draft
+span 0.81 ms).
