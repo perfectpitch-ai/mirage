@@ -27232,3 +27232,103 @@ smalllatencydifferencesmaybedrift. Pre-existingGPU0idlecontextwithtimestamped
 NVML/pmonmonitoring,notzero-contextexclusivityorsubsecondproof. StandaloneNCU
 cachecontrolisaseparateexperimentandcannotexplaincausalityhere. AbortedB1
 isnotaspeedorcorrectnessresult. Thelatestdefaultremainsapproximately771tok/s.
+
+### 13.ar.595 WOA producer-quant B-only: 755.05 tok/s; no demonstrated throughput gain
+
+**What was measured.** B=1, TP8 on eight B300 GPUs, target T6/gamma5,
+approximately 28K context, 130 full blocks with blocks16-111 measured
+(96 blocks,409 emitted tokens). Profiler off. Only WOA producer quantization
+is enabled; score fusion, sparse raw pipeline, MoE ready-send, IT_REG, IT_TMEM
+and five-row draft are off; expert-front remains on. The full/strict and
+complete semantic-buffer correctness qualification is in13.ar.591.
+
+Artifacts: `runs/native_fusion_bonly_woa_20261214T061920Z/`, per-arm
+`B0/qualification.json`, `results.json`, source hashes, pmon and timestamped
+NVML process-utilization logs. Model run:
+`runs/e2e40_fmlalink_crehxwys.fWZCHJ/`.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| WOA B-only |755.049|5.541ms|5.592ms|4.545ms|0.787ms|
+
+The arm returned0 and qualified: independent560 IDs,424/650 acceptance and
+all proposal/target/accept/bonus records unchanged; source and neighbour
+identities stable; no observed neighbour activity or monitor error; no owned
+leftovers. A pre-existing idle GPU0 context remained. No new A or repeat was
+run, as explicitly requested. The earlier771.89 default measurement is a
+reference, not a newly paired control. This B result does not demonstrate a
+whole-loop improvement and does not justify default promotion.
+
+**Verdict: negative result for promoting WOA producer quantization.** Remains
+default off. The exact byte oracle and full-model correctness are positive,
+but eliminating duplicated quantization and one partial-store/reload did not
+produce a faster measured loop here. A causal attribution to a particular
+wait, changed schedule or code layout has not been measured and is not claimed.
+MoE B-only was automatically admitted next at06:25:39UTC; its result was still
+pending when this entry was written.
+
+**Why it could be wrong.** One B-only run cannot isolate drift from a modest
+configuration effect. The model uses the same fixed trajectory/acceptance as
+the correctness fixture. Monitoring is sampled and cannot prove absence of
+all sub-second contention. Profiled standalone kernel timings are not used as
+production latency. The user forbids automatic A/B repeats; uncertainty is
+reported rather than resolved by launching another baseline. No2500tok/s
+result or new default throughput is claimed.
+
+### 13.ar.596 MoE tile-ready B-only:667.18tok/s; four-candidate timing summary, no promotion
+
+**What was measured.** B1/TP8/eightB300,targetT6/gamma5,approximately28K,
+130blocks with16-111 measured (96blocks,409emittedtokens),profilerOFF.
+OnlytargetMoEready-send isenabled (`DSV41_STATIC_MOE_READY_SEND=1`),
+othernewfusion/IT_REG/IT_TMEM/draftT5switches0,expertfront1. NoAorrepeat.
+Artifacts: `runs/native_fusion_bonly_moe_20261214T062527Z/`,
+`B0/qualification.json`, `results.json`,sourcehashes,pmonandtimestampedNVML
+logs; modelrun `runs/e2e40_fmlalink_jy35emz8.h8OqUk/`.
+
+| CandidateB | tok/s | Blockmedian | Blockp90 | Verifymedian | Draftmedian |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Score→topk (13.ar.593) |759.635|5.485ms|5.536ms|4.487ms|0.789ms|
+| Sparse rawpipeline (13.ar.594) |771.707|5.408ms|5.470ms|4.412ms|0.786ms|
+| WOA oncequant (13.ar.595) |755.049|5.541ms|5.592ms|4.545ms|0.787ms|
+| MoE tile-ready (thisentry) |667.185|6.289ms|6.453ms|5.291ms|0.790ms|
+
+Earlierdefaultreferences:771.710(scoreA0) and771.893(sparseA0); noadditional
+AwasrunforWOA/MoE.Theseareearlierreferences,notafreshpairedfourwaycontrol.
+AllfourBresultspassedtheirrunnerqualification: independent560IDs/424of650/
+130records,unchangedsourceandcontextidentities,noobservedneighbouractivity,
+noNVML/pmonerrors,emptyownedcleanup. MoEBcollected3720NVMLprocesssamples.
+Pre-existingGPU0contextremained; nozero-contextexclusivityorsubsecondproof
+isclaimed. Completefull/strictcorrectnessproofsare13.ar.589-592; WOAuses
+completeexplicitsemanticbufferaccounting,notidenticalFP32/quantformats.
+
+**Verdict: negative result for promoting MoE tile-ready and no measured
+throughput improvement from this four-candidate set.** All remain defaultoff.
+Thecurrentdefaultremainsapproximately771tok/s;2500tok/sisnotreached.
+MoEB'sverifyspanislargerwhilethedraftspanisnearitspriorvalue; thislocates
+theobservedregressionintheverifyportion,butdoesnotprovewhichready/barrier/
+scheduleinstructioncausedit.
+
+**Startup suspicion corrected.** After[gen]initializationthelogwasquietfor
+severalminuteswithhighhostCPUandlowGPUactivity. Parentcalleditsuspectedstall.
+Itultimatelycompletednormallyat06:34:04UTC,rc0,timed_outfalse,withalloutputs
+valid; **nohang/deadlockwasdemonstrated**. Totalrunlengthwasabout505s,not
+steady-stateblocklatency. Read-onlypy-spystackattachmentwaspermissiondenied;
+noelevation,permissionbypassoralternativeattachwasattempted. Do not reuse
+thatquietlogasproofofakerneldeadlock.
+
+**Read-onlycostledger,notcausalproof.** Perlayer/rank40*n_liveW2tiles reach
+anew128-threadbarrier3;with6..36distinctliveexperts,thisis240..1440barriers.
+Thereare36token-routecontributions×40tiles=1440flagzero-checkacquiresand
+1440releasepublications. Consumersperformatleast1440acquiresplus240warp
+joins;pollingmayaddmore. Resourcecomparisonnormal245/head243registerswas
+unchanged,butnamedbarriersincreased2→4. Theseworkcountsarecodefacts,not
+measuredexplanationofthe667tok/sresult. Amorecoarseentry-levelpublication
+couldreducebarriercountwhenentrye.b>1butdelayreadiness;itisnotimplemented
+orclaimedcorrect/fasterhere.
+
+**Why it could be wrong.** B-onlycomparisonsdonotisolateeffectsizefromdrift;
+noneofthesevaluesisaprofiledreplaytime. Thesamefixedtokenfixturelimits
+coverage;acceptedcontractandstrictstateareunchanged. Sampledmonitoringdoes
+notexcludeallshortinterference. Defaultoffexperimentalcodecanstillaffect
+buildlayout;actualcompiledswitchesandfrozenhashesarearchived. Noautomatic
+A/Brepeatisauthorizedbyambiguity;followtheuser'sB-onlyrule.
