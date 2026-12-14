@@ -6127,12 +6127,17 @@ if _GEN_N > 0:
                     _branch_input_snapshot = {"positions": positions.detach().cpu()}
                     _branch_input_snapshot["compressor_state0"] = {str(_li): _sa.w["cmp_state"][0].detach().cpu() for _li,_sa in enumerate(attn) if "cmp_state" in _sa.w}
                 _out = _block_launch(None if _DEV_CHAIN else _bt, _P)
+                # Snapshot this block before early-draft can overwrite the shared
+                # pinned IDs with the next block. Acceptance and trace own this list.
+                _verified_draft = ((_DEV_CHAIN_OBJ.pre.pin_dt if _EAGER_GRAPHS_DRAFT
+                                    else _DEV_CHAIN_OBJ.pre.dt).tolist()
+                                   if _DEV_CHAIN else None)
                 _eager3_launched = False
                 if _EAGER3["on"] and not _EAGER3["audit"]:
                     # DSV41_SPEC_EAGER_GRAPHS=3: the post-verify graph, the draft reset and its rendezvous
                     # now; the bookkeeping below runs under them
                     _eager3_launched = True
-                    _eager3_post_verify(_P, _out, _DEV_CHAIN_OBJ.pre.pin_dt.tolist(), _DEV_CHAIN_ON)
+                    _eager3_post_verify(_P, _out, _verified_draft, _DEV_CHAIN_ON)
                 if _STAMP_BLOCKS and _s in _STAMP_BLOCKS:
                     from mirage.mpk.static_harness import Harness as _TimingHarness
                     for _li in _STAMP_LAYERS:
@@ -6146,8 +6151,7 @@ if _GEN_N > 0:
                 if _DEV_CHAIN:
                     # The draft ids stayed on the device; the host reads them once,
                     # together with the verify result it already waited for.
-                    _draft = (_DEV_CHAIN_OBJ.pre.pin_dt if _EAGER_GRAPHS_DRAFT
-                              else _DEV_CHAIN_OBJ.pre.dt).tolist()
+                    _draft = _verified_draft
                     # The graph assembled the six verify rows from these draft ids on
                     # the device; rebuild the host copy with the same rule so the
                     # same-state serial audit, the trace and the emitted list see
@@ -6419,6 +6423,11 @@ if _GEN_N > 0:
                     _actual_prefix = [int(dec_tok)] + list(_emitted)
                     _expected_prefix = _spec_ref_ids[:len(_actual_prefix)]
                     if _actual_prefix != _expected_prefix:
+                        # Retain rank-local history to locate the first cross-rank fork,
+                        # not just the block at which the serial prefix rejects it.
+                        with open(os.path.join(a.out, "spec_failure_rank%d.json" % RANK), "w") as _failure_f:
+                            json.dump(dict(rank=RANK, block=_s, actual=_actual_prefix,
+                                           expected=_expected_prefix, blocks=_block_trace), _failure_f)
                         _mismatch = next((i for i, (x, y) in enumerate(zip(_actual_prefix, _expected_prefix)) if x != y), min(len(_actual_prefix), len(_expected_prefix)))
                         # The accepted drafts and bonus are predictions of rows 0..k;
                         # the first wrong token need not be the bonus (row k).

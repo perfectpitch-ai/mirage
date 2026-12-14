@@ -27623,3 +27623,47 @@ block. A bit-identical GEMM fill (e.g. N-split tiles with the same per-element
 K order) or a shorter host gap (about 97 us between verify drain and
 post-verify replay, 13.ar.566) are the only commit-path pieces large enough to
 matter.
+
+### 13.ar.603 Early draft read the next block's draft ids: rank fork at block 89 fixed; full 560/424, strict80 and 8425 dumps pass
+
+**What was measured.** Three wob B-only timing attempts (DSV41_WOB_EPI_PUBLISH=1,
+TC_MEASURE, source 076877c) failed with the same signature:
+`reference spec mismatch after block 90 at generated offset 394` on ranks 1 and 6
+(actual 5263, expected 270), rc=1, while rank 0's block 90 record equalled the
+reference. A failure-only dump of each rank's block trace
+(`spec_failure_rank*.json`, run `e2e40_fmlalink_n3ky5h_q.0wHJv3`) located the first
+fork at block 89.
+
+| Block 89 | Reference | Rank 1 |
+| --- | --- | --- |
+| draft tokens | 304, 270, 1499, 4245, 603 | 5263, 4245, 513, 4735, 509 (the reference's block 90 draft) |
+| target predictions | equal to the reference | equal to the reference |
+| accepted | 2 | 0 |
+
+**Cause.** The spec loop read the device chain's draft ids twice from the shared
+pinned buffer (`pre.pin_dt`): once for the post-verify call and again after it for
+the block's own draft list. Between the two reads the early-draft launch queued the
+next block's draft graph, whose tail overwrites that buffer. On a rank whose replay
+had already completed the second read returned the next block's ids, so the ranks
+accepted different counts. Timing-dependent and independent of the wob switch: the
+path is the default since 13.ar.600.
+
+**Fix.** `e2e_decode.py`: one read right after the verify wait (`_verified_draft`),
+used for acceptance, the post-verify call and the trace. Early draft stays on; no
+kernel change. A failure-only per-rank trace dump was added at the reference check.
+
+**Correctness with the fix (wob on).**
+
+| Gate | Result | Run |
+| --- | --- | --- |
+| full130 | rc=0, 560 IDs, serial prefix equal, 424/650 accepted | e2e40_fmlalink_yz7_j9p6.IOBI7t |
+| legacy dumps | 8425/8425 byte-identical | compare_dump.py |
+| strict80 | rc=0, 80/80 all-rank blocks | e2e40_fmlalink_fcfevsl_.VTdvLj |
+
+Both gates ran beside co-tenant jobs; their timings are not reported.
+
+**Verdict: fixed.** Retracted: attributing this failure to the 076877c wo_b_part
+scratch binding.
+
+**Why it could be wrong.** The fixed path was gated with wob on; the default path
+with wob off was not gated again on its own. The wob B-only timing is still pending.
