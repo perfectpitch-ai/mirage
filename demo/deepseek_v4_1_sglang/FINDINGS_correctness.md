@@ -26743,3 +26743,151 @@ not constitute a per-instruction explanation of the changed verify span.
 **Verdict: negative result** for promoting this three-way combination over
 the current default; **no demonstrated whole-loop gain** for D or M from
 this requested four-arm series. The default remains approximately 771 tok/s.
+
+### 13.ar.587 Current default Nsight: verify 4.269 ms, low issue/HBM; real TP8 NCU replay unavailable
+
+**What was measured.** On 14 December 2026, current default `e654868` plus the
+unchanged opt-in source tree, B=1/TP8/B300 SM103, target T6/gamma5/approximately
+28K context. Expert-front=1, draftT5/IT_REG/IT_TMEM=0. Nsight Systems 2026.5.2
+captured blocks16-31, node-level CUDA graphs plus device hardware sampling
+at50kHz (`gb11x`). All295 snapshotted source files remained unchanged.
+Artifacts: `runs/native_profile_771_20261214T041525Z/REPORT.md`,
+`reports/trace.{nsys-rep,sqlite}`, `analysis/phase_metrics.{json,md}`.
+Numbers below are median across rank medians for GPU spans; counters are
+sampled over each phase's interval union, not independent per-task counters.
+
+| Phase | GPU span | SM active | SM issue | DRAM read interface | DRAM write interface |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Verify graph |4.269ms|97.98%|7.26%|15.11%|1.12%|
+| Attention, no new indexer |69.40us|99.34%|7.58%|11.51%|1.09%|
+| Attention, index source |108.19us|99.68%|8.53%|8.62%|1.05%|
+| MoE excluding final head |65.74us|99.54%|6.44%|17.33%|1.11%|
+| Final MoE+head |97.40us|95.67%|6.08%|34.70%|1.36%|
+| Draft tail graph |824.27us|88.42%|10.91%|16.06%|1.04%|
+| Six draft layer kernels, wall |525.56us|98.70%|4.62%|9.21%|0.62%|
+| Five-step Markov chain |262.27us|78.39%|25.30%|32.36%|1.99%|
+| Post-verify graph |228.52us|55.65%|17.77%|18.27%|2.33%|
+
+The draft stages execute once/block (three attention/MoE pairs), not five
+model forwards. PDL kernel intervals overlap; their summed durations are
+not removable/additive wall time. SM active means a resident warp, not useful
+arithmetic. Sampled tensor-realtime is archived (verify1.26%, drafttail0.43%),
+but not asserted to be total HMMA+tcgen05 MFU or equivalent to full NCU tensor
+counters. Device-wide20us samples cannot resolve every nested1-10us task or
+separate concurrent qa/qb/SA/experts/etc. DRAM interface utilization is not
+an estimated bytes/peak ratio and is not converted to TB/s here.
+
+**Trace qualification and limits.** Each GPU has3042 positive-duration kernel
+events, including all16x80 target and16x6 draft layer kernels. Model completed
+130blocks,560IDs equal to serial prefix,424accepted and complete16-block
+profile. Nsight recorded normal capture-stop and saved its report; teardown
+then hung. The600s watchdog cleaned only exact-owned descendants, leaving
+none. Two ranks report four incomplete CUPTI events each at capture stop;
+required graph kernel counts are complete, but zero-drop/all-API completeness
+is not claimed. GPU0 retained a916MiB pre-existing service; process utilization
+was unavailable (`-`), not measured zero. Whole-device preflight was quiet.
+One transient14MiB PID4083129 appeared once without recoverable identity.
+Thus these are shared-context diagnostic profiles, **not exclusive formal
+performance measurements**. No neighbour was signalled or service changed.
+The profiler-off default remains771.52tok/s from13.ar.586; the profiler's
+apparent rate is explicitly not a new throughput result.
+
+**Real TP8 NCU attempt.** `runs/native_ncu_lockstep_771_20261214T042822Z/`
+used2026.4.0, eight clients, shmem communicator and lockstep launches. All ranks
+connected; replay failed with `Failed to save memory for replay`, followed by
+`Failed to wait for profiling` and application error9. No report or integrated
+per-node compute/HBM/L2 number exists. Exact-owned cleanup left no processes.
+No profiling-permission bypass or system-clock setting was used. This is a
+negative collection result, not evidence of model-kernel failure.
+
+**Standalone NCU, separately labelled boundary.** Full41-pass reports onGPU1:
+`runs/native_ncu_sparse_baseline_20261214T043812Z/` (warm),
+`runs/native_ncu_sparse_cold_lineinfo_20261214T044423Z/` (cold, lineinfo), and
+`runs/native_ncu_markov_default_20261214T044157Z/` (original Markov weights).
+All returned0 and left no owned processes. No clock modification; six CTC
+metrics unavailable and left unavailable. Helpers archive metrics/rules;
+cold sparse source-stall extraction succeeded. Warm sparse lackedlineinfo,
+so its initial source extraction failed; the new cold named build fixes that,
+not silently rewriting the original report.
+
+| Standalone workload | Profiled us | SM throughput | Tensor active | HBM throughput | L2 throughput | Eligible warps/scheduler |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native SA, warm frozen realL2rank0 |20.192|7.086%|2.086%|0.052%|2.147%|0.307|
+| Native SA, cold control |20.864|6.521%|2.008%|0.316%|2.042%|0.272|
+| Default torch.mv Markov FP32[129280,256] |46.592|28.532%|0%|37.308%|24.149%|0.499|
+
+Native SA uses60CTAs,256threads,97regs,223504Bdynamic+1024BstaticSMEM,
+12.5% theoretical active-cycle occupancy, no spills. Actual frozen serial
+row0 is replicated to six rows. Warm DRAM reads0B; cold504576B. This cache
+behavior is not representative full28K productionKVtraffic, so it cannot
+supply integrated HBM utilization. Cold source samples: `sa_q_parts` at
+sparse_attn.cuh:1824 has58barrier samples; partial max/sum polling at2110 has
+35long-scoreboard samples; BF16MMA at193 has19short-scoreboard+14wait.
+Counts are samples, not wall-time fractions. Small-grid/low-occupancy rule
+speedup estimates are not accepted as integrated savings.
+
+Markov uses original checkpointFP32head/embedding and actual block16anchor
+55321, same torch.mv/cuBLASgemvx family as the timeline, without draft logits
+or downstreamargmax. Measured129540352B DRAMreads,2.780TB/s,128regs,
+25%theoretical/23.565%achievedoccupancy,1069/3005long-scoreboard samples.
+It is not saturating HBM; memory dependency/latency-hiding matters too.
+These isolated replay times are not production tok/s. Old exactMarkov
+negative timing remains valid, not overturned by profiling.
+
+**Verdict: progress.** Measured hardware activity supports prioritizing
+readiness/pipeline/latency changes rather than claiming compute/HBM saturation.
+Full per-task utilization inside integrated persistent kernels is still
+unmeasured, explicitly not filled in from whole-kernel averages. No speedup
+claim, code/default change, or2500tok/s qualification is made.
+
+**Why it could be wrong.** Capture instrumentation and graph-start overhead,
+PDL waits, device-level concurrent task mixing, unknown sub-second foreign
+activity, rank skew (draft stage wall323-547us), terminal incomplete events,
+standalone cache/shape replication and profiler replay all limit attribution.
+The full report records these and keeps original data; unprofiled A/B and
+strict model gates remain mandatory.
+
+### 13.ar.588 Four default-off fusion prototypes: serial operator gates pass; model gates still pending
+
+**What was tested.** Independent private implementations, no shared source
+writes, no default changes. CPU-only compilation preceded one parent-owned
+serializedGPU1 correctness chain under experimentlock and exact-identity
+watchdogcleanup. Artifacts:
+`runs/native_four_fusions_operator_gates_20261214T044542Z/analysis/results.json`
+and per-command `reports/*.log`. The chain returned0 and left no processes.
+Durations in its JSON are process runtimes only, **not kernel benchmarks**.
+
+| Candidate | Actual standalone evidence | Result |
+| --- | --- | --- |
+| Score last-finisher→topk, original score |3CAP, list/order/mask/counters, ties/NaNbits/boundaries, graph3epochs |PASS|
+| Score last-finisher→topk, TCGEN05/4shards |same3CAP oracle |PASS|
+| WOA producer quantize once |real/live6/padded/zero/extreme, originalconsumer+CPUoracle, all10240code/scale/paddingbytes,2resets |PASS|
+| MoE tile-ready→orderedreduce |partialtile, delayedcontributor, NaNraw/signedzero,NC256,8graphepochs |PASS|
+| Sparse raw-load/dequant pipeline |L0all8ranks,L2rank0 and10syntheticcases, codes/scales,eager+graph17 |PASS|
+
+Private roots:
+`native_score_topk_fused/private`, `native_woa_producer_quant/private`,
+`native_moe_ready_send/private`, `native_sparse_pipeline/private`.
+
+Compilation limits are explicit: score fullL2/L20/L24ON/OFF all255regs,
+L20stack464→472B and spillstores/loads464/580→468/584B; sparseL2/L20
+adds16Bstaticspillloads, no extraSMEM/TMEM, baseline/offfatbins identical.
+WOA fullattentionON/OFF255regs/220KiBdynamic+1024BstaticSMEM; stack192→120B,
+spillstores/loads212/256→144/140B. MoE245/243regs/zero-spill are **ON-only**;
+no same-armOFFresource comparison exists, so old255 cannot serve as its A.
+
+**Verdict: progress, operator correctness only.** Each still needs integrated
+560IDs/424accepted/fullrecords, strict80allranks and exact same-semantics
+buffer comparisons before timing or promotion. WOA intentionally changes
+intermediate semantics: candidatequantizedwo_a_part must compare to baseline
+oa_q, not baselineFP32parts; all common downstreambuffers remain mandatory.
+Sparse realL2ranks1-7 are not covered by frozenfixtures and must be covered by
+the integratedmodelgate. Score standalone coversR1/CAND/CSRC;R2/nonCSRC
+compiled but lacks directGPUoracle. Randomchunkmapping is not proof of every
+actualfinishorder. MoE singleCTAprotocoltest is not integratedreset/epoch
+qualification. No performance improvement is claimed.
+
+**Why it could be wrong.** Standalone isolation removes runtime scheduling,
+full-layer register pressure, producer/readiness edges and inter-GPUstate.
+CPUtoken-equivalence andcode/scaleoracle successes do not replace strictmodel
+gates. Newbarriers/counters may regress performance despite exact outputs.
