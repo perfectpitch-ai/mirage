@@ -27534,7 +27534,7 @@ in the run dirs. No automatic A/B repeat is authorized by ambiguity.
 
 ### 13.ar.600 Early-draft overlap enabled by default
 
- is now default on (0 disables). It queues the
+DSV41_SPEC_EAGER3_EARLY_DRAFT is now default on (0 disables). It queues the
 next block s draft head+tail at the end of the previous block s post-verify,
 filling the GPU-idle gap between the draft reset rendezvous and the draft head.
 Correctness was fully qualified in 13.ar.599 (560 IDs, 130 blocks, 424/650,
