@@ -433,8 +433,12 @@ blocks 16-111; unchanged idle neighbour contexts monitored at 1 Hz, not
 zero-context exclusive). It is not enabled by default.
 TMEM-resident selection (`DSV41_STATIC_IT_TMEM=1`) and five-row draft stages also
 pass the combined full/strict gates and exact dump/spec/audit comparisons (FINDINGS
-13.ar.585). Their speed is unmeasured; both remain default off, and TMEM requires
-a validated dedicated top-k worker queue.
+13.ar.585). Both remain default off, and TMEM requires a validated dedicated top-k worker queue.
+The requested no-A four-B series (FINDINGS 13.ar.586; B=1/TP8/~28K,
+96 measured blocks, clear-board monitoring) gives 762.56 tok/s for all three
+candidates, 771.52 for expert-front only, 756.54 for five-row draft only and
+749.98 for TMEM only. The combination does not beat the current default;
+without a new all-off baseline these arms do not isolate individual interactions.
 **No 2500 tok/s result is claimed.**
 
 Precision on the default path with no switch set: independent spec130

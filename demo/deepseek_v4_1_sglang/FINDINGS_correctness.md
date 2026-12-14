@@ -26679,3 +26679,67 @@ and default off pending the performance decision.
 
 **Verdict: progress** (individual and combined exact correctness established;
 no new speed result).
+
+### 13.ar.586 Four requested B arms: expert-front-only remains fastest; no new all-off baseline was run
+
+**Configuration and correctness prerequisite.** The user requested, in order,
+three candidates together and then each alone, with no new A arm. The switches
+are expert-front warp construction (F), five-row draft stages (D), and
+TMEM-resident indexer top-k (M); IT_REG is always 0. All other settings match
+the current end-to-end driver. The independent full and strict correctness
+of each candidate and their combination are recorded in 13.ar.583-585.
+The combined qualification file, twelve relevant source hashes and empty
+owned-leftover list were checked before timing. No shared source changed
+during the series.
+
+**Measurement.** B=1, TP8 on eight B300 GPUs, T=6 target verify, gamma=5,
+approximately 28K context, 130 full blocks with blocks 16-111 measured
+(96 blocks, 409 emitted tokens), profiler off. The board admitted the series
+empty at 03:28:34 UTC on 14 December 2026. Ten sampled quiet preflight periods,
+continuous 1 Hz per-process activity monitoring, before/after compute-context
+checks and source hashes qualified all four arms. No neighbour was signalled
+or system service changed. Each arm was a separate process with explicit
+settings, not an in-process switch between graphs.
+
+Artifacts: `runs/native_four_B_20261214T031813Z/` (`results.json`, per-arm
+`qualification.json`, `pmon.log`, source hashes and the copied correctness
+proof). Runner: `runs/tools/run_four_B_20261214.py`.
+
+| Arm | F | D | M | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| B_all | 1 | 1 | 1 | 762.56 | 5.455 ms | 5.556 ms | 4.471 ms | 0.778 ms |
+| B_front, current default | 1 | 0 | 0 | 771.52 | 5.423 ms | 5.518 ms | 4.416 ms | 0.795 ms |
+| B_draft5 | 0 | 1 | 0 | 756.54 | 5.526 ms | 5.621 ms | 4.532 ms | 0.777 ms |
+| B_tmem | 0 | 0 | 1 | 749.98 | 5.579 ms | 5.656 ms | 4.570 ms | 0.789 ms |
+
+Every arm passed the existing 560-ID, serial-prefix, 130-block and 424/650
+acceptance checks, including equality of proposal/target/accept/bonus records.
+All four per-arm monitoring qualifications are true. No baseline A was run,
+as requested; historical A measurements are not silently relabelled as
+contemporaneous controls.
+
+**Interpretation.** The expert-front-only arm remains the fastest measured
+configuration. Adding both D and M to it reduced the draft span but lengthened
+the verify span and did not improve whole-loop throughput (762.56 vs 771.52).
+That comparison changes two variables, so it does not identify either one's
+individual marginal effect on F. In particular, the lower draft latency of D
+is not by itself evidence of a whole-loop win. The isolated M arm does not
+establish an improvement over the previously measured all-off configuration;
+this series has no all-off arm to make a fresh paired claim.
+
+The five-row and TMEM candidates stay default off; no speed gain or default
+promotion is claimed for them. Their exact correctness remains established,
+including the combination. The register-resident top-k regression of
+13.ar.582 is a separate implementation and is not used as an A for TMEM.
+
+**Why it could be wrong.** One sample per requested configuration and a fixed
+arm order, not an interleaved factorial experiment. The series can choose the
+fastest of these measured arms but cannot isolate interactions or distinguish
+a small marginal gain from drift. Per-process monitoring is sampled and
+cannot rule out every sub-second burst; the board/context checks remained
+stable throughout all four runs. Host-span medians are not additive and do
+not constitute a per-instruction explanation of the changed verify span.
+
+**Verdict: negative result** for promoting this three-way combination over
+the current default; **no demonstrated whole-loop gain** for D or M from
+this requested four-arm series. The default remains approximately 771 tok/s.
