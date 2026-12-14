@@ -27184,3 +27184,51 @@ drift; draftspanalsomovedslightly. Laterdefault-offsourceintegrationchanges
 code-layoutcontextversusoldercorrectnessbuilds,butA/Bhereusetheexactfrozen
 samesourceandfulloutputcontract. Repeatsonlyqualifyifmonitoring/source/
 identitycheckscontinuepass. No2500tok/sornewdefaultspeedisclaimed.
+
+### 13.ar.594 Sparse pipeline B771.71tok/s: no observed throughput benefit; user requires B-only thereafter
+
+**What was measured.** Native B1/TP8/eightB300,T6/gamma5,approximately28K,
+130blocks with16-111 measured (96blocks,409tokens),profilerOFF.
+SA_FP4_RAW_PIPE=1 only; scorefusion,WOAproducerquant,MoEready,IT_REG,
+IT_TMEM,draftT5 all0; expertfront1. Full/strict correctness passed13.ar.590.
+Artifacts: `runs/native_fusion_ab_sparse_20261214T060357Z/`,
+`B0/qualification.json`, `results.json`, pmon/NVMLtimestampedprocesslogs.
+
+| Completedarm | tok/s | Blockmedian | Blockp90 | Verifymedian | Draftmedian |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| EarlierA0 reference |771.893|5.416ms|5.470ms|4.423ms|0.793ms|
+| SparseB0 |771.707|5.408ms|5.470ms|4.412ms|0.786ms|
+
+Both completedarms passed monitoring/source/identityqualifications and
+independent560IDs/424of650/fullrecords. Difference in throughput is-0.024%,
+not a demonstrated benefit. Targetspan'ssmallreduction doesnotconstitute a
+wholeloopspeedup. DefaultremainsOFF. No freshAisneededtointerpret this as
+unproven improvement.
+
+**Operational correction.** The user explicitly requested B-only: noA,
+noautomaticA/B/BArepeats. Parent initially acknowledged but failed to stop the
+old in-memoryloop, which automatically beganB1 at06:16:28UTC. Thatwasan
+orchestrationerror, not userauthorization. Parent stopped the oldqueue and
+exactUID/start-time-matchedowneddescendants; B1isabortedandnotcounted as a
+validresult. A0/B0remainretained; no neighbour was signalled. After GPUcontext
+cleanup,onlyWOABthenMoEBwerequeued using
+`runs/tools/run_fusion_bonly_20261214.py`, whoseARMScontainsB0only and has
+noARMS.extend/automaticrepeatlogic. WOAactuallyadmittedat06:19:32UTC;
+itsresultwaspendingwhenrecorded. NoBresultisfabricatedfrompendingwork.
+
+**Persistent policy.** Updated fouruser-ownedskills:
+`serialized-gpu-measurement`, `optimize-autoloop`,
+`verify-readme-before-commit`, `inference-optimisation`:
+“不要跑A，直接跑B”. Correctness/serialGPU/quietadmission/sourceandactivity
+monitoringremainrequired; ambiguouseffectsstayambiguousratherthanauthorizing
+anotherA. OldA/Bmemorynowexplicitlystatesitissuperseded. Onlyanewexplicit
+userrequestauthorizesAorpairedrepeats. No permission/settingsescalation added.
+
+**Verdict: negative result for claiming a sparse-pipeline throughput gain**
+fromthismeasurement; correctness remainsqualified. No2500tok/sclaim.
+
+**Why it could be wrong.** SinglecompletedB,earlierAisnotanewpairedcontrol,
+smalllatencydifferencesmaybedrift. Pre-existingGPU0idlecontextwithtimestamped
+NVML/pmonmonitoring,notzero-contextexclusivityorsubsecondproof. StandaloneNCU
+cachecontrolisaseparateexperimentandcannotexplaincausalityhere. AbortedB1
+isnotaspeedorcorrectnessresult. Thelatestdefaultremainsapproximately771tok/s.
