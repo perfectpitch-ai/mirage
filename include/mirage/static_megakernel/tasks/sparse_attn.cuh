@@ -130,6 +130,27 @@ constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
 #ifndef SA_V4_USTAGE
 #define SA_V4_USTAGE 1
 #endif
+#ifndef DSV41_SA_NEWROW_EARLY
+// (sparse_attn tail, 2026-12-14) default off: the window split loads its own row (list position W - 1, wr[0], the row
+// kv_post writes this launch) as soon as the kv wait behind the window rounds has passed -- before the task waits
+// for q -- instead of after q is in shared memory. The same bytes from the same row, read after the same wait,
+// dequantized by the same code into the same place: only the load's issue time moves, so that its round trip is
+// behind the q poll and the q gather instead of in front of S. (Stamp run 13.ar.604-605, layer 10: thread 0 held q
+// 15.74 us into the kernel, every thread held q and the row at 17.62; a compressed split's gather alone is 0.35.)
+// The wait itself is kept only where the row was not loaded early: the six acquire loads of the re-wait are most of
+// what the window split did there (stamp run with the load moved alone: 1.81 -> 1.41 us; with the re-wait gone too:
+// 0.13 us, the window split's S done 1.5 us after the kv_post end instead of 3.0).
+#define DSV41_SA_NEWROW_EARLY 0
+#endif
+#ifndef DSV41_SA_TAIL_WARM
+#define DSV41_SA_TAIL_WARM 0
+#endif
+#if DSV41_SA_TAIL_WARM && defined(SA_TIME_NOMERGE) && SA_TIME_NOMERGE
+#error "sparse_attn: DSV41_SA_TAIL_WARM replaces the tail that SA_TIME_NOMERGE skips; not together"
+#endif
+#if DSV41_SA_TAIL_WARM && defined(I1C_SA)
+#error "sparse_attn: DSV41_SA_TAIL_WARM replaces the default split tail; not with I1C_SA"
+#endif
 #ifndef SA_WINDOW_EARLY
 // (native_window_early) default off: SA_WINDOW_EARLY=1 issues a window task's older rounds (every round but the last:
 // K at list positions 0 .. 95, the cache rows of the positions 32 .. 127 before the token's) at the task's start, before
@@ -597,8 +618,289 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
     if ((p) == SA_STAMP1) {                                                    \
       STAGE_STAMP_AT(1)                                                        \
     }                                                                          \
+  SA_WS(p) \
   }
+// (wait-split) every mark of this file, by number, into the task's wait-split slots (thread 0): 0..19 as
+// themselves, the marks 21 / 22 / 23 (this pair's S / softmax / P V done, any split) as 24 / 25 / 26, 47 / 48
+// (a compressed pair staged / dequantized) as 27 / 28, the dry pass's 30 / 31 / 32 as 29 / 30 / 31
+#ifdef WS_ON
+#define SA_WS_SLOT(p)                                                             \
+  ((p) <= 19 ? (p) : (p) == 21 ? 24 : (p) == 22 ? 25 : (p) == 23 ? 26 : (p) == 47 ? 27 \
+                                      : (p) == 48 ? 28 : (p) == 30 ? 29 : (p) == 31 ? 30 : (p) == 32 ? 31 : -1)
+#define SA_WS(p) WS_PAT(stamp ? stamp + 2 : nullptr, SA_WS_SLOT(p), SA_WS_SLOT(p) >= 0)
+#else
+#define SA_WS(p)
+#endif
 
+#if DSV41_SA_TAIL_WARM
+// (DSV41_SA_TAIL_WARM) the split path's tail as ONE copy of its code, outside the task's inlined body: the partial and
+// sums stores, the poll of the group's sums and shares, the official's chain over the partials and the quantized merge of
+// this task's share. The real pass calls it with its block sums. The prologue calls it once more, before the kv wait, with
+// real = false on zero stand-ins: one round of the poll's loads (values never used), no store -- and the instructions,
+// which the real pass would otherwise fetch cold once the group's partials are all in (a stamp run with the whole dry
+// pass on, so that the real pass's tail is warm: poll 3.8 -> 1.8 us, merge + quant 2.75 -> 0.8 us; the whole dry pass
+// itself costs 13 us on the chain, which is why it is off). The prologue's time there is otherwise a wait.
+template <int D, int NS, int HL, bool BF16O, bool V4>
+struct SaTailCtx {
+  char *sm;
+  float *part, *mlb;
+  unsigned char *out;
+  float const *sink;
+  int t, g, s;
+  unsigned long long *stamp;
+};
+template <int H, int D, int NS, int HL, bool BF16O, bool V4>
+__device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, bool real, float bs0, float bs1) {
+  constexpr int G = H / HL, NB = SA_HPT * D / 128, PART_ROWS = SA_HPT;
+  constexpr size_t N = (size_t)H * D;
+  constexpr int RD = 64; // the task's (static_asserted)
+  int const tid = threadIdx.x;
+  unsigned long long *const stamp = cx.stamp;
+  char *const sm = cx.sm;
+  float *const os = reinterpret_cast<float *>(sm + SA_OFF_O);
+  float *const rs = reinterpret_cast<float *>(sm + SA_OFF_R);
+  float2 const *const fs = reinterpret_cast<float2 const *>(sm + SA_OFF_F);
+  unsigned char *const es = reinterpret_cast<unsigned char *>(sm + SA_OFF_E);
+  float const snk = cx.sink[cx.g * HL + (tid >> 4 < HL ? tid >> 4 : HL - 1)];
+  float *const pml = cx.mlb + (size_t)(cx.t * G + cx.g) * NS * SA_HPT * 4;
+  constexpr bool LOCAL_SOFTMAX = false; // this is the default split tail (the task excludes the others)
+    int const q4 = tid & 3;
+    auto quant8 = [&](int r, int gi, float(&x)[8], float den, bool st) {
+      int const c = 32 * gi + 8 * q4;
+#pragma unroll
+      for (int e = 0; e < 8; e++) {
+        x[e] = bf16r(__fdiv_rn(x[e], den));
+      }
+      if (c >= D - RD
+#if defined(DSV41_WOA_INVERSE_ROPE) && !defined(DSV41_WOA_LEGACY_O_ROUND)
+          && !(V4 && BF16O && H == 8)
+#endif
+      ) {
+#pragma unroll
+        for (int e = 0; e < 8; e += 2) {
+          float2 const f = fs[(c + e - (D - RD)) / 2]; // (cos, sin)
+          float const cr = f.x, ci = -f.y;             // conj(freqs_cis)
+          float const a = x[e], b = x[e + 1];
+          x[e] = bf16r(__fmaf_rn(a, cr, -__fmul_rn(b, ci)));
+          x[e + 1] = bf16r(__fmaf_rn(b, cr, __fmul_rn(a, ci)));
+        }
+      }
+      if constexpr (BF16O) {
+#ifdef DSV41_WOA_LEGACY_O_ROUND
+        if constexpr (V4 && H == 8) {
+          // Reproduce the legacy activation rounding while retaining the BF16 slot ABI.
+          float amax = 0.f;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) amax = fmaxf(amax, fabsf(x[e]));
+          amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+          amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+          int const ex = xq_exponent(amax);
+          float const scale = __uint_as_float(uint32_t(127 + ex) << 23);
+#pragma unroll
+          for (int j = 0; j < 8; j += 4) {
+            uint32_t const q = xq_pack4(x + j, ex);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+              auto const h = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(q >> (8 * e)), __NV_E4M3);
+              x[j + e] = __half2float(__half(h)) * scale;
+            }
+          }
+        }
+#endif
+        // the bf16 output: o = O / denominator, the inverse RoPE, written as bf16 -- SGLang's wo_a takes o in bf16
+        // (wo_a_fp8_gemm_enabled: a checkpoint whose scale layout is not 128 x 128 dequantizes wo_a to bf16 at load, so
+        // no act_quant of o happens there). The values are the same as the quantized path's input, bit for bit.
+#ifdef DSV41_SA_NANDBG
+        if (real && st && tid < 4) {   // the store's own gate, said out loud: why o_q stays 0xFF is one of these
+          // sink[0] is the layer's fingerprint that does not move with g or tid (attn_sink differs per layer); the
+          // block id says which grid position this store came from, so a short count is attributable.
+          int nqn = 0;
+          for (int k = 0; k < 8; k++) {
+            if (!(fabsf(__bfloat162float(qs[k])) <= 3.4e38f)) nqn++;
+          }
+          printf("[sa_out] s0 %.6g bx %d by %d bz %d tid %d row %d c %d x0 %.6g den %.6g nqn %d\n",
+                 sink[0], (int)blockIdx.x, (int)blockIdx.y, (int)blockIdx.z, (int)tid, r, c, x[0], den, nqn);
+        }
+#endif
+        if (real && st && r < HL) { // (a tile row past this task's heads: its bytes are not this token's)
+          auto p2 = [](float a, float b) {
+            return (uint32_t)__bfloat16_as_ushort(__float2bfloat16(a)) |
+                   ((uint32_t)__bfloat16_as_ushort(__float2bfloat16(b)) << 16);
+          };
+          *reinterpret_cast<uint4 *>(cx.out + 2 * ((size_t)cx.t * N +
+                                                (size_t)(cx.g * HL + r) * D + c)) =
+              make_uint4(p2(x[0], x[1]), p2(x[2], x[3]), p2(x[4], x[5]),
+                         p2(x[6], x[7]));
+        }
+        return;
+      }
+      float amax = 0.f;
+#pragma unroll
+      for (int e = 0; e < 8; e++) {
+        amax = fmaxf(amax, fabsf(x[e]));
+      }
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+      int const ex = xq_exponent(amax);
+      uint2 const qb = make_uint2(xq_pack4(x, ex), xq_pack4(x + 4, ex));
+      if (real && st && r < HL) { // (a tile row past this task's heads: its bytes are not this token's)
+        *reinterpret_cast<uint2 *>(cx.out + (size_t)cx.t * N +
+                                   (size_t)(cx.g * HL + r) * D + c) = qb;
+      }
+      if (q4 == 0 && st) {
+        es[r * 16 + gi] = (unsigned char)(ex + 127);
+      }
+    };
+  {
+      int const b0 = cx.s * NB / NS, b1 = (cx.s + 1) * NB / NS, nb = b1 - b0;
+      size_t const grp = (size_t)(cx.t * G + cx.g) * NS;
+      float *const po = cx.part + grp * (PART_ROWS * D);
+      float *const fac = reinterpret_cast<float *>(sm + SA_OFF_Y); // [NS][16]
+      if (real) {
+        for (int i = tid; i < PART_ROWS * D / 4; i += 256) {
+          int const r = i / (D / 4), c = 4 * (i % (D / 4)),
+                    b = (r * D + c) / 128;
+          if (b < b0 || b >= b1) {
+            *reinterpret_cast<float4 *>(po + ((size_t)cx.s * PART_ROWS + r) * D + c) =
+                *reinterpret_cast<float4 const *>(os + r * SA_OSLD + c);
+          }
+        }
+      }
+      __syncthreads();
+      if (real) {
+        if ((tid & 15) == 0) {
+#if defined(SA_XFENCE) && SA_XFENCE == 2 // measurement: the sums as one atomic exchange
+          atomicExch(reinterpret_cast<unsigned long long *>(
+                         pml + (cx.s * SA_HPT + (tid >> 4)) * 4 + 2),
+                     (unsigned long long)__float_as_uint(bs0) |
+                         ((unsigned long long)__float_as_uint(bs1) << 32));
+#else
+          *reinterpret_cast<float2 *>(pml + (cx.s * SA_HPT + (tid >> 4)) * 4 + 2) =
+              make_float2(bs0, bs1);
+#endif
+#if defined(SA_XFENCE) && SA_XFENCE == 3 // measurement: the storing threads' fence
+          __threadfence();
+#endif
+        }
+#if defined(SA_XFENCE) && SA_XFENCE == 1 // measurement: every thread's fence
+        __threadfence();
+#endif
+      }
+      if (real) {
+        SA_MARK(16)
+      }
+      // one polling loop for the group's sums (thread 16 rh: head rh's) and
+      // the share's partials (every quad: the share's 32-column groups 4 b0 ..
+      // 4 b1 - 1; the quads past them the share's first group, nothing polled
+      // or stored), their loads in flight together; then per head the
+      // official's chain over the pairs (-> fac, the denominator)
+      int const qq = tid >> 2, act = qq < 4 * nb, gq = 4 * b0 + (act ? qq : 0),
+                r = gq >> 4, gi = gq & 15, rh = tid >> 4;
+      bool const sumt = (tid & 15) == 0;
+      float4 v[NS][2], sv[NS];
+      {
+        float const *const src = po + 32 * gq + 8 * q4; // + s2 16 D
+        float const *const own = os + r * SA_OSLD + 32 * gi + 8 * q4;
+        bool ok[NS], oks[NS];
+#pragma unroll
+        for (int s2 = 0; s2 < NS; s2++) {
+          ok[s2] = !act || s2 == cx.s; // (the dry run loads once: its loop ends after the first round)
+          oks[s2] = !sumt;
+          v[s2][0] = *reinterpret_cast<float4 const *>(own);
+          v[s2][1] = *reinterpret_cast<float4 const *>(own + 4);
+          sv[s2] = make_float4(0.f, 0.f, 1.f, 1.f);
+        }
+        bool all;
+        do {
+#pragma unroll
+          for (int s2 = 0; s2 < NS; s2++) {
+            if (!oks[s2]) {
+              sv[s2] = ldf4_poll(pml + (s2 * SA_HPT + rh) * 4);
+            }
+            if (!ok[s2]) {
+              v[s2][0] = ldf4_poll(src + (size_t)s2 * PART_ROWS * D);
+              v[s2][1] = ldf4_poll(src + (size_t)s2 * PART_ROWS * D + 4);
+            }
+          }
+          all = true;
+#pragma unroll
+          for (int s2 = 0; s2 < NS; s2++) {
+            if (!oks[s2]) {
+              oks[s2] = validf4(sv[s2]);
+            }
+            if (!ok[s2]) {
+              ok[s2] = validf4(v[s2][0]) && validf4(v[s2][1]);
+            }
+            all = all && ok[s2] && oks[s2];
+          }
+        } while (real && !all);
+        if (!real) { // the dry pass's stand-ins (0 maxima, unit sums)
+#pragma unroll
+          for (int s2 = 0; s2 < NS; s2++) {
+            sv[s2] = make_float4(0.f, 0.f, 1.f, 1.f);
+          }
+        }
+      }
+      if (sumt) {
+        float m = -1.0e30f, sum = 0.f;
+#pragma unroll
+        for (int s2 = 0; s2 < NS; s2++) {
+          if constexpr (LOCAL_SOFTMAX) {
+            float const local1 = fmaxf(-1.0e30f, sv[s2].x);
+            float const local2 = fmaxf(local1, sv[s2].y);
+            float const next = fmaxf(m, local2);
+            float const old_scale = expf(__fsub_rn(m, next));
+            float const new_scale = expf(__fsub_rn(local2, next));
+            float const local_sum = __fmaf_rn(sv[s2].z, expf(__fsub_rn(local1, local2)), sv[s2].w);
+            sum = __fmaf_rn(sum, old_scale, __fmul_rn(local_sum, new_scale));
+            *reinterpret_cast<float2 *>(fac + (s2 * SA_HPT + rh) * 2) =
+                make_float2(old_scale, new_scale);
+            m = next;
+          } else {
+            float const m1 = fmaxf(m, sv[s2].x), m2 = fmaxf(m1, sv[s2].y);
+            float const sc0 = expf(__fsub_rn(m, m1)), sc1 = expf(__fsub_rn(m1, m2));
+            sum = __fmaf_rn(__fmaf_rn(sum, sc0, sv[s2].z), sc1, sv[s2].w);
+            *reinterpret_cast<float2 *>(fac + (s2 * SA_HPT + rh) * 2) =
+                make_float2(sc0, sc1);
+            m = m2;
+          }
+        }
+        rs[4 * rh + 3] = __fadd_rn(sum, expf(__fsub_rn(snk, m)));
+      }
+      __syncthreads(); // fac, the denominators
+      if (real) {
+        SA_MARK(18)
+      }
+      // O = pair 0's, then O = O sc0 sc1 + pair s2's (pair 0's: the
+      // official's bits)
+      {
+        float x[8];
+#pragma unroll
+        for (int s2 = 0; s2 < NS; s2++) {
+          float2 const f =
+              *reinterpret_cast<float2 const *>(fac + (s2 * SA_HPT + r) * 2);
+          float const y[8] = {v[s2][0].x,
+                              v[s2][0].y,
+                              v[s2][0].z,
+                              v[s2][0].w,
+                              v[s2][1].x,
+                              v[s2][1].y,
+                              v[s2][1].z,
+                              v[s2][1].w};
+#pragma unroll
+          for (int e = 0; e < 8; e++) {
+            x[e] = s2 == 0
+                       ? y[e]
+                       : (LOCAL_SOFTMAX
+                              ? __fadd_rn(__fmul_rn(x[e], f.x), __fmul_rn(y[e], f.y))
+                              : __fadd_rn(__fmul_rn(__fmul_rn(x[e], f.x), f.y), y[e]));
+          }
+        }
+        quant8(r, gi, x, rs[4 * r + 3], real && act);
+      }
+  }
+}
+#endif
 // a pair's 128 compressed rows (list positions 128 pr .. + 127 of ids), raw
 // bytes into the staging area: its 2304 chunks of 16 B (row c / 18, bytes
 // 16 (c % 18) ..) in order, thread chunks tid + 256 k (k < 9): a warp's
@@ -1105,6 +1407,97 @@ __device__ __forceinline__ void sa_mega_stage(
   if (tid == 0) cnt_add(done_cnt, 1);
 }
 
+
+// Structural opt-in: FlashMLA's independent raw/free vs dequant/ready stages,
+// implemented with warp-owned cp.async for native irregular 288-byte FP4 rows.
+// No FlashMLA arithmetic is used: native e2m1 -> bf16 multiply, QK/PV MMA,
+// expf, 64-key max/sum recursion, BF16 P, sink and quantization are unchanged.
+// Upstream evidence: FlashMLA 98cea922, head64/kernel.cuh:507-535,622-655.
+#ifndef SA_FP4_RAW_PIPE
+#define SA_FP4_RAW_PIPE 0
+#endif
+#if SA_FP4_RAW_PIPE
+constexpr int SA_FP4_PIPE_ROWS = 32;
+constexpr int SA_FP4_PIPE_BYTES = SA_FP4_PIPE_ROWS * SA_CROW;
+static_assert(2 * SA_FP4_PIPE_BYTES <= SA_OFF_I - SA_OFF_X,
+              "FP4 raw stages must fit the existing dead O/raw region");
+
+__device__ __forceinline__ void sa_fp4_raw_pipe(
+    unsigned char const *cache, int const *ids, int pair, char *sm) {
+  // Exactly 256 participants: each warp owns four disjoint raw rows per round
+  // and alone converts those rows. No other warp reads its raw stage.
+  int const w = threadIdx.x >> 5, l = threadIdx.x & 31;
+  uint32_t const x = su32(sm + SA_OFF_X);
+  auto issue = [&](int rd) {
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+      int const c = l + 32 * k;
+      if (c < 4 * 18) {
+        int const rr = 4 * w + c / 18;
+        int const id = ids[pair * 128 + rd * SA_FP4_PIPE_ROWS + rr];
+        auto const *src = cache + (size_t)(id >= 0 ? id : 0) * SA_CROW + 16 * (c % 18);
+        uint32_t const dst = x + (rd & 1) * SA_FP4_PIPE_BYTES + rr * SA_CROW + 16 * (c % 18);
+        // A missing row is *all* zeros, including its scales, as sa_stage_rows.
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                     :: "r"(dst), "l"(src), "r"(id >= 0 ? 16 : 0) : "memory");
+      }
+    }
+    // Every lane commits exactly one group, including lanes with fewer chunks.
+    asm volatile("cp.async.commit_group;" ::: "memory");
+  };
+  issue(0);
+#pragma unroll 1
+  for (int rd = 0; rd < 4; ++rd) {
+    if (rd + 1 < 4) {
+      issue(rd + 1);
+      asm volatile("cp.async.wait_group 1;" ::: "memory");
+    } else {
+      asm volatile("cp.async.wait_group 0;" ::: "memory");
+    }
+    // Per-thread completion + all 32 lanes publish raw chunks/scale bytes.
+    __syncwarp(0xffffffffu);
+    unsigned char const *const xs = reinterpret_cast<unsigned char const *>(
+        sm + SA_OFF_X + (rd & 1) * SA_FP4_PIPE_BYTES);
+    int const r0 = rd * SA_FP4_PIPE_ROWS + 4 * w;
+    uint32_t d[4][2], sb[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      auto const *src = xs + (4 * w + j) * SA_CROW;
+      d[j][0] = *reinterpret_cast<uint32_t const *>(src + 4 * l);
+      d[j][1] = *reinterpret_cast<uint32_t const *>(src + 128 + 4 * l);
+      sb[j] = src[256 + (l >> 1)] | (uint32_t)src[272 + (l >> 1)] << 8;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      uint32_t sh;
+      asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(sh) : "h"((uint16_t)sb[j]));
+      float2 const f = __half22float2(*reinterpret_cast<__half2 const *>(&sh));
+      __nv_bfloat162 const sc[2] = {__float2bfloat162_rn(f.x * 0x1p112f),
+                                  __float2bfloat162_rn(f.y * 0x1p112f)};
+      uint32_t ov[2][4];
+#pragma unroll
+      for (int c = 0; c < 2; c++) {
+        sa_e2m1x8_bf16(d[j][c], ov[c]);
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          __nv_bfloat162 const b2 = __hmul2(
+              *reinterpret_cast<__nv_bfloat162 const *>(&ov[c][k]), sc[c]);
+          ov[c][k] = *reinterpret_cast<uint32_t const *>(&b2);
+        }
+      }
+      auto *dst = reinterpret_cast<__nv_bfloat16 *>(sm + SA_OFF_K) +
+                  (r0 + j) * SA_QLD + 8 * l;
+      *reinterpret_cast<uint4 *>(dst) = make_uint4(ov[0][0], ov[0][1], ov[0][2], ov[0][3]);
+      *reinterpret_cast<uint4 *>(dst + 256) = make_uint4(ov[1][0], ov[1][1], ov[1][2], ov[1][3]);
+    }
+    // All raw reads completed before this warp issues rd+2 into the same slot.
+    __syncwarp(0xffffffffu);
+  }
+  // All per-thread groups are drained; caller's existing Q/K CTA barrier
+  // publishes the disjoint BF16 stores before cross-warp QK/PV reads.
+}
+#endif
+
 template <int KEYS, bool V4>
 __device__ __forceinline__ void sa_stage_k(unsigned char const *cache,
                                           int const *ids, int pair,
@@ -1398,6 +1791,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   constexpr int PART_ROWS = COMPACT_PARTIALS ? HL : SA_HPT;
   static_assert(!WINDOW_CLUSTER || WINDOW64, "cluster merge requires two window splits");
   constexpr int CK = COMPRESSED64 ? 64 : 128;
+#if SA_FP4_RAW_PIPE
+  // Initial qualification scope only. Other shapes/modes take original code.
+  // No requirement on sequence position: -1 rows and page remaps are native.
+  constexpr bool FP4_RAW_PIPE = T == 6 && H == 8 && HL == 4 && NC == 512 &&
+      NS == 5 && CK == 128 && !V4 && !BF16K && !BF16O && DRAFT_TAIL == 0 &&
+      !WINDOW_CLUSTER && !LOCAL_SOFTMAX && !COMPRESSED64 &&
+      !COMPACT_PARTIALS && !STAGE_READY && !RAW_SHARE_READY;
+#endif
   static_assert(!COMPRESSED64 || (LOCAL_SOFTMAX && SPLIT && NC > 0));
   static_assert(!SPLIT || WINDOW64 || (NC > 0 && NS == 1 + NC / CK && !BF16K),
                 "sparse_attn: split, a task per pair of a compressed layer");
@@ -1541,12 +1942,23 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     if constexpr (!CNODE && !CCNODE) {
       if (s > 0) {
         __syncthreads(); // ids
+#if SA_FP4_RAW_PIPE
+        if constexpr (FP4_RAW_PIPE) {
+          sa_fp4_raw_pipe(ccache, ids, s - 1, sm);
+        } else {
+#endif
         sa_stage_k<CK, V4>(ccache, ids, s - 1, true, sm);
         asm volatile("cp.async.wait_all;" ::: "memory");
         __syncthreads();
+#if SA_FP4_RAW_PIPE
+        }
+#endif
 #ifdef STATIC_TIMING_BUILD
         // (measurement, 13.ar.90) start -> 47 is the pair's stage and its wait, 47 -> SA_MARK(0) the dequant
         SA_MARK(47)
+#endif
+#if SA_FP4_RAW_PIPE
+        if constexpr (!FP4_RAW_PIPE)
 #endif
         if constexpr (!V4_TILE) sa_unpack_k<CK, V4>(ccache, ids, s - 1, true, sm);
 #ifdef STATIC_TIMING_BUILD
@@ -1565,6 +1977,31 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   static_assert(T <= 32, "sparse_attn: SA_WINDOW_EARLY, a launch's rows are its first 32 list positions at most");
 #else
   constexpr int SA_EARLY_R = 0;
+#endif
+#if DSV41_SA_TAIL_WARM
+  constexpr bool SA_TAIL_WARM_OK = SPLIT && !WINDOW_CLUSTER && !LOCAL_SOFTMAX && !V4_TILE && !BF16K &&
+                                 DRAFT_TAIL == 0 && !COMPACT_PARTIALS;
+  auto sa_dry_tail = [&] {
+    if constexpr (SA_TAIL_WARM_OK) {
+      if (warm) { // a cold task runs the whole dry pass anyway
+        int const q4 = tid & 3, b0 = s * NB / NS, nb = (s + 1) * NB / NS - b0, qq = tid >> 2, act = qq < 4 * nb;
+        int const gq = 4 * b0 + (act ? qq : 0), r = gq >> 4, gi = gq & 15;
+        float *const os = reinterpret_cast<float *>(sm + SA_OFF_O);
+        // the stand-in: this thread's pair of the share as 0 (an inactive thread's pair is the share's first, which the
+        // active thread 0 zeroes); the denominator and the factors are the dry chain's own
+        *reinterpret_cast<float4 *>(os + r * SA_OSLD + 32 * gi + 8 * q4) = make_float4(0.f, 0.f, 0.f, 0.f);
+        *reinterpret_cast<float4 *>(os + r * SA_OSLD + 32 * gi + 8 * q4 + 4) = make_float4(0.f, 0.f, 0.f, 0.f);
+        __syncthreads();
+        SaTailCtx<D, NS, HL, BF16O, V4> cx{sm, part, mlb, out, sink, t, g, s,
+#ifdef STATIC_TIMING_BUILD
+                                         nullptr}; // no stamps from the dry run
+#else
+                                         nullptr};
+#endif
+        sa_tail_split<H, D, NS, HL, BF16O, V4>(cx, false, 0.f, 0.f);
+      }
+    }
+  };
 #endif
 // K at list positions 0 .. W - 2 (earlier launches' rows): warp w positions
 // w, w + 8, ..; lane l columns 16 l .. 16 l + 15 (scale byte l / 2); 0 for
@@ -1733,14 +2170,23 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   for (int h = key0 / 32; !V4_TILE && win &&
        h < key0 / 32 + (SA_WROUND_HALF ? 1 : (key1 - key0) / 32); h++) {
     if (h == key0 / 32 + sa_early_n) { // sa_early_n rounds before the wait (0: the original order)
+#if DSV41_SA_TAIL_WARM
+      sa_dry_tail();
+#endif
       sa_kv_wait();
     }
     sa_window_round(h);
   }
   if (V4_TILE || !win) {
+#if DSV41_SA_TAIL_WARM
+    sa_dry_tail();
+#endif
     sa_kv_wait();
   }
 #else
+#if DSV41_SA_TAIL_WARM
+  sa_dry_tail(); // (no early rounds in this build): at the task's entry, before its rounds and its waits
+#endif
 #ifdef SA_SHARED_RING
   // (fix 2026-12-10, 13.ar.278) A VERIFY'S STAGED ROWS MAKE wr[1..] THIS LAUNCH'S TOO. The loop below loads
   // wr[1 .. W-2] as "earlier launches' rows" -- correct for a decode step, whose only same-launch row is wr[0]
@@ -1761,6 +2207,44 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   for (int h = key0 / 32 + SA_EARLY_R; !V4_TILE && win &&
        h < key0 / 32 + (SA_WROUND_HALF ? 1 : (key1 - key0) / 32); h++) {
     sa_window_round(h);
+  }
+#endif
+#if DSV41_SA_NEWROW_EARLY
+  // (DSV41_SA_NEWROW_EARLY) the newest row now, for a warm task: the kv wait has passed (above, for a window task:
+  // inside the rounds when the ring is shared), so the row is this launch's; its round trip is then behind the q
+  // poll and the q gather. The block is the real pass's own (the same loads, the same dequant, the same place in
+  // ks). A cold task keeps the original order: its dry pass writes the zero stand-in into this row before the
+  // pass loop, so the real pass loads the row itself (below).
+  auto sa_newest_row = [&] {
+    if (!V4_TILE && newest && w == 0) {
+      if (DRAFT_TAIL > 0 && (lo == W || wr[0] < 0)) {
+        auto *dst = ks + (W - 1) * SA_QLD + 16 * l;
+        reinterpret_cast<uint4 *>(dst)[0] = make_uint4(0, 0, 0, 0);
+        reinterpret_cast<uint4 *>(dst)[1] = make_uint4(0, 0, 0, 0);
+      } else if constexpr (V4) {
+        sa_v4_load16(cache, wr[0], l, ks + (W - 1) * SA_QLD + 16 * l);
+      } else {
+        unsigned char const *row = cache + (size_t)wr[0] * ROW;
+        uint4 const v = ld16_relaxed(row + 16 * l);
+        uint4 const sv = ld16_relaxed(row + D);
+        int const b = l / 2; // the scale byte
+        uint32_t const sw = b < 4 ? sv.x : b < 8 ? sv.y : b < 12 ? sv.z : sv.w;
+        sa_dequant16(
+            v, (sw >> (8 * (b & 3))) & 0xFFu, ks + (W - 1) * SA_QLD + 16 * l);
+      }
+    }
+  };
+  if (warm && DRAFT_TAIL == 0) { // (the draft's own tail keeps its order)
+#ifndef SA_SHARED_RING
+    // the per-token protocol (no shared ring): the real pass's own wait, moved ahead of the load
+    if (newest && !V4_TILE) {
+      if (tid == 0) {
+        cnt_wait(kv_cnt + t, 1);
+      }
+      __syncthreads();
+    }
+#endif
+    sa_newest_row();
   }
 #endif
   // sa_bf16k: the compressed rows dequantized once per token, while q is on
@@ -1846,19 +2330,37 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           load_ids(CNODE);
         }
         __syncthreads(); // ids
+#if SA_FP4_RAW_PIPE
+        if constexpr (FP4_RAW_PIPE) {
+          if (real) sa_fp4_raw_pipe(ccache, ids, s - 1, sm);
+        } else {
+#endif
         sa_stage_k<CK, V4>(ccache, ids, s - 1, real, sm);
         asm volatile("cp.async.wait_all;" ::: "memory");
         __syncthreads();
+#if SA_FP4_RAW_PIPE
+        }
+#endif
         if (real) {
           SA_MARK(20)
           SA_MARK(47)
         }
+#if SA_FP4_RAW_PIPE
+        if constexpr (!FP4_RAW_PIPE)
+#endif
         if constexpr (!V4_TILE) sa_unpack_k<CK, V4>(ccache, ids, s - 1, real, sm);
       }
     }
     if (real) {
       if (tid == 0) {
-        if (newest) {
+#if DSV41_SA_NEWROW_EARLY
+        // (DSV41_SA_NEWROW_EARLY) a warm task's newest row was loaded after the kv wait that precedes it (the rounds' one,
+        // or its own when no ring is shared): the wait below would only re-read the counters, one acquire a round trip
+        bool const sa_rewait = !warm || DRAFT_TAIL > 0 || V4_TILE;
+#else
+        constexpr bool sa_rewait = true;
+#endif
+        if (newest && sa_rewait) {
 #ifdef SA_SHARED_RING
           for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);  // every row of the verify
 #else
@@ -1882,6 +2384,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       // K at list position W - 1: wr[0], this launch's row (warp 0;
       // relaxed loads: the row shares 128-B lines with rows read above, maybe
       // in L1)
+#if DSV41_SA_NEWROW_EARLY
+      if (!warm || DRAFT_TAIL > 0) { // (DSV41_SA_NEWROW_EARLY) a warm task loaded it above, before the q poll
+        sa_newest_row();
+      }
+#else
       if (!V4_TILE && newest && w == 0) {
         if (DRAFT_TAIL > 0 && (lo == W || wr[0] < 0)) {
           auto *dst = ks + (W - 1) * SA_QLD + 16 * l;
@@ -1899,6 +2406,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
               v, (sw >> (8 * (b & 3))) & 0xFFu, ks + (W - 1) * SA_QLD + 16 * l);
         }
       }
+#endif
     }
     __syncthreads();
     if (real) {
@@ -2020,6 +2528,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       }
 #endif
       __syncthreads();
+#ifdef WS_ON
+      if (real) {
+        SA_MARK(21) // wait-split: this pair's S = q K^T done (any split)
+      }
+#endif
       if (real && pr == 0) {
         SA_MARK(3)
       }
@@ -2187,6 +2700,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #endif
       }
       __syncthreads();
+#ifdef WS_ON
+      if (real) {
+        SA_MARK(22) // wait-split: this pair's softmax done (any split)
+      }
+#endif
       if (real && pr == 0) {
         SA_MARK(4)
       }
@@ -2326,6 +2844,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           }
         }
       }
+#ifdef WS_ON
+      if (real) {
+        SA_MARK(23) // wait-split: this pair's P V done (thread 0's warp, any split)
+      }
+#endif
       if (real && pr == 1) {
         SA_MARK(13)
       }
@@ -2567,6 +3090,19 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       // below). The tail on
       // the combined share (the dry pass: O's values from os, maxima 0, sums
       // 1)
+#if DSV41_SA_TAIL_WARM
+      {
+        SaTailCtx<D, NS, HL, BF16O, V4> cx{sm,     part, mlb, out, sink, t, g, s,
+#ifdef STATIC_TIMING_BUILD
+                                        stamp};
+#else
+                                        nullptr};
+#endif
+        sa_tail_split<H, D, NS, HL, BF16O, V4>(cx, true, bs0, bs1);
+      }
+      lb0 = s * NB / NS;
+      lnb = (s + 1) * NB / NS - lb0;
+#else
       int const b0 = s * NB / NS, b1 = (s + 1) * NB / NS, nb = b1 - b0;
       size_t const grp = (size_t)(t * G + g) * NS;
       float *const po = part + grp * (PART_ROWS * D);
@@ -2817,6 +3353,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #endif
       lb0 = b0;
       lnb = nb;
+#endif
 #endif
     }
     if (real) {

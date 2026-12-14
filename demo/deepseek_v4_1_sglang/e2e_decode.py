@@ -104,6 +104,18 @@ for _name in ("DSV41_STATIC_EXPERT_TWO_RANGE", "DSV41_STATIC_IS_TCGEN05", "DSV41
               "DSV41_STATIC_HC_EPI_EARLY",
               "DSV41_STATIC_EXPERT_FRONT_WARP"):
     os.environ.setdefault(_name, "1")
+#   DSV41_STATIC_SA_TAIL_WARM     the sparse attention's split tail (its poll of the other splits' partials, the merge
+#                                  chain and the quantization) runs once before the kv wait, so the real pass finds its
+#                                  instructions warm (the same function, the same arithmetic; only instructions are
+#                                  fetched early; the outputs are bit-identical)
+#   DSV41_STATIC_SA_NEWROW_EARLY  the window split loads its own row as soon as the kv wait behind its rounds has passed
+#                                  and no longer re-reads the kv counters (the same bytes after the same wait)
+# These two are compile-time defines of the kernel header: they are added to DSV41_STATIC_FLAGS here, before any kernel
+# is built, unless the flag is already there (an explicit -DDSV41_SA_...=0 in the flags wins).
+for _name, _flag in (("DSV41_STATIC_SA_TAIL_WARM", "-DDSV41_SA_TAIL_WARM=1"),
+                     ("DSV41_STATIC_SA_NEWROW_EARLY", "-DDSV41_SA_NEWROW_EARLY=1")):
+    if os.environ.get(_name, "1") != "0" and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
+        os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
 
 import torch
 import numpy as _np
@@ -6145,7 +6157,8 @@ if _GEN_N > 0:
                             _th = _TimingHarness(_layer.sk)
                             _rep = dict(block=_s, position=_P, rank=RANK, kind=_kind, layer=_li,
                                         schedule=os.path.join(_layer.out, "schedules", "schedule_gpu%d.json" % RANK),
-                                        timing=_th.timing()[0], tasks=_th.task_times()[0])
+                                        timing=_th.timing()[0], tasks=_th.task_times()[0],
+                                        **({"ws": _th.extra_times()[0]} if os.environ.get("DSV41_STATIC_WAIT_SPLIT") == "1" else {}))
                             with open(os.path.join(a.out, "verify_stamps_b%d_l%d_k%s_r%d.json" % (_s, _li, _kind, RANK)), "w") as _fh:
                                 json.dump(_rep, _fh, separators=(",", ":"))
                 if _DEV_CHAIN:

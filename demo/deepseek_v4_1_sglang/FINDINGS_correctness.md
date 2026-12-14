@@ -27750,3 +27750,79 @@ compiles).
 **Why it could be wrong.** Instrumentation build; one layer; weight and input transfers land in
 the same stage and are not separated; the issuer's time inside its issue calls mixes waiting and
 issuing; per-thread stamps include that thread's skew where no barrier separates them.
+
+### 13.ar.606 sparse_attn: the split tail pre-run and the window split's early own row, default on; B-only 779.81 tok/s against 773.68
+
+**What was measured.** Two changes to `tasks/sparse_attn.cuh`, bit-identical by construction, first as
+compile switches and then as the driver's default (`e2e_decode.py` appends
+`-DDSV41_SA_TAIL_WARM=1 -DDSV41_SA_NEWROW_EARLY=1` to `DSV41_STATIC_FLAGS`;
+`DSV41_STATIC_SA_TAIL_WARM=0` or `DSV41_STATIC_SA_NEWROW_EARLY=0` turns each off).
+
+- `DSV41_SA_TAIL_WARM`: the split tail (the poll of the other splits' sums and shares, the merge chain and
+  the quantization) is one function. The prologue runs it once before the kv wait on zero stand-ins
+  (no store), so the real pass finds its instructions warm.
+- `DSV41_SA_NEWROW_EARLY`: the window split loads its own newest row as soon as the kv wait behind its
+  window rounds has passed, and no longer re-reads the six kv counters.
+
+Why they were chosen (stamps, instrumentation build, layer 10): the five splits store their partials
+within 0.3 us of each other, so the tail's 3.5 us poll was not a wait for a slow split; with the whole
+dry pass on, which leaves the tail's instructions warm, the poll took 1.7 to 1.8 us and the merge 0.7 to
+0.8 us against 3.8 and 2.75. About 2.1 us of the poll was the first execution of that code on the SM.
+The earlier reading of a 9.3 us barrier in splits 1 to 4 was the kv wait (a real wait for kv_post).
+With both switches the operator's end moved from 15.62 to 12.03 us after kv_post (poll 3.8 to 1.5,
+merge 2.75 to 0.9, less 0.75 us of call overhead and 0.6 us lost in the score step).
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median |
+| --- | ---: | ---: | ---: | ---: |
+| default before (reference, 13.ar.599 / 13.ar.602 runs) | 773.68 | 5.41 ms | 5.47 ms | 4.41 ms |
+| both switches (this entry) | 779.81 | 5.3537 ms | 5.4533 ms | 4.3653 ms |
+
+`runs/native_bonly_sa_pair_20261214T170818Z`, model `e2e40_fmlalink_6k17bm6e.EbW612`, qualified. The gain
+is about 0.8 to 1.0 percent; four default-like runs before it ranged 771.71 to 774.36. The verify span is
+49 us shorter, about a third of what the per-layer stamps suggested.
+
+**Correctness.** Switches on through EXTRA: full 560 IDs equal to the serial prefix, 424/650, 130 blocks;
+strict80 80/80; legacy dumps 8425/8425 byte-identical. Each switch alone: full and dumps pass. Default
+build (unmodified gate, both defines present in the built unit's flags): full 560/424/130
+(`e2e40_fmlalink_conedzqj.1iIv5P`), strict80 80/80, dumps 8425/8425. With the switches off the attention
+kernel's PTX and cubin are byte-identical to before. Artifacts: `runs/sa_tail_20261215T0000Z/`.
+
+**Verdict: fixed, default on.** The owner's rule that a demonstrated small gain becomes the default.
+
+**Why it could be wrong.** One B-only run against earlier references, not paired; the gain sits at the
+edge of the run-to-run spread. Only layer 10 was stamped; the eight indexer layers wait mostly for the
+indexer list, so the same saving per layer is assumed there, not measured.
+
+### 13.ar.607 GEMM start-up: not on the critical chain; a stand-in pre-run for wo_b and all-loads input quant show no gain
+
+**What was measured.** Stamps (instrumentation build, layer 10, all 8 ranks) of the FP8 GEMM tasks on the
+attention chain, in `tasks/gemm_fp8_tile.cuh`. Artifacts `runs/gemm_startup_20261214T/`.
+
+- **The front of the chain has slack.** In all 32 stamp files the attention splits hold q 0.58 to 1.02 us
+  after their own prologue, whatever q_up did (correlation of attention completion with q_up completion
+  -0.05, with the last partial store 0.92). The start-up of the query projection, the kv projection and
+  q_up (first execution of the GEMM code on an SM: stage 0's weight issue 0.67 us against 0.16 warm) is
+  real but not on the chain. This explains the flat results of `FP8_LOADER_ORDER` and
+  `DSV41_STATIC_WEIGHT_STREAM`, and it retracts the plan's estimate of 0.2 to 0.3 ms for the projection chain.
+- **Stages landing is the MMA chain.** After the first stage (the activation load, 0.6 to 0.9 us) every
+  later stage is already full when its issuer reaches it; the time is about 0.4 us per stage of MMA issue,
+  with the tensor core as the limiter. Weights cannot usefully be requested earlier.
+- **Pre-run for wo_b (tried, removed).** Warp 7 ran wo_b's fused input quantization once on stand-ins
+  before the fused path's first barrier; bit-identical in the instrumentation build. wo_b's node end after
+  wo_a's last store: 4.25 us without, 5.75 us with. wo_a's post-wait path already runs at warm speed.
+  Not kept.
+- **`FP8_FUSED_ACT_ALL_LOADS=1` (in the tree, default off).** wo_b's fused input quant requests all of a
+  thread's K-part lines in one polling round. Gates pass bit-identically (full 560/424/130
+  `e2e40_fmlalink_kpy8bmaq.Hcc3cl`, dumps 8425/8425, strict80 80/80 `e2e40_fmlalink_yynr_cqu.AZ4rRa`), but
+  the stamps show no gain (wo_b 4.25 us off, 4.50 us on), and the task withdrew its earlier estimate of
+  0.5 us a layer. It was not timed.
+- **Query norm fused into the query projection's epilogue: rejected.** The norm's sum of squares crosses
+  two row blocks on different SMs with a fixed association order; a bit-exact fusion is impossible in this
+  schedule.
+
+**Verdict: negative result for this line.** No default change beyond 13.ar.606.
+
+**Why it could be wrong.** Instrumentation build; a task-start barrier in that build moves each task's
+"entry" about 1 us later than production; the pre-run comparison is two runs under co-tenant load.
