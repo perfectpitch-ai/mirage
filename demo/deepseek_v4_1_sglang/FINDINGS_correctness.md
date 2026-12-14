@@ -27001,3 +27001,72 @@ noadditionalforeignactivitywasobservedbutthatdoesnotproveexclusiveaccess.
 No neighbour was signalled. OlderSA_MARK47/20phaseboundarieschangeunderthe
 fusedhelperandcannotbereusedaslike-for-likeinternalstagecomparison. Use
 unprofiledfull-loopA/Bafterallrequestedcorrectnessgates,notNCUreplayduration.
+
+### 13.ar.591 WOA producer quantization once: full560/424, strict80 and complete semantic dumps pass
+
+**What was tested.** Default-off `DSV41_WOA_PRODUCER_QUANT=1` with buildmacro
+`WOA_PRODUCER_QUANT=1`; scorefusion/sparsepipeline/IT_REG/IT_TMEM/draftT5OFF,
+expert-frontON. B1/TP8/eightB300,targetT6/gamma5,approximately28Kcontext.
+Freshsharedsource minimalmerge preserves earlier opt-ins. CPUfullattention
+OFF/ON and actualdraftT6graphchecks passed before atomicdeployment. Parent
+ran full130 thenstrict80, under experimentlock/3300s watchdog. Both returned0,
+sourcehashesunchanged and no ownedleftovers;839.1s is totalchainruntime,
+not aperformancemeasurement.
+
+Artifacts:
+- `runs/native_woa_tp8_gates_20261214T051503Z/`
+- `runs/native_woa_producer_quant/private/rebased_score/qualification.json`
+- `.../semantic_full.json`, `semantic_strict.json`, `actualdraft_t6_report.json`
+- Full `runs/e2e40_woaproducer_full_4172694.mPwdbH/`
+- Strict `runs/e2e40_woaproducer_strict_4172694.VdEFdy/`
+
+| Check | Full | Strict |
+| --- | ---: | ---: |
+| Output/acceptance contract |560IDs,424/650 unchanged|80blocks,all8ranks/sixrowsPASS|
+| Entire specblocks/outputIDs vs respective reference |exact|exact|
+| Entire verifyblocksaudit |not requested|exact|
+| Baselinefiles accounted |8425/8425|8425/8425|
+| Candidatefiles accounted |8409/8409|8409/8409|
+| Same-name commonbuffers byte-identical |8089|8089|
+| Quant semanticpairs exact, all40layers×8ranks |320|320|
+| Same-name wo_b downstreambuffers exact |320|320|
+| Retired49152BFP32partialfiles |16|16|
+| New10240Bproducerbuffers where oldpartialwasnotmaterialized |304|304|
+| Missing / unexplainedextra / differentfiles |0/0/0|0/0/0|
+
+The correctsemanticpair is candidate`attnXX_buf_wo_a_part` (10240Bquantbytes)
+against baseline`attnXX_buf_oa_q`, **not** against old49152BFP32partialbytes.
+Allreferencequantoutputs and alldownstreamwo_bfiles were mandatory; comparison
+was not an intersection-onlypass. The decreasedcandidatefilecount comes from
+retiring16materializedpartials and replacing304previousnonmaterializedparts
+with reusablequantbuffers. Exactfull andstrict specfiles andfullstrictaudit
+bytes preserveproposals/target/accept/bonusbehavior, notmerelyoutputprefix.
+
+**Dataflow.** Originalwo_a GEMM/grid[8,2,1]/splitmath remains. Earlierpartwrites
+24576BprivateFP32scratch. Finalpartwaits for thatcolumnblock, drainsownoriginal
+accumulator, adds earlier+own in originalorder, BF16rounds, quantizes32column
+groupsonce, and publishes10240Breusablecodes/scales/padding. Consumersreadthe
+publishedquantbytes through existingTMAdescriptors and acquirepath rather
+than repeatedly reducing/quantizingpartials. Finalpart24KiBstore/reload removed;
+earlierpartstorage/readiness remains. Original512-columnTMEMlifetime and
+220KiBdynamicSMEM remain. Off/onwholeattention255regs; stack192→120B,
+spillstores/loads212/256→144/140B in theprivatecompile, not aspeedclaim.
+
+**Preintegration scope bug fixed.** Defaultdraft is alsoT6, notT1: actual
+`draft/rank*/attn*_t6`,BF16wo_a,SWA,`draft_rows[6,5]`,history[6],DRAFT_TAIL5.
+ThefirstprivateactivationconditionusedT6aloneandwouldhaverejecteddraft atits
+nativepathguard. Before shareddeployment, targetactivationwasrestrictedusing
+existing`not draft_full_context`. ActualT6draftON/OFFCPUgeneratedCUDA93086B
+wasbyte-identical with0producernodes. Modelqualifierthenchecked384draft
+schedulecopiesacrossfull+strict fororiginalBF16gridandtailparams,not aT1stand-in.
+NoT5toggle/configchangeusedtoavoidtheproblem.
+
+**Verdict: progress, full correctness qualified; no speed claim.** Remains
+defaultOFF. Correctnessdoesnotprovea3.8uswo_bsavingoranywhole-loopgain.
+
+**Why it could be wrong.** Thefixturedoesnotcoverallpossiblevalues/positions;
+standalonehadreal/live6/padded/zero/extremebyteoraclesand2resets,butnotall
+schedules. Intermediateformatschangedandneedexplicitsemantics,nowfully
+accountedratherthansilentlydroppingfiles. Apre-existingGPU0contexthad
+unavailableprocessactivitycounters; noadditionalforeignactivityobserved,but
+thiswasnotanexclusiveperformancegate. Nobenchmarkedthroughputispublished.
