@@ -27332,3 +27332,151 @@ coverage;acceptedcontractandstrictstateareunchanged. Sampledmonitoringdoes
 notexcludeallshortinterference. Defaultoffexperimentalcodecanstillaffect
 buildlayout;actualcompiledswitchesandfrozenhashesarearchived. Noautomatic
 A/Brepeatisauthorizedbyambiguity;followtheuser'sB-onlyrule.
+
+### 13.ar.597 Current-default verify hotspots: sparse_attn and routed experts dominate; small GEMMs are dependency-wait bound
+
+**What was measured.** Current default verify hotspots by step and operator,
+B1/TP8/eightB300,targetT6/gamma5,approximately28Kcontext,all four new
+fusioncandidatesOFF,expert-front/one-wave/stage-spread/stage-ticket/hc-epi/
+window-early/preverify-fusedON (the real compiled flags are in the model run
+log). Task-level stamps from the real default loop:
+`runs/native_verify_hotspots_20261214T064437Z/`, model
+`runs/e2e40_fmlalink_z7bzx3k2.B6GHvL/`, 448 stamp files
+(4blocks x 7layers x 2kinds x 8ranks). Instrumentation build
+(FP8_STAMP=3 + timing stamps), so absolute times are attribution aids, not
+production latency; the dependency shape and per-op split are what this
+supplies. Gate rc0,560IDs/424accepted, noownedleftovers.
+
+**Step split (nsys 04:15 default, profiler-off reference):** of ~5.42ms block,
+verify ~4.27ms (79%), draft ~0.82ms (15%), post-verify ~0.23ms (4%). The
+verify span itself is two persistent kernels a layer: attention and MoE.
+
+**Per-operator critical path (block 16, rank 0, median task life / a->s0 wait /
+s0->s1 compute / s1->end store; us).**
+
+Attention kernel, non-index layers (span 44.8-46.7us):
+
+| operator | life | a->s0 wait | s0->s1 | s1->end | note |
+| --- | ---: | ---: | ---: | ---: | --- |
+| query projection 5120->1280 | 7.8 | **7.1** | 0.6 | 0.2 | waits x_q |
+| q_norm | 9.7 | 2.7 | 5.9 | 1.2 | |
+| kv projection 5120->512 | 10.1 | **9.4** | 0.6 | 0.2 | waits x_q |
+| query up 1280->4096 | 11.6 | **10.8** | 0.6 | 0.2 | waits q_norm |
+| kv_post | 11.3 | - | - | - | |
+| hc_coef 20480->128 | 13.8 | 1.2 | 3.2 | **9.3** | store+release heavy |
+| **sparse_attn** | **27.7** | 14.9 | **11.9** | 1.0 | biggest single op |
+| wo_a absorb 4096->1024 | 20.4 | **20.0** | 0.2 | 0.2 | waits sparse_attn |
+| wo_b projection 1024->5120 | 24.7 | **24.3** | 0.2 | 0.2 | waits absorb |
+| sum_store | 2.8 | - | - | - | |
+| hc_post_combine | 10.1 | 5.7 | 3.7 | 0.7 | rank-sum tail |
+
+Attention kernel, index layers (L20; span ~82us): adds
+**indexer_score 20.0us** (12.5 a->s0 / 6.8 compute) and
+**indexer_topk 53.8us** (31.9 a->s0 waiting for all score chunks / 25.7 compute),
+and sparse_attn grows to **72.9us** (33.7 a->s0 / 8.5 compute). wo_a/wo_b
+a->s0 grow to 44.0/47.2us — the whole tail stretches behind the indexer chain.
+
+MoE kernel (span 43.2-46.4us):
+
+| operator | life | a->s0 wait | s0->s1 | s1->end | note |
+| --- | ---: | ---: | ---: | ---: | --- |
+| router 5120->384 | 3.8 | 0.3 | 1.2 | **2.3** | store+release heavy |
+| hc_coef 20480->128 | 10.0 | 0.8 | 3.8 | **5.3** | |
+| topk_route | 6.8 | 3.5 | - | - | |
+| mixing 5120->640 | 7.0 | **6.8** | 0.2 | 0.2 | |
+| expert w13 input quant | 13.0 | 0.3 | **10.3** | 2.4 | |
+| shared expert down 512->5120 | 15.9 | **15.3** | 0.3 | 0.2 | waits its input |
+| **swiglu_moe_experts** (routed) | **25.8** | 8.2 | - | - | biggest MoE op |
+| sum_store | 2.1 | - | - | - | |
+| hc_post_combine | 14.0 | **10.1** | 3.5 | 0.6 | rank-sum tail |
+
+**Reading it.**
+1. **The two real hotspots are `sparse_attn` (attention) and
+   `swiglu_moe_experts` / routed experts (MoE).** Together they are the bulk of
+   the compute time in the two persistent kernels. On index layers
+   `indexer_topk` is a third large one.
+2. **Every small-matrix GEMM is dependency-wait bound, not arithmetic bound.**
+   wo_b 98.4% of its life is a->s0 (waiting for wo_a); wo_a absorb 98.2% (waiting
+   for sparse_attn); shared expert down 96% (waiting for its input); query
+   projection 90% (waiting for x_q). The MMA itself is 0.16-0.61us of a
+   8-25us life. Weight traffic for all small operators is 1.80GB a block
+   (0.23ms at 8TB/s) — bandwidth is not the constraint; the serial dependency
+   chain is.
+3. **The tail (hc_coef / hc_post_combine / sum_store) is real time**
+   (~10-14us each kernel) and is dominated by store+release / rank-sum waits,
+   not compute.
+
+**NCU cross-check (separate standalone evidence).**
+- `sparse_attn` full NCU (13.ar.581 / 2026-12-14): SM throughput 7.09%,
+  Tensor pipe 2.09%, eligible warps 0.31/scheduler, hot samples at Q-join
+  barrier and split max/sum polling — consistent with its 14.9us a->s0 wait.
+- Markov GEMV full NCU (2026-12-14): HBM 37%, long-scoreboard dominant —
+  memory-latency, not compute.
+- The small GEMM NCU for the output-projection tile is collected separately
+  (`ncu_small_gemm_*`, standalone isolated arithmetic, not the integrated
+  task); its purpose is only to confirm the MMA itself is not the bottleneck.
+- **Routed experts NCU is still a gap** — it is the largest MoE operator and
+  has no isolated NCU capture yet. The stamp split shows 8.2us a->s0 wait then
+  ~17us of actual expert work, but the internal compute/memory/stall breakdown
+  is unmeasured.
+
+**Where the time is, summarized:** verify is 79% of the block; inside it the
+critical path is a serial chain x_q -> q_norm/q_up/kv -> sparse_attn -> wo_a
+absorb -> wo_b -> rank-sum -> combine, with routed experts in parallel on the
+MoE side. The cheap GEMMs on that chain cost wall time because each waits for
+its predecessor, not because their arithmetic is slow. The two ops worth real
+compute work are sparse_attn and routed experts; the indexer chain dominates
+the eight index layers.
+
+**Verdict: progress on attribution, no speedup claim.** This is a measurement
+report only. Instrumentation build perturbs absolute times slightly; all
+figures are for hotspot ranking and dependency structure, not production
+tok/s. No default changed; no A/B run; B-only rule honoured.
+
+### 13.ar.598 T=8 gamma=7: 469 tok/s and accuracy break — more-proposals lever is dead
+
+**What was measured.** B=1/TP8/eightB300,targetT8,gamma7(7proposals/block),
+approximately28Kcontext,130fullblocks,profiler-offdecode_profilewindow16-111.
+`_BLK = T-1` so T=8 -> gamma7; the DSpark drafter runs T-1=7 Markov steps.
+Correctness checked against the same serial800 reference (T-independent).
+Three T=6 constants were generalized to make T=8 run (each leaves T=6 unchanged):
+`e2e_decode.py` `_BLK = T-1`, eager-graph argmax buffers sized T not 6,
+`target_commit_gpu.py` accept-count bound `0<=k<=63` (was `0<=k<=5`).
+
+| | T=6 default | T=8 gamma=7 |
+| --- | ---: | ---: |
+| tok/s |771|**469**|
+| block median |5.42ms|**9.41ms**|
+| tokens emitted / block |4.3|4.5|
+| acceptance |65% (424/650)|**49% (449/910)**|
+| accuracy (serial prefix) |exact|**DIVERGES at position30**|
+
+Artifacts: `runs/t8_probe3_20261214T080532Z/`, model
+`runs/e2e40_t8_probe3.XPkIEm/`, `t8_result.json`. rc0, all130blocks ran.
+
+**Why slower.** The marginal proposals (6th,7th) are almost always rejected:
+acceptance collapses 65%→49%, so accepted/block only rises 3.25→3.45. Meanwhile
+verify compute scales with rows (sparse_attn, routed experts) and the block time
+rises 1.73x for 1.05x more tokens. The "amortize fixed cost over more rows"
+hypothesis is **wrong** for this workload: the fixed cost is small and the
+per-row cost plus the acceptance drop dominate. Increasing T/gamma is not a
+path to 2500 tok/s.
+
+**Accuracy break (separate bug, T=8-only in practice).** Divergence at emitted
+position30 = the first token of block5 = block4's bonus. Block4 is the first
+7/7 all-accepted block. T=6 has 62 all-accepted blocks (k=5) and is exact, so
+the all-accepted/bonus logic is correct through k=5; the k=6/7 path was never
+exercised and has a bug (likely commit / prefix-KV row handling or bonus
+selection for k>5). Not pursued further because T=8 is slower even if fixed.
+The three T-generalization edits above remain (they are correct and T=6-neutral)
+but T=8 itself is abandoned.
+
+**Verdict: negative result / dead end.** No default change, no speedup claim.
+The route to 2500 is dependency-chain latency reduction (the three parallel
+draft/commit/verify agents), not more proposals per block.
+
+**Why it could be wrong.** One T=8 series, single fixture; the acceptance drop
+is measured on the DSpark drafter's own proposals at this position — a stronger
+drafter would shift the optimum T upward. But that would need a better drafter,
+not a bigger T. B-only rule honoured (no A for T=8); the 771 comparison is an
+earlier T=6 reference, not a fresh paired control.
