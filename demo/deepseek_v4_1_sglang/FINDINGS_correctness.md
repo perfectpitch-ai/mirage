@@ -26947,3 +26947,57 @@ standalone covers threeCAPs/rawNaNbits/ties/graphresets but is not an exhaustive
 scheduleproof. Whole-layer255regs and smallstack/spill increases from13.ar.588
 remain; correctness does not establish a speedwin. Scratch addsdumpfiles; all
 8425oldreferencefiles were mandatory, not an intersection-onlycomparison.
+
+### 13.ar.590 Sparse raw-load/dequant pipeline: full560/424, strict80 and8425legacy dumps pass
+
+**What was tested.** Default-off `SA_FP4_RAW_PIPE=1` on the actual native
+FP4 compressed attention path (T6,H8,HT4,NC512,NS5,V4=false), B1/TP8/eightB300,
+approximately28Kcontext. Scorefusion,IT_REG,IT_TMEM anddraftT5 explicitlyOFF;
+expert-frontON, otherdefaultsettings unchanged. Candidate sparseheader was
+installed only after privatebaseline/off/on compiler checks and19nativeGPU
+operatorcases. Full130 followedstrict80 in one parent-owned serializedchain,
+watchdog3300s, exactownedcleanup. No source changed during the chain.
+
+Artifacts:
+- `runs/native_sparse_tp8_gates_20261214T050245Z/qualification.json`
+- Full `runs/e2e40_sparsepipe_full_4148003.dRn1Xt/`
+- Strict `runs/e2e40_sparsepipe_strict_4148003.5KDJBq/`
+- Source SHA256 `0c41371c89a25d55a5438cb875d5582d04c66a49a6da75bfbe1e1ec477c2e3b7`
+
+| Check | Result |
+| --- | --- |
+| Full output IDs |560/560 exact|
+| Full blocks |130/130|
+| Accepted/proposed |424/650, unchanged|
+| All anchor/proposal/target/accept/bonus records |exact|
+| Mandatory oldreference dumps |8425/8425 byte-identical|
+| Strict allrank six-row blocks |80/80 ×8ranks PASS|
+| Entire strict blocks/branch auditfiles |byte-identical to reference|
+| Entire strict specblocks/outputIDs files |byte-identical to reference|
+| Actual8rank indexlayer compilerflags |SA_FP4_RAW_PIPE=1,IS_FUSED_TOPK=0|
+| Chainexit/sourcehashes/ownedleftovers |0 / unchanged / none|
+
+The implementation uses two9216Bwarp-owned rawstages in the existing36864B
+scratchregion. It overlaps next32rawrows with current exactnative dequant,
+not QK/PV and not a nonexistent nextpair in the actualonepairpertasklayout.
+Original ids/producerwaits, pre-QKCTApublication, BF16 MMA order, online64-key
+max/sum recurrence,expf,BF16P,sink,inverseRoPE andquant are unchanged.
+Window-onlyL0 keeps originalcode. Unsupportedshapes/modes take originalpath.
+The candidate borrows bufferready/free separation from the pinnedFlashMLA
+source, not its arithmetic.
+
+**Verdict: progress, full correctness qualified.** This closes the standalone
+L2other-rank coverage gap for this model fixture through all8ranks/full40layers/
+strict6rowstate. It does not claim exhaustivefixturecoverage orspeedup. Default
+remainsOFF. Privatewhole-layerL2/L20 have16Badditionalstaticspillloads; noextra
+SMEM/TMEM. Modelcorrectness passing does not establish neutralregisterlayout
+orapositivefull-loopthroughputchange.
+
+**Why it could be wrong.** Onlythefixedmodeltrajectory/positionswerequalified;
+serialfrozenrowreplicationwasnotmistakenfor6distinctcoverage (syntheticcases
+andstrictcoverseparately). Timingwasnotrequestedfromthischainandnoneis
+published. Apre-existing916MiBGPU0contextretainedunavailableprocessmetrics;
+noadditionalforeignactivitywasobservedbutthatdoesnotproveexclusiveaccess.
+No neighbour was signalled. OlderSA_MARK47/20phaseboundarieschangeunderthe
+fusedhelperandcannotbereusedaslike-for-likeinternalstagecomparison. Use
+unprofiledfull-loopA/Bafterallrequestedcorrectnessgates,notNCUreplayduration.
