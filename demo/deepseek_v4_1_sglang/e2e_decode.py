@@ -27,6 +27,18 @@ import ctypes
 import sys
 import time
 
+# Private W2 publication prototype: only the audited normal step entry owns
+# reset/replay ordering. Reject bypass modes before any CUDA import/init.
+_MOE_READY_SEND = os.environ.get("DSV41_STATIC_MOE_READY_SEND", "0") == "1"
+if _MOE_READY_SEND:
+    if os.environ.get("DSV41_E2E_STEP_RESET", "0") != "1":
+        raise ValueError("MoE ready-send requires STEP_RESET=1; mode0/2 are not qualified")
+    _ready_bypass = ("DSV41_E2E_EXTRA_REPLAYS", "DSV41_TT_PREROLL", "DSV41_E2E_PIN_EACH",
+                     "DSV41_E2E_RECAPTURE_EACH", "DSV41_SHARE_MODULES", "DSV41_E2E_FUSE",
+                     "DSV41_E2E_GRAPH_RESET", "DSV41_E2E_STEP_GEN_PIN", "DSV41_E2E_GEN_PIN")
+    if any(os.environ.get(k, "0") != "0" for k in _ready_bypass):
+        raise ValueError("MoE ready-send forbids extra/direct replay, recapture, shared modules and fused builds")
+
 # Automatic NUMA balancing (kernel.numa_balancing is 1 on this host) marks this process's pages and moves
 # them while the decode loop runs. On this machine that cost one rank's host thread 12-15 ms about once
 # every 16 blocks (FINDINGS 13.ar.546). An explicit memory policy keeps the balancer out of the process.
@@ -257,6 +269,8 @@ GRAPH = os.environ.get("DSV41_E2E_GRAPH", "0") != "0"
 # changes. ON by default: it is the faster verified path (4.95 -> 4.23 ms, FINDINGS 12.57); DSV41_E2E_FUSE=0 is the
 # two-kernel chain the correctness oracles were built from.
 FUSE = os.environ.get("DSV41_E2E_FUSE", "1") != "0" or a.fuse_sublayers
+if _MOE_READY_SEND and FUSE:
+    raise ValueError("MoE ready-send requires the standalone resident MoE graph")
 # DSV41_E2E_HOP: replace the two-kernel chain's attention post with sgl-nvidia-mega's AllReduceMHC (3-generation
 # mailbox + PDL). The attention kernel's sum_store writes the local TP-partial into the exchange; the hop reads the
 # current set's local slot, all-reduces it and runs the mHC post + RMSNorm; the MoE kernel reads its x_out/streams_out.
@@ -1088,6 +1102,23 @@ for L in range(a.layers):
         _woa_bf16_old = os.environ.get("DSV41_WO_A_BF16")
         if os.environ.get("DSV41_E2E_DRAFT_WOA_BF16", "1") != "0":
             os.environ["DSV41_WO_A_BF16"] = "1"
+        # DSV41_SPEC_DRAFT_SMALL_GRID=1 (default off; draft_small_grid.py): the six stages are built from the FIVE-row copy
+        # of the layer module (Lm.layer_module(5): their own *_t5 build directories), so the per-row nodes have five-row
+        # grids and task lists while the target keeps its six-row kernels. It applies to the draft graph with the prefix-KV
+        # writers and the incremental refill (the other draft paths run the stages over T rows); elsewhere it is ignored.
+        DRAFT_SMALL_GRID = os.environ.get("DSV41_SPEC_DRAFT_SMALL_GRID", "0") == "1"
+        _small_why = None
+        if DRAFT_SMALL_GRID and not (os.environ.get("DSV41_DRAFT_GRAPH", "0") == "1"
+                                     and os.environ.get("DSV41_DRAFT_KV_WRITER", "full") == "writer"
+                                     and os.environ.get("DSV41_DRAFT_REFILL_MODE", "full") == "incremental"
+                                     and os.environ.get("DSV41_E2E_DRAFT_CTL", "0") == "0"
+                                     and os.environ.get("DSV41_E2E_DRAFT_L0W", "0") == "0"
+                                     and os.environ.get("DSV41_DRAFT_AUDIT", "0") != "1"):
+            _small_why = ("ignored: it needs DSV41_DRAFT_GRAPH=1, the KV writer (DSV41_DRAFT_KV_WRITER=writer), the "
+                          "incremental refill (DSV41_DRAFT_REFILL_MODE=incremental) and no draft control or audit")
+        _DL = Lm.layer_module(5) if (DRAFT_SMALL_GRID and _small_why is None) else Lm
+        if DRAFT_SMALL_GRID and RANK == 0:
+            log("[draft-small-grid] " + (_small_why if _small_why else "on: the draft stages are built from the five-row module copy"))
         for _st in range(3):
             if RANK == 0:
                 log("[draft-dbg] building stage %d (mtp.%d)" % (_st, _st))
@@ -1097,9 +1128,19 @@ for L in range(a.layers):
             # are the main layers' -- sharing them corrupted the module load (SIGSEGV in _load_static).
             _dout = os.path.join(a.out, "draft")
             os.makedirs(_dout, exist_ok=True)
-            _d = Lm.StaticAttn(_st, a.checkpoint, RANK, WORLD, dev, _dout, _RUN_MAX_POS, _dsources, bool(a.pdl), _dpool, None,
+            _d = _DL.StaticAttn(_st, a.checkpoint, RANK, WORLD, dev, _dout, _RUN_MAX_POS, _dsources, bool(a.pdl), _dpool, None,
                                mhc=MHC, stats=False, name_prefix=_pfx, cfg_override=_dcfg)
             _ph("DraftAttn", _t_d)
+            if DRAFT_SMALL_GRID:
+                # the prefix-KV writers stay six-row and share the stage window cache; its graph takes T rows of the cache
+                # (static_megakernel.kv_post_layer), so the stage gets a six-row one now, rebound as the serving pool is.
+                # The ring is its first W rows at either size; a five-row stage never reads or writes the sixth slice.
+                _wc6 = _d.w["window_cache"].new_zeros((T,) + tuple(_d.w["window_cache"].shape[1:]))
+                _d.w["window_cache"] = _wc6
+                _d._rb("window_cache", _wc6.data_ptr())
+                # DraftHead owns these tables; the six-row writer stand-ins are separate objects.
+                # Otherwise StaticAttn.run rebuilds per-token tables and overwrites W+t staging rows.
+                _d.tables_shared = True
             if RANK == 0 and _st == 0:
                 # (13.ar.335) the draft attention s weights: fp8 value magnitudes (packed bytes) vs the checkpoint s
                 _ww = {k: v for k, v in _d.w.items() if k.endswith("_weight") and v.dtype == torch.uint8}
@@ -1116,13 +1157,43 @@ for L in range(a.layers):
         for _st in range(3):
             _head_d = _st == 2
             _t_d = time.perf_counter()
-            _dm = Lm.StaticMoE(_st, a.checkpoint, RANK, WORLD, dev, _dout, bool(a.pdl), _dpool,
+            _dm = _DL.StaticMoE(_st, a.checkpoint, RANK, WORLD, dev, _dout, bool(a.pdl), _dpool,
                                mhc=MHC, norm_next=True, stats=False, engram=False,
                                gamma_name=("mtp.2.norm.weight" if _head_d else None),
                                head=_head_d, name_prefix="mtp.%d" % _st, experts=128, topk=3,
                                balanced_ep=False)   # (13.ar.333) plain TP8: the EP kernel is top-6-only
             _ph("DraftMoE", _t_d)
             DRAFT_MOE.append(_dm)
+        if DRAFT_SMALL_GRID and RANK == 0:
+            from draft_small_grid import tasks_of
+            log("[draft-small-grid] stage kernels: draft attention T=%d tasks=%s grids=%s (%s); draft MoE T=%d tasks=%s grids=%s (%s); "
+                "target attention T=%d tasks=%s grids=%s (%s), target MoE T=%d tasks=%s grids=%s (%s)" % (
+                    DRAFT[0].T, [tasks_of(d) for d in DRAFT], sorted({tuple(v) for v in DRAFT[0].info["plan"]["grids"].values()}),
+                    os.path.basename(DRAFT[0].out),
+                    DRAFT_MOE[0].T, [tasks_of(m) for m in DRAFT_MOE], sorted({tuple(v) for v in DRAFT_MOE[0].info["plan"]["grids"].values()}),
+                    os.path.basename(DRAFT_MOE[0].out),
+                    attn[0].T, tasks_of(attn[0]), sorted({tuple(v) for v in attn[0].info["plan"]["grids"].values()}),
+                    os.path.basename(attn[0].out),
+                    moe[0].T, tasks_of(moe[0]), sorted({tuple(v) for v in moe[0].info["plan"]["grids"].values()}),
+                    os.path.basename(moe[0].out)))
+        if DRAFT_SMALL_GRID and os.environ.get("DSV41_SPEC_DRAFT_SMALL_GRID_REF", "0") == "1":
+            # diagnostic only: the SIX-row stages beside the five-row ones (their own exchange pool and build directory), for
+            # the per-stage comparison of the first block (draft_small_grid.compare_with_six)
+            DRAFT6, DRAFT_MOE6 = [], []
+            _rdir = os.path.join(a.out, "draft_ref")
+            os.makedirs(_rdir, exist_ok=True)
+            _dpool6 = Lm.ExchangePool(GROUP, dev, 8, slot_bytes=int(os.environ.get("DSV41_E2E_POOL_SLOT", "0")) or (9 << 20))
+            for _st in range(3):
+                DRAFT6.append(Lm.StaticAttn(_st, a.checkpoint, RANK, WORLD, dev, _rdir, _RUN_MAX_POS, _dsources, bool(a.pdl), _dpool6, None,
+                                            mhc=MHC, stats=False, name_prefix="mtp.%d" % _st, cfg_override=_dcfg))
+                DRAFT_MOE6.append(Lm.StaticMoE(_st, a.checkpoint, RANK, WORLD, dev, _rdir, bool(a.pdl), _dpool6,
+                                               mhc=MHC, norm_next=True, stats=False, engram=False,
+                                               gamma_name=("mtp.2.norm.weight" if _st == 2 else None),
+                                               head=(_st == 2), name_prefix="mtp.%d" % _st, experts=128, topk=3,
+                                               balanced_ep=False))
+            _SMALL_GRID_REF = [False]
+            if RANK == 0:
+                log("[draft-small-grid] diagnostic: the six-row draft stages are built beside the five-row ones")
         if _woa_bf16_old is None:
             os.environ.pop("DSV41_WO_A_BF16", None)
         else:
@@ -1267,6 +1338,20 @@ for L in range(a.layers):
                 _pos[:len(_ch)] = torch.tensor([p for p, _ in _ch], dtype=torch.int32, device=dev)
                 _loc = [int(_pos[_i_]) % _W_TAB for _i_ in range(T)]
                 for _st in range(3):
+                    if globals().get("DRAFT_SMALL_GRID"):
+                        # DSV41_SPEC_DRAFT_SMALL_GRID: the five-row stages cannot take these T rows; the six-row prefix-KV
+                        # writers rebuild the ring from the same rows, positions and ring locations (their tables: the stand-ins)
+                        _dt = _DRAFT_KV_TABLES[_st]
+                        _dt.tables_shared = True
+                        _dt.w["positions"].copy_(_pos)
+                        _dt.w["window_loc"].copy_(torch.tensor(_loc, dtype=torch.int32, device=dev))
+                        _wtr = _DRAFT_KV_WRITERS[_st]
+                        _wtr.sk.reset_state_mode(torch.cuda.current_stream().cuda_stream, 0)
+                        _wtr.run(_xf, _pos)
+                        torch.cuda.synchronize(dev)
+                        _dsect()
+                        _sync()
+                        continue
                     DRAFT[_st].tables_shared = True
                     DRAFT[_st].w["positions"].copy_(_pos)
                     DRAFT[_st].w["window_loc"][:T].copy_(torch.tensor(_loc, dtype=torch.int32, device=dev))
@@ -1296,10 +1381,21 @@ for L in range(a.layers):
         _draft_kv_mode = os.environ.get("DSV41_DRAFT_KV_WRITER", "full")
         assert _draft_kv_mode in ("full", "audit", "writer")
         _DRAFT_KV_WRITERS = []
+        # DSV41_SPEC_DRAFT_SMALL_GRID: the tables of the prefix-KV path go to what its writers read -- the stages
+        # themselves, or (five-row stages) their six-row stand-ins (draft_small_grid.KvWriterStage)
+        _DRAFT_KV_TABLES = DRAFT
         _draft_kv_audits = []
         if _draft_kv_mode != "full":
             from draft_kv_writer import DraftKvWriter
-            for _st, _d in enumerate(DRAFT):
+            # DSV41_SPEC_DRAFT_SMALL_GRID: the writers stay six-row (a block commits up to six accepted rows in one
+            # launch): they are built from six-row stand-ins over the five-row stages (the same weights and window cache)
+            if globals().get("DRAFT_SMALL_GRID"):
+                from draft_small_grid import KvWriterStage
+                _DRAFT_KV_TABLES = [KvWriterStage(_d, T) for _d in DRAFT]
+                if RANK == 0:
+                    log("[draft-small-grid] the %d prefix-KV writers are built from six-row stand-ins (T=%d) over the five-row stages"
+                        % (len(_DRAFT_KV_TABLES), _DRAFT_KV_TABLES[0].T))
+            for _st, _d in enumerate(_DRAFT_KV_TABLES):
                 _DRAFT_KV_WRITERS.append(DraftKvWriter(_d, os.path.join(a.out,"draft_kv_writer","rank%d" % RANK,"stage%d" % _st), dev))
             if RANK == 0:
                 log("[draft-kv-writer] exact projection grids %s" % [w.grid_contract for w in _DRAFT_KV_WRITERS])
@@ -1349,17 +1445,20 @@ for L in range(a.layers):
                 # is why block 0 (seeded before any draft forward) accepted 3/5 and every later block 0/5.
                 # Explicit shared-ring addresses: Python default window_tables
                 # uses t*W+p%W, which is wrong for multi-row prefix commits.
-                DRAFT[_st].tables_shared = True
-                DRAFT[_st].w["positions"].copy_(_pos)
+                _dt = _DRAFT_KV_TABLES[_st]   # DSV41_SPEC_DRAFT_SMALL_GRID: a stand-in has no window_rows / draft_rows (the writers do not read them)
+                _dt.tables_shared = True
+                _dt.w["positions"].copy_(_pos)
                 if _hoist:
-                    DRAFT[_st].w["window_loc"].copy_(_pref_loc)
-                    DRAFT[_st].w["window_rows"].copy_(_pref_rows)
+                    _dt.w["window_loc"].copy_(_pref_loc)
+                    if "window_rows" in _dt.w:
+                        _dt.w["window_rows"].copy_(_pref_rows)
                 else:
-                    DRAFT[_st].w["window_loc"].copy_((_pos % _W_TAB).to(torch.int32))
-                    DRAFT[_st].w["window_rows"].copy_((_pos[:, None] - torch.arange(_W_TAB, device=dev)) % _W_TAB)
-                if "draft_rows" in DRAFT[_st].w:
-                    DRAFT[_st].w["draft_rows"].fill_(-1)
-                    DRAFT[_st].w["draft_history_len"].zero_()
+                    _dt.w["window_loc"].copy_((_pos % _W_TAB).to(torch.int32))
+                    if "window_rows" in _dt.w:
+                        _dt.w["window_rows"].copy_((_pos[:, None] - torch.arange(_W_TAB, device=dev)) % _W_TAB)
+                if "draft_rows" in _dt.w:
+                    _dt.w["draft_rows"].fill_(-1)
+                    _dt.w["draft_history_len"].zero_()
             if _draft_kv_mode == "full":
                 for _st in range(3):
                     _draft_reset(DRAFT[_st])
@@ -1424,13 +1523,13 @@ for L in range(a.layers):
             if _pk is None:
                 from draft_prep_kernel import DraftPrep
                 _pk = DraftPrep(_emb_dev, AN0_W, cfg["norm_eps"],
-                                _draft_graph[0].x, _draft_graph[0].R, dev, T, HC, HID)
+                                _draft_graph[0].x, _draft_graph[0].R, dev, _atts[0].T, HC, HID)
                 globals()["__DRAFT_PREP_K"] = _pk
             _hk = globals().get("__DRAFT_HEAD")
             if _hk is None:
                 _tail = _device_chain_prepare(int(_P) + 1)      # builds the pre-verify graph and the chain
                 from draft_stage_graph import DraftHead
-                _hk = DraftHead(_pk, _atts, T, _W_TAB, _get_device_chain(globals()["_VERIFY_PREP_GRAPH"]).pre, dev)
+                _hk = DraftHead(_pk, _atts, _atts[0].T, _W_TAB, _get_device_chain(globals()["_VERIFY_PREP_GRAPH"]).pre, dev)
                 globals()["__DRAFT_HEAD"] = _hk
             # the host half: one pinned row and the pinned hash prefix; the graph does the rest
             if _EARLY_DRAFT["armed"]:
@@ -1461,6 +1560,12 @@ for L in range(a.layers):
             _r = _draft_graph[0].run(None, None, prepared=True, tail=_tail, head=_head,
                                      after_tail=(_eager3_target_reset if _EAGER3["on"] else None),
                                      reset_queued=_eager3_draft_reset_queued())
+            if globals().get("_SMALL_GRID_REF") is not None and not _SMALL_GRID_REF[0]:
+                # DSV41_SPEC_DRAFT_SMALL_GRID_REF: once, the six-row stages eagerly on this block's draft graph inputs
+                from draft_small_grid import compare_with_six
+                _SMALL_GRID_REF[0] = True
+                compare_with_six(_atts, _moes, DRAFT6, DRAFT_MOE6, _draft_graph[0].x, _draft_graph[0].R, _P, _W_TAB, T, dev,
+                                 _draft_reset, log, len(_keep), globals().get("_MW1"), globals().get("_MW2"), int(_toks[0]))
             if _SPEC_GRAPH_NODES and not globals().get("_GRAPH_NODES_LOGGED"):
                 # DSV41_SPEC_GRAPH_NODES=1: once, the number of nodes a capture of the pre-verify work alone holds
                 # on the default path and on this run's path (preverify_fused.graph_nodes_of)
@@ -1588,7 +1693,7 @@ for L in range(a.layers):
                     if _pk is None:
                         from draft_prep_kernel import DraftPrep
                         _pk = DraftPrep(_emb_dev, AN0_W, cfg["norm_eps"],
-                                        _draft_graph[0].x, _draft_graph[0].R, dev, T, HC, HID)
+                                        _draft_graph[0].x, _draft_graph[0].R, dev, _atts[0].T, HC, HID)
                         globals()["__DRAFT_PREP_K"] = _pk
                     _pk.run(_ids)
                     _tail = None
@@ -2959,6 +3064,11 @@ def _pdl_edges(g, *, cross_layer_edges=0, verify_argmax=False) -> None:
 
 def _reset_step_modules(rendezvous=True):
     """Reset all executed target modules, on the current launch stream, before a whole-chain pass."""
+    if _MOE_READY_SEND and not torch.cuda.is_current_stream_capturing():
+        _stream = torch.cuda.current_stream().cuda_stream
+        _previous = globals().setdefault("_MOE_READY_LAUNCH_STREAM", _stream)
+        if _previous != _stream:
+            raise RuntimeError("MoE ready-send forbids resets/replays on overlapping streams")
     if os.environ.get("DSV41_E2E_STEP_RESET", "0") != "0":
         # (rebuild 2026-12-10) ONE RESET PER STEP, on the launch stream, before any of the step s launches: the
         # serving build s kernel_begin resets only 2-3 slots and never the 0xFF-prefilled ones (13.ar.242), so a
@@ -2978,12 +3088,33 @@ def _reset_step_modules(rendezvous=True):
             # handed to the first module, whose fill kernel the step fires. 80 launches -> 1.
             if globals().get("_SRST_OWNER") is None:
                 _blob = b"".join(_la.sk.reset_export(1) for _la in _mods)
+                if _MOE_READY_SEND:
+                    # Native ResetEntry is {void*, uint64, uint32} + ABI padding.
+                    # Check the actual exported address, length and zero fill;
+                    # duplicate private allocations must appear exactly once.
+                    import struct
+                    _entry = struct.Struct("@PQI4x")
+                    if _entry.size != 24 or len(_blob) % _entry.size:
+                        raise RuntimeError("MoE ready-send: unsupported ResetEntry ABI")
+                    _resets = list(_entry.iter_unpack(_blob))
+                    _ready_mods = [m for m in _mods if "-DDSV41_MOE_READY_SEND=1" in getattr(m, "flags", [])]
+                    _addresses = [m.sk.get_binding("swiglu_moe_experts.ready") for m in _ready_mods]
+                    if not _addresses or len(set(_addresses)) != len(_addresses):
+                        raise RuntimeError("MoE ready-send: missing or aliased module scratch")
+                    for _ptr in _addresses:
+                        if sum(p == _ptr and n == 5760 and v == 0 for p, n, v in _resets) != 1:
+                            raise RuntimeError("MoE ready-send: ready scratch missing/duplicated in reset export")
+                    globals()["_MOE_READY_RESET_BINDINGS"] = list(zip(_ready_mods, _addresses))
                 _owner = _mods[0]
                 _owner.sk.reset_share(_blob)
                 torch.cuda.synchronize(dev)
                 globals()["_SRST_OWNER"] = _owner
                 if RANK == 0:
                     log("[srst] shared reset list: %d modules, %d bytes" % (len(_mods), len(_blob)))
+            if _MOE_READY_SEND:
+                for _module, _ptr in globals().get("_MOE_READY_RESET_BINDINGS", []):
+                    if _module.sk.get_binding("swiglu_moe_experts.ready") != _ptr:
+                        raise RuntimeError("MoE ready-send: stale reset export after address change")
             globals()["_SRST_OWNER"].sk.reset_fire(_st_rst)
         else:
             for _la in _mods:
@@ -3096,11 +3227,11 @@ _SPEC_GRAPH_NODES = os.environ.get("DSV41_SPEC_GRAPH_NODES", "0") == "1"
 # DSV41_SPEC_HEAD_IN_POSTVERIFY_CHECK=1: that path also computes the head's four numbers the default way a block
 # later and asserts they are the ones the graph used.
 _SPEC_HEAD_IN_POSTVERIFY = os.environ.get("DSV41_SPEC_HEAD_IN_POSTVERIFY", "0") == "1"
-# DSV41_SPEC_EAGER3_EARLY_DRAFT=1 (default off): queue the next block's draft head+tail at the end of
+# DSV41_SPEC_EAGER3_EARLY_DRAFT=1 (default on since 13.ar.600; 0 disables): queue the next block's draft head+tail at the end of
 # _eager3_post_verify (right behind the draft reset), instead of after the loop's bookkeeping. The stream
 # order is unchanged; only the host wait moves to draft_forward. Fills the GPU-idle gap between the draft
 # reset's rendezvous and the draft head (measured 26-400 us a block, the loop's Python under the reset).
-_SPEC_EARLY_DRAFT = os.environ.get("DSV41_SPEC_EAGER3_EARLY_DRAFT", "0") == "1"
+_SPEC_EARLY_DRAFT = os.environ.get("DSV41_SPEC_EAGER3_EARLY_DRAFT", "1") == "1"
 
 # DSV41_SPEC_MARKOV_KERNEL=1 (default off): the five Markov steps of the pre-verify work are five kernel launches
 # (preverify_fused.py: the product over the head, the add, the argmax and the next row in one kernel) in torch.mv's
@@ -3205,9 +3336,9 @@ def capture_graph() -> None:
     if _EAGER_GRAPHS_ON:
         # DSV41_SPEC_EAGER_GRAPHS: the verify rows' argmax + host copy as the graph's last nodes
         global _EAGER_ARGMAX, _EAGER_BARRIER
-        _EAGER_ARGMAX = (moe[-1].w["logits"], torch.empty(6, dtype=torch.int64, device=dev),
-                         torch.zeros(6, dtype=torch.int64, pin_memory=True))
-        assert not _GRAPH_ARGMAX_REQUESTED and T == 6
+        _EAGER_ARGMAX = (moe[-1].w["logits"], torch.empty(T, dtype=torch.int64, device=dev),
+                         torch.zeros(T, dtype=torch.int64, pin_memory=True))
+        assert not _GRAPH_ARGMAX_REQUESTED and T in (6, 8, 16)
         if _EAGER_GRAPHS_2:
             assert len(_SEGS) == 1, "DSV41_SPEC_EAGER_GRAPHS=2 needs one verify graph"
             _EAGER_BARRIER = torch.ones(1, dtype=torch.float32, device=dev)
@@ -3468,6 +3599,10 @@ HOPIN = {}       # per layer, the hop's x (the TP partial it publishes)
 
 
 def step():
+    if _MOE_READY_SEND and not torch.cuda.is_current_stream_capturing():
+        _stream = torch.cuda.current_stream().cuda_stream
+        if globals().setdefault("_MOE_READY_LAUNCH_STREAM", _stream) != _stream:
+            raise RuntimeError("MoE ready-send forbids graph replays on overlapping streams")
     _STEP_NO[0] += 1
     # (13.ar.18) DIAGNOSIS: DSV41_E2E_STEP_GEN_PIN keeps the generation constant, so the step's device state no
     # longer advances; the question it answers is whether the step alternation is carried by the generation at all.
@@ -4818,7 +4953,7 @@ if _GEN_N > 0:
     _SPEC_N = int(os.environ.get("DSV41_E2E_SPEC", "0"))
     if _SPEC_N:
         _fl = [int(t) for t in os.environ.get("DSV41_E2E_GEN_FORCE", "").split(",") if t.strip()]
-        _BLK = 5
+        _BLK = T - 1            # proposals per block = rows - 1 (T=6 -> 5, T=8 -> 7)
         _NB = _BLK + 1            # the block's rows: the base token + the drafts
         if _GRAPH_ARGMAX_REQUESTED:
             if _GRAPH_ARGMAX is None or _NB != _GRAPH_ARGMAX_ROWS or _GRAPH_ARGMAX[0].data_ptr() != _GEN_LOGITS.data_ptr():
@@ -4981,6 +5116,10 @@ if _GEN_N > 0:
                     "graph replays the tail alone")
 
         def _eager3_verify_replay():
+            if _MOE_READY_SEND:
+                _stream = torch.cuda.current_stream().cuda_stream
+                if globals().setdefault("_MOE_READY_LAUNCH_STREAM", _stream) != _stream:
+                    raise RuntimeError("MoE ready-send forbids eager3 replay on a different stream")
             """DSV41_SPEC_EAGER_GRAPHS=3: step() on the plain path once the bump, the step reset with its
             rendezvous and the barrier are on the stream ahead: the statements of step() that remain there --
             the step counter, the launch stream, the two timing events of the extra-replay diagnosis -- and the
@@ -5398,7 +5537,7 @@ if _GEN_N > 0:
                                 torch.empty(T, dtype=torch.int32, device=dev), dev)
             _pre = PreVerify(_spec_eg, EG_EMB, a.layers, globals()["_MW1"], globals()["_MW2"],
                              DRAFT_MOE[-1].w["logits"], T, prep, prep.pos)
-            _post = PostVerify(_gpu_commit, DRAFT, _DRAFT_KV_WRITERS, _kv, W_PROJ, MN_W, cfg["norm_eps"],
+            _post = PostVerify(_gpu_commit, _DRAFT_KV_TABLES, _DRAFT_KV_WRITERS, _kv, W_PROJ, MN_W, cfg["norm_eps"],
                                T, _W_TAB, globals().get("_QD6_BUF"), _sources, pinned=_EAGER_GRAPHS_ON)
             _c = SimpleNamespace(pre=_pre, post=_post)
             globals()["_DEV_CHAIN_OBJ"] = _c
@@ -5593,6 +5732,19 @@ if _GEN_N > 0:
                 # written directly (the run s window_tables would rebuild the per-row default)
                 _locw = [int(_posw[_i_]) % _W_TAB for _i_ in range(T)]
                 for _st in range(3):
+                    if globals().get("DRAFT_SMALL_GRID"):
+                        # DSV41_SPEC_DRAFT_SMALL_GRID: the five-row stages cannot take these T rows; the six-row prefix-KV
+                        # writers fill the ring with the same rows, positions and ring locations (their tables: the stand-ins)
+                        _dt = _DRAFT_KV_TABLES[_st]
+                        _dt.tables_shared = True
+                        _dt.w["positions"].copy_(_posw)
+                        _dt.w["window_loc"].copy_(torch.tensor(_locw, dtype=torch.int32, device=dev))
+                        _wtr = _DRAFT_KV_WRITERS[_st]
+                        _wtr.sk.reset_state_mode(torch.cuda.current_stream().cuda_stream, 0)
+                        _wtr.run(_xf, _posw)
+                        torch.cuda.synchronize(dev)
+                        _sync()
+                        continue
                     DRAFT[_st].tables_shared = True
                     DRAFT[_st].w["positions"].copy_(_posw)
                     DRAFT[_st].w["window_loc"][:T].copy_(torch.tensor(_locw, dtype=torch.int32, device=dev))

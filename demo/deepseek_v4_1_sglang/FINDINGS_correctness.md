@@ -27531,3 +27531,16 @@ from drift. 2500 tok/s is not reached.
 same fixed token fixture limits coverage. Sampled monitoring does not exclude all sub-second interference.
 Default-off code can still affect build layout; actual compiled switches and frozen hashes are archived
 in the run dirs. No automatic A/B repeat is authorized by ambiguity.
+
+### 13.ar.600 Early-draft overlap enabled by default
+
+ is now default on (0 disables). It queues the
+next block s draft head+tail at the end of the previous block s post-verify,
+filling the GPU-idle gap between the draft reset rendezvous and the draft head.
+Correctness was fully qualified in 13.ar.599 (560 IDs, 130 blocks, 424/650,
+8425 legacy dumps byte-identical, strict80 80/80 all-rank). B-only measured
+773.68 tok/s vs the earlier ~771.5 default reference (+0.28% nominal). The
+gain is small and not a paired/repeated proof of a causal speedup (B-only rule:
+no A), but the user directed it be enabled by default on the ground that a
+small gain is still a gain. Default changed from off to on here; no other
+behaviour touched. 2500 tok/s not reached.
