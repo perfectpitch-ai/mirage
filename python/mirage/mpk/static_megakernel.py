@@ -610,9 +610,13 @@ class StaticMegakernel(PersistentKernel):
         if idle_row0:
             assert valid_rows is not None and valid_rows < T and SH == 0, "idle_row0: valid_rows < T, no shared experts"
             params = params + [0] * (7 - len(params)) + [1]
+        _pairs_bytes = T * (K * DUP + SH) * 8 + (-T * (K * DUP + SH) * 8) % 16
         self._add_node("topk_route", (output.dim(0), 1, 1), block_dim, [input, bias, output],
                        [(0, -1, -1), (-1, -1, -1), (0, -1, -1)], params,
-                       out_buffer=lambda n: (T * (K * DUP + SH) * 8, 0xFF, False),   # the pairs, u64, polled by every moe_experts task
+                       # the pairs, u64, polled by every moe_experts task. (DSV41_SPEC_DRAFT_SMALL_GRID) a row count whose pairs are
+                       # not whole 16-B words (T = 5, K = 3: 120 bytes): the host reset list takes only whole 16-B words (host.cuh
+                       # static_host_reset), so the buffer is padded to the next one; the pairs themselves are the first T (K DUP + SH)
+                       out_buffer=lambda n: (_pairs_bytes, 0xFF, False),
                        buf_slots=[self._tensor_slot(bias)], dry=True, cost_inputs=[0])   # adds the router's K parts
 
     def sum_quant_send_layer(
@@ -761,6 +765,7 @@ class StaticMegakernel(PersistentKernel):
         publish: bool = False,    # output is the peer mailbox [num_gpus * T, N] bf16
         warp_mxfp8: bool = False, # B=1 wo_b: fragment-packed weight, register MMA, same mailbox
         swiglu_limit: float = None,  # B=1 shared down: fuse clamped SwiGLU and MXFP8 from split gate/up
+        producer_quant: bool = False,  # native wo_a: last split owns BF16 -> MXFP8
     ):
         """Task (x, y) = weight rows [128 x, 128 x + 128) times K part y: DeepSeek-V4.1's fp8_gemm (e4m3 x e4m3, a weight scale per
         32 x 32 block and an activation scale per token and 32 columns, applied by the MMA; fp32 accumulation). Default grid: K in
@@ -787,8 +792,13 @@ class StaticMegakernel(PersistentKernel):
         # wo_a runs in bf16 -- §10 of FINDINGS_correctness.md, the same [K parts][T][N] fp32 layout and the same params[0]/[2]):
         # each task adds and quantizes its own K slice of x (tasks/gemm_fp8_tile.cuh fp8_fused_act) instead of an act_quant node
         mx_epilogue = p is not None and p.name == "gemm_tile" and len(p.params) > 5 and p.params[5] == 1
+        pq_input = p is not None and p.info.get("producer_quant", False)
         fused = (p is not None and p.name in ("gemm_fp8_tile", "gemm_tile")
-                 and p.params[0] == COMBINE["slots"] and not mx_epilogue)
+                 and p.params[0] == COMBINE["slots"] and not mx_epilogue and not pq_input)
+        if producer_quant and ((T, self.num_gpus, N, K, groups, combine) !=
+                              (6, 8, 1024, 4096, 1, "slots") or fused or publish or
+                              warp_mxfp8 or tap is not None or fold):
+            raise ValueError("producer quant: native T6 TP8 4096->1024 slots only")
         if os.environ.get("DSV41_G8_DIAG", "0") == "1":
             # the exact operands of gemm_fp8_tile.cuh's x_q static_assert, evaluated here so
             # that one build names the failing clause instead of nvcc's line number.
@@ -819,7 +829,7 @@ class StaticMegakernel(PersistentKernel):
                      ",".join(_why) if _why else "clauses-hold", _g8(p)), flush=True)
         self._dtypes("gemm_fp8_tile_layer", input=(input, float32 if fused else uint8), weight=(weight, uint8),
                      weight_scales=(weight_scales, uint8),
-                     output=(output, bfloat16 if publish and output.dtype != float32 else int64 if combine == "add" else float32))
+                     output=(output, uint8 if producer_quant else bfloat16 if publish and output.dtype != float32 else int64 if combine == "add" else float32))
         assert N % 128 == 0 and K % 256 == 0 and K >= 512, "128-row tasks; K in stages of 2 tiles of 128, at least 2 per task"
         assert groups >= 1 and N % (128 * groups) == 0, "groups of whole 128-row blocks"
         assert weight_scales.num_dims == 3 and (weight_scales.dim(0), weight_scales.dim(1), weight_scales.dim(2)) == \
@@ -834,7 +844,7 @@ class StaticMegakernel(PersistentKernel):
                     not fused or p.name != "gemm_fp8_tile" or combine != "slots" or groups != 1 or \
                     publish or warp_mxfp8 or tap is not None or not math.isfinite(swiglu_limit) or swiglu_limit <= 0:
                 raise ValueError("shared SwiGLU fold requires B=1 TP8 or TP4 shared GEMMs on eight GPUs")
-        elif p is None or p.name not in width or (p.name in ("gemm_fp8_tile", "gemm_tile") and not (fused or mx_epilogue)) or width[p.name]() != KA:
+        elif p is None or p.name not in width or (p.name in ("gemm_fp8_tile", "gemm_tile") and not (fused or mx_epilogue or pq_input)) or width[p.name]() != KA:
             raise ValueError(f"gemm_fp8_tile_layer: x_q must be an act_quant, q_norm or sparse_attn node's output of width {KA}, "
                              f"or a gemm_fp8_tile node's K parts in slots; it comes from {p.name if p else 'the graph inputs'}")
         assert tap is None or (fused and tap.num_dims == 1 and tap.dim(0) == zq_bytes(T, KA)), \
@@ -855,7 +865,10 @@ class StaticMegakernel(PersistentKernel):
         assert combine != "add" or N // 128 <= 32, "one counter per 128-row block, at most 32"
         if publish:
             GPUS = self.num_gpus
-            assert GPUS == 8 and T == 1 and combine == "slots"
+            # (13.ar.602) T == 6: the native verify chain's wo_b publishes into the
+            # mailbox from its epilogue (DSV41_WOB_EPI_PUBLISH); same 16-B bf16
+            # vectors, same bits as sum_store's send.
+            assert GPUS == 8 and T in (1, 6) and combine == "slots"
             assert output.dim(0) == GPUS * T, "mailbox output: [num_gpus * T, N] bf16"
             element_bytes = 4 if output.dtype == float32 else 2
             out_buffer = lambda n: (GPUS * T * N * element_bytes, 0xFF, True)  # re-armed by hc_post_combine
@@ -893,6 +906,10 @@ class StaticMegakernel(PersistentKernel):
         params = [mode, K, N, groups] + ([0, 0, 1] if warp_mxfp8 else [wafter, 1] if fused else [wafter] if wafter else [])
         if fold:
             params += [0, 0, float_bits(swiglu_limit)]  # slots 6/7 remain reserved for warp MXFP8
+        if producer_quant:
+            params = [mode, K, N, groups, wafter, 0, 0, 0, 0, 1]
+            out_buffer = lambda n: (zq_bytes(T, N), -1, False)
+        pq_scratch = [self._scratch("woa_earlier_parts", lambda n: (n.grid[1] - 1) * T * N * 4)] if producer_quant else []
         weight_ptrs = [self._tensor_slot(weight), self._tensor_slot(weight_scales)] if warp_mxfp8 else []
         wob_cluster = int(os.environ.get("DSV41_WOB_CLUSTER", "0")) if warp_mxfp8 else 0
         if wob_cluster not in (0, 1, 2) or (wob_cluster == 2 and (N, K) != (5120, 1024)):
@@ -908,14 +925,21 @@ class StaticMegakernel(PersistentKernel):
                        cluster_pair_params=params + [wob_cluster] if wob_cluster else None,
                        cluster_rank_axes=((0, 2), (1, 4)) if native_wob else ((0, 4), (1, 2)) if wob_cluster else (),
                        out_buffer=out_buffer, exchange=publish,
-                       counters=N // 128 if publish else {"slots": 0, "add": N // 128, "store": 1}[combine],
+                       counters=1 + N // 128 if producer_quant else N // 128 if publish else {"slots": 0, "add": N // 128, "store": 1}[combine],
                        map_slots=map_slots,
                        # Publish reserves slot 0 for the optional fused-activation tap.
                        buf_slots=([self._tensor_slot(tap) if tap is not None else -1] if tap is not None or publish else []) +
-                                 ([self._scratch("wob_parts", lambda n: (n.grid[1] - 1) * T * N * 4)]
-                                  if publish else []) + weight_ptrs,
+                                 # (13.ar.602) the full [K parts][T][N] slots, the legacy wo_b_part
+                                 # name and bits (every split stores; the last publishes too).
+                                 ([self._scratch("wo_b_part", lambda n: n.grid[1] * T * N * 4)]
+                                  if publish else []) + weight_ptrs + pq_scratch,
                        cost_inputs=[0] if fused else [],   # fused: adds x's K parts
                        dry=fused)   # fused: `warm` lets a task copy the previous one's x_q
+        if producer_quant:
+            info = self._static_nodes[self.kn_graph.get_num_operators() - 1]
+            info["producer_quant"] = True
+            info["publish_split_k"] = True  # compiler adds last-split -> earlier-part dependencies
+            info["changeable_grid_dims"] = {1: (256, 8, 8)}  # unchanged 2048 K/part
         if publish:
             info = self._static_nodes[self.kn_graph.get_num_operators() - 1]
             info["publish_split_k"] = True
@@ -1237,6 +1261,12 @@ class StaticMegakernel(PersistentKernel):
             self._dtypes("sum_store_layer", routed=(routed, float32))
             assert routed.num_dims == 2 and routed.dim(1) == N and routed.dim(0) % T == 0
             _rk = routed.dim(0) // T
+        ready_slots = []
+        if getattr(self, "moe_ready_send", False) and _rk:
+            slots = _q.info["buf_slots"]
+            if _q.name != "swiglu_moe_experts" or len(slots) != 3:
+                raise ValueError("MoE ready-send requires the registered W2 ready scratch")
+            ready_slots = [slots[2]]
         if partial is not None:
             assert output is None and sent is None, \
                 "sum_store_layer: partial is the local-only output (no output/sent)"
@@ -1246,7 +1276,8 @@ class StaticMegakernel(PersistentKernel):
             self._add_node("sum_store", (N // 128, 1, 1), block_dim, _t,
                            [(1, -1, -1)] * len(_t), [N, _rk, 1],
                            changeable_grid_dims={0: (128, 1, 8)}, counters=1,
-                           buf_slots=[self._tensor_slot(partial)], cost_inputs=[0], dry=True)
+                           buf_slots=[self._tensor_slot(partial)] + ([-1] + ready_slots if ready_slots else []),
+                           cost_inputs=[0], dry=True)
             return
         if output is not None:
             self._dtypes("sum_store_layer", output=(output, bfloat16))
@@ -1290,7 +1321,8 @@ class StaticMegakernel(PersistentKernel):
         self._add_node("sum_store", (N // 128, 1, 1), block_dim, tensors,
                        [(1, -1, -1)] * len(tensors), [N] + ([rk] if rk else []),
                        changeable_grid_dims={0: (128, 1, 8)}, counters=1,
-                       buf_slots=[-1 if output is None else self._tensor_slot(output)],
+                       buf_slots=[-1 if output is None else self._tensor_slot(output)] +
+                                 ([-1] + ready_slots if ready_slots else []),
                        cost_inputs=[0],   # adds wo_b's K parts
                        dry=True,          # its first task on an SM runs once dry while wo_b's parts are on their way
                        **tp)
@@ -1461,6 +1493,29 @@ class StaticMegakernel(PersistentKernel):
                        [CAP, KTOP, ratio, int(candidates_out is not None), top_blocks], counters=T, buf_slots=slots,
                        concurrent_along_axis=(1 if CTAS > 1 and not SPLIT else None),
                        dry=True)   # IT_CTAS>1: hand_plan topk_first co-locates CTAs so dry barrier joins
+        if _flag_int("IS_FUSED_TOPK", 0):
+            # Logical topk node retains producer identity and readycounter. No
+            # tasks (including CSRC y=1) remain; score's last CTA owns both.
+            if _flag_int("IT_TMEM", 0) or __import__("os").environ.get("DSV41_STATIC_IT_TMEM", "0") == "1":
+                raise ValueError("IS_FUSED_TOPK is incompatible with topk-only-queue IT_TMEM")
+            if CTAS != (2 if SPLIT else 1) or _flag_int("IT_REG", 0) or _flag_int("IT_CLUSTER", 0):
+                raise ValueError("IS_FUSED_TOPK needs shared-memory one-CTA exact topk")
+            topk_idx = self.kn_graph.get_num_operators() - 1
+            topk_info = self._static_nodes[topk_idx]
+            topk_info["ghost"] = True
+            # One new private scratch slot; legacy graphs have exact MAX_BUFS budgets.
+            self.max_bufs = getattr(self, "max_bufs", MAX_BUFS) + 1
+            last = self._scratch("indexer_score.lastfinisher", ((T * 4 + 15) // 16) * 16,
+                                 reset=0x00, by_reader=False)
+            self._bufs[last]["node"] = ps.graph_idx
+            ps.info["buf_slots"] += [last, self._tensor_slot(output)]
+            if candidates_out is not None:
+                ps.info["buf_slots"].append(self._tensor_slot(candidates_out))
+            self.kn_graph.regrid(ps.graph_idx, ps.grid,
+                                 ps.params + [KTOP, int(candidates_out is not None), top_blocks, topk_info["counter"]])
+            ps.info["fused_topk_outputs"] = [output] + ([] if candidates_out is None else [candidates_out])
+            topk_info["fused_into_score"] = ps.graph_idx
+
 
     def compressor_layer(
         self,
@@ -1781,6 +1836,12 @@ class StaticMegakernel(PersistentKernel):
                              f"(score_func 'sqrtsoftplus') over the {E} experts of w13")
         if mega_w2_pack and T > 8:
             raise ValueError("FlashInfer W2 requires at most eight token columns")
+        ready = getattr(self, "moe_ready_send", False)
+        if ready and ((T, K, E, L) != (6, 6, 384, 5120) or mega_w2_pack
+                      or self.moe_rows_poll or getattr(self, "moe_stage_slot", False)):
+            raise ValueError("MoE ready-send supports only resident main T6 top6 legacy routing/W2")
+        ready_bufs = ([self._scratch("swiglu_moe_experts.ready", T * K * (L // 128) * 4,
+                                    reset=0, by_reader=False)] if ready else [])
         hq_rows = NSLOT * max(8, T)  # per-expert MMA tile padding; six graph rows remain six.
         hq = self._scratch("swiglu_moe_experts.h_q", hq_rows * IRP)              # zeroed once: columns [I, IRP) stay 0
         hsf = self._scratch("swiglu_moe_experts.h_q_scales", NSLOT * KT2 * SF_CHUNK)   # the chunks' unused bytes stay 0
@@ -1808,7 +1869,7 @@ class StaticMegakernel(PersistentKernel):
                        out_buffer=(lambda n: (T * K * L * 4, 0xFF, True)) if self.moe_rows_poll else   # (C12: polled, re-armed)
                        # (DSV41_HOP_GRAPH) reset even when not polled: the graph replay read a stale routed_rows at
                        # its third replay (only the MoE's sum_store reads these rows; the attention hop was stable).
-                       (lambda n: (T * K * L * 4, 0, False)), counters=32 * 2 + NSLOT, buf_slots=[hq, hsf],
+                       (lambda n: (T * K * L * 4, 0, False)), counters=32 * 2 + NSLOT, buf_slots=[hq, hsf] + ready_bufs,
                        map_slots=maps)
 
     # ---- after moe_experts (tasks/allreduce_send.cuh, sum_rmsnorm.cuh, sum_gpus.cuh, sum_send.cuh, residual_add.cuh). The

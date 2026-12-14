@@ -329,7 +329,62 @@ __device__ __forceinline__ void pub_group16(G const &g, size_t off,
   }
 }
 
-template <bool STAGE_READY, int MX_TILES = 0, bool XQ_PREV = false>
+
+#if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT
+// wo_a owns the reusable quantized output. One lane owns one output column;
+// warp = one original 32-column scale group. drain_acc has waited on BOTH
+// issuers and tcgen05.wait::ld before acc_empty, so v is private registers.
+// Earlier split's scratch is 24 KiB; the final 24 KiB is never stored/reloaded.
+__device__ __forceinline__ void woa_producer_quant(
+    float const *earlier, unsigned char *q, uint32_t *cnt, int rb, int split,
+    int row, float const *v) {
+  int const lane = threadIdx.x & 31, col = rb * 128 + row;
+  if (split == 0) {
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+      const_cast<float *>(earlier)[t * 1024 + col] = v[t];
+    }
+  } else {
+    if (lane == 0) cnt_wait(cnt + 1 + rb, 1);
+    __syncwarp();
+    // Entire chunk including all unused lines/words is written every launch.
+    if (row < 32) {
+      *reinterpret_cast<uint4 *>(q + T * 1024 + rb * SF_CHUNK + row * 16) =
+          make_uint4(0u, 0u, 0u, 0u);
+    }
+    asm volatile("bar.sync 1, 128;" ::: "memory");
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+      // MUST be earlier + own, not an initial zero or reassociated K reduction.
+      float const y = bf16r(earlier[t * 1024 + col] + v[t]);
+      float am = fabsf(y);
+#pragma unroll
+      for (int d = 1; d < 32; d <<= 1)
+        am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, d));
+      int const ex = xq_exponent(am);
+      uint32_t const b = cvt_e4m3_nv(y * __uint_as_float((127 - ex) << 23));
+      uint32_t const b1 = __shfl_down_sync(0xffffffffu, b, 1);
+      uint32_t const b2 = __shfl_down_sync(0xffffffffu, b, 2);
+      uint32_t const b3 = __shfl_down_sync(0xffffffffu, b, 3);
+      if ((lane & 3) == 0)
+        *reinterpret_cast<uint32_t *>(q + t * 1024 + col) =
+            b | (b1 << 8) | (b2 << 16) | (b3 << 24);
+      if (lane == 0)
+        q[T * 1024 + rb * SF_CHUNK + t * 16 + row / 32] = ex + 127;
+    }
+  }
+  asm volatile("bar.sync 1, 128;" ::: "memory");
+  if (threadIdx.x == 64) {
+    if (split == 0) cnt_add(cnt + 1 + rb, 1);
+    cnt_add(cnt, 1); // all task stores -> release; TMA loader acquires all 16
+  }
+}
+#endif
+template <bool STAGE_READY, int MX_TILES = 0, bool XQ_PREV = false
+#if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT
+          , bool PRODUCER_QUANT = false
+#endif
+          >
 __device__ __noinline__ int
     gemm_fp8_task(G const &g,
                   Fp8Job const j,
@@ -394,11 +449,18 @@ __device__ __noinline__ int
              (uint32_t)__float_as_uint(v[6]), (uint32_t)__float_as_uint(v[7]));
     }
 #endif
+#if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT
+    if constexpr (PRODUCER_QUANT) {
+      woa_producer_quant(static_cast<float const *>(parts),
+                         static_cast<unsigned char *>(out), cnt, j.rb, split, row, v);
+    } else {
+#endif
     switch (mode) {
       case COMBINE_SLOTS:
-        if (!parts_n || split + 1 != parts_n) {
-          tile_epilogue<COMBINE_SLOTS>(out, N, row0, split, row, v);
-        }
+        // (13.ar.602) every split stores its part (the full [K parts][T][N]
+        // slots, as the sum_store build's buffer): the last split publishes as
+        // well, so the buffer keeps the legacy wo_b_part bits for the dumps.
+        tile_epilogue<COMBINE_SLOTS>(out, N, row0, split, row, v);
         break;
       case COMBINE_ADD:
         tile_epilogue<COMBINE_ADD>(out, N, row0, split, row, v);
@@ -448,6 +510,9 @@ __device__ __noinline__ int
         cnt_add(cnt + (mode == COMBINE_ADD ? j.rb : 0), 1);
       }
     }
+#if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT
+    }
+#endif
   }
   return rg;
 }
@@ -1044,6 +1109,14 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
   // this kernel, the previous kernel's hc_post_combine wrote its buffer (XQ_PREV; tasks/hc_post_combine.cuh
   // HCP_WRITE_XQ): the loader waits for nothing (the CTA's griddepcontrol.wait is past). The wo_b warp /
   // cluster paths below ask for a counted producer, as before
+#if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT
+  constexpr bool PRODUCER_QUANT = param_or0<PARAMS, 9>() == 1;
+  constexpr bool PQ_ACT = param_or0<ACT, 9>() == 1;
+  static_assert(!PRODUCER_QUANT || (T == 6 && GPUS == 8 && K == 4096 && N == 1024 &&
+      GR == 1 && SELF::x == 8 && SELF::y == 2 && SELF::z == 1 &&
+      mode == COMBINE_SLOTS && !FUSED && SELF::counter >= 0 && !REARM),
+      "producer quant: unchanged T6 TP8 two-way wo_a and launch-owned counters");
+#endif
   constexpr bool XQ_PREV = !FUSED && ACT::counter < 0; // (the fused ACT: a GEMM in slots, no counter either)
   constexpr int SWIGLU_LIMIT_BITS = param_or0<PARAMS, 8>();
   constexpr bool SHARED_FOLD = SWIGLU_LIMIT_BITS != 0;
@@ -1137,7 +1210,11 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
     constexpr bool MX_ACT = T == 1 && ACT::v[0] == COMBINE_SLOTS &&
                             param_or0<ACT, 5>() == 1 && param_or0<ACT, 2>() == GR * K;
     static_assert((ACT::counter >= 0 || XQ_PREV) && ACT::buf >= 0 &&
-                      (MX_ACT || (ACT::x == T &&
+                      (MX_ACT ||
+#if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT
+                        (PQ_ACT && T == 6 && GR == 1 && K == 1024 && ACT::x == 8 && ACT::y == 2) ||
+#endif
+                        (ACT::x == T &&
                                   (ACT::v[0] == GR * K || ACT::v[0] * ACT::v[1] == GR * K))),
                   "x_q: an act_quant, q_norm or sparse_attn node's output of "
                   "width G K, its tasks counted");
@@ -1158,7 +1235,15 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
   // which its consumer (hc_post_combine) polls. The parts are this node's own
   // -- nothing else reads them, so they cost no dependency and no counter.
   constexpr int PARTS = slot_or<BUF_SLOTS, 1, -1>();
-  static_assert(PARTS < 0 || (GPUS == 8 && T == 1 && mode == COMBINE_SLOTS &&
+#if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT
+  constexpr int PQ_PARTS = slot_or<BUF_SLOTS, 0, -1>();
+  static_assert(!PRODUCER_QUANT || (PQ_PARTS >= 0 && PARTS < 0));
+#endif
+  // (13.ar.602) T == 6: the native verify chain's wo_b publishes the same way
+  // (sum_store's bits: the K parts added in part order -> bf16 -> 16-B
+  // multicast per 8 columns), skipping the sum_store send node: the mailbox
+  // fills at each tile epilogue instead of behind the node queue.
+  static_assert(PARTS < 0 || (GPUS == 8 && (T == 1 || T == 6) && mode == COMBINE_SLOTS &&
                              SELF::y > 1 && exchange_bytes[SELF::buf] == (size_t)GPUS * T * N * 2),
                 "Hop A: B=1 TP8 split-K GEMM with a bf16 exchange buffer");
   constexpr size_t PUBOFF = PARTS >= 0 ? exchange_offset[SELF::buf] : 0;
@@ -1181,7 +1266,11 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
   int const warp = threadIdx.x >> 5;
   auto task = [&]() {
     int const rg =
-        gemm_fp8_task<STAGE_READY, MX_TILES, XQ_PREV>(g,
+        gemm_fp8_task<STAGE_READY, MX_TILES, XQ_PREV
+#if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT
+                       , PRODUCER_QUANT
+#endif
+                       >(g,
                       j,
                       L.base,
                       L.tb,
@@ -1198,7 +1287,10 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                       ACT::x * ACT::y * ACT::z,
                       WAFTER > 0 ? g.cnt + (WAFTER - 1)
                                  : nullptr,
-                      PARTS >= 0 ? g.buf[PARTS] : nullptr,
+#if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT
+                       PRODUCER_QUANT ? g.buf[PQ_PARTS] :
+#endif
+                       PARTS >= 0 ? g.buf[PARTS] : nullptr,
                       PARTS >= 0 ? SELF::y : 0,
                       PUBOFF STAGE_STAMP_ARG(L.stage_stamps));
     if (warp == 0) { // the warps' ring counters (lane 0 runs the loops)

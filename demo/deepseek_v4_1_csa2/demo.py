@@ -282,6 +282,24 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
     # DSV41_SA_FLASHMLA=1: stop before sparse_attn. Host runs FlashMLA + mega fused_rope_wo_a
     # (MXFP8 FlashInfer layout) + mxfp8_ll wo_b; static kernel only keeps projections + hc_coef.
     # Fused codes/scales are NOT mirage oa_q/zq_bytes — do not feed gemm_fp8_tile (FINDINGS 12.62.95).
+    producer_quant_requested = os.environ.get("DSV41_WOA_PRODUCER_QUANT", "0") == "1"
+    # draft_full_context is explicit MTP ownership (draft_rows/history tables),
+    # not a token-count inference: the current baseline draft is T6 as well.
+    if producer_quant_requested and not draft_full_context and T not in (1, 5, 6):
+        raise ValueError("producer quant supports target T6; unsupported target token count")
+    producer_quant = producer_quant_requested and T == 6 and not draft_full_context
+    if producer_quant:
+        from mirage.mpk.static_megakernel import _flag_int
+        if _flag_int("WOA_PRODUCER_QUANT", 0) != 1:
+            raise ValueError("producer quant requires -DWOA_PRODUCER_QUANT=1 in DSV41_STATIC_FLAGS")
+        if type(mpk) is not StaticMegakernel or (T, heads, mpk.num_gpus) != (6, 8, 8) or \
+                w["wo_a_weight"].dtype != torch.uint8 or mega_dsm or draft_full_context or \
+                any(os.environ.get(k, "0") != "0" for k in
+                    ("DSV41_SA_FLASHMLA", "DSV41_SA_FLASHMLA_OQ", "DSV41_WO_B_LL",
+                     "DSV41_WO_B_WARP_MXFP8", "DSV41_WO_A_MX_EPILOGUE", "DSV41_WO_B_NOP",
+                     "DSV41_SHARE_MODULES", "DSV41_X_FLAG")):
+            raise ValueError("producer quant requires native T6 TP8 checkpoint FP8 wo_a and fused wo_b")
+        mpk.max_bufs = getattr(mpk, "max_bufs", MAX_BUFS) + 1
     SA_FLASHMLA_OQ = os.environ.get("DSV41_SA_FLASHMLA_OQ", "0") != "0"
     SA_FLASHMLA = os.environ.get("DSV41_SA_FLASHMLA", "0") != "0" or SA_FLASHMLA_OQ
     # DSV41_WO_B_LL=1 (B=1, TP8): no static wo_b / in-kernel attn post. Host runs
@@ -311,7 +329,7 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
             assert (T == 1 or (os.environ.get("DSV41_MXA_TANY", "0") == "1" and T <= 16)) and heads == 8 and wo_a_bf16 and not WO_B_LL
             if not mega_dsm:
                 mpk.max_bufs = getattr(mpk, "max_bufs", MAX_BUFS) + 1
-        wo_a_part = nt((T, G * OL), uint8 if wo_a_mx else float32, "wo_a_part")
+        wo_a_part = nt((T, G * OL), uint8 if wo_a_mx or producer_quant else float32, "wo_a_part")
         if wo_a_bf16:
             rope_in_woa = not mega_dsm and os.environ.get("DSV41_WOA_INVERSE_ROPE", "0") == "1"
             assert not rope_in_woa or wo_a_mx
@@ -319,7 +337,7 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
                                 output_mxfp8=wo_a_mx, input_polled=rope_in_woa,
                                 inverse_rope=(pos, freqs) if rope_in_woa else None, staged_rotated=mega_dsm)
         else:
-            mpk.gemm_fp8_tile_layer(input=o_q, weight=a("wo_a_weight"), weight_scales=a("wo_a_scales"), output=wo_a_part, groups=G)
+            mpk.gemm_fp8_tile_layer(input=o_q, weight=a("wo_a_weight"), weight_scales=a("wo_a_scales"), output=wo_a_part, groups=G, producer_quant=producer_quant)
     if WO_B_LL or SA_FLASHMLA_OQ:
         if "streams" not in w or "h_comb" in w:
             raise ValueError("DSV41_WO_B_LL/OQ: needs mHC streams path without h_comb stats-only mode")
@@ -344,8 +362,8 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         if warp_mxfp8:
             # Separate quant output plus two pointer-backed weight tensors.
             mpk.max_bufs = getattr(mpk, "max_bufs", MAX_BUFS) + 3
-        fused = not wo_a_mx and not warp_mxfp8 and variant in OA_Q_FUSED_IN and G * OL // 4 // 256 <= ring_stages(T) // 2
-        if wo_a_mx:
+        fused = not producer_quant and not wo_a_mx and not warp_mxfp8 and variant in OA_Q_FUSED_IN and G * OL // 4 // 256 <= ring_stages(T) // 2
+        if wo_a_mx or producer_quant:
             oa_q = wo_a_part
         elif fused:   # wo_b's tasks quantize wo_a's K parts themselves (gemm_fp8_tile.cuh fp8_fused_act): no oa_q hop
             oa_q = wo_a_part
@@ -358,8 +376,15 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         # Correctness off; measures FUSE wall without wo_b MMA vs A=3.69.
         _wob_nop = os.environ.get("DSV41_WO_B_NOP", "0") != "0"
         in_kernel_post = "streams" in w and "h_comb" not in w and os.environ.get("DSV41_NO_ATTN_POST", "0") == "0"
-        publish = (os.environ.get("DSV41_ATTN_HOP_EPILOGUE", "0") == "1" and
-                   in_kernel_post and not _wob_nop and T == 1 and mpk.num_gpus == 8)
+        # (13.ar.602) DSV41_WOB_EPI_PUBLISH=1: the T=6 native verify chain's wo_b publishes
+        # the mailbox from its last K split's epilogue (the hop's 12.62.112 path, sum_store's
+        # bits) instead of a sum_store send node after the GEMM: the partials reach the peers'
+        # mailboxes at each tile's end, and hc_post_combine's land finds them ~2-3 us sooner.
+        # Default off; the T=1 hop gate is unchanged.
+        publish = ((os.environ.get("DSV41_ATTN_HOP_EPILOGUE", "0") == "1" and
+                    in_kernel_post and not _wob_nop and T == 1 and mpk.num_gpus == 8) or
+                   (os.environ.get("DSV41_WOB_EPI_PUBLISH", "0") == "1" and
+                    in_kernel_post and not _wob_nop and T == 6 and mpk.num_gpus == 8))
         fp32_publish = publish and os.environ.get("DSV41_ATTN_FP32_MAILBOX", "0") == "1"
         if fp32_publish and (not warp_mxfp8 or os.environ.get("DSV41_WOB_CLUSTER") != "2"):
             raise ValueError("FP32 attention mailbox requires native four-split wo_b")
@@ -505,6 +530,21 @@ def build_attn_tail(ws: list, heads: int, out: str, extra_flags: list = None, de
         else:
             grids[n.graph_idx] = tuple(n.grid)
     p = plan_gen.round_robin_plan(mpk, grids)
+    from mirage.mpk.static_megakernel import _flag_int
+    if _flag_int("IS_FUSED_TOPK", 0) and (os.environ.get("DSV41_STATIC_IT_TMEM", "0") == "1"
+            or any(f.startswith("-DIT_TMEM=") and f != "-DIT_TMEM=0" for f in (extra_flags or []))):
+        raise ValueError("IS_FUSED_TOPK cannot satisfy IT_TMEM topk-only queues; disable IT_TMEM explicitly")
+    # Private IT_TMEM contract: validate the final plan, not just hand_plan.
+    _tm_flags = [f for f in (extra_flags or []) if f.startswith("-DIT_TMEM=")]
+    _tm_requested = os.environ.get("DSV41_STATIC_IT_TMEM", "0") == "1"
+    topk_nodes = {node.graph_idx for node in compiler.graph_nodes(mpk) if node.name == "indexer_topk"}
+    if topk_nodes and (_tm_requested or any(f != "-DIT_TMEM=0" for f in _tm_flags)):
+        if "-DIT_TMEM=1" not in (extra_flags or []) or "-DIT_TMEM_TOPK_ONLY_QUEUES=1" not in (extra_flags or []):
+            raise ValueError("IT_TMEM requires both build flags and a checked final plan")
+        bad = [(gpu, sm, len(lst)) for gpu, lists in enumerate(p["lists"]) for sm, lst in enumerate(lists)
+               if any(tk[0] in topk_nodes for tk in lst) and len(lst) != 1]
+        if bad:
+            raise ValueError(f"IT_TMEM requires topk-only CTA queues; unsupported plan {bad}")
     paths, info = compiler.compile_plan(mpk, p, os.path.join(out, "schedules"))
     nodes = compiler.graph_nodes(mpk)
     nb = any("STATIC_NO_START_BARRIER" in f for f in (extra_flags or []))
@@ -527,6 +567,12 @@ def build_attn_tail(ws: list, heads: int, out: str, extra_flags: list = None, de
             if given(n):
                 bg[nm] = torch.zeros(n.info["out_buffer"](n)[0], dtype=torch.uint8,
                                      device=wg["o_q"].device)
+            # (13.ar.602) the epilogue-publish path's K-part slots scratch keeps the
+            # legacy wo_b_part name and bits (host.cuh binds scratch slots to a given
+            # tensor of the same name), so the dump tree still covers it byte-exactly.
+            if n.name == "gemm_fp8_tile" and n.info.get("publish_split_k") and not n.info.get("producer_quant"):
+                bg["wo_b_part"] = torch.zeros(n.grid[1] * T * HID * 4, dtype=torch.uint8,
+                                              device=wg["o_q"].device)
         bufs.append(bg)
 
     sk = mpk.compile_static(
@@ -587,6 +633,21 @@ def build_attn_post(ws: list, out: str, extra_flags: list = None, device: int = 
         else:
             grids[n.graph_idx] = tuple(n.grid)
     p = plan_gen.round_robin_plan(mpk, grids)
+    from mirage.mpk.static_megakernel import _flag_int
+    if _flag_int("IS_FUSED_TOPK", 0) and (os.environ.get("DSV41_STATIC_IT_TMEM", "0") == "1"
+            or any(f.startswith("-DIT_TMEM=") and f != "-DIT_TMEM=0" for f in (extra_flags or []))):
+        raise ValueError("IS_FUSED_TOPK cannot satisfy IT_TMEM topk-only queues; disable IT_TMEM explicitly")
+    # Private IT_TMEM contract: validate the final plan, not just hand_plan.
+    _tm_flags = [f for f in (extra_flags or []) if f.startswith("-DIT_TMEM=")]
+    _tm_requested = os.environ.get("DSV41_STATIC_IT_TMEM", "0") == "1"
+    topk_nodes = {node.graph_idx for node in compiler.graph_nodes(mpk) if node.name == "indexer_topk"}
+    if topk_nodes and (_tm_requested or any(f != "-DIT_TMEM=0" for f in _tm_flags)):
+        if "-DIT_TMEM=1" not in (extra_flags or []) or "-DIT_TMEM_TOPK_ONLY_QUEUES=1" not in (extra_flags or []):
+            raise ValueError("IT_TMEM requires both build flags and a checked final plan")
+        bad = [(gpu, sm, len(lst)) for gpu, lists in enumerate(p["lists"]) for sm, lst in enumerate(lists)
+               if any(tk[0] in topk_nodes for tk in lst) and len(lst) != 1]
+        if bad:
+            raise ValueError(f"IT_TMEM requires topk-only CTA queues; unsupported plan {bad}")
     paths, info = compiler.compile_plan(mpk, p, os.path.join(out, "schedules"))
     nodes = compiler.graph_nodes(mpk)
     nb = any("STATIC_NO_START_BARRIER" in f for f in (extra_flags or []))
@@ -707,7 +768,7 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
         node_name, dims = spec.split("=")
         d3 = [int(d) for d in dims.split(",")]
         grid[node_name] = tuple(d3 + [1] * (3 - len(d3)))
-    publishers = {n.graph_idx for n in nodes if n.info.get("publish_split_k")}
+    publishers = {n.graph_idx for n in nodes if n.info.get("publish_split_k") and not n.info.get("producer_quant")}
     grids = {idx: grid["wo_b_part" if idx in publishers else name] for idx, name in names.items()}
     for node in nodes:
         if node.graph_idx in publishers and not node.info["changeable_grid_dims"]:
@@ -944,6 +1005,40 @@ def build(ws: list, variant: str, ratio: int, csrc: bool, heads: int, out: str, 
         os.makedirs(out, exist_ok=True)
         compiler.write_plan_file(os.path.join(out, "plan.json"), p)
         plan_viewer.save(os.path.join(out, "plan_view.json"), p, summary, f"searched from {plan}")
+    _pq_nodes = [n for n in compiler.graph_nodes(mpk) if n.info.get("producer_quant")]
+    if _pq_nodes:
+        if "-DWOA_PRODUCER_QUANT=1" not in (extra_flags or []) or any(
+                f.startswith("-DSTATIC_REARM") for f in (extra_flags or [])):
+            raise ValueError("producer quant requires WOA_PRODUCER_QUANT=1 and launch-owned resets")
+        if plan != "hand" or search or x_flag or any(
+                n.info.get("cluster_rank_axes") or compiler.wo_a_cluster_requested(n)
+                for n in compiler.graph_nodes(mpk)):
+            raise ValueError("producer quant supports only the checked native hand plan")
+        from mirage.mpk import static_schedule
+        checked = compiler.apply_grids(mpk, {int(k): v for k, v in p["grids"].items()})
+        if any(tuple(n.grid) != (8, 2, 1) for n in checked if n.info.get("producer_quant")):
+            raise ValueError("producer quant must preserve the wo_a two-way split")
+        for gpu, queues in enumerate(p["lists"]):
+            tasks = compiler.gpu_tasks(mpk, checked, gpu, gpus)
+            compiler.add_dependencies(tasks)
+            qids = compiler.lists_of_gpu(tasks, checked, queues, sms, gpu, 1)
+            static_schedule.check_deadlock_free(
+                [{"deps": t.deps} for t in tasks], qids, compiler.concurrent_groups(tasks, checked))
+    from mirage.mpk.static_megakernel import _flag_int
+    if _flag_int("IS_FUSED_TOPK", 0) and (os.environ.get("DSV41_STATIC_IT_TMEM", "0") == "1"
+            or any(f.startswith("-DIT_TMEM=") and f != "-DIT_TMEM=0" for f in (extra_flags or []))):
+        raise ValueError("IS_FUSED_TOPK cannot satisfy IT_TMEM topk-only queues; disable IT_TMEM explicitly")
+    # Private IT_TMEM contract: validate the final plan, not just hand_plan.
+    _tm_flags = [f for f in (extra_flags or []) if f.startswith("-DIT_TMEM=")]
+    _tm_requested = os.environ.get("DSV41_STATIC_IT_TMEM", "0") == "1"
+    topk_nodes = {node.graph_idx for node in compiler.graph_nodes(mpk) if node.name == "indexer_topk"}
+    if topk_nodes and (_tm_requested or any(f != "-DIT_TMEM=0" for f in _tm_flags)):
+        if "-DIT_TMEM=1" not in (extra_flags or []) or "-DIT_TMEM_TOPK_ONLY_QUEUES=1" not in (extra_flags or []):
+            raise ValueError("IT_TMEM requires both build flags and a checked final plan")
+        bad = [(gpu, sm, len(lst)) for gpu, lists in enumerate(p["lists"]) for sm, lst in enumerate(lists)
+               if any(tk[0] in topk_nodes for tk in lst) and len(lst) != 1]
+        if bad:
+            raise ValueError(f"IT_TMEM requires topk-only CTA queues; unsupported plan {bad}")
     paths, info = compiler.compile_plan(mpk, p, os.path.join(out, "schedules"))
     nodes = compiler.graph_nodes(mpk)
     # STATIC_NO_START_BARRIER: the host allocates the buffers reset at each launch (two sets)
@@ -952,9 +1047,16 @@ def build(ws: list, variant: str, ratio: int, csrc: bool, heads: int, out: str, 
         not (nb and n.info["out_buffer"](n)[1] >= 0 and not n.info["out_buffer"](n)[2])
     bufs = [{compiler.tname(mpk, n.outputs[0]): torch.zeros(n.info["out_buffer"](n)[0], dtype=torch.uint8, device=wg["x"].device)
              for n in nodes if given(n)} for wg in ws]
+    # (13.ar.602) the epilogue-publish path's K-part slots scratch keeps the legacy
+    # wo_b_part name and bits (host.cuh binds a scratch slot to a given tensor of the
+    # same name), so the dump tree still covers it byte-exactly.
+    _pub = [n for n in nodes if n.name == "gemm_fp8_tile" and n.info.get("publish_split_k")
+            and not n.info.get("producer_quant")]
     for wg, bg in zip(ws, bufs):
         if "oa_q" in wg and "oa_q" not in bg:   # fused act_quant: wo_b's x_q tap (build_graph), with the node buffers
             bg["oa_q"] = wg["oa_q"]
+        if _pub:
+            bg["wo_b_part"] = torch.zeros(_pub[0].grid[1] * T * HID * 4, dtype=torch.uint8, device=wg["x"].device)
     sk = mpk.compile_static(paths, gpu_tensors=[{**bg, **wg} for wg, bg in zip(ws, bufs)], out_dir=os.path.join(out, "build"),
                             extra_flags=extra_flags, profile=profile, device=device,
                             **({} if rank is None else {"rank": rank, "exchange": exchange_pool.take(mpk.exchange_region_bytes())}))
