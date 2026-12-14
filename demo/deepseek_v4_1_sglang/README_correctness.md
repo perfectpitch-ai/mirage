@@ -431,6 +431,10 @@ fix; they have not been timed. The register-resident top-k candidate
 730.91/731.64 tok/s against 757.86 (TP8, B=1, approximately 28K context,
 blocks 16-111; unchanged idle neighbour contexts monitored at 1 Hz, not
 zero-context exclusive). It is not enabled by default.
+TMEM-resident selection (`DSV41_STATIC_IT_TMEM=1`) and five-row draft stages also
+pass the combined full/strict gates and exact dump/spec/audit comparisons (FINDINGS
+13.ar.585). Their speed is unmeasured; both remain default off, and TMEM requires
+a validated dedicated top-k worker queue.
 **No 2500 tok/s result is claimed.**
 
 Precision on the default path with no switch set: independent spec130

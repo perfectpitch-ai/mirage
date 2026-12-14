@@ -26604,3 +26604,78 @@ selects the exact flag configuration exercised by these gates and timings.
 
 **Verdict: fixed** for the tested path; driver default approximately
 771 tok/s. No 2500 tok/s result is claimed.
+
+### 13.ar.585 TMEM top-k and its combination with five-row draft stages and the warp expert front pass exact correctness; performance not established
+
+**TMEM candidate.** `DSV41_STATIC_IT_TMEM=1`, default off, retains packed
+selection keys in the CTA's existing tensor-memory allocation. The long row
+uses 128 columns and the short row 64; histogram, scan and output workspaces
+remain in shared memory. Only four packed words are read into registers at a
+time. A final-plan guard rejects a top-k worker queue containing any other
+task; arbitrary reuse after another task's asynchronous MMA is not asserted.
+This is a different candidate from the slower register-resident version of
+13.ar.582, which remains disabled during these tests.
+
+**Standalone evidence.** On 14 December 2026 the parent-owned single test
+checked 2,496 cases across capacities 14,592, 28,928 and 30,720. Cross-warpgroup
+raw-bit TMEM roundtrips, exact top-512 indices and ordering versus the existing
+CUDA reference and CPU bit-key oracle, and done counters all passed. Cases
+include threshold ties, signed zero, negative keys, infinities, both signs of
+NaN and boundary lengths. Artifacts:
+`runs/native_topk_tmem/standalone/run.log` and `parent_standalone.log`.
+This is correctness evidence, not a timing result or sanitizer receipt.
+
+**Single-candidate model validation on the new expert-front default.**
+Flags: TMEM=1, IT_REG=0, DRAFT_SMALL_GRID=0, FRONT_WARP=1.
+
+| Check | Result | Run |
+| --- | --- | --- |
+| Full | 560 IDs, serial prefix equal, 130 blocks, 424/650 accepted | `e2e40_fmlalink_bpdicp_j.RAjaCs` |
+| Strict | 80/80 blocks pass on all eight ranks | `e2e40_fmlalink_zt03aq4e.Px75hO` |
+
+Each run's 8,425 dumps and both spec files match the supplied references;
+the strict run's two audit files also match byte-for-byte. Final schedules,
+TMEM compile flags and the dedicated-worker guard were checked on every rank.
+The model dumps do not directly contain the top-k index lists: direct list
+and tie-order evidence is supplied by the standalone test, while these gates
+check downstream tensors and committed state. Source hashes were unchanged
+between the full and strict runs. No watchdog or leftover cleanup was needed.
+
+**Three-candidate combination validation.** Flags: TMEM=1, IT_REG=0,
+DRAFT_SMALL_GRID=1, FRONT_WARP=1, with other driver defaults unchanged.
+
+| Check | Result | Run |
+| --- | --- | --- |
+| Full | 560 IDs, serial prefix equal, 130 blocks, 424/650 accepted | `e2e40_fmlalink_aldq__t8.lrueYn` |
+| Strict | 80/80 blocks pass on all eight ranks | `e2e40_fmlalink_ibk2p7xg.ZJKqSe` |
+
+Both runs' 8,425 dumps and two spec files match their references; the strict
+run's two audit files match as well. Proposal, target, acceptance and bonus
+records are identical across all 130 full-gate blocks and 80 strict blocks.
+Checks confirm five-row draft attentions (308 tasks each), draft MoEs
+(333/333/688 tasks), six-row prefix-KV writers and the enabled TMEM/expert-front
+paths on all eight ranks. Twelve relevant changed-source hashes and file
+metadata remained stable throughout full-to-strict validation. No leftover
+owned processes were present at handoff.
+
+Machine-readable evidence:
+`runs/native_combined_correctness_20261214/qualified.json`.
+The parent timing runner accepts only `qualified:true`, matching source hashes
+and an empty leftover list before admitting the requested four B arms.
+
+**Timing status.** No TMEM or five-row performance claim is made here. Earlier
+TMEM timing admission attempts exited before a measured run because the
+neighbour was computing or changed process identities. The requested next
+series is combined B, expert-front-only B, five-row-only B, TMEM-only B, with
+no new baseline A. Neighbour processes are not interrupted; admission and
+per-process monitoring must qualify any reported timing.
+
+**Why it could be wrong.** The model fixture is B=1/TP8/T=6/gamma=5 at about
+28K context. The standalone extends selection-shape coverage but is not a
+full-model qualification for every context, scheduler or reset mode. Rejected
+mixed queues are unsupported, not silently claimed safe. Correctness does not
+imply lower latency. The TMEM and five-row implementations remain uncommitted
+and default off pending the performance decision.
+
+**Verdict: progress** (individual and combined exact correctness established;
+no new speed result).
