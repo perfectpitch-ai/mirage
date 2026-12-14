@@ -1227,6 +1227,12 @@ class StaticMoE(MhcMixin):
         if os.environ.get("DSV41_STATIC_EXPERT_STAGE2_TICKET", "0") != "0":
             flags.append("-DSWIGLU_EXPERT_TWO_RANGE=1")
             flags.append("-DSWIGLU_STAGE2_TICKET=1")
+        # (native_expert_front2) DSV41_STATIC_EXPERT_FRONT_WARP=1: the expert node's front after the routing pairs --
+        # the routing record built by one warp without a CTA barrier, the x_q scales copied under the pair poll, no
+        # wait after the publishing barrier (tasks/swiglu_moe_experts.cuh SWIGLU_FRONT_WARP, default off). MoE build
+        # only. Same record, entries, tiles and arithmetic: bit-identical.
+        if os.environ.get("DSV41_STATIC_EXPERT_FRONT_WARP", "0") != "0":
+            flags.append("-DSWIGLU_FRONT_WARP=1")
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the
         # kernel always runs its TP start barrier). The serving build resets only 3 buffers per launch and leaves the
         # 7 by_reader ones to their readers, so whatever the harness wrote into them is consumed once.

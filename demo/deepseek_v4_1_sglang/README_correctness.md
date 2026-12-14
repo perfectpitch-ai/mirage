@@ -417,6 +417,11 @@ against 727.40 (verify 4.66 ms), outputs bit-identical.
 The hyper-connection combine computes the part of its output that needs no other GPU's sum before it
 waits for the sums (`DSV41_STATIC_HC_EPI_EARLY`, default since FINDINGS 13.ar.578): 755.83 and
 756.08 tok/s against 734.56 (verify 4.52 ms), outputs bit-identical.
+The driver also uses a warp-built expert route record and overlapping input-scale transfer
+(`DSV41_STATIC_EXPERT_FRONT_WARP`, default since FINDINGS 13.ar.584): 771.68 and 770.92 tok/s
+against 756.88, verify 4.42 ms. Both model gates and all dump/spec/audit comparisons pass.
+These figures use B=1, TP8, approximately 28K context, blocks 16-111, profiler off, with unchanged
+idle neighbour contexts and 1 Hz per-process activity monitoring, not zero-context exclusivity.
 
 **Pending candidates (FINDINGS 13.ar.582-583).** Five-row draft stages
 (`DSV41_SPEC_DRAFT_SMALL_GRID=1`, uncommitted and default off) now pass both

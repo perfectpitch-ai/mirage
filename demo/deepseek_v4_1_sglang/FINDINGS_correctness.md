@@ -26520,3 +26520,87 @@ exercised. Matching proposals/state do not imply a speed gain. The regression
 and gate scripts live under `runs/native_draft_recover/prepared/`.
 
 **Verdict: progress** (correctness recovered; no timing result).
+
+### 13.ar.584 Warp-built expert route record and overlapping scale transfer: 757 to 771 tok/s, byte-identical full/strict gates, enabled in the driver
+
+**Configuration.** TP8, B=1, T=6, gamma=5, approximately 28K context, the
+current default of 13.ar.578. `DSV41_STATIC_EXPERT_FRONT_WARP=1` adds
+`-DSWIGLU_FRONT_WARP=1` only to MoE builds. The header default remains 0;
+the end-to-end driver now sets the environment default to 1. The feature
+uses the legacy route record with at most 64 pairs; other supported routing
+forms retain their old front. The staged commit excludes unrelated T5 draft
+and experimental top-k changes still present in the working tree.
+
+**Change and correctness argument.** One warp polls routing pairs, constructs
+ascending expert slots, counts and consecutive-slot offsets, then populates
+per-slot token/top-k-index/raw-weight records. Previously the CTA-wide table
+builder required several block barriers. Concurrently, an issuer warp waits
+for the input-scale TMA and copies those scales to TMEM. The existing joining
+barrier publishes the complete record and completed scale transfer; redundant
+post-join waits/barriers are skipped only in this branch. The ring, expert
+items, K-tile accumulation order and numeric operations are unchanged.
+Each expert output row still has one writing tile. The scale staging storage
+is not overwritten by the first weight load before the transfer completes.
+
+Two bugs in the first candidate were fixed before the evidence below:
+(1) full-mask shuffles inside a branch entered only by the four lanes holding
+pairs 32-35 caused undefined shuffle results and an invalid shared atomic;
+all lanes now execute both shuffles. (2) summing two 32-slot stripes before
+the prefix scan interleaved counts above 32 distinct experts; stripes are
+now scanned separately with a carried total. The earlier fixture's full-gate
+pass did not cover that second boundary and is not used to validate the fix.
+
+**Direct record validation after the corrections.** One independent GPU
+comparator under compute-sanitizer memcheck checked 2,560 records and 81,920
+routing-pair tuples across 1/4/5/6/8-row shapes, repeated experts and more than
+32 distinct experts, plus signed-zero/subnormal/NaN raw FP32 weight payloads.
+Expert IDs, counts, starts, coverage, token/top-k tuples and weight bits all
+matched; memcheck reported 0 errors. Private CPU prefix tests also passed
+2,560 cases. Artifacts: `/tmp/sx_front2/recovery/granted_record_result.json`
+and `granted_record_memcheck.log`.
+
+**Corrected-source model gates.** Tested expert-header SHA-256:
+`25263f627a456e9025707342d4f96138f2ce9666183075ead0ae785b8b72abca`.
+
+| Check | Result | Run |
+| --- | --- | --- |
+| Independent spec130 | 560 IDs, serial prefix equal, 130 blocks, 424/650 accepted | `e2e40_fmlalink_s2m2izl3.TsrhA8` |
+| Full comparison | 8,425/8,425 dumps and both spec files byte-identical | `native_expert_front2/recovered_full/result.json` |
+| Strict80 | 80/80 blocks pass on all eight ranks | `e2e40_fmlalink_rokhyxmv.Bdg4tv` |
+| Strict comparison | 8,425/8,425 dumps, both spec files and both audit files byte-identical | `native_expert_front2/recovered_strict/result.json` |
+
+Both gates exited zero with no watchdog action or leftover rank processes.
+
+**Whole-loop timing.** Per the user's latest idle-neighbour instruction,
+two existing VLLM worker contexts were retained, not interrupted. Exact
+PIDs/start times, source hashes and before/after GPU PID sets stayed stable.
+Preflight and continuous 1 Hz process-level SM/memory activity monitoring
+reported no activity from those workers in any arm. This is **idle-context
+A/B, not zero-context exclusive timing**. Only the private gate's admission
+of those exact idle PIDs differs from the existing gate; numerical assertions
+and timing-window accounting remain. One baseline, two consecutive candidates,
+blocks 16-111, 96 blocks/409 output tokens, no profiler:
+
+| Arm | tok/s | Block median | Block p90 | Verify median |
+| --- | ---: | ---: | ---: | ---: |
+| A1, prior default | 756.88 | 5.539 ms | 5.607 ms | 4.523 ms |
+| F1, corrected warp front | 771.68 | 5.418 ms | 5.481 ms | 4.423 ms |
+| F2, corrected warp front | 770.92 | 5.422 ms | 5.484 ms | 4.420 ms |
+
+All three arms passed the same independent ID/proposal/acceptance checks and
+monitoring qualification. The candidate gains approximately 1.9 percent and
+reduces verify by approximately 0.10 ms per block. Artifacts and source hashes:
+`runs/native_front_idle_20261214T023227Z/`; runner:
+`runs/tools/run_front_idle_20261214.py`.
+
+**Why it could be wrong.** One baseline and two candidates, not multiple
+interleaved pairs. Monitoring at 1 Hz cannot exclude every sub-sample burst,
+and idle contexts can affect caches/power state; both arms used the same
+contexts. The 7.7 us expert-front estimate included work and load latency
+which this change does not all remove. Coverage of additional routing modes
+is guarded/fallback or compile-only, not a full serving qualification.
+No separate post-promotion benchmark is claimed: setting the driver's default
+selects the exact flag configuration exercised by these gates and timings.
+
+**Verdict: fixed** for the tested path; driver default approximately
+771 tok/s. No 2500 tok/s result is claimed.

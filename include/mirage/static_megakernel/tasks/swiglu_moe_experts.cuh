@@ -158,6 +158,20 @@
 #ifndef SWIGLU_FRONT_HOIST
 #define SWIGLU_FRONT_HOIST 2 // 13.ar.220: the front inside the x_q wait, -32.1 us
 #endif
+
+// SWIGLU_FRONT_WARP (native_expert_front2) default OFF. 1: after the routing pairs are read, the expert node's
+// front costs the loaders no barrier and no wait beyond the one that publishes the record. Warp 2 polls every
+// pair itself (at most 64: one or two a lane) and builds the whole routing record with warp shuffles and shared
+// atomics, where build_table had six CTA barriers; warp 1 waits for the x_q scale chunks and copies them to tensor
+// memory under that poll, before the publishing barrier, instead of after it (the first-stage weight loads do
+// not read them, but the loaders' first weight tile lands on the ring bytes the chunks are staged in, so the copy
+// has to be finished first); after the barrier every warp goes straight to its queue. The record is the same one
+// (the same slots, counts, starts, entries and weights), the entries, tiles and arithmetic are the same:
+// bit-identical. 0, and any node that is not the legacy small-batch one (the Mega record, balanced EP, more than
+// 64 pairs), keeps the front below unchanged.
+#ifndef SWIGLU_FRONT_WARP
+#define SWIGLU_FRONT_WARP 0
+#endif
 #include "../core.cuh"
 #include "act_quant.cuh"   // x_q's layout, xq_exponent, bf16r
 #include "moe_experts.cuh" // ExpertSlots, QueueEntry, table_poll, build_table
@@ -612,6 +626,157 @@ __device__ __forceinline__ int w13_logical_row(int physical) {
   int const interleaved = w2_logical_row(physical);
   return (interleaved >> 1) + ((interleaved & 1) ? 0 : 64);
 }
+
+#if SWIGLU_FRONT_WARP
+// (native_expert_front2, SWIGLU_FRONT_WARP) the polling of every pair and the building of the whole routing
+// record by ONE warp, without a CTA barrier: what table_poll + build_table leave behind (the slots = the experts
+// with tokens in ascending id in eid(), their entry counts and starts, each pair's token, weight and k inside its
+// slot's entry range, s_ints[1] = the number of slots), for NPAIR <= 64. Lane l polls pair l and, when NPAIR > 32,
+// pair l + 32 as well (both loads in flight in every round). cnt_e() must be zeroed (the task's zeroing); the
+// caller's barrier publishes the record to the CTA. The order of a slot's entries is arbitrary here as it is in
+// build_table (its shared atomics): every entry writes a row of its own.
+template <class RES>
+__device__ __forceinline__ void poll_record_warp(unsigned long long const *pairs) {
+  constexpr int NPAIR = RES::NPAIR, K = RES::K, PP = (NPAIR + 31) / 32, NW = RES::NE / 32;
+  static_assert(NPAIR <= 64 && NW <= 32,
+                "swiglu_moe_experts: poll_record_warp takes at most 64 pairs and 1024 experts");
+  int const lane = threadIdx.x & 31;
+  int *const cntE_s = RES::cnt_e(), *const eid_s = RES::eid(), *const ntok_s = RES::ntok(),
+         *const tok_s = RES::tok(), *const start_s = RES::start(), *const fill_s = RES::fill();
+  float *const w_s = RES::wt();
+  unsigned char *const kk_s = RES::kk();
+  // 0. the pairs: this lane's expert ids and weights, in registers
+  int ex[PP];
+  float w[PP];
+#pragma unroll
+  for (int j = 0; j < PP; ++j) {
+    ex[j] = 0;
+    w[j] = 0.f;
+  }
+  bool ok = false;
+  while (!ok) {
+    ok = true;
+#pragma unroll
+    for (int j = 0; j < PP; ++j) {
+      int const i = lane + 32 * j;
+      if (i < NPAIR) {
+        unsigned long long v;
+        asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];"
+                     : "=l"(v)
+                     : "l"(pairs + i)
+                     : "memory");
+        if (v == ~0ull) {
+          ok = false;
+        } else { // a pair is published once: a later round reads the same value
+          ex[j] = (int)(v >> 32);
+          w[j] = __uint_as_float((uint32_t)v);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < PP; ++j) {
+    if (lane + 32 * j < NPAIR) {
+      cntE_s[ex[j]] = 1; // the expert has a token
+    }
+  }
+  __syncwarp();
+  // 1. the slots: the flags of word i as a ballot mi (bit e: expert 32 i + e has a token; the same in every
+  //    lane), of which lane i keeps its own word's mask mw and the number bc of the slots in the words before
+  //    it (a warp scan); one lane a word then lists its experts, ascending, in their slots. Scalars only:
+  //    an array indexed at run time would go to local memory
+  unsigned int mw = 0u;
+#pragma unroll
+  for (int i = 0; i < NW; ++i) {
+    unsigned int const mi = __ballot_sync(0xffffffffu, cntE_s[lane + 32 * i] > 0);
+    if (i == lane) {
+      mw = mi;
+    }
+  }
+  int incw = __popc(mw);
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    int const u = __shfl_up_sync(0xffffffffu, incw, o);
+    if (lane >= o) {
+      incw += u;
+    }
+  }
+  int const bc = incw - __popc(mw); // the slots in the words before this lane's
+  int const n_live = __shfl_sync(0xffffffffu, incw, NW - 1);
+  if (lane == 0) {
+    s_ints[1] = n_live;
+  }
+  if (lane < NW) {
+    unsigned int mm = mw;
+    while (mm) {
+      int const b = __ffs(mm) - 1;
+      mm &= mm - 1u;
+      eid_s[bc + __popc(mw & ((1u << b) - 1u))] = 32 * lane + b;
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < PP; ++j) {
+    if (lane + 32 * j < n_live) {
+      ntok_s[lane + 32 * j] = 0;
+    }
+  }
+  // 2. each pair's slot: the number of the experts below it, from its word's lane
+  //    (the shuffles are the whole warp's: every lane executes them, also where it holds no such pair)
+  int slot[PP];
+#pragma unroll
+  for (int j = 0; j < PP; ++j) {
+    int const wdn = ex[j] >> 5; // 0 where the lane holds no j-th pair
+    int const sbc = __shfl_sync(0xffffffffu, bc, wdn);
+    unsigned int const smw = __shfl_sync(0xffffffffu, mw, wdn);
+    slot[j] = lane + 32 * j < NPAIR
+                 ? sbc + __popc(smw & ((1u << (ex[j] & 31)) - 1u))
+                 : -1;
+  }
+  __syncwarp();
+#pragma unroll
+  for (int j = 0; j < PP; ++j) {
+    if (slot[j] >= 0) {
+      atomicAdd(&ntok_s[slot[j]], 1);
+    }
+  }
+  __syncwarp();
+  // 3. The slot counts are in consecutive 32-slot stripes. Scan each stripe separately,
+  // then carry its total to the next stripe; scanning the sum of the lane's two stripes
+  // would interleave slots 0 and 32 instead of preserving ascending slot order.
+  int nt[PP];
+#pragma unroll
+  for (int j = 0; j < PP; ++j) {
+    nt[j] = lane + 32 * j < n_live ? ntok_s[lane + 32 * j] : 0;
+  }
+  int carry = 0;
+#pragma unroll
+  for (int j = 0; j < PP; ++j) {
+    int inc = nt[j];
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      int const u = __shfl_up_sync(0xffffffffu, inc, o);
+      if (lane >= o) inc += u;
+    }
+    if (lane + 32 * j < n_live) {
+      start_s[lane + 32 * j] = carry + inc - nt[j];
+      fill_s[lane + 32 * j] = 0;
+    }
+    carry += __shfl_sync(0xffffffffu, inc, 31);
+  }
+  __syncwarp();
+  // 4. each pair into its slot's entry range (a shared atomic places it, as build_table's does)
+#pragma unroll
+  for (int j = 0; j < PP; ++j) {
+    if (slot[j] >= 0) {
+      int const i = lane + 32 * j, pos = start_s[slot[j]] + atomicAdd(&fill_s[slot[j]], 1);
+      tok_s[pos] = i / K;
+      w_s[pos] = w[j];
+      kk_s[pos] = (unsigned char)(i % K);
+    }
+  }
+  __syncwarp();
+}
+#endif // SWIGLU_FRONT_WARP
 
 // all 8 warps of the SM, until the queue is empty (moe_experts.cuh
 // run_expert_dynamic's roles: warp 0 lane 0 takes the entries and arms the
@@ -1448,6 +1613,16 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   static_assert(GPUS == 8 && RES::NPAIR == 6 && RES::K == 6 && RES::I == 576,
                 "balanced EP expects B=1, TP8 world, TP4 expert weights and top-6 routing");
 #endif
+#if SWIGLU_FRONT_WARP
+  // (native_expert_front2) the warp-built front is for the legacy small-batch node only: the Mega record and the
+  // balanced-EP table keep the front below
+  constexpr bool FRONT_WARP = !RES::MEGA_ROUTE && RES::NPAIR <= 64 &&
+#if defined(DSV41_MOE_BALANCED_EP) && DSV41_MOE_BALANCED_EP
+                              false;
+#else
+                              true;
+#endif
+#endif
   // (front hoist) thread 0 waits for x_q, then issues the x_q-scale TMA so it is in flight while warps
   // 2..5 still poll their route pairs; the record is built under that TMA, leaving only the scale copy and
   // the closing barrier after it. The barrier before the reinit is the one the zeroing above needs: warps
@@ -1486,7 +1661,31 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
       asm volatile("fence.proxy.async.global;" ::: "memory");
       mbar_expect(rt.misc0, KT_LAT * SF_CHUNK);
       tma3(&maps.m[RES::ZQ_SF], rt.misc0, L.base + OFF_ZQ_SF, 0, 0, 0, EVICT_LAST);
+#if SWIGLU_FRONT_WARP
+    } else if constexpr (FRONT_WARP) {
+      // (native_expert_front2) warp 2 polls every pair and builds the whole record (no CTA barrier); warp 1
+      // copies the x_q scale chunks to tensor memory under that poll and both issuers wait for that copy, so
+      // the barrier below publishes everything and no warp waits after it
+      if (warp == 2) {
+        swiglu_moe::poll_record_warp<RES>(buf_at<unsigned long long const>(g, PAIRS::buf));
+      } else if (warp == 1 || warp == 6) { // both issuers, as before the closing barrier
+        if (warp == 1) {
+          mbar_wait(rt.misc0, 0);
+          fence_after();
+          if (lane == 0) {
+            for (int kt = 0; kt < KT_LAT; kt++) {
+              cp_sf(L.tb + swiglu_moe::TM_ZQ + 4 * kt, L.base + OFF_ZQ_SF + kt * SF_CHUNK);
+            }
+            tc_commit(rt.misc0 + 16);
+          }
+        }
+        mbar_wait(rt.misc0 + 16, 0);
+        fence_after();
+      }
     } else if (warp >= 2 && warp <= 5) { // one pair per epilogue thread, polled during the wait
+#else
+    } else if (warp >= 2 && warp <= 5) { // one pair per epilogue thread, polled during the wait
+#endif
       unsigned long long const *pairs = buf_at<unsigned long long const>(g, PAIRS::buf);
       for (int i = threadIdx.x - 64; i < RES::NPAIR; i += 128) {
         swiglu_moe::poll_route_pair<RES>(pairs, i);
@@ -1513,6 +1712,29 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
     }
     __syncthreads();
     asm volatile("fence.proxy.async.global;" ::: "memory");
+#if SWIGLU_FRONT_WARP
+    // (native_expert_front2) the barrier above is the whole front: it publishes the ring, the record and the x_q
+    // scales in tensor memory, and no warp waits for anything more before its queue
+    if constexpr (FRONT_WARP) {
+      if (threadIdx.x == 0) {
+        hmk[0] = gtime(); // record built, scale chunks in tensor memory (both before the barrier)
+        hmk[1] = hmk[0];
+        hmk[2] = hmk[0]; // close: the barrier above
+#if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
+        ph[2] = hmk[2];
+        ph[3] = hmk[2];
+        swk[0] = hmk[0];
+        swk[1] = hmk[0];
+        swk[2] = hmk[0];
+        swk[3] = hmk[0];
+#endif
+      }
+#if defined(STATIC_TIMING_BUILD) && defined(MOE_FRONT_STAMPS)
+      if (threadIdx.x == 0 && L.stage_stamps) L.stage_stamps[0] = hmk[0];
+#endif
+      L.ring_relaid = true;
+    } else {
+#endif
 #if SWIGLU_FRONT_HOIST >= 2
     if constexpr (RES::MEGA_ROUTE && RES::NPAIR <= 32) {
       if (threadIdx.x == 0) hmk[0] = gtime(); // record built inside the wait
@@ -1581,6 +1803,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
       swk[3] = hmk[2];
 #endif
     }
+#if SWIGLU_FRONT_WARP
+    }
+#endif
   }
 #endif // SWIGLU_FRONT_HOIST
 #if defined(STATIC_TIMING_BUILD) && defined(MOE_FRONT_STAMPS)
@@ -1596,9 +1821,19 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
 #else
 #define MOE_OUT_ARGS , nullptr, nullptr, nullptr
 #endif
+#if SWIGLU_FRONT_WARP
+  // (native_expert_front2) with the warp-built front nothing is left to join: this barrier would only couple the
+  // loaders to the slower warps again
+  if constexpr (!FRONT_WARP) {
+    if (threadIdx.x == 0) {
+    }
+    __syncthreads();
+  }
+#else
   if (threadIdx.x == 0) {
   }
   __syncthreads();
+#endif
   swiglu_moe::run_dynamic<RES>(g,
                                maps,
                                buf_at<float>(g, SELF::buf),
