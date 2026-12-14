@@ -26406,3 +26406,117 @@ of blocks 17 and 32 come from the routing; the draft span's composition.
 from the checkpoint's shapes, not measured traffic.
 
 **Verdict: progress** (the table the next levers are chosen from).
+
+### 13.ar.582 Register-resident indexer top-k passes correctness but regresses 3.5 percent in monitored idle-context A/B
+
+**Configuration and artifacts.** B=1, TP8 on eight B300 GPUs, T=6, gamma=5,
+approximately 28K context, the current default of 13.ar.578. Candidate
+`DSV41_STATIC_IT_REG=1` retains packed 16-bit selection keys in thread registers
+instead of repeatedly scanning them in shared memory. The default is `0`.
+Full and strict correctness artifacts are in `runs/native_indexer_topk/`.
+The new timing runner is
+`runs/tools/run_topk_idle_20261214.py`; results, source hashes, admission diff,
+per-process monitoring and per-arm qualification are in
+`runs/native_topk_idle_20261214T015751Z/`.
+
+**Correctness.** The candidate passed independent spec130 (560 IDs, serial
+prefix equal, 130 blocks, 424/650 accepted) and strict80 (80/80 blocks on all
+eight ranks). Each gate's 8,425 dumps and both spec records match their default
+references. The top-k index lists were not directly dumped in those gates;
+the complete list was checked by a CPU model in 1,792 cases, including 1,047
+threshold-tie cases. Downstream attention tensors match byte-for-byte.
+
+**Timing method.** Following the user's 2026-12-14 instruction to leave the
+neighbour alone while it is not occupying SMs, two existing VLLM worker
+contexts were retained. This is **idle-neighbour-context timing, not a
+zero-context exclusive capture**. Their PID identities and start times were
+recorded; preflight `nvidia-smi pmon` and continuous 1 Hz per-process SM and
+memory activity sampling reported zero activity from both neighbour workers
+throughout each arm. Before/after GPU PID sets and source hashes were unchanged.
+Only the existing gate's rejection of those two exact idle PIDs was relaxed in
+private copies; numerical checks, the quiet-GPU admission checks and the
+before/after context check remained. No neighbour process was signalled and
+no system service or configuration was changed. The hourly saturation window
+was excluded. One baseline followed by two candidate processes, blocks 16-111,
+96 measured blocks, 409 emitted tokens per measured window, profiler off:
+
+| Arm | tok/s | Block median | Block p90 | Verify median |
+| --- | ---: | ---: | ---: | ---: |
+| A1, default | 757.86 | 5.542 ms | 5.586 ms | 4.522 ms |
+| T1, register keys | 730.91 | 5.730 ms | 5.808 ms | 4.711 ms |
+| T2, register keys | 731.64 | 5.720 ms | 5.801 ms | 4.713 ms |
+
+All three arms exited zero and retained the 560-ID/424-accepted correctness
+contract. The p90 above is read from the result artifacts, not inferred from
+median differences. The candidate is approximately 3.5 percent slower and is
+not made a default. Its code remains default-off while a TMEM alternative is
+prepared privately.
+
+**Why it could be wrong.** One baseline and two adjacent candidates, not an
+interleaved multi-pair series. Per-process activity is sampled at 1 Hz and
+cannot prove the absence of every sub-sample burst. Retained contexts can also
+affect cache/power state even when idle; both configurations used the same
+contexts. Register pressure or spills are plausible causes of the regression,
+not demonstrated causes: earlier compilation reported a larger stack frame,
+but this experiment did not isolate the responsible instructions.
+
+**Verdict: negative result** for this register-resident implementation; the
+default stays approximately 756-758 tok/s. A smaller scan count is not itself
+evidence of lower whole-loop latency.
+
+### 13.ar.583 Five-row draft stages regain exact proposals after fixing shared-window-table ownership; full and strict gates pass, speed unmeasured
+
+**Configuration and scope.** `DSV41_SPEC_DRAFT_SMALL_GRID=1`, default off,
+builds the six draft stage kernels from `layer_module(5)`, while target verify
+stays T=6. Draft attention task counts change from 320 to 308, the first two
+draft MoEs from 341 to 333 and the head MoE from 712 to 688. Six-row prefix-KV
+writer stand-ins are retained because one commit may include five accepted
+drafts and a bonus token. Integration changes include T=5 compilation guards,
+16-byte padding of route-pair reset buffers and the writer/table stand-ins.
+No performance gain is claimed for these task-count reductions.
+
+Earlier complete runs emitted a valid serial prefix but failed the acceptance
+contract: 263 IDs, 127/650 accepted, with different proposals in every block.
+Those are failures, not new baselines. Several earlier attempts also stopped
+during start-up; their corrections alone did not establish numerical parity.
+
+**First concrete divergence and minimal fix.** Actual five-row `StaticAttn`
+objects never received `tables_shared=True`. Warm-up/refill set that attribute
+only on their separate six-row writer stand-ins. During graph capture,
+`StaticAttn.run` therefore called `window_tables` and overwrote DraftHead's
+shared-ring tables. At positions 27993-27997, intended KV write locations
+`[128,129,130,131,132]` became `[89,218,347,476,605]`.
+The minimal fix adds `_d.tables_shared = True` inside the existing opt-in cache
+block, immediately after its `_rb("window_cache", ...)` call. Opt-out behaviour
+is unchanged. The CPU regression executes the actual source block with fake
+stages: old source fails table ownership, fixed source passes both enabled and
+disabled configurations. Replacement is atomic and preserves unrelated edits.
+
+This retracts the earlier unproven suspicion that cache rebinding left stale
+tensor maps: `static_host_rebind` in `host.cuh:989-1015` updates both bindings
+and matching tensor maps. It also corrects the earlier diagnostic reference:
+`compare_with_six` did not advance x6/R6 between MoE stages, so its post-stage-0
+comparisons were not a valid reference chain. Neither diagnostic flaw is used
+as acceptance evidence below.
+
+**Validation after the ownership fix** (shared board, correctness only):
+
+| Check | Result | Artifact |
+| --- | --- | --- |
+| Independent full gate | 560 IDs, serial prefix equal, 130 blocks, 424/650 accepted | `runs/e2e40_fmlalink_1uoutf7i.ua7aYO` |
+| Full dump/record comparison | 8,425/8,425 dumps identical, both spec records identical | `runs/native_draft_recover/full_20261214T021128Z/summary.json` |
+| Strict gate | 80/80 blocks pass on all eight ranks | `runs/e2e40_fmlalink_io01o9_4.9KjPtS` |
+| Strict dump/record comparison | 8,425/8,425 dumps, both spec files and both audit files identical | `runs/native_draft_recover/strict_20261214T021702Z/summary.json` |
+
+Both gates exited zero, with no timeout and no leftover rank processes.
+The correction therefore restores the exact proposals, acceptance and audited
+committed state for this fixture. The feature remains uncommitted/default-off
+pending performance work; the user has prioritised all correctness checks
+before further timing.
+
+**Why it could be wrong.** One full/strict pair at the fixed TP8, gamma=5
+fixture. Startup guards and non-default configurations have not all been
+exercised. Matching proposals/state do not imply a speed gain. The regression
+and gate scripts live under `runs/native_draft_recover/prepared/`.
+
+**Verdict: progress** (correctness recovered; no timing result).

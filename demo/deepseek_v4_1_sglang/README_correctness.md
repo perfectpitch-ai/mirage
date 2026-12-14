@@ -417,6 +417,15 @@ against 727.40 (verify 4.66 ms), outputs bit-identical.
 The hyper-connection combine computes the part of its output that needs no other GPU's sum before it
 waits for the sums (`DSV41_STATIC_HC_EPI_EARLY`, default since FINDINGS 13.ar.578): 755.83 and
 756.08 tok/s against 734.56 (verify 4.52 ms), outputs bit-identical.
+
+**Pending candidates (FINDINGS 13.ar.582-583).** Five-row draft stages
+(`DSV41_SPEC_DRAFT_SMALL_GRID=1`, uncommitted and default off) now pass both
+correctness gates and byte comparisons after a shared-window-table ownership
+fix; they have not been timed. The register-resident top-k candidate
+(`DSV41_STATIC_IT_REG=1`, default off) passed correctness but measured
+730.91/731.64 tok/s against 757.86 (TP8, B=1, approximately 28K context,
+blocks 16-111; unchanged idle neighbour contexts monitored at 1 Hz, not
+zero-context exclusive). It is not enabled by default.
 **No 2500 tok/s result is claimed.**
 
 Precision on the default path with no switch set: independent spec130
