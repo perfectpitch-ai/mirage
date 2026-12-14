@@ -27544,3 +27544,82 @@ gain is small and not a paired/repeated proof of a causal speedup (B-only rule:
 no A), but the user directed it be enabled by default on the ground that a
 small gain is still a gain. Default changed from off to on here; no other
 behaviour touched. 2500 tok/s not reached.
+
+### 13.ar.601 Post-verify side stream: tables and commit under the main_x GEMM, bit-identical, 769.40 tok/s B-only (no promotion)
+
+**What was measured.** Commit-path hotspot attribution plus one dependency-chain
+change. B1/TP8/eightB300, target T6/gamma5, approximately 28K, 130 blocks
+(16-111 measured), profiler window as in gate DSV41_TC_MEASURE. Prior NCU and
+bit-test from the interrupted session are included here
+(`runs/native_ncu_postverify_proj_20261214/`). New run root
+`runs/native_postverify_side_20261214T084526Z/` (audit + full + strict) and
+`runs/native_postverify_side_bonly_20261214T085652Z/` (B-only). Model runs
+`e2e40_postverify_side_audit_20261214T084526Z.v0wXy9`,
+`e2e40_fmlalink_ylp_jorn.SNhNj4` (full),
+`e2e40_fmlalink_fol68dve.wLYLiw` (strict),
+`e2e40_fmlalink_wb7o24f0.rePRWj` (B-only timing).
+
+**Post-verify hotspot numbers (nsys `native_profile_771_20261214T041525Z`).**
+of a 228.5 us post-verify wall: hidden projection
+`sgemm_largek_lds64` 128.1 us (cuBLAS large-K FP32, Tensor Active 0%, SM issue
+30.5%, DRAM read 31%), RMS+copies+hist about 20 us, draft tables about 33 us,
+target commit `_commit_dev` 2.8 us, three prefix-KV writers 45 us (3 x about
+1.6 us reset + 11 us layer_kernel). NCU of that GEMM (`full_proj.ncu-repz`,
+41 passes): Duration 133 us, Memory 58.8%, Compute 38.8%, grid (80,1,10)x(32,4,1)
+only **0.34 waves**, short-scoreboard (SMEM) 36% of stalls, 12% of FP32 peak. It
+is under-filled and memory/latency shaped, not a compute wall. Isolated harness
+`proj_repro.py` bit-test: rows of an M=6 product are **not** bit-identical to
+the M=n product (max_abs up to 1.8e-3; split-K differs per M), so always
+dispatching M=T and slicing is closed for the exact gate.
+
+**The change** (`device_chain_graph.py`, `DSV41_POSTVERIFY_SIDE_STREAM`, default
+0). The draft stages' pos/window tables and the target commit read only
+pos_dev/k_dev, not the projection. They ride a side stream under the GEMM; the
+three prefix-KV writers still wait for xf and for those tables. Same kernels,
+same values, same order on each stream; only the cross-stream overlap is new.
+Refactor into `_fill_tables_commit` / `_project_rows` / `_run_writers` keeps the
+single-stream path byte-for-byte the old sequence.
+
+**Correctness.**
+- Unit: multi-stream CUDA-graph capture equals single-stream on mx/pos/tables
+  for n=1,3,6 (`/tmp/pv_side_unit.py`, GPU0).
+- Device-chain post-verify audit (`DSV41_DEVICE_CHAIN_AUDIT=1`, 24 blocks):
+  blocks 0-11 **post-verify audit bit-equal** for accepted counts 2,3,4,5,6
+  against the eager commit+prefix-KV path (mx, window_cache, cmp_state).
+- Full gate rc0: 560/560 IDs, serial prefix equal, 424/650 accepted, 130
+  records, spec_blocks identical to spanbase.
+- Strict gate rc0: 80/80 all-rank blocks pass.
+- Full-run legacy dumps **8,425/8,425 byte-identical** to the default reference
+  `e2e40_moeready_full_4183274.AA6Lg8`. Full vs strict differ in the 64
+  index-layer `buf_scores` files both before and after this change: a known
+  strict-audit path artifact, not this diff.
+
+**Timing (B-only, no A, no pairs).** 769.40 tok/s, block median 5.405 ms,
+p90 5.468 ms, verify median 4.424 ms
+(`e2e40_fmlalink_wb7o24f0.rePRWj`, idle skyhappy context 4027180 stable and
+unobserved). Earlier default references: 771.71 / 771.89 tok/s (13.ar.593-594).
+
+| Arm | tok/s | Block median | Verify median |
+| --- | ---: | ---: | ---: |
+| default (earlier reference) | 771.71 | 5.41 ms | 4.41 ms |
+| side-stream B (this entry) | 769.40 | 5.405 ms | 4.424 ms |
+
+**Verdict: negative result for promotion.** The dependency fact is real (36 us
+of the post-verify critical path does not read the GEMM output) and the
+implementation is bit-identical and gate-clean, but a single B-only run does not
+show a throughput win (-0.3%, inside the board's drift). Default stays
+`DSV41_POSTVERIFY_SIDE_STREAM=0`. No 2500 tok/s claim.
+
+**Why it could be wrong / unmeasured.** One B-only sample cannot separate a
+0.7% effect from drift; the user forbids A arms and repeats. No nsys of the
+side-stream graph was captured, so actual kernel overlap (versus serialized
+streams) is inferred from the launch structure, not measured. Small elementwise
+kernels on a side stream may not issue under a GEMM that already has 87% SM
+active. The 33 us table path may include launch tails that do not hide.
+
+**Path to a real commit-path win (open).** The GEMM itself is 128 us at 0.34
+waves and 12% of FP32 peak; overlapping 36 us around it cannot move a 5.4 ms
+block. A bit-identical GEMM fill (e.g. N-split tiles with the same per-element
+K order) or a shorter host gap (about 97 us between verify drain and
+post-verify replay, 13.ar.566) are the only commit-path pieces large enough to
+matter.

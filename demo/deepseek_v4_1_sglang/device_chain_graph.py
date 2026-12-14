@@ -9,6 +9,8 @@ draft KV tables -> three prefix-KV writers, one CUDA Graph per accepted-row
 count (1..6). Every operator keeps the eager path's shape and order, so the
 arithmetic is the eager arithmetic; only the host dispatch disappears.
 """
+import os
+
 import torch
 
 
@@ -113,6 +115,13 @@ class PostVerify:
         # DSV41_SPEC_EAGER_GRAPHS (pinned=True): position and k reach the graph through one pinned pair that
         # the graph copies to the device, instead of two host launches before every replay.
         self.pin = torch.zeros(2, dtype=torch.int32, pin_memory=True) if pinned else None
+        # DSV41_POSTVERIFY_SIDE_STREAM (default off): the draft tables and the target commit do not read
+        # the projection, so they ride a side stream under the 128 us main_x GEMM. The three prefix-KV
+        # writers still wait for xf (the GEMM RMS) and for those tables. Same kernels, same values.
+        self.side_stream = None
+        self.side_on = os.environ.get("DSV41_POSTVERIFY_SIDE_STREAM", "0") == "1"
+        if self.side_on:
+            self.side_stream = torch.cuda.Stream(device=dev)
 
     def _fill_qd6(self):
         hid = self.mx.shape[1]
@@ -122,20 +131,9 @@ class PostVerify:
         s = torch.exp2(torch.ceil(torch.log2(m.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448.0)))
         self.qd6.copy_(((m / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * s).reshape(z.shape))
 
-    def _launch(self, n):
+    def _fill_tables_commit(self, n):
+        """Draft stages pos/window tables and the target commit. Reads only pos_dev/k_dev."""
         dev = self.pos.device
-        if self.pin is not None:
-            self.pos_dev.copy_(self.pin[0:1], non_blocking=True)
-            self.k_dev.copy_(self.pin[1:2], non_blocking=True)
-        if not self.precomputed:
-            self._fill_qd6()
-        mx = self.qd6[:n] @ self.w_proj.t()
-        mx = (mx * torch.rsqrt(mx.square().mean(-1, keepdim=True) + self.eps) * self.mn_w).bfloat16()
-        self.mx[:n].copy_(mx)
-        self.xf[:n].copy_(self.mx[:n])
-        self.xf[n:].copy_(self.mx[n - 1:n])
-        self.hist.index_copy_(0, (self.hcnt + torch.arange(n, device=dev)) % self.hist.shape[0], self.mx[:n])
-        self.hcnt += n
         base = self.pos_dev + (n - 1)
         self.pos.copy_(base.expand(self.pos.numel()))
         self.pos[:n].copy_(self.pos_dev + torch.arange(n, dtype=torch.int32, device=dev))
@@ -149,12 +147,53 @@ class PostVerify:
                 d.w["draft_rows"].fill_(-1)
                 d.w["draft_history_len"].zero_()
         self.commit.run_device(self.pos_dev, self.k_dev)
+
+    def _project_rows(self, n):
+        """Accepted-row main_x: the cuBLAS large-K GEMM plus RMS in the eager path order."""
+        dev = self.pos.device
+        mx = self.qd6[:n] @ self.w_proj.t()
+        mx = (mx * torch.rsqrt(mx.square().mean(-1, keepdim=True) + self.eps) * self.mn_w).bfloat16()
+        self.mx[:n].copy_(mx)
+        self.xf[:n].copy_(self.mx[:n])
+        self.xf[n:].copy_(self.mx[n - 1:n])
+        self.hist.index_copy_(0, (self.hcnt + torch.arange(n, device=dev)) % self.hist.shape[0], self.mx[:n])
+        self.hcnt += n
+
+    def _run_writers(self):
+        dev = self.pos.device
         self.kv.xf.copy_(self.xf)
         self.kv.pos.copy_(self.pos)
         stream = torch.cuda.current_stream(dev).cuda_stream
         for w in self.writers:
             w.sk.reset_state_mode(stream, 0)
             w.run(self.kv.xf, self.kv.pos)
+
+    def _launch(self, n):
+        dev = self.pos.device
+        if not self.side_on:
+            if self.pin is not None:
+                self.pos_dev.copy_(self.pin[0:1], non_blocking=True)
+                self.k_dev.copy_(self.pin[1:2], non_blocking=True)
+            if not self.precomputed:
+                self._fill_qd6()
+            self._project_rows(n)
+            self._fill_tables_commit(n)
+            self._run_writers()
+            return
+        # Side stream: pin pair -> tables -> commit, under the projection on the default stream.
+        cur = torch.cuda.current_stream(dev)
+        side = self.side_stream
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            if self.pin is not None:
+                self.pos_dev.copy_(self.pin[0:1], non_blocking=True)
+                self.k_dev.copy_(self.pin[1:2], non_blocking=True)
+            self._fill_tables_commit(n)
+        if not self.precomputed:
+            self._fill_qd6()
+        self._project_rows(n)
+        cur.wait_stream(side)
+        self._run_writers()
 
     def run(self, n, position, k):
         """n accepted rows (k+1) at `position`. Returns True when the work was
