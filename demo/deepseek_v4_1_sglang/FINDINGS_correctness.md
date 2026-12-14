@@ -27667,3 +27667,86 @@ scratch binding.
 
 **Why it could be wrong.** The fixed path was gated with wob on; the default path
 with wob off was not gated again on its own. The wob B-only timing is still pending.
+
+### 13.ar.604 Expert weight L2 prefetch: bit-identical, B-only 757.41 tok/s against 773.68, default off
+
+**What was measured.** One candidate for the routed experts of the MoE layer kernel
+(`swiglu_moe_experts.cuh`), switch `DSV41_STATIC_EXPERT_L2_PREFETCH=1` (default off): the idle
+epilogue warps issue L2 prefetches for the weight boxes of each queue entry's later ring
+stages. No load, MMA, tile or arithmetic change. B1/TP8/eightB300, T6, ~28K, 130 blocks,
+16-111 measured, B-only on an empty board (the co-tenant jobs were stopped before and
+restarted after).
+
+| Arm | tok/s | Block median | Block p90 | Verify median |
+| --- | ---: | ---: | ---: | ---: |
+| default (reference, 13.ar.599 / 13.ar.602-class runs) | 773.68 | 5.41 ms | 5.47 ms | 4.41 ms |
+| expert L2 prefetch (this entry) | 757.41 | 5.5266 ms | 5.5934 ms | 4.5275 ms |
+
+Run `runs/native_bonly_expert_l2_prefetch_20261214T151704Z`, model `e2e40_fmlalink_y9avlzff.Eqgaz1`,
+qualified (no co-tenant activity, identities stable, source stable). Artifacts and gate logs:
+`runs/native_expert_l2pf/`.
+
+**Correctness (switch on).** Full gate rc=0, 560 IDs equal to the serial prefix, 130 blocks,
+424/650 accepted (`e2e40_fmlalink_eybhzs8k.gzhLSv`); strict80 80/80 all-rank
+(`e2e40_fmlalink_3xiwqbn8.TmKq48`); legacy dumps of the full run 8425/8425 byte-identical. With the
+switch off the MoE kernel's PTX is identical to the pre-edit build.
+
+**Verdict: negative result.** About 2 percent slower; the verify span is about 0.11 ms longer.
+Default off.
+
+**Why it could be wrong.** One B-only run; the reference is an earlier default run of the same
+source class (771.71 to 774.36 in four default-like runs), so the 2 percent is outside the
+run-to-run spread but was not paired.
+
+**What it says about the operator.** The per-entry analysis in `runs/native_expert_l2pf/` infers
+from the stamps that a ring stage costs about 0.35 us in the expert node against 0.07-0.15 us in
+the dense GEMM nodes, whose weights sit in L2. If HBM latency limited the ring, prefetching later
+stages should have shortened it. It lengthened the verify span, so either the stage cost is the
+load/MMA/barrier handshake itself, or the prefetches took L2 capacity other nodes needed. Which of
+the two is not yet measured.
+
+### 13.ar.605 Wait split of layer 10's two kernels: weights, input waits, own work, and the cross-rank waits
+
+**What was measured.** Default-off stamps (`DSV41_STATIC_WAIT_SPLIT=1`, 32 extra slots a task) in
+the real default loop, model run `e2e40_fmlalink_pakqe4fi.M9yZ2G` (gate rc=0, 560 IDs, 424/650),
+blocks 16, 17, 32, 64, all 8 ranks, layer 10. Medians in microseconds; completion times are from
+the rank's first task entry. Instrumentation build: attribution only, no tok/s. Tables:
+`runs/native_verify_wait_split_20261214T131320Z/table_run3.md`, `combine_ranks_run3.md`.
+
+Attention kernel (completion time in brackets): x_q quant [2.1]; query projection [8.1] (first
+weight stage issued 1.5 us after entry, stages landing 3.55, MMA 0.61); q_norm [9.8] (5.15 waiting
+for the projection, 1.0 own); q_up [13.3] (landing 2.11, MMA 0.64); kv projection [10.7] (entry to
+first weight stage 4.19, landing 4.45, MMA 0.61); sparse_attn [29.0] (about 15 us of own work a
+split: QK 2.0, softmax 0.9 or 3.4, PV 1.2, polling the other splits 3.5, merge and quantize 2.9);
+wo_a [34.2] (14.61 waiting for sparse_attn, landing 3.27, MMA 0.19); wo_b [38.3] (21.60 waiting
+for wo_a, landing 0.96, MMA 0.19); sum_store [39.1] (2.4 waiting for wo_b, 0.7 own);
+hc_post_combine [46.7].
+
+MoE kernel: router [4.4]; topk_route [7.1]; routed experts [36.7]; sum_store [38.6] (4.74 waiting
+for this rank's own experts); hc_post_combine [45.5].
+
+Cross-rank, from the calibrated clocks (eight offsets and one transfer time solved from 56
+send/landing pairs; ranks within about 2 us of each other cannot be ordered):
+
+| Part | Attention kernel | MoE kernel |
+| --- | ---: | ---: |
+| each rank's last send, relative to the slowest rank | within 2.9 us | within 2.9 us |
+| last sender | differs by block (7, 1, 2, 6) | differs by block (1, 1, 2, 6) |
+| poll begins before the slowest rank's last send | 0 to 2.1 | 4.5 to 10.1 |
+| poll begins to all ranks' sums landed | 2.4 to 3.1 | 6.4 to 10.0 |
+| own work before and after the landing | about 6 in total | about 6 in total |
+
+**Reading.** The arithmetic along the attention chain is small (the five GEMMs' MMAs total about
+2.2 us); the chain's time is data landing, each task's start-up before its first weight request,
+sparse_attn's internal steps, and the two combines. In the MoE kernel nearly the whole combine wait
+is the wait for the slowest rank's routed experts, and which rank is last changes from block to
+block. In the expert node the spread follows which CTA takes a second first-stage item, not which
+expert is served: every rank serves the same experts (the target build's expert node is the plain
+TP8 shard layout, 320 intermediate columns a rank; the balanced-EP build is not what the gate
+compiles).
+
+**Verdict: measurement report.** No default changed.
+
+**Why it could be wrong.** Instrumentation build; one layer; weight and input transfers land in
+the same stage and are not separated; the issuer's time inside its issue calls mixes waiting and
+issuing; per-thread stamps include that thread's skew where no barrier separates them.
