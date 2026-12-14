@@ -27138,3 +27138,49 @@ correctnessdoesnotprovebenefit. Samefixedmodeltrajectoryandfiniteepochtests
 arenotallpossibleschedules. Pre-existingGPU0contexthadunavailableprocess
 metrics;noadditionalforeignactivityobserved,butnotexclusiveperformanceproof.
 621.0schainruntimeisnotakernelbenchmark.No neighbour was signalled.
+
+### 13.ar.593 First paired score/top-k timing:759.64 vs771.71tok/s; repeats deferred at stress boundary
+
+**What was measured.** After fourindividualfull/strictgates passed, freeze all
+candidate source files and compare only `IS_FUSED_TOPK=0/1`; sparsepipeline,
+WOAproducerquant,MoEready,IT_REG,IT_TMEM,draftT5 areexplicitly0; expertfront1.
+B1/TP8/eightB300,targetT6/gamma5,approximately28Kcontext,full130blocks with
+blocks16-111 measured (96blocks,409emittedtokens), noNsight/profiler. Parent
+one-job series,stableidle-neighbourcontexts,1HzpmonplusNVMLtimestampedprocess
+utilizationsampling,sourcehashes and before/afteridentitychecks.
+
+Artifacts: `runs/native_fusion_ab_score_20261214T054031Z/`,
+`results.json`, per-armqualification, pmon/NVMLlogs andfrozenhashes.
+Runner `runs/tools/run_fusion_ab_20261214.py score`.
+
+| Arm | tok/s | Blockmedian | Blockp90 | Verifymedian | Draftmedian |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A0 currentdefault |771.710|5.420ms|5.478ms|4.416ms|0.779ms|
+| B0 scorelastfinisher+topk |759.635|5.485ms|5.536ms|4.487ms|0.789ms|
+
+Both arms passedindependent560IDs/424of650/130blockrecords and monitoring
+qualification (noobservedneighbouractivity,stableidentities/source,emptyowned
+cleanup). NVMLreturned2008and2831timestampedprocesssamples,respectively;
+pmon'sunavailable`-`valueswerenotrelabelledzero. Pre-existingGPU0context
+remained. Thisisidle-contextqualified,notzero-contextexclusivityorsubsecond
+proof. Noservicesorclockschanged,noprocessofanotheruserwassignalled.
+
+**Verdict: progress, provisional negative result.** B0is1.565%slower thanA0,
+withverifymedian70.2uslongerandblockmedian64.7uslonger. Sincegain/regression
+iswithin3%threshold, prewrittenrule requests twoadditionalinterleavedpairs
+BA/AB ratherthanpromoting/revertingononesample. Correctnessdoesnotguarantee
+thatremovingstandalonetopktasksreducescriticalpath; thispairdemonstrates no
+speedbenefit. No attribution to smallspilldelta is proven. DefaultstaysOFF.
+
+At05:52:02UTC,bothcompletedresultswerealreadysavedandqualified; therunner
+then refusedtostartthenextarmbecause itwasoutside safe scheduled-stress
+launchwindow. ItsnonzeroexitdoesnotinvalidateA0/B0orindicatekernelfailure.
+Aresume-onlyscript retainsA0/B0andexactfrozenhashes, startsB1/A1/A2/B2only
+afterreadmissionoutsidethehourlystresswindow, withboundedwaitandcleanup.
+`run_fusion_ab_resume_20261214.py score <same-run-dir>`; oldarmsarenotrerun.
+
+**Why it could be wrong.** Oneadjacentpaircannotdistinguish1.56%effectfrom
+drift; draftspanalsomovedslightly. Laterdefault-offsourceintegrationchanges
+code-layoutcontextversusoldercorrectnessbuilds,butA/Bhereusetheexactfrozen
+samesourceandfulloutputcontract. Repeatsonlyqualifyifmonitoring/source/
+identitycheckscontinuepass. No2500tok/sornewdefaultspeedisclaimed.
