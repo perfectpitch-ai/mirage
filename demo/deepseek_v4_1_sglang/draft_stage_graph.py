@@ -58,7 +58,9 @@ class DraftStageGraph:
             x=moe.w['x_out'];R=moe.w['streams_out'].view(moe.T,4,5120)
         return self.moes[-1].w['logits']
 
-    def run(self,x,R,prepared=False,tail=None,head=None,after_tail=None,reset_queued=False):
+    def run(self,x,R,prepared=False,tail=None,head=None,after_tail=None,reset_queued=False,wait=True):
+        # wait=False (DSV41_SPEC_EAGER3_EARLY_DRAFT): queue the head/tail and after_tail but do not
+        # synchronize here; wait_draft() later waits for the draft graph alone (the same event).
         # reset_queued (DSV41_SPEC_EAGER_GRAPHS=3): the caller already put this block's reset fill and its
         # rendezvous on the stream, so they are not repeated here (the capture launches still reset)
         # (13.ar.465) prepared=True: the caller already filled x/R
@@ -118,7 +120,8 @@ class DraftStageGraph:
                 self.reset()
             self.tail_graph.replay()
             if after_tail is None:
-                torch.cuda.synchronize(self.device)
+                if wait:
+                    torch.cuda.synchronize(self.device)
             else:
                 # DSV41_SPEC_EAGER_GRAPHS=3: the step barrier's stand-in, then the next step's generation bump
                 # and step reset (with its rank rendezvous) go on the stream right behind the draft graph,
@@ -128,7 +131,8 @@ class DraftStageGraph:
                     self._e3_ev=torch.cuda.Event()
                 self._e3_ev.record(torch.cuda.current_stream(self.device))
                 after_tail()
-                self._e3_ev.synchronize()
+                if wait:
+                    self._e3_ev.synchronize()
             if _ev:
                 self._ev[1].record(); self._ev[1].synchronize()
                 self._ev[2].write('{"replay_ms": %.3f}\n' % self._ev[0].elapsed_time(self._ev[1])); self._ev[2].flush()
@@ -138,6 +142,12 @@ class DraftStageGraph:
             self._ev[1].record(); self._ev[1].synchronize()
             self._ev[2].write('{"replay_ms": %.3f}\n' % self._ev[0].elapsed_time(self._ev[1])); self._ev[2].flush()
         return self.moes[-1].w['logits']
+
+    def wait_draft(self):
+        """DSV41_SPEC_EAGER3_EARLY_DRAFT: the wait run() skipped (wait=False). Draft graph alone."""
+        ev = getattr(self, "_e3_ev", None)
+        if ev is not None:
+            ev.synchronize()
 
 
 class DraftHead:

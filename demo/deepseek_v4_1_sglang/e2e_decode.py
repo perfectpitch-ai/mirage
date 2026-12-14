@@ -1433,6 +1433,13 @@ for L in range(a.layers):
                 _hk = DraftHead(_pk, _atts, T, _W_TAB, _get_device_chain(globals()["_VERIFY_PREP_GRAPH"]).pre, dev)
                 globals()["__DRAFT_HEAD"] = _hk
             # the host half: one pinned row and the pinned hash prefix; the graph does the rest
+            if _EARLY_DRAFT["armed"]:
+                # DSV41_SPEC_EAGER3_EARLY_DRAFT: the previous block's post-verify queued head+tail already
+                _EARLY_DRAFT["armed"] = False
+                _dg = _draft_graph[0]
+                _dg.wait_draft()
+                _EARLY_DRAFT["done"] = True
+                return _dg.moes[-1].w["logits"]
             if _HEAD_IN_POST["on"] and _HEAD_IN_POST["armed"]:
                 # DSV41_SPEC_HEAD_IN_POSTVERIFY: the previous block's post-verify graph ended with the head's work,
                 # from the same four numbers (_eager3_post_verify); the tail graph replays alone
@@ -3089,6 +3096,12 @@ _SPEC_GRAPH_NODES = os.environ.get("DSV41_SPEC_GRAPH_NODES", "0") == "1"
 # DSV41_SPEC_HEAD_IN_POSTVERIFY_CHECK=1: that path also computes the head's four numbers the default way a block
 # later and asserts they are the ones the graph used.
 _SPEC_HEAD_IN_POSTVERIFY = os.environ.get("DSV41_SPEC_HEAD_IN_POSTVERIFY", "0") == "1"
+# DSV41_SPEC_EAGER3_EARLY_DRAFT=1 (default off): queue the next block's draft head+tail at the end of
+# _eager3_post_verify (right behind the draft reset), instead of after the loop's bookkeeping. The stream
+# order is unchanged; only the host wait moves to draft_forward. Fills the GPU-idle gap between the draft
+# reset's rendezvous and the draft head (measured 26-400 us a block, the loop's Python under the reset).
+_SPEC_EARLY_DRAFT = os.environ.get("DSV41_SPEC_EAGER3_EARLY_DRAFT", "0") == "1"
+
 # DSV41_SPEC_MARKOV_KERNEL=1 (default off): the five Markov steps of the pre-verify work are five kernel launches
 # (preverify_fused.py: the product over the head, the add, the argmax and the next row in one kernel) in torch.mv's
 # own order of additions, so bit-identical. "2" is a faster order that is not bit-identical. Works with or without
@@ -3096,6 +3109,9 @@ _SPEC_HEAD_IN_POSTVERIFY = os.environ.get("DSV41_SPEC_HEAD_IN_POSTVERIFY", "0") 
 _SPEC_MARKOV_KERNEL = os.environ.get("DSV41_SPEC_MARKOV_KERNEL", "0")   # "1": exact order; "2": the faster order
 assert _SPEC_MARKOV_KERNEL in ("0", "1", "2"), "DSV41_SPEC_MARKOV_KERNEL: 0, 1 or 2"
 _HEAD_IN_POST = {"on": False, "armed": False, "wrapped": False}
+# DSV41_SPEC_EAGER3_EARLY_DRAFT: shared state (module scope) between the spec loop's post-verify hook and
+# _draft_forward_graphed (different nested scopes).
+_EARLY_DRAFT = {"armed": False, "done": False}
 
 
 def _eager3_step_rendezvous():
@@ -4893,6 +4909,27 @@ if _GEN_N > 0:
             globals()["_EAGER3_RESET_DONE"] = True
             globals()["_EAGER3_DRAFT_RDV_DONE"] = True   # step() skips its barrier once (the stand-in is ahead)
 
+        def _early_draft_launch(_P, _out, _k):
+            """DSV41_SPEC_EAGER3_EARLY_DRAFT: queue this block's already-prepared next draft (the head inputs
+            _head_into_post_verify writes) without waiting. The loop's bookkeeping then runs under the draft."""
+            _hk = globals().get("__DRAFT_HEAD")
+            _dg = _draft_graph[0] if _draft_graph else None
+            if _hk is None or _dg is None or getattr(_dg, "tail_graph", None) is None:
+                return False
+            if _HEAD_IN_POST["on"]:
+                return False   # the head is already the end of the post-verify graph
+            _Pn = int(_P) + int(_k)
+            _hist = [p for p, _ in _DHIST if p < _P] + list(range(_P, _Pn + 1))
+            _keep = _hist[-_W_TAB:]
+            _hk.set_host(_Pn, int(_out[_k]), _hash_prefix_list(list(_emitted) + [int(v) for v in _out[:_k + 1]]),
+                         len(_keep))
+            _hk.last_host = (_Pn, int(_out[_k]), len(_keep))
+            _tail = _device_chain_prepare(_Pn + 1)
+            _dg.run(None, None, prepared=True, tail=_tail, head=_hk.launch,
+                    after_tail=_eager3_target_reset, reset_queued=_eager3_draft_reset_queued(), wait=False)
+            _EARLY_DRAFT["armed"] = True
+            return True
+
         def _eager3_post_verify(_P, _out, _draft, _precomputed):
             """DSV41_SPEC_EAGER_GRAPHS=3, plain serving path: the first launches after the verify graph.
             The accepted count comes from the two pinned copies the graphs wrote (the verify rows' argmax,
@@ -4913,6 +4950,8 @@ if _GEN_N > 0:
             _draft_graph[0].reset_fill()
             _draft_graph[0].reset_drain()
             globals()["_EAGER3_DRAFT_RESET_DONE"] = True   # the draft graph's run() does not repeat it
+            if _SPEC_EARLY_DRAFT and _EAGER3["on"] and not _EAGER3["audit"]:
+                _early_draft_launch(_P, _out, _k)
             return _k
 
         def _head_into_post_verify(_c, _P, _out, _k):

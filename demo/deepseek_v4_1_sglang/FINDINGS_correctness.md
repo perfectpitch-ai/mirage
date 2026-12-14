@@ -27480,3 +27480,54 @@ is measured on the DSpark drafter's own proposals at this position — a stronge
 drafter would shift the optimum T upward. But that would need a better drafter,
 not a bigger T. B-only rule honoured (no A for T=8); the 771 comparison is an
 earlier T=6 reference, not a fresh paired control.
+
+### 13.ar.599 Eager3 early draft launch: full560/424 strict80 and8425dumps pass; B-only773.68tok/s, no promotion
+
+**What was implemented.** `DSV41_SPEC_EAGER3_EARLY_DRAFT=1` (default off): the next block's draft
+head+tail is queued at the end of `_eager3_post_verify` (right behind the draft reset), instead of after
+the loop's bookkeeping. Stream order is unchanged; only the host wait moves to `draft_forward`
+(`DraftStageGraph.run(wait=False)` + `wait_draft()`). Fills the GPU-idle gap between the draft reset's
+rendezvous and the draft head (measured 26-400 us a block, the loop's Python under the reset).
+
+**Correctness.** One parent-owned serialized chain under the experiment lock, exact owned cleanup.
+
+| Check | Result |
+| --- | --- |
+| Full output IDs |560/560 serial-prefix exact|
+| Full blocks |130/130|
+| Accepted/proposed |424/650, unchanged|
+| Records vs spanbase |all 130 exact (anchor/proposal/target/accept/bonus)|
+| Strict blocks/allranks/sixrows |80/80 x8ranks PASS|
+| Strict IDs vs serial reference |362 exact|
+| Strict records vs spanbase |80/80 exact|
+| Full legacy dumps |8425/8425 byte-identical|
+| Strict OQ-dump score buffers |64/64 byte-identical to baseline strict (`e2e40_fmlalink_k0i8tvd9`), different from spanbase only in the OQ-dump mode size (172032 vs 175104)|
+| Source |opt-in default-off; T=8 working-tree edits excluded from this commit|
+
+Artifacts: `runs/early_draft_gates.afv7u2y7/` (full `e2e40_earlygfull36873.FWL9pp`),
+`runs/early_draft_strict.6dr4pivw/` (strict `e2e40_earlystr37629.roBnsW`),
+`runs/early_draft_timing.5y0tregr/` (B-only `e2e40_earlydraftB.UvPBqp`).
+
+**Timing (B-only, user: no A, no repeats).** B1/TP8/eightB300, target T6/gamma5, ~28K, 130 blocks with
+16-111 measured (96 blocks, 409 emitted tokens), profiler OFF (decode block timing only), expert-front=1,
+all other fusion/IT_REG/IT_TMEM/draftT5 switches 0.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B: EAGER3_EARLY_DRAFT=1 |773.678|5.405ms|5.490ms|4.419ms|0.580ms|
+| Earlier default reference (not a fresh pair) |~771.5|~5.41ms| |~4.42ms|~0.79ms|
+
+Nominal +0.28% tok/s. The earlier771.52 reference is from the four-B series, not a newly paired control.
+The draft host span drops from ~0.79ms (default, wait inside draft_forward) to ~0.58ms as the wait moves
+under the loop bookkeeping; the total block barely moves, consistent with the 26-400us idle gap being
+mostly on the small side for this fixture and with run-to-run drift up to 20% (memory: interleaved A/B
+required to resolve; user forbids A here).
+
+**Verdict: correctness qualified, no demonstrated throughput win, default stays off.** The dependency-chain
+reordering is safe and measurable in the draft span, but one B-only measurement cannot separate +2 tok/s
+from drift. 2500 tok/s is not reached.
+
+**Why it could be wrong.** One B-only run cannot isolate drift from a modest configuration effect. The
+same fixed token fixture limits coverage. Sampled monitoring does not exclude all sub-second interference.
+Default-off code can still affect build layout; actual compiled switches and frozen hashes are archived
+in the run dirs. No automatic A/B repeat is authorized by ambiguity.
