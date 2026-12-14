@@ -110,6 +110,19 @@ class Harness:
             out.append([[tuple(e) for e in sm] for sm in entries.tolist()])
         return out
 
+    def extra_times(self) -> List[List[List[List[int]]]]:
+        """Timing build with DSV41_STATIC_WAIT_SPLIT=1: [gpu][sm][list entry][slot] of the last launch, globaltimer ns
+        (a time stamp, or a sum of ns for the slots a task defines as sums; 0: not written). The slots' meanings are
+        each task type's (include/mirage/static_megakernel/tasks/*.cuh, the lines marked wait-split)."""
+        lay = self.layout
+        if not lay["profile"] or lay["time_slots"] <= lay["warps"] + 2:
+            raise RuntimeError("not a wait-split timing build (DSV41_STATIC_WAIT_SPLIT=1 with compile_static(profile=True))")
+        out = []
+        for g in range(self.sk.num_gpus):
+            t = self._array(g, "task_times", np.uint64).reshape(lay["num_sms"], lay["max_tasks"], lay["time_slots"])
+            out.append(t[..., lay["warps"] + 3:].tolist())   # start, each warp's end, 2 stage stamps, then the slots
+        return out
+
     def repeat(self, reps: int, watch: Optional[Dict[str, torch.Tensor]] = None, flush_bytes: int = 0, timeout_s: float = 0.0,
                after_launch: Optional[Callable[[int], None]] = None) -> Tuple[List[float], List[Dict[str, torch.Tensor]]]:
         """reps launches (launch(flush_bytes, timeout_s)). Returns the span of each (span_us) and, per launch, for each watched

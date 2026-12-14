@@ -815,6 +815,9 @@ class StaticAttn(MhcMixin):
         if XFLAG:
             assert mhc and "-DSTATIC_NO_START_BARRIER" in flags, "DSV41_X_FLAG: mHC in the kernels, a serving build"
             flags.append("-DSTATIC_X_FLAG")
+            # (13.ar.598) DSV41_X_FLAG_FAST: skip griddepcontrol.wait in x_grid_wait, rely on x_flag_poll only
+            if os.environ.get("DSV41_X_FLAG_FAST", "0") != "0":
+                flags.append("-DSTATIC_X_FLAG_FAST=1")
         if QIC:   # (DSV41_STATIC_QUANT_IN_COMBINE) this kernel's post may write the next kernel's x_q
             assert not XFLAG, "DSV41_STATIC_QUANT_IN_COMBINE: not with DSV41_X_FLAG"
             flags.append("-DHCP_WRITE_XQ=1")
@@ -829,6 +832,16 @@ class StaticAttn(MhcMixin):
         # The exact warp compaction changes only the native indexer's select/candidate output scans.
         if os.environ.get("DSV41_STATIC_IT_WARP_COMPACT", "0") == "1" and self.variant not in ("swa", "reuse"):
             flags.append("-DIT_WARP_COMPACT=1")
+        # (13.ar.582) DSV41_STATIC_IT_REG=1: the indexer top-k keeps a token's keys in registers between its steps
+        # (tasks/indexer_topk.cuh IT_REG): the fill counts the first histogram, the other steps read no key from
+        # shared memory. The same threshold and the same list; default off.
+        if os.environ.get("DSV41_STATIC_IT_REG", "0") == "1" and self.variant not in ("swa", "reuse"):
+            flags.append("-DIT_REG=1")
+        if os.environ.get("DSV41_STATIC_IT_TMEM", "0") == "1" and self.variant not in ("swa", "reuse"):
+            if os.environ.get("DSV41_STATIC_IT_REG", "0") == "1" or os.environ.get("DSV41_DSM", "0") != "0":
+                raise ValueError("IT_TMEM requires hand_plan and must be tested separately from IT_REG")
+            # hand_plan rejects any topk CTA sharing its queue with another task.
+            flags.extend(["-DIT_TMEM=1", "-DIT_TMEM_TOPK_ONLY_QUEUES=1"])
         if os.environ.get("DSV41_STATIC_IS_TCGEN05", "0") != "0" and self.variant not in ("swa", "reuse"):
             flags.append("-DIS_TCGEN05")
         # (native_window_early) DSV41_STATIC_SA_WINDOW_EARLY=1: the attention kernels' window task issues its older window rounds
@@ -1233,6 +1246,24 @@ class StaticMoE(MhcMixin):
         # only. Same record, entries, tiles and arithmetic: bit-identical.
         if os.environ.get("DSV41_STATIC_EXPERT_FRONT_WARP", "0") != "0":
             flags.append("-DSWIGLU_FRONT_WARP=1")
+        # (expert L2 prefetch) DSV41_STATIC_EXPERT_L2_PREFETCH=1: the expert node's epilogue warps prefetch into L2 the
+        # weight boxes of each queue entry's later stages (tasks/swiglu_moe_experts.cuh SWIGLU_W_L2_PREFETCH, default
+        # off), so a ring stage's load does not wait for HBM inside the ring's round trip. MoE build only. The loads,
+        # MMAs, tiles and arithmetic are unchanged: bit-identical.
+        if os.environ.get("DSV41_STATIC_EXPERT_L2_PREFETCH", "0") != "0":
+            flags.append("-DSWIGLU_W_L2_PREFETCH=1")
+        # (second-stage scales once) DSV41_STATIC_EXPERT_W2_SCALE_ONCE=0 turns it off; on by default in this driver since
+        # 14 December 2026 (B-only 783.09 against 779.81 tok/s, outputs bit-identical). The expert node's second-stage
+        # issuers copy an entry's input scales to tensor memory once per entry instead of once per stage, and take their
+        # lane election once a tile (tasks/swiglu_moe_experts.cuh SWIGLU_W2_SCALE_ONCE, default 0 in the header). MoE
+        # build only. Same copies on the same bytes, same MMAs, accumulators and K order: bit-identical.
+        if os.environ.get("DSV41_STATIC_EXPERT_W2_SCALE_ONCE", "1") != "0":
+            flags.append("-DSWIGLU_W2_SCALE_ONCE=1")
+        if os.environ.get("DSV41_STATIC_MOE_READY_SEND", "0") == "1":
+            # Draft kernels are separate builds and intentionally keep the old
+            # path; explicit ready-send flags on their shapes are rejected.
+            if T == 6 and int(w["gate_weight"].shape[0]) == 384:
+                flags.append("-DDSV41_MOE_READY_SEND=1")
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the
         # kernel always runs its TP start barrier). The serving build resets only 3 buffers per launch and leaves the
         # 7 by_reader ones to their readers, so whatever the harness wrote into them is consumed once.

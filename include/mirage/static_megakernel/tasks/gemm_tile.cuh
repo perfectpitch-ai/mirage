@@ -176,7 +176,7 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
                                                __nv_bfloat16 const *polled,
                                                int act_k,
                                                char *sm,
-                                               int s0 STAGE_STAMP_PARAM, float *mx_parts = nullptr, int mx_splits = 0,
+                                               int s0 STAGE_STAMP_PARAM WS_PARAM, float *mx_parts = nullptr, int mx_splits = 0,
                                                float2 const *rope = nullptr,
                                                uint32_t const *share_cnt = nullptr,
                                                int shares = 0,
@@ -316,6 +316,9 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
   } else if (warp >= 2 && warp <= 5) {
     float v[TW];
     int const row = drain_acc<ROWS>(tb, a, par, v);
+#ifdef WS_ON
+    WS_AT(0, threadIdx.x == 64) // wait-split: thread 64's accumulator drained
+#endif
     if constexpr (MX_CLUSTER) {
       cluster_row = row;
 #pragma unroll
@@ -343,7 +346,13 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
             break;
         }
       }
+#ifdef WS_ON
+      WS_AT(1, threadIdx.x == 64) // wait-split: thread 64's output row stored
+#endif
       asm volatile("bar.sync 1, 128;" ::: "memory");
+#ifdef WS_ON
+      WS_AT(2, threadIdx.x == 64) // wait-split: every epilogue thread's stores done
+#endif
       if (threadIdx.x == 64 && mode != COMBINE_SLOTS) {
         cnt_add(cnt + (mode == COMBINE_ADD ? row0 / 128 : 0), 1);
       }
@@ -541,7 +550,7 @@ __device__ __forceinline__ void run_gemm_tile(
                                buf_at<__nv_bfloat16 const>(g, ACT::buf),
                                K,
                                L.sm,
-                               0 STAGE_STAMP_ARG(L.stage_stamps),
+                               0 STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2),
                                MX && !MX_STAGED ? buf_at<float>(g, MX_PARTS) : nullptr, SELF::y, rope,
                                SHARE_READY ? cnt_now(g) + ACT::counter : nullptr,
                                ACT::z, param_or<ACT, 5, 0>() == 0 ? K / 128 : 64);
@@ -640,7 +649,7 @@ __device__ __forceinline__ void run_gemm_tile(
                          nullptr,
                          0,
                          L.sm,
-                         npre STAGE_STAMP_ARG(L.stage_stamps),
+                         npre STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2),
                          MX ? buf_at<float>(g, MX_PARTS) : nullptr,
                          SELF::y);
     L.wt++;

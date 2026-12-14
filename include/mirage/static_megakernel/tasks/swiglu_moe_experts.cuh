@@ -136,6 +136,44 @@
 #error "SWIGLU_STAGE2_TICKET=1 needs SWIGLU_EXPERT_TWO_RANGE=1 (the W2 entries are a range of their own only with it)"
 #endif
 
+#ifndef SWIGLU_W_L2_PREFETCH
+// (expert L2 prefetch) default OFF. 1: the epilogue warps (2..5), when a queue entry reaches them, ask L2 to fetch the
+// weight boxes (and their scale chunks) of the entry's stages that the loaders do not arm at once: a first-stage item's
+// stages from SMAX on, a second-stage entry's stages from its second tile on. An expert's weights are read once a
+// layer, so without this every ring stage pays the HBM latency inside the ring's round trip: the same six-stage ring
+// takes 0.35 us a stage here against 0.07-0.15 us in the dense GEMM nodes, whose weights stay in L2 (the wait-split
+// stamps of 14 December 2026). The prefetch moves bytes into L2 and writes nothing the kernel reads differently: the
+// tensor maps and the coordinates are those of the loaders' own TMA calls (load_job, load_w2_job), and the loads,
+// their order, the MMAs, the tiles and the arithmetic are untouched, so the result is bit-identical whether a
+// prefetch completes before or after the load it mirrors.
+#define SWIGLU_W_L2_PREFETCH 0
+#endif
+
+#ifndef SWIGLU_W2_SCALE_ONCE
+// (second-stage scales once) default OFF; the plain two-issuer second stage only (TW = 8, no packed W2, no
+// GEMM2 pipe). The second stage of one entry is n tiles of the same expert: every stage loads the same three
+// input-scale chunks of the expert's rows (h_q's scales, K tile 2 s + at) into the ring stage's own shared-memory
+// chunk, and the issuer copies each chunk again into a tensor-memory slot indexed by the ring stage, because that
+// slot is overwritten when the ring stage is reused. That is 2 scale copies per tile per issuer on the owning
+// side, 24 an entry, all with the same content. 1: on the entry's first tile each issuer copies the chunks it
+// sees on its way through the stages (owned or not) ONCE into its own per-entry slots (columns 384 + 32 iss ..
+// + 4 KT2, free between the per-stage input scales that end at 328 and 512), and the MMAs of every tile read
+// them there. The copies are the same instruction on the same bytes, every MMA keeps its accumulator, its K
+// order, its weight-scale slot and its scale values: bit-identical.
+// Race argument. (1) A per-entry slot is written and read only by its own issuer's elected lane, through the
+// tensor-core path, which executes a thread's tcgen05 copies and MMAs in issue order (the existing code already
+// relies on that order: each scale copy is followed at once by the MMAs that read it, and `first` chains the
+// accumulations). So a copy for the next entry cannot run before this issuer's MMAs of the last entry have
+// read the slot, and a tile's MMAs cannot run before the first tile's copies. (2) The source chunk lies in the
+// ring stage's shared memory. On an owned stage the copy is issued before the MMAs and before the
+// tcgen05.commit that releases the stage, so it has run when the stage is released. On a stage the issuer does
+// not own it used only to arrive on `empty`; it now issues its copy and executes tcgen05.wait::st (all 32 lanes)
+// before that arrival, so the loader cannot refill the stage under the copy. (3) The chunk is complete when
+// copied: the issuer has waited on the stage's `full` barrier, which counts the bytes of that very transfer.
+// The lane election is loop-invariant (uniform branches keep the warp together) and is taken once a tile.
+#define SWIGLU_W2_SCALE_ONCE 0
+#endif
+
 #ifndef MOE_SLEEP_NS
 // (13.ar.175) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every expert task, before its SM counts
 // its rows. 13.ar.173 measured that sum_store ends every MoE launch after waiting on this node's counter, and the task
@@ -173,6 +211,7 @@
 #define SWIGLU_FRONT_WARP 0
 #endif
 #include "../core.cuh"
+#include "moe_ready.cuh"
 #include "act_quant.cuh"   // x_q's layout, xq_exponent, bf16r
 #include "moe_experts.cuh" // ExpertSlots, QueueEntry, table_poll, build_table
 
@@ -453,7 +492,7 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
                                             int slot,
                                             int ex,
                                             int ot,
-                                            int &chk) {
+                                            int &chk WS_PARAM) {
   constexpr int KT2 = RES::KT2, NST = RES::NST2;
   constexpr bool PIPE = RES::MEGA_GEMM2_PIPE;
   constexpr bool WEIGHTS = !PIPE || LOADER == 0;
@@ -464,7 +503,13 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
   for (int s = 0; s < NST; s++, gq++) {
     if (PIPE || (s & 1) == LOADER) {
       if (gq >= SMAX) {
+#ifdef WS_ON
+        unsigned long long const ws_t_ = __ws ? gtime() : 0; // wait-split: a free ring stage
+#endif
         mbar_wait(rt.empty0 + 8 * st, ph);
+#ifdef WS_ON
+        WS_SET(1, true, __ws[1] + gtime() - ws_t_)
+#endif
       }
       int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2;
       uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
@@ -487,7 +532,13 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
       }
       if constexpr (ACTS) {
         if (slot != chk) {
+#ifdef WS_ON
+          unsigned long long const ws_t_ = __ws ? gtime() : 0; // wait-split: the slot's rows (h_q) counted
+#endif
           cnt_wait(g.cnt + RES::CHQ + slot, RES::MT13);
+#ifdef WS_ON
+          WS_SET(0, true, __ws[0] + gtime() - ws_t_)
+#endif
           asm volatile("fence.proxy.async.global;" ::: "memory");
           chk = slot;
         }
@@ -516,30 +567,77 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
 // In both paths, copy h_q scales to TMEM alongside W2 scales.
 template <class RES>
 __device__ __forceinline__ void
-    issue_w2_job(uint32_t base, uint32_t tb, int iss, int &g, int a) {
+    issue_w2_job(uint32_t base, uint32_t tb, int iss, int &g, int a
+#if SWIGLU_W2_SCALE_ONCE
+                ,
+                bool first_tile
+#endif
+                WS_PARAM) {
   constexpr int KT2 = RES::KT2, NST = RES::NST2;
+#if SWIGLU_W2_SCALE_ONCE
+  static_assert(TW == 8 && !RES::MEGA_W2_PACK && !RES::MEGA_GEMM2_PIPE,
+                "swiglu_moe_experts: SWIGLU_W2_SCALE_ONCE is written for the plain two-issuer second stage");
+  uint32_t const TM_HQE = 384u + 32u * (uint32_t)iss; // this issuer's per-entry input-scale slots
+  static_assert(384u + 32u + 4 * KT2 <= 512u && TM_HQ + 4 * 2 * SMAX <= 384u,
+                "swiglu_moe_experts: the per-entry input scales lie past the per-stage ones, inside tensor memory");
+#endif
   uint32_t const acc =
       tb + TW * a + (RES::MEGA_W2_PACK ? 0 : ACC_STAGES * TW * iss);
   bool first = true;
+#if SWIGLU_W2_SCALE_ONCE
+  bool const one_tile = issuer_lane<true>(); // (second-stage scales once) the elected lane, once a tile
+#endif
   for (int s = 0; s < NST; s++, g++) {
     bool const mine = RES::MEGA_W2_PACK ? iss == 0 : (s & 1) == iss;
     int const st = g % SMAX;
+#ifdef WS_ON
+    unsigned long long const ws_tf_ = __ws ? gtime() : 0; // wait-split: a second-stage ring stage landing
+#endif
     mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+#ifdef WS_ON
+    WS_SET(10, true, __ws[10] + gtime() - ws_tf_) // wait-split: issuer 0's sum of waits for a stage to land
+#endif
     fence_after();
+#if SWIGLU_W2_SCALE_ONCE
+    bool const one = one_tile;
+    int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2;
+    if (first_tile) { // (second-stage scales once) this stage's input-scale chunks -> the per-entry slots
+      for (int at = 0; at < na; at++) {
+        if (one) {
+          cp_sf(tb + TM_HQE + 4 * (2 * s + at),
+                base + Smem<RES>::OFF_HSF + (st * 2 + at) * SF_CHUNK);
+        }
+      }
+    }
+#else
     bool const one = issuer_lane<true>();
+#endif
     if (!mine) {
+#if SWIGLU_W2_SCALE_ONCE
+      if (first_tile) {
+        asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory"); // the copies have left the stage's shared memory
+      }
+#endif
       if (one) {
         mbar_arrive(rt.empty0 + 8 * st);
       }
       continue;
     }
+#if !SWIGLU_W2_SCALE_ONCE
     int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2;
+#endif
     for (int at = 0; at < na; at++) {
       uint32_t const sfa = tb + TM_W13_SF + 4 * (st * 2 + at),
+#if SWIGLU_W2_SCALE_ONCE
+                     sfb = tb + TM_HQE + 4 * (2 * s + at); // (second-stage scales once) the per-entry slot
+#else
                      sfb = tb + TM_HQ + 4 * (st * 2 + at);
+#endif
       if (one) {
         cp_sf(sfa, base + OFF_WSF + (st * 2 + at) * SF_CHUNK);
+#if !SWIGLU_W2_SCALE_ONCE
         cp_sf(sfb, base + Smem<RES>::OFF_HSF + (st * 2 + at) * SF_CHUNK);
+#endif
       }
       // SM103 GEMM2's A is MXFP4 W2; B is the MXFP8 intermediate.
       // The TMA atom has a 16 KiB expanded A stride and, for N8, a 1 KiB B
@@ -674,6 +772,20 @@ __device__ __forceinline__ void poll_record_warp(unsigned long long const *pairs
       }
     }
   }
+#if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
+  // Main top-k must contain distinct expert IDs per token: duplicate routes
+  // would alias h_q token rows (and invalidate the unique-writer contract).
+#pragma unroll
+  for (int q = 0; q < PP; ++q) {
+    int const mine = lane + 32 * q;
+    int const prev_stripe = __shfl_sync(~0u, ex[q > 0 ? q - 1 : 0], 31);
+    int const prev_lane = __shfl_up_sync(~0u, ex[q], 1);
+    int const prev_id = lane == 0 ? prev_stripe : prev_lane;
+    // topk_route's ABI is strictly ascending expert IDs within each token.
+    if (mine < NPAIR && mine % K != 0 && ex[q] <= prev_id)
+      asm volatile("trap;");
+  }
+#endif
 #pragma unroll
   for (int j = 0; j < PP; ++j) {
     if (lane + 32 * j < NPAIR) {
@@ -778,12 +890,63 @@ __device__ __forceinline__ void poll_record_warp(unsigned long long const *pairs
 }
 #endif // SWIGLU_FRONT_WARP
 
+#if SWIGLU_W_L2_PREFETCH
+// (expert L2 prefetch) one weight box of a tensor map into L2: no destination, no barrier, no completion
+__device__ __forceinline__ void tma_prefetch3(void const *d, int c0, int c1, int c2) {
+  asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global [%0, {%1, %2, %3}];"
+               :: "l"((uint64_t)d), "r"(c0), "r"(c1), "r"(c2) : "memory");
+}
+
+// the weights and scale chunks of a W13 item's stages s >= SMAX (the loaders arm the first SMAX stages of an item at
+// once): load_job's maps and coordinates for a kind 1 job (runtime.cuh). One stage a thread.
+template <class RES>
+__device__ __forceinline__ void prefetch_w13_weights(Maps const &maps, int ex, int mt) {
+  constexpr int KT_LAT = RES::KT_LAT;
+  int const tile0 = ex * (RES::MT13 * KT_LAT) + mt * KT_LAT;
+  for (int s = threadIdx.x - 64; s < (KT_LAT + 1) / 2; s += 128) {
+    if (s < SMAX) {
+      continue;
+    }
+    int const na = min(2, KT_LAT - 2 * s);
+    tma_prefetch3(&maps.m[na == 2 ? RES::W13X2 : RES::W13], 0, 0, tile0 + 2 * s);
+    tma_prefetch3(&maps.m[na == 2 ? RES::W13SFX2 : RES::W13SF], 0, 0, tile0 + 2 * s);
+  }
+}
+
+// the weights and scale chunks of a W2 entry's stages from its second tile on (the two loaders arm the first tile's
+// stages at once, before the entry waits for its rows): load_w2_job's maps and coordinates. One stage a thread.
+template <class RES>
+__device__ __forceinline__ void prefetch_w2_weights(Maps const &maps, int ex, int ot0, int nt) {
+  constexpr int KT2 = RES::KT2, NST = RES::NST2;
+  for (int g = threadIdx.x - 64; g < nt * NST; g += 128) {
+    int const i = g / NST, s = g % NST;
+    if (i == 0) {
+      continue;
+    }
+    int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2, ot = ot0 + i;
+    int const p0 = ex * (RES::OT2 * KT2) + ot * KT2;
+    if constexpr (RES::MEGA_W2_PACK) {
+      asm volatile("cp.async.bulk.prefetch.tensor.4d.L2.global [%0, {%1, %2, %3, %4}];"
+                   :: "l"((uint64_t)&maps.m[na == 2 ? RES::W2X2 : RES::W2]), "r"(0), "r"(ot * 128),
+                      "r"(2 * s), "r"(ex) : "memory");
+    } else {
+      tma_prefetch3(&maps.m[na == 2 ? RES::W2X2 : RES::W2], 0, 0, p0 + 2 * s);
+    }
+    tma_prefetch3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF], 0, 0, p0 + 2 * s);
+  }
+}
+#endif // SWIGLU_W_L2_PREFETCH
+
 // all 8 warps of the SM, until the queue is empty (moe_experts.cuh
 // run_expert_dynamic's roles: warp 0 lane 0 takes the entries and arms the
 // even stages, warp 7 the odd ones, warps 1 and 6 issue, warps 2..5 drain).
 // gl / gi0 / gi1: ring stage counters of the loaders / issuers; wt:
 // accumulator tiles so far
-template <class RES>
+template <class RES
+#if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
+          , int READY_SLOT
+#endif
+          >
 __device__ __forceinline__ void run_dynamic(G const &g,
                                             Maps const &maps,
                                             float *racc,
@@ -796,7 +959,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                                             int *out_lo = nullptr,
                                             int *out_hi = nullptr,
                                             int *out_f = nullptr,
-                                            unsigned long long *w13mk = nullptr) {
+                                            unsigned long long *w13mk = nullptr WS_PARAM) {
   constexpr int KT_LAT = RES::KT_LAT, MT13 = RES::MT13, OT2 = RES::OT2,
                 K = RES::K, LAT = RES::LAT, IRP = RES::IRP, KT2 = RES::KT2;
   int *const eid_s = RES::eid(), *const ntok_s = RES::ntok(),
@@ -1109,9 +1272,19 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         QueueEntry en;
         if (e.kind == QE_W2) {
           int const slot = e.a / OT2, ex = eid_s[slot], ot0 = e.a - slot * OT2;
+#ifdef WS_ON
+          WS_AT(18, __ws[18] == 0) // wait-split: the first second-stage entry reached
+#endif
           for (int i = 0; i < e.b; i++) {
-            load_w2_job<RES, 0>(maps, g, base, gl, slot, ex, ot0 + i, chk);
+#ifdef WS_ON
+            unsigned long long const ws_t_ = __ws ? gtime() : 0; // wait-split: a second-stage load (both waits + its issues)
+#endif
+            load_w2_job<RES, 0>(maps, g, base, gl, slot, ex, ot0 + i, chk WS_ARG(__ws + 24));
+#ifdef WS_ON
+            WS_SET(26, true, __ws[26] + gtime() - ws_t_)
+#endif
           }
+          WS_AT(13, true) // wait-split: thread 0 issued the last load of a second-stage entry (absolute)
           take(en);
           publish(en, qn + 1);
         } else {
@@ -1122,11 +1295,17 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           // lane 0, the same thread the phase print reads, so the marks share one clock. A large value means the loader
           // was back-pressured by a full ring, i.e. the entry is gated by its own MMA; a small value means it issued
           // freely and the entry's time is its loads landing.
+#ifdef WS_ON
+          unsigned long long const ws_t_ = __ws ? gtime() : 0; // wait-split: a first-stage load (its issues, any back-pressure)
+#endif
           if (w13mk && !w13mk[2]) w13mk[0] = gtime();
                     load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, 0, W13_TAKE_AT);
           take(en);
           load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, W13_TAKE_AT);
           if (w13mk && !w13mk[2]) w13mk[1] = gtime();
+#ifdef WS_ON
+          WS_SET(19, true, __ws[19] + gtime() - ws_t_)
+#endif
           publish(en, qn + 1);
         }
         e = en;
@@ -1142,7 +1321,13 @@ __device__ __forceinline__ void run_dynamic(G const &g,
     int wtt0 = warp_same<true>(wt);
     for (int qn = 0;; qn++) {
       int const qpos = qn % W2QD;
+#ifdef WS_ON
+      unsigned long long const ws_tq_ = iss == 0 ? gtime() : 0; // wait-split: issuer 0's queue wait
+#endif
       mbar_wait(rt.qfull0 + 8 * qpos, (qn / W2QD) & 1);
+#ifdef WS_ON
+      WS_SET(27, iss == 0, __ws[27] + gtime() - ws_tq_)
+#endif
       QueueEntry const e{warp_same<true>(w2q[qpos][0]),
                          warp_same<true>(w2q[qpos][1]),
                          warp_same<true>(w2q[qpos][2])};
@@ -1153,12 +1338,33 @@ __device__ __forceinline__ void run_dynamic(G const &g,
       for (int i = 0; i < ntile; i++) {
         int const wtt = wtt0 + i,
                   a = ACC_STAGES == 4 ? (wtt & 3) : acc_slot(wtt);
+#ifdef WS_ON
+        unsigned long long const ws_t0_ = iss == 0 ? gtime() : 0; // wait-split: issuer 0 only
+#endif
         if (wtt >= ACC_STAGES) {
           mbar_wait(rt.acc_empty0 + 8 * a,
                     ((ACC_STAGES == 4 ? (wtt >> 2) : acc_round(wtt)) - 1) & 1);
         }
+#ifdef WS_ON
+        WS_SET(28, iss == 0, __ws[28] + gtime() - ws_t0_) // wait-split: the accumulator slot's previous tile drained
+        unsigned long long const ws_t1_ = iss == 0 ? gtime() : 0;
+        unsigned long long const ws_t10_ = iss == 0 ? __ws[10] : 0; // wait-split: the landing waits before this issue call
+#endif
         if (e.kind == QE_W2) {
-          issue_w2_job<RES>(baseu, tbu, iss, gi, a);
+          issue_w2_job<RES>(baseu, tbu, iss, gi, a
+#if SWIGLU_W2_SCALE_ONCE
+                            ,
+                            i == 0 // (second-stage scales once) the entry's first tile
+#endif
+                            WS_ARG(iss == 0 ? __ws : nullptr));
+#ifdef WS_ON
+          WS_SET(11, iss == 0, __ws[11] + gtime() - ws_t1_) // wait-split: issuer 0's second-stage issue calls (waits + MMAs)
+          WS_AT(12, true) // wait-split: issuer 0's last second-stage issue call ended (absolute)
+          if (iss == 0) { // wait-split: this tile's own work (the call without its waits for a stage to land): the entry's
+            unsigned long long const ws_own_ = gtime() - ws_t1_ - (__ws[10] - ws_t10_); // first tile in slot 16, the others summed in 17
+            __ws[i == 0 ? 16 : 17] += ws_own_;
+          }
+#endif
         } else if constexpr (RES::MEGA_ROUTE) {
           issue_w13_ordered<RES>(baseu, tbu, iss, gi, a
                                  STAGE_STAMP_ARG((iss == 0 && qn == 0) ? stamp
@@ -1175,6 +1381,9 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                          tbu + TM_ZQ STAGE_STAMP_ARG((iss == 0 && qn == 0) ? stamp
                                                                         : nullptr));
         }
+#ifdef WS_ON
+        WS_SET(29, iss == 0, __ws[29] + gtime() - ws_t1_) // wait-split: the issue call (its stage waits + the MMAs)
+#endif
       }
       wtt0 += ntile;
     }
@@ -1195,7 +1404,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         int const slot = e.a / OT2, ex = eid_s[slot], ot0 = e.a - slot * OT2;
         for (int i = 0; i < e.b; i++) {
           if (lane == 0) {
-            load_w2_job<RES, 1>(maps, g, base, gl, slot, ex, ot0 + i, chk7);
+            load_w2_job<RES, 1>(maps, g, base, gl, slot, ex, ot0 + i, chk7 WS_ARG(__ws + 8));
           } else {
             gl += RES::NST2;
           }
@@ -1216,12 +1425,27 @@ __device__ __forceinline__ void run_dynamic(G const &g,
     int wtt0 = wt;
     for (int qn = 0;; qn++) {
       int const qpos = qn % W2QD;
+#ifdef WS_ON
+      unsigned long long const ws_tq_ = threadIdx.x == 64 ? gtime() : 0; // wait-split: the epilogue's queue wait
+#endif
       mbar_wait(rt.qfull0 + 8 * qpos, (qn / W2QD) & 1);
+#ifdef WS_ON
+      WS_SET(22, threadIdx.x == 64, __ws[22] + gtime() - ws_tq_)
+#endif
       QueueEntry const e{w2q[qpos][0], w2q[qpos][1], w2q[qpos][2]};
       if (e.kind == QE_END) {
+#ifdef WS_ON
+        WS_AT(23, threadIdx.x == 64) // wait-split: the epilogue's last entry done
+#endif
         break;
       }
       if (e.kind == QE_W2) { // R[(t, k)][128 ot + row] = weight x result
+#if SWIGLU_W_L2_PREFETCH
+        { // (expert L2 prefetch) the entry's later tiles' weights, while its first tile waits for the rows
+          int const slot_ = e.a / OT2;
+          prefetch_w2_weights<RES>(maps, eid_s[slot_], e.a - slot_ * OT2, e.b);
+        }
+#endif
         for (int item = 0; item < e.b; item++) {
           int const wtt = wtt0 + item,
                     a = ACC_STAGES == 4 ? (wtt & 3) : acc_slot(wtt),
@@ -1230,11 +1454,20 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                     nt = ntok_s[slot];
           float v[TW];
           int row;
+#ifdef WS_ON
+          unsigned long long const ws_td_ = threadIdx.x == 64 ? gtime() : 0; // wait-split: the accumulator wait + its read
+#endif
           if constexpr (RES::MEGA_W2_PACK) {
             row = w2_logical_row(drain_ordered(tb, a, par, v));
           } else {
             row = drain_acc(tb, a, par, v);
           }
+#ifdef WS_ON
+          WS_SET(21, threadIdx.x == 64, __ws[21] + gtime() - ws_td_)
+#endif
+#ifdef WS_ON
+          unsigned long long const ws_te_ = threadIdx.x == 64 ? gtime() : 0; // wait-split: the accumulator read, the stores begin
+#endif
           for (int i = 0; i < nt; i++) {
             int const e_ = start_s[slot] + i; // the slot's i-th routing entry
             int const t = tok_s[e_];
@@ -1250,15 +1483,46 @@ __device__ __forceinline__ void run_dynamic(G const &g,
             racc[((size_t)t * K + kk_s[e_]) * LAT + ot * 128 + row] =
                 w_s[e_] * vt;
           }
+#ifdef WS_ON
+          WS_SET(14, threadIdx.x == 64, __ws[14] + gtime() - ws_te_) // wait-split: the second-stage tile's stores
+          WS_PAT(__ws, 15, threadIdx.x == 64) // wait-split: thread 64's last second-stage tile stored
+#endif
+#if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
+          // Uniform across all 128 epilogue threads, never under token/lane
+          // predicates. ID 3 is not used by any concurrent producer/issuer.
+          asm volatile("bar.sync 3, 128;" ::: "memory");
+          if (threadIdx.x == 64) {
+            uint32_t const epoch = moe_ready_epoch(g.gen_sm + blockIdx.x);
+            for (int i = 0; i < nt; ++i) {
+              int const e_ = start_s[slot] + i;
+              auto *flag = buf_at<uint32_t>(g, READY_SLOT) +
+                  ((size_t)tok_s[e_] * K + kk_s[e_]) * OT2 + ot;
+              // Every flag has exactly one writer/launch. A direct replay
+              // without the registered zero fill must fail, never overwrite
+              // old-ready into a seemingly valid current-epoch publication.
+              if (moe_ready_acquire(flag) != 0u) asm volatile("trap;");
+              moe_ready_publish(flag, epoch);
+            }
+          }
+#endif
         }
         wtt0 += e.b;
       } else { // W13: rows 0..63 gate, 64..127 up of features [64 m, 64 m + 64)
+#if SWIGLU_W_L2_PREFETCH
+        prefetch_w13_weights<RES>(maps, eid_s[e.a], e.b); // (expert L2 prefetch)
+#endif
         int const slot = e.a, mt = e.b,
                   a = ACC_STAGES == 4 ? (wtt0 & 3) : acc_slot(wtt0),
                   par = (ACC_STAGES == 4 ? (wtt0 >> 2) : acc_round(wtt0)) & 1;
         float v[TW];
+#ifdef WS_ON
+        unsigned long long const ws_td_ = threadIdx.x == 64 ? gtime() : 0; // wait-split: the accumulator wait + its read
+#endif
         int const physical_row = RES::MEGA_ROUTE ? drain_ordered(tb, a, par, v)
                                                  : drain_acc(tb, a, par, v);
+#ifdef WS_ON
+        WS_SET(20, threadIdx.x == 64, __ws[20] + gtime() - ws_td_)
+#endif
         int const store_row = RES::MEGA_W13_PACK ? w13_logical_row(physical_row)
                                                  : physical_row;
         if constexpr (T == 1) {
@@ -1473,6 +1737,11 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
                     XQ::counter >= 0 || (XQ::buf >= 0 && XQ::counter < 0),
                 "swiglu_moe_experts: x_q, act_quant's node buffer");
   using RES = SwigluSlotsOf<SELF, PARAMS, BUF_SLOTS, MAP_SLOTS, XQ, PAIRS>;
+#if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
+  static_assert(T == 6 && RES::K == 6 && RES::NE == 384 && RES::LAT == 5120 &&
+                !RES::MEGA_ROUTE && slot_or<BUF_SLOTS, 2, -1>() >= 0,
+                "MoE ready-send supports only main T6 top6 legacy routing with registered scratch");
+#endif
   int const sm_id = L.sm_id;
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
   unsigned long long ph[6] = {0, 0, 0, 0, 0, 0};
@@ -1499,6 +1768,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   if (threadIdx.x == 0) { // x_q: all act_quant tasks (acquire)
     if constexpr (XQ::counter >= 0) {
       cnt_wait(g.cnt + XQ::counter, XQ::x * XQ::y * XQ::z);
+#ifdef WS_ON
+      WS_PAT(L.stage_stamps + 2, 0, true) // wait-split: x_q counted
+      #endif
     }
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
     ph[1] = gtime(); // x_q ready
@@ -1642,6 +1914,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
     if (threadIdx.x == 0) {
       if constexpr (XQ::counter >= 0) {
         cnt_wait(g.cnt + XQ::counter, XQ::x * XQ::y * XQ::z);
+#ifdef WS_ON
+        WS_PAT(L.stage_stamps + 2, 0, true) // wait-split: x_q counted
+        #endif
       }
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
       ph[1] = gtime(); // x_q ready
@@ -1668,6 +1943,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
       // the barrier below publishes everything and no warp waits after it
       if (warp == 2) {
         swiglu_moe::poll_record_warp<RES>(buf_at<unsigned long long const>(g, PAIRS::buf));
+#ifdef WS_ON
+        WS_PAT(L.stage_stamps + 2, 31, lane == 0) // wait-split: every routing pair read
+#endif
       } else if (warp == 1 || warp == 6) { // both issuers, as before the closing barrier
         if (warp == 1) {
           mbar_wait(rt.misc0, 0);
@@ -1717,6 +1995,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
     // scales in tensor memory, and no warp waits for anything more before its queue
     if constexpr (FRONT_WARP) {
       if (threadIdx.x == 0) {
+#ifdef WS_ON
+        WS_PAT(L.stage_stamps + 2, 2, true) // wait-split: the routing record built
+#endif
         hmk[0] = gtime(); // record built, scale chunks in tensor memory (both before the barrier)
         hmk[1] = hmk[0];
         hmk[2] = hmk[0]; // close: the barrier above
@@ -1780,7 +2061,12 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
     __syncthreads();
 #endif
     mbar_wait(rt.misc0, 0);
-    if (threadIdx.x == 0) hmk[1] = gtime(); // x_q scale chunks landed
+    if (threadIdx.x == 0) {
+#ifdef WS_ON
+      WS_PAT(L.stage_stamps + 2, 3, true) // wait-split: x_q's scale chunks landed
+#endif
+      hmk[1] = gtime(); // x_q scale chunks landed
+    }
     fence_after();
     if (warp == 1 && lane == 0) {
       for (int kt = 0; kt < KT_LAT; kt++) {
@@ -1793,6 +2079,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
     __syncthreads();
     L.ring_relaid = true;
     if (threadIdx.x == 0) {
+#ifdef WS_ON
+      WS_PAT(L.stage_stamps + 2, 4, true) // wait-split: the front's closing barrier (the queue opens)
+#endif
       hmk[2] = gtime(); // closing barrier
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
       ph[2] = hmk[2]; // the switch tail: record + scale TMA + closing barrier
@@ -1834,7 +2123,11 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   }
   __syncthreads();
 #endif
-  swiglu_moe::run_dynamic<RES>(g,
+  swiglu_moe::run_dynamic<RES
+#if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
+                         , slot_at<BUF_SLOTS, 2>()
+#endif
+                         >(g,
                                maps,
                                buf_at<float>(g, SELF::buf),
                                L.base,
@@ -1844,11 +2137,14 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
                                L.gi1,
                                L.wt STAGE_STAMP_ARG(MOE_RD_STAMPS)
                                    MOE_OUT_ARGS
-                                       W13_PROBE_ARG);
+                                       W13_PROBE_ARG WS_ARG(L.stage_stamps + 2));
 #undef MOE_RD_STAMPS
 #undef MOE_OUT_ARGS
   if (threadIdx.x == 0) {
     g.stamps[sm_id * NSTAMP + STAMP_TASK1] = gtime();
+#ifdef WS_ON
+    WS_PAT(L.stage_stamps + 2, 5, true) // wait-split: run_dynamic returned for thread 0 (its entries served)
+#endif
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
     ph[4] = gtime(); // MMA + epilogue done
     // (B66) STATIC_SWIGLU_PHASE=2: every SM prints, so the per-SM split is available and the work-only
@@ -1871,8 +2167,14 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
 #if MOE_SLEEP_NS > 0
   __nanosleep(MOE_SLEEP_NS);   // every thread: uniform, so no barrier is needed here
 #endif
+#ifdef WS_ON
+  WS_PAT(L.stage_stamps + 2, 6, threadIdx.x == 0) // wait-split: every warp done with its entries
+#endif
   if (threadIdx.x == 0) {
     cnt_add(g.cnt + SELF::counter, 1); // this SM's routed rows are written
+#ifdef WS_ON
+    WS_PAT(L.stage_stamps + 2, 7, true) // wait-split: this SM's count issued
+#endif
   }
 }
 

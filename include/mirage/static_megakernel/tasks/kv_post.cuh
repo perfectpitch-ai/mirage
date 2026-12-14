@@ -71,7 +71,7 @@ __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
                                              unsigned char *cache,
                                              int const *loc,
                                              uint32_t *done_cnt,
-                                             int t) {
+                                             int t WS_PARAM) {
   static_assert(D == 512 && RD == 64,
                 "kv_post: 8 columns per thread (threads 0..63); RoPE on the "
                 "last 64 (threads 56..63)");
@@ -111,7 +111,7 @@ __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
   }
 #endif
   float y[8]; // kv
-  if (rms_norm_parts8<D, P, EPS_BITS>(part, gamma, t, y)) {
+  if (rms_norm_parts8<D, P, EPS_BITS>(part, gamma, t, y, false STAGE_STAMP_ARG(nullptr) WS_ARG(__ws))) {
     if (rope) {
 #ifdef I1B_FQ
       float4 fq[2];
@@ -190,11 +190,20 @@ __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
       *reinterpret_cast<uint32_t *>(row + D + c / 32) = s4; // groups c / 32 ..
     }
     }
+#ifdef WS_ON
+    WS_AT(13, threadIdx.x == 0) // wait-split: thread 0's cache row columns written
+#endif
     rearm_parts8<D, P>(part, t, c);
   }
   __syncthreads();
+#ifdef WS_ON
+  WS_AT(14, threadIdx.x == 0) // wait-split: every thread's stores done
+#endif
   if (threadIdx.x == 0) {
     cnt_add(done_cnt + t, 1); // release: the CTA's stores before (the barrier)
+#ifdef WS_ON
+    WS_AT(15, true) // wait-split: published
+#endif
   }
 }
 
@@ -212,7 +221,7 @@ template <class SELF,
           class... REST>
 __device__ __forceinline__ void run_kv_post(Maps const &,
                                             G const &g,
-                                            KernelLocals &,
+                                            KernelLocals &L,
                                             StaticTask const &tk) {
   constexpr int D = PARAMS::v[0], W = PARAMS::v[1], RD = PARAMS::v[2];
   static_assert(SELF::x == T && SELF::y == 1 && SELF::z == 1,
@@ -232,7 +241,7 @@ __device__ __forceinline__ void run_kv_post(Maps const &,
       buf_at<unsigned char>(g, slot_at<BUF_SLOTS, 3>()),
       buf_at<int const>(g, slot_at<BUF_SLOTS, 4>()),
       g.cnt + SELF::counter,
-      tk.x);
+      tk.x WS_ARG(L.stage_stamps + 2));
 }
 
 template <class SELF,

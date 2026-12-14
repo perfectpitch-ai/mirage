@@ -30,7 +30,7 @@ __device__ __forceinline__ bool
                     __nv_bfloat16 const *gamma,
                     int t,
                     float (&y)[8],
-                    bool dry = false STAGE_STAMP_PARAM) {
+                    bool dry = false STAGE_STAMP_PARAM WS_PARAM) {
   constexpr int NW = K / 256; // the warps with columns
   static_assert(K % 256 == 0 && NW >= 1 && NW <= 8,
                 "rms_norm_parts8: 8 columns per thread, 256 per warp, whole "
@@ -55,6 +55,9 @@ __device__ __forceinline__ bool
     gb = *reinterpret_cast<uint4 const *>(gamma + c);
 #endif
     add_parts8<K, P>(part, t, c, x, dry);
+#ifdef WS_ON
+    WS_AT(16 + w, l == 0) // wait-split: this warp's threads hold their K parts
+#endif
     STAGE_STAMP(true)
     float ss = 0.f;
 #ifdef I1_BF16
@@ -132,7 +135,7 @@ __device__ QN_TASK_INLINE void q_norm_task(float const *part,
                                             unsigned char *out,
                                             uint32_t *done_cnt,
                                             int t,
-                                            bool warm STAGE_STAMP_PARAM) {
+                                            bool warm STAGE_STAMP_PARAM WS_PARAM) {
   int const l = threadIdx.x & 31, c = 8 * threadIdx.x;
 #pragma unroll 1
   for (int pass = warm ? 1 : 0; pass < 2; pass++) {
@@ -147,7 +150,8 @@ __device__ QN_TASK_INLINE void q_norm_task(float const *part,
             t,
             y,
             !real STAGE_STAMP_ARG(real && threadIdx.x == 0 ? stamp + 1
-                                                           : nullptr))) {
+                                                           : nullptr)
+                WS_ARG(stamp ? stamp + 2 : nullptr))) {
       float amax = 0.f;
 #pragma unroll
       for (int k = 0; k < 8; k++) {
@@ -167,10 +171,19 @@ __device__ QN_TASK_INLINE void q_norm_task(float const *part,
         }
       }
     }
+#ifdef WS_ON
+    WS_AT(13, real && threadIdx.x == 0) // wait-split: thread 0's quantized columns stored
+#endif
   }
   __syncthreads();
+#ifdef WS_ON
+  WS_AT(14, threadIdx.x == 0) // wait-split: every thread's stores done
+#endif
   if (threadIdx.x == 0) {
     cnt_add(done_cnt, 1); // release: the CTA's stores before (the barrier)
+#ifdef WS_ON
+    WS_AT(15, true) // wait-split: published (the node's count issued)
+#endif
   }
   // the parts re-armed after the count (its release does not wait for these
   // stores; the next writers are the next launch's)
@@ -210,7 +223,7 @@ __device__ __forceinline__ void run_q_norm(Maps const &,
       buf_at<unsigned char>(g, SELF::buf),
       g.cnt + SELF::counter,
       tk.x,
-      warm STAGE_STAMP_ARG(L.stage_stamps));
+      warm STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2));
 }
 
 template <class SELF,

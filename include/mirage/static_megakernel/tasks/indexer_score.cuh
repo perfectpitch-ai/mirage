@@ -23,6 +23,18 @@
 #include "act_quant.cuh"
 #include "indexer_common.cuh"
 
+#ifndef IS_FUSED_TOPK
+#define IS_FUSED_TOPK 0
+#endif
+#if IS_FUSED_TOPK
+#include "indexer_topk.cuh"
+static_assert(!IT_TMEM, "IS_FUSED_TOPK is incompatible with topk-only-queue IT_TMEM");
+static_assert(IT_CTAS == 1 && !IT_CLUSTER && !IT_REG,
+              "IS_FUSED_TOPK prototype requires scalar shared-memory exact topk");
+static_assert(!IT_CSRC_NOP && !IT_CSRC_SKIP && !IT_CSRC_PRE && !IT_CSRC_CODEBLOAT,
+              "IS_FUSED_TOPK requires exact candidate mask (no diagnostic modes)");
+#endif
+
 namespace static_mk {
 
 // timing build: the task's 2 stage stamps at step boundaries IS_STAMP0 and IS_STAMP1 (thread 0): 1 the inputs seen (the K row,
@@ -722,6 +734,65 @@ __device__ __forceinline__ void
 }
 #endif // IS_TCGEN05
 
+#if IS_FUSED_TOPK
+// No global wait and no second task. Counter is dedicated, not IS_SHARDS.
+// Every chunk has drained cp.async and (IS_TCGEN05) all MMAs, TMEM reads,
+// fence_before and proxy fence before this collective is reached.
+__device__ __forceinline__ bool is_last_finisher(uint32_t *counter, int chunks) {
+  __shared__ uint32_t last;
+  __syncthreads(); // all 256 writers -> thread 0 release; no live score SMEM
+  if (threadIdx.x == 0) {
+    uint32_t old;
+    asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
+                 : "=r"(old) : "l"(counter) : "memory");
+    last = old == uint32_t(chunks - 1);
+  }
+  __syncthreads(); // 256 participants; uniform branch also propagates acquire
+  return last != 0;
+}
+
+// Separate device frame bounds score accumulator liveness and keeps long
+// topk arrays out of the score frame. Dynamic SMEM is overlaid, never added.
+template <int CAP, int KTOP, int R, bool CSRC, int TOPB>
+__device__ __noinline__ void is_finish_topk(__nv_bfloat16 const *scores,
+    int const *pos, int *idx, unsigned char *cand, uint32_t *ready,
+    int t, char *sm) {
+  int const tid = threadIdx.x, n = min((pos[t] + 1) / R, CAP);
+  int const k = min(KTOP, n);
+  auto *keys = reinterpret_cast<uint16_t *>(sm);
+  auto *bkeys = keys + CAP;
+  auto *hist = reinterpret_cast<int *>(sm + it_hist_off(CAP));
+  auto *red = hist + 260;
+  auto *sel = red + 16;
+  auto *mask = reinterpret_cast<uint32_t *>(sel + KTOP);
+  // The acquire chain published BF16 stores, not FP32 score intermediates.
+  // Raw BF16 NaNs retain the original it_key total bit ordering; no rewrite.
+  for (int i = tid; i < n; i += 256) {
+    uint16_t raw;
+    asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];"
+                 : "=h"(raw) : "l"(scores + (size_t)t * CAP + i) : "memory");
+    keys[i] = uint16_t(it_key(raw));
+  }
+  __syncthreads();
+  if (k > 0) {
+    uint32_t threshold; int above;
+    it_select(keys, n, k, hist, threshold, above STAGE_STAMP_ARG(nullptr));
+    it_compact(keys, n, threshold, k - above, red, mask,
+               [&](int i, int j) { sel[j] = i; } STAGE_STAMP_ARG(nullptr));
+  }
+  __syncthreads();
+  for (int j = tid; j < KTOP; j += 256)
+    idx[(size_t)t * KTOP + j] = j < k ? sel[j] : -1;
+  __syncthreads();
+  // Migrate the split candidate CTA too. All mask stores precede the ONE
+  // release of the original logical topk node, including the n==0 case.
+  if constexpr (CSRC)
+    it_csrc_write_mask<CAP, TOPB>(keys, bkeys, hist, red, cand, n, t);
+  __syncthreads();
+  if (tid == 0) cnt_add(ready + t, 1);
+}
+#endif
+
 // indexer_score task (t, c), grid (T, NCH): chunk c of is_ch(CAP, NCH); QI:
 // indexer_q's node (its buffer q_idx, a counter per token); WP: weights_proj's
 // node (a gemm_tile in slots: WP::y K parts of WP::v[2] rows, the first H
@@ -797,6 +868,23 @@ __device__ __forceinline__ void run_indexer_score(Maps const &,
       tk.y,
       L.sm STAGE_STAMP_ARG(L.stage_stamps));
 #endif
+#if IS_FUSED_TOPK
+  constexpr int KTOP = PARAMS::v[5], CSRC = PARAMS::v[6], TOPB = PARAMS::v[7];
+  constexpr int READY = PARAMS::v[8], FBASE = 3 + int(CAND);
+  static_assert(KTOP > 0 && KTOP <= CAP && READY >= 0,
+                "IS_FUSED_TOPK requires builder-appended output/counter contract");
+  auto *last = buf_at<uint32_t>(g, slot_at<BUF_SLOTS, FBASE>()) + tk.x;
+  if (is_last_finisher(last, SELF::y)) {
+    unsigned char *mask_out = nullptr;
+    if constexpr (CSRC)
+      mask_out = buf_at<unsigned char>(g, slot_at<BUF_SLOTS, FBASE + 2>());
+    is_finish_topk<CAP, KTOP, R, CSRC != 0, TOPB>(
+        buf_at<__nv_bfloat16 const>(g, SELF::buf),
+        buf_at<int const>(g, slot_at<BUF_SLOTS, 1>()),
+        buf_at<int>(g, slot_at<BUF_SLOTS, FBASE + 1>()), mask_out,
+        g.cnt + READY, tk.x, L.sm);
+  }
+#endif
 }
 
 template <class SELF,
@@ -805,10 +893,20 @@ template <class SELF,
           class MAP_SLOTS,
           class... IN>
 constexpr int smem_indexer_score() {
+#if IS_FUSED_TOPK
+#ifdef IS_TCGEN05
+  constexpr int score = is5_off_w(is_ch(PARAMS::v[2], SELF::y)) + 32 * 4;
+#else
+  constexpr int score = is_off_w(is_ch(PARAMS::v[2], SELF::y)) + 32 * 4;
+#endif
+  constexpr int topk = it_smem(PARAMS::v[2], PARAMS::v[5]);
+  return score > topk ? score : topk;
+#else
 #ifdef IS_TCGEN05
   return is5_off_w(is_ch(PARAMS::v[2], SELF::y)) + 32 * 4;
 #else
   return is_off_w(is_ch(PARAMS::v[2], SELF::y)) + 32 * 4;
+#endif
 #endif
 }
 

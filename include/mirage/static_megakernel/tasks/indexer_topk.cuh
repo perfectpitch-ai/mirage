@@ -213,6 +213,332 @@ __device__ __forceinline__ void
   __syncthreads();
 }
 
+// (13.ar.582) IT_REG (default 0): indexer_topk_task keeps a token's keys in registers between its steps instead of
+// reading them back from shared memory for each one. Thread t owns the run of positions [t * PER, min(n, (t + 1) *
+// PER)), PER = CAP / 256 rounded up to a multiple of 8, so its 16-B loads of the scores are aligned and the run's keys
+// (PER / 2 uint32, two a word) stay in registers. The steps become: the fill, which also counts the high bytes (the
+// first radix pass, so its shared-memory pass over the keys is gone); the low-byte histogram of the prefix's keys
+// (registers, one atomic each, as before); the compaction's counts (registers); the emission (registers). The
+// arithmetic that decides the list is it_select's own: the same 256-bin histograms (sums of the same counts), the
+// same warp scan from the top bin, so the same threshold key tk and the same count above it. The compaction lists
+// the positions with a key above tk, then the first (by position) of those equal to it: the thread's run replaces
+// the old run of (n + 255) / 256 positions, which only changes who counts a position, not the position order of the
+// output or which tied positions are taken. The passes over the scores: the fill from global memory (2 n bytes,
+// once), then three over registers; before: the fill, then four over the keys in shared memory (2 n bytes each).
+// Only the one-CTA task; a build whose post-release candidate body reads the keys from shared memory
+// (CSRC without IT_CSRC_SPLIT) keeps that path.
+#ifndef IT_REG
+#define IT_REG 0
+#endif
+
+// two bf16 (a 32-bit word) as two keys: the sign bit set -> the key is the inverted bits (0 in bit 15), else
+// the bits with bit 15 set. it_key on each half, without a branch: the mask per half is 0x8000 + s * 0x7FFF
+__host__ __device__ __forceinline__ uint32_t it_key2(uint32_t w) {
+  uint32_t const s = (w >> 15) & 0x00010001u;
+  return w ^ (0x80008000u | (s * 0x7FFFu));
+}
+
+// (IT_REG) the step after each histogram: it_select's warp-0 scan of the 256 bins from the top, the bin
+// holding rank `need` into hist[256] and the count above it into hist[257]. Every thread calls it (barrier)
+__device__ __forceinline__ void it_pick(int *hist, int need) {
+  int const w = threadIdx.x >> 5, l = threadIdx.x & 31;
+  if (w == 0) { // lane l: bins 255 - 8 l .. 248 - 8 l, from the top
+    int cnt[8], s = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      cnt[j] = hist[255 - 8 * l - j];
+      s += cnt[j];
+    }
+    int incl = s;
+    for (int d = 1; d < 32; d <<= 1) {
+      int const x = __shfl_up_sync(0xffffffffu, incl, d);
+      if (l >= d) {
+        incl += x;
+      }
+    }
+    int above = incl - s;
+    if (above < need && need <= incl) { // one lane
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        if (above + cnt[j] >= need) {
+          hist[256] = 255 - 8 * l - j;
+          hist[257] = above;
+          break;
+        }
+        above += cnt[j];
+      }
+    }
+  }
+  __syncthreads();
+}
+
+// (IT_REG) one pass of the selection on nn keys (the dry pass: stand-ins; the real one: the scores of token t,
+// sb) for the kd-th largest: the histogram of the high bytes is counted while the keys arrive. hist: 258
+// ints, red: 16, sel: KTOP ints (written only when `real`). Every thread calls it (barriers).
+template <int CAP>
+__device__ __forceinline__ void it_reg_pass(unsigned char const *sb, bool real, int nn, int kd,
+                                            int *hist, int *red, int *sel STAGE_STAMP_PARAM) {
+  constexpr int PER = ((CAP / 256) + 7) / 8 * 8; // a thread's positions (a multiple of 8)
+  constexpr int NR = PER / 8;                    // its uint4 of keys
+  static_assert(CAP % 256 == 0 && 256 * PER >= CAP, "indexer_topk: the runs cover the row");
+  int const tid = threadIdx.x, lo = tid * PER, hi = min(nn, lo + PER);
+  uint32_t k[NR * 4]; // keys 8 q .. 8 q + 7 in k[4 q .. 4 q + 3], two a word
+  if (tid < 256) {
+    hist[tid] = 0;
+  }
+  // the loads together, before any of their uses: issued in order, none waits for the one before it
+#pragma unroll
+  for (int q = 0; q < NR; q++) {
+    int const base = lo + 8 * q;
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (base < hi) { // only inside [0, nn): the row may end before the last run does
+      v = real ? ld16_relaxed(sb + 2 * base)
+               : make_uint4(base * 0x9E3779B9u, base * 0x85EBCA6Bu, base * 0xC2B2AE35u,
+                            base * 0x27D4EB2Fu);
+    }
+    k[4 * q] = it_key2(v.x);
+    k[4 * q + 1] = it_key2(v.y);
+    k[4 * q + 2] = it_key2(v.z);
+    k[4 * q + 3] = it_key2(v.w);
+  }
+  __syncthreads(); // the keys in every thread's registers, the histogram clear
+  IT_MARK(2)
+  // the first radix pass: the high byte of every key (the fill's counts; the same sum as it_select's)
+  if (kd > 0) {
+#pragma unroll
+    for (int q = 0; q < NR; q++) {
+      int const base = lo + 8 * q;
+      if (base < hi) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          if (base + j < hi) {
+            uint32_t const key = (k[4 * q + (j >> 1)] >> (16 * (j & 1))) & 0xFFFFu;
+            atomicAdd(&hist[key >> 8], 1);
+          }
+        }
+      }
+    }
+  }
+  __syncthreads();
+  if (kd > 0) {
+    it_pick(hist, kd); // the high byte of the kd-th key
+    uint32_t const prefix = (uint32_t)hist[256];
+    int const gt = hist[257];
+    int const need = kd - gt;
+    IT_MARK(3)
+    __syncthreads(); // hist[256], hist[257] read before the clear
+    if (tid < 256) {
+      hist[tid] = 0;
+    }
+    __syncthreads();
+    // the second radix pass: the low byte of the keys with that high byte
+#pragma unroll
+    for (int q = 0; q < NR; q++) {
+      int const base = lo + 8 * q;
+      if (base < hi) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          if (base + j < hi) {
+            uint32_t const key = (k[4 * q + (j >> 1)] >> (16 * (j & 1))) & 0xFFFFu;
+            if ((key >> 8) == prefix) {
+              atomicAdd(&hist[key & 0xFFu], 1);
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
+    it_pick(hist, need);
+    uint32_t const tk = (prefix << 8) | (uint32_t)hist[256];
+    int const eq = need - hist[257]; // kd - (the keys above tk)
+    IT_MARK(4)
+    __syncthreads();
+    // the compaction's counts over the thread's run
+    int ngt = 0, neq = 0;
+#pragma unroll
+    for (int q = 0; q < NR; q++) {
+      int const base = lo + 8 * q;
+      if (base < hi) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          if (base + j < hi) {
+            uint32_t const key = (k[4 * q + (j >> 1)] >> (16 * (j & 1))) & 0xFFFFu;
+            ngt += key > tk;
+            neq += key == tk;
+          }
+        }
+      }
+    }
+    int pg, pe;
+    it_scan2(ngt, neq, pg, pe, red);
+    IT_MARK(7)
+    // the emission: the keys above tk, then the first `eq` (by position) of those equal to it
+    int o = pg + min(pe, eq), es = pe;
+#pragma unroll
+    for (int q = 0; q < NR; q++) {
+      int const base = lo + 8 * q;
+      if (base < hi) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          int const i = base + j;
+          if (i < hi) {
+            uint32_t const key = (k[4 * q + (j >> 1)] >> (16 * (j & 1))) & 0xFFFFu;
+            if (key > tk || (key == tk && es++ < eq)) {
+              if (real) {
+                sel[o] = i;
+              }
+              o++;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// PRIVATE COMPILE-ONLY PROTOTYPE. No allocation: borrow the CTA's existing
+// 512-column allocation. The audited T6 hand plans put topk first and alone
+// on its CTA. Other schedules/task predecessors require a separate audit.
+#ifndef IT_TMEM
+#define IT_TMEM 0
+#endif
+#ifndef IT_TMEM_TOPK_ONLY_QUEUES
+#define IT_TMEM_TOPK_ONLY_QUEUES 0
+#endif
+static_assert(!IT_TMEM || IT_TMEM_TOPK_ONLY_QUEUES,
+              "IT_TMEM needs host-checked topk-only queues");
+
+__device__ __forceinline__ void it_tm_st4(uint32_t addr, uint4 v) {
+  // addr is warp-uniform; lane l writes row 32*(warp%4)+l.
+  asm volatile("tcgen05.st.sync.aligned.32x32b.x4.b32 [%0], {%1,%2,%3,%4};"
+               :: "r"(addr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+  // Bound live source fragments and establish completion, not merely issue.
+  asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+}
+__device__ __forceinline__ uint4 it_tm_ld4(uint32_t addr) {
+  uint4 v;
+  asm volatile("tcgen05.ld.sync.aligned.32x32b.x4.b32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(addr) : "memory");
+  // Explicit register operands prevent the compiler moving uses above wait.
+  asm volatile("tcgen05.wait::ld.sync.aligned;"
+               : "+r"(v.x), "+r"(v.y), "+r"(v.z), "+r"(v.w) :: "memory");
+  return v;
+}
+
+// No long-lived key array: at most one x4 fragment (8 keys) is resident.
+// Each outer q loop is rolled; only the fixed 8-key fragment is unrolled.
+template <int CAP>
+__device__ __forceinline__ void it_tmem_pass(unsigned char const *sb, bool real,
+    int nn, int kd, int *hist, int *red, int *sel, uint32_t tb STAGE_STAMP_PARAM) {
+  constexpr int PER = ((CAP / 256) + 7) / 8 * 8;
+  constexpr int NR = PER / 8;
+  constexpr int WORDS = PER / 2;
+  constexpr int BANK = WORDS <= 32 ? 32 : 64;
+  static_assert(CAP % 256 == 0 && WORDS <= 64,
+                "private TMEM prototype covers CAP<=32768 in aligned runs");
+  int const tid = threadIdx.x, warp = tid >> 5;
+  int const lo = tid * PER, hi = min(nn, lo + PER);
+  // NVIDIA PTX 9.7.18.8.1 (warp access restriction), Figure 186 (32x32b).
+  // All lanes use the SAME base address; the instruction supplies lane offset.
+  uint32_t const ta = tb + (uint32_t((warp & 3) * 32) << 16)
+                          + uint32_t((warp >> 2) * BANK);
+  hist[tid] = 0;
+  __syncthreads(); // 256 participants: hist clear before any histogram adds.
+#pragma unroll 1
+  for (int q = 0; q < NR; ++q) {
+    int const base = lo + 8 * q;
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (base < hi) {
+      v = real ? ld16_relaxed(sb + 2 * base)
+               : make_uint4(base * 0x9E3779B9u, base * 0x85EBCA6Bu,
+                            base * 0xC2B2AE35u, base * 0x27D4EB2Fu);
+    }
+    v = make_uint4(it_key2(v.x), it_key2(v.y), it_key2(v.z), it_key2(v.w));
+    it_tm_st4(ta + 4 * q, v); // unconditional warp collective, including tail.
+    uint32_t const words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      if (kd > 0 && base + j < hi) {
+        uint32_t const key = (words[j >> 1] >> (16 * (j & 1))) & 0xffffu;
+        atomicAdd(&hist[key >> 8], 1);
+      }
+    }
+  }
+  // Every writer completed its stores. Publish TMEM accesses across threads
+  // using the canonical wait/fence-before/barrier/fence-after handoff.
+  fence_before();
+  __syncthreads(); // 256 arrivals; all st/wait::st and high histogram complete.
+  fence_after();
+  IT_MARK(2)
+  if (kd > 0) { // CTA-uniform; no tcgen05 collective behind lane-varying guard.
+    it_pick(hist, kd);
+    uint32_t const prefix = hist[256];
+    int const need = kd - hist[257];
+    IT_MARK(3)
+    __syncthreads(); // 256: every thread snapshots old histogram metadata.
+    hist[tid] = 0;
+    __syncthreads(); // 256: clear before low histogram additions.
+#pragma unroll 1
+    for (int q = 0; q < NR; ++q) {
+      uint4 const v = it_tm_ld4(ta + 4 * q);
+      uint32_t const words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        if (lo + 8 * q + j < hi) {
+          uint32_t const key = (words[j >> 1] >> (16 * (j & 1))) & 0xffffu;
+          if ((key >> 8) == prefix) atomicAdd(&hist[key & 0xffu], 1);
+        }
+      }
+    }
+    __syncthreads(); // 256: all low histogram integer adds complete.
+    it_pick(hist, need);
+    uint32_t const tk = (prefix << 8) | uint32_t(hist[256]);
+    int const eq = need - hist[257];
+    IT_MARK(4)
+    __syncthreads(); // 256: all threshold/tie-budget snapshots complete.
+    int ngt = 0, neq = 0;
+#pragma unroll 1
+    for (int q = 0; q < NR; ++q) {
+      uint4 const v = it_tm_ld4(ta + 4 * q);
+      uint32_t const words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        if (lo + 8 * q + j < hi) {
+          uint32_t const key = (words[j >> 1] >> (16 * (j & 1))) & 0xffffu;
+          ngt += key > tk;
+          neq += key == tk;
+        }
+      }
+    }
+    int pg, pe;
+    it_scan2(ngt, neq, pg, pe, red); // unchanged 256-thread positional prefix.
+    IT_MARK(7)
+    int o = pg + min(pe, eq), es = pe;
+#pragma unroll 1
+    for (int q = 0; q < NR; ++q) {
+      uint4 const v = it_tm_ld4(ta + 4 * q);
+      uint32_t const words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        int const i = lo + 8 * q + j;
+        if (i < hi) {
+          uint32_t const key = (words[j >> 1] >> (16 * (j & 1))) & 0xffffu;
+          if (key > tk || (key == tk && es++ < eq)) {
+            if (real) sel[o] = i;
+            ++o;
+          }
+        }
+      }
+    }
+  }
+  // Every ld helper waited. Carry completion to next dry/real pass and
+  // to task return/kernel_end's deallocation, including another warp.
+  asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+  fence_before();
+  __syncthreads(); // 256: all key consumers complete before region reuse/free.
+  fence_after();
+}
+
 // the k-th largest (1 <= k <= n) of the n keys in shared memory: tk the
 // threshold key, gt the keys above it (k - gt of the keys equal to tk make k).
 // hist: 256 + 2 ints of shared memory. Every thread calls it (barriers)
@@ -501,6 +827,7 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
                                                   uint32_t *done_cnt,
                                                   int t,
                                                   char *sm,
+                                                  uint32_t tb,
                                                   bool warm STAGE_STAMP_PARAM) {
   static_assert(CAP % 8 == 0 && KTOP <= CAP, "indexer_topk: whole blocks of 8");
   int const tid = threadIdx.x, p = pos[t], n = min((p + 1) / R, CAP),
@@ -527,6 +854,16 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       __syncthreads();
       IT_MARK(1)
     }
+    // (13.ar.582) IT_REG: the keys in registers (it_reg_pass); otherwise the keys in shared memory and a
+    // pass over them for each step. A post-release candidate body reads the keys from shared memory
+    // (it_csrc_write_mask: CSRC without the split, the NOP or the PRE forms), so those keep the keys there.
+    if constexpr (IT_TMEM && CAP % 256 == 0 && CAP <= 32768 && !CSRC) {
+      unsigned char const *sb = reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
+      it_tmem_pass<CAP>(sb, real, nd, kd, hist, red, sel, tb STAGE_STAMP_ARG(real ? stamp : nullptr));
+    } else if constexpr (IT_REG && !(CSRC && !IT_CSRC_SPLIT && !IT_CSRC_NOP && !IT_CSRC_PRE)) {
+      unsigned char const *sb = reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
+      it_reg_pass<CAP>(sb, real, nd, kd, hist, red, sel STAGE_STAMP_ARG(real ? stamp : nullptr));
+    } else {
     { // the scores as keys (relaxed: written this launch by other SMs); the
       // dry pass: stand-ins, a key per position
       unsigned char const *sb =
@@ -581,6 +918,7 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
           sel[j] = i;
         }
       } STAGE_STAMP_ARG(real ? stamp : nullptr));
+    }
     }
     __syncthreads(); // the keys free for the real pass's
   }
@@ -1315,6 +1653,7 @@ __device__ __forceinline__ void run_indexer_topk(Maps const &,
           g.cnt + SELF::counter,
           tk.x,
           L.sm,
+          L.tb,
           warm STAGE_STAMP_ARG(L.stage_stamps));
     } else {
       indexer_csrc_task<CAP, R, TOPB>(
@@ -1337,6 +1676,7 @@ __device__ __forceinline__ void run_indexer_topk(Maps const &,
         g.cnt + SELF::counter,
         tk.x,
         L.sm,
+        L.tb,
         warm STAGE_STAMP_ARG(L.stage_stamps));
   } else if constexpr (IT_CLUSTER) {
     indexer_topk_task_c<CAP, KTOP, R, CSRC, TOPB, IT_CTAS>(

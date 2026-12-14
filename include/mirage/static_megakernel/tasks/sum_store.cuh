@@ -34,6 +34,7 @@
 // counter. The same adds in the same order: the same y bits.
 #pragma once
 #include "../core.cuh"
+#include "moe_ready.cuh"
 
 namespace static_mk {
 
@@ -46,7 +47,11 @@ __device__ __forceinline__ void sum_store_task(G const &g,
                                                __nv_bfloat16 *y,
                                                uint32_t *done_cnt,
                                                int x,
-                                               bool warm STAGE_STAMP_PARAM) {
+                                               bool warm STAGE_STAMP_PARAM WS_PARAM
+#if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
+                                               , uint32_t const *rows_ready = nullptr
+#endif
+                                               ) {
   static_assert(TW % 8 == 0 && NC % 128 == 0 && N % NC == 0,
                 "sum_store: a warp per token (T < 8: the first T), whole "
                 "128-column blocks");
@@ -55,11 +60,14 @@ __device__ __forceinline__ void sum_store_task(G const &g,
 #pragma unroll 1
   for (int pass = warm ? 1 : 0; pass < 2; pass++) {
     bool const real = pass == 1;
-#ifndef MOE_ROWS_POLL
+#if !defined(MOE_ROWS_POLL) && !(defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND)
     if constexpr (RK > 0) {
       if (real) { // the routed rows: all the expert node's tasks (acquire)
         if (threadIdx.x == 0) {
           cnt_wait(rows_cnt, rows_target);
+#ifdef WS_ON
+          WS_AT(31, true) // wait-split: the routed rows' node counted (all its tasks done)
+#endif
         }
         __syncthreads();
       }
@@ -68,6 +76,23 @@ __device__ __forceinline__ void sum_store_task(G const &g,
     // a warp a token (T >= 8: T / 8 rounds of 8 warps; T < 8: the first T)
     for (int t = threadIdx.x >> 5; t < T; t += 8) {
     for (int c = x * NC + 4 * l; c < (x + 1) * NC; c += 128) {
+#if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
+      if constexpr (RK > 0) {
+        if (real) {
+          if (l == 0) {
+            uint32_t const epoch = moe_ready_epoch(g.gen_sm + blockIdx.x);
+            // Each NC may cover several 128-column tiles: never wait only once
+            // per task. Row k order below is intentionally unchanged.
+#pragma unroll
+            for (int k = 0; k < RK; ++k) {
+              auto const *flag = rows_ready + ((size_t)t * RK + k) * (N / 128) + c / 128;
+              while (moe_ready_acquire(flag) != epoch) poll_pause(STATIC_POLL_NS);
+            }
+          }
+          __syncwarp();
+        }
+      }
+#endif
       float4 v[P];
       bool ok[P];
 #pragma unroll
@@ -120,6 +145,9 @@ __device__ __forceinline__ void sum_store_task(G const &g,
           poll_pause(STATIC_POLL_NS);
         }
       } while (!all && real);
+#ifdef WS_ON
+      WS_AT(16 + (threadIdx.x >> 5), real && (threadIdx.x & 31) == 0) // wait-split: this warp's inputs landed (its latest column group)
+#endif
       float4 s;
       if constexpr (RK > 0) { // the routed rows first, then every K part
 #ifdef MOE_ROWS_POLL
@@ -201,6 +229,9 @@ __device__ __forceinline__ void sum_store_task(G const &g,
                    XOFF + g.rank * XR + ((size_t)t * N + c) * 2,
                    make_uint4(w0, w1, o0, o1));
           }
+#ifdef WS_ON
+          WS_AT(threadIdx.x >> 5, real && (l & 1) == 0) // wait-split: this warp's sums sent (its latest column group)
+#endif
         }
         if constexpr (REARM) { // the one reader of these parts (config.cuh)
 #pragma unroll
@@ -281,8 +312,14 @@ __device__ __forceinline__ void sum_store_task(G const &g,
     }
   }
   __syncthreads();
+#ifdef WS_ON
+  WS_AT(6, threadIdx.x == 0) // wait-split: every thread's sends done
+#endif
   if (threadIdx.x == 0) {
     cnt_add(done_cnt, 1); // release: the CTA's stores before (the barrier)
+#ifdef WS_ON
+    WS_AT(7, true) // wait-split: published
+#endif
   }
 }
 
@@ -310,7 +347,7 @@ template <class SELF,
           class... REST>
 __device__ __forceinline__ void run_sum_store(Maps const &,
                                               G const &g,
-                                              KernelLocals &,
+                                              KernelLocals &L,
                                               StaticTask const &tk,
                                               bool warm = true) {
   constexpr int N = PARAMS::v[0];
@@ -361,6 +398,14 @@ __device__ __forceinline__ void run_sum_store(Maps const &,
     rows_target = RR::x * RR::y * RR::z;
   }
   constexpr bool SEND_ONLY = slot_at<BUF_SLOTS, 0>() < 0;
+#if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
+  uint32_t const *rows_ready = nullptr;
+  if constexpr (RK > 0) {
+    static_assert(RK == 6 && T == 6 && N == 5120 && slot_or<BUF_SLOTS, 2, -1>() >= 0,
+                  "MoE ready-send requires the registered main T6 top6 scratch slot");
+    rows_ready = buf_at<uint32_t const>(g, slot_at<BUF_SLOTS, 2>());
+  }
+#endif
   __nv_bfloat16 *y = nullptr;
   if constexpr (!SEND_ONLY) {
     y = buf_at<__nv_bfloat16>(g, slot_at<BUF_SLOTS, 0>());
@@ -370,11 +415,19 @@ __device__ __forceinline__ void run_sum_store(Maps const &,
   if constexpr (EXTERNAL) {
     sum_store_task<N, N / SELF::x, 1, XOFF, RK, SEND_ONLY, bool(LOCAL_ONLY), FP32_MAILBOX, LAMPORT>(
         g, buf_at<float const>(g, slot_at<BUF_SLOTS, 1>()), rows, rows_cnt,
-        rows_target, y, g.cnt + SELF::counter, tk.x, warm);
+        rows_target, y, g.cnt + SELF::counter, tk.x, warm STAGE_STAMP_ARG(nullptr) WS_ARG(L.stage_stamps + 2)
+#if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
+        , rows_ready
+#endif
+        );
   } else {
     sum_store_task<N, N / SELF::x, OB::y, XOFF, RK, SEND_ONLY, bool(LOCAL_ONLY), FP32_MAILBOX, LAMPORT>(
         g, buf_at<float const>(g, OB::buf), rows, rows_cnt, rows_target, y,
-        g.cnt + SELF::counter, tk.x, warm);
+        g.cnt + SELF::counter, tk.x, warm STAGE_STAMP_ARG(nullptr) WS_ARG(L.stage_stamps + 2)
+#if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
+        , rows_ready
+#endif
+        );
   }
 }
 

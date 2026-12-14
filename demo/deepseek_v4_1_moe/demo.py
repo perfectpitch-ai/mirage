@@ -400,10 +400,25 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
     search: the solver's plan from these cost record files, starting from that plan -> <out>/plan.json) and load the kernel.
     Return the kernel, each GPU's node buffers (by output tensor name) and the information from compile_plan, with "paths",
     "mpk" and "plan"."""
+    ready = "-DDSV41_MOE_READY_SEND=1" in (extra_flags or [])
+    if ready:
+        required = {"-DSTATIC_RESET_IN_KERNEL", "-DSTATIC_NO_START_BARRIER", "-DSWIGLU_FRONT_WARP=1"}
+        unsupported = ("MOE_ROWS_POLL", "DSV41_MOE_BALANCED_EP", "STATIC_SWIGLU_NOP", "DSV41_MOE_MEGA")
+        if (T != 6 or profile or valid_rows is not None or x_flag or plan != "hand" or search
+                or not required.issubset(extra_flags or [])
+                or any(any(k in f for k in unsupported) for f in (extra_flags or []))
+                or os.environ.get("DSV41_MOE_SLOT", "0") != "0"
+                or os.environ.get("DSV41_SHARE_MODULES", "0") != "0"):
+            raise ValueError("MoE ready-send requires unshared main T6, hand resident plan, FRONT_WARP=1, NBAR serving; no variants/profile/Mega/EP")
     gpus, w = num_gpus or len(ws), ws[0]   # (num_gpus, rank, exchange_pool: this process is GPU rank of a layer on num_gpus)
+    if ready and (int(w["gate_weight"].shape[0]) != 384 or int(w.get("topk", K)) != 6):
+        raise ValueError("MoE ready-send does not support draft expert/topk shapes")
     # STATIC_FREE_SMS_MOE: SMs left out of the launch (no CTA there): a framework's side stream runs on them meanwhile
     sms = torch.cuda.get_device_properties(0).multi_processor_count - int(os.environ.get("STATIC_FREE_SMS_MOE", 0))
     mpk = StaticMegakernel(num_gpus=gpus, num_sms=sms)
+    if ready:
+        mpk.moe_ready_send = True
+        mpk.max_bufs = 64  # head/Engram graphs may already fill the default 24 slots
     split = os.environ.get("DSV41_MEGA_HOP_B_SPLIT", "0") == "1"
     projection_slots = os.environ.get("DSV41_MEGA_PROJECTION_SLOTS", "0") == "1"
     if split and (not projection_slots or gpus != 8 or T != 1 or profile

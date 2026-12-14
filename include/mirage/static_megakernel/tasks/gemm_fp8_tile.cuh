@@ -91,6 +91,11 @@ __device__ __forceinline__ void
 #ifndef FP8_POLL_NS // the loader's sleep between reads of x_q's counter
 #define FP8_POLL_NS STATIC_CNT_POLL_NS
 #endif
+#ifndef FP8_FUSED_ACT_ALL_LOADS // fused input quant (T > 1): every unit's K-part lines requested together
+// (default off): a thread's 1 or 2 units (8 columns of a token each) are loaded in ONE round of polling instead of
+// one round per unit, so the quantized x_q is ready one memory round trip sooner after the K parts landed
+#define FP8_FUSED_ACT_ALL_LOADS 0
+#endif
 // loader (warp 0, lane 0): arm the job's stages. The weight tiles do not
 // depend on x_q (loads that need no producer go before the wait): the
 // first min(nst, SMAX) stages' weight tiles and their scale chunks are issued
@@ -114,7 +119,10 @@ __device__ __forceinline__ void
                  int &g,
                  uint32_t const *act_cnt,
                  uint32_t act_target,
-                 uint32_t const *wait0 STAGE_STAMP_PARAM) {
+                 uint32_t const *wait0 STAGE_STAMP_PARAM WS_PARAM) {
+#ifdef WS_ON
+  WS_AT(12, true) // wait-split: the loader entered (nothing armed yet)
+#endif
   int const npre = j.nst < SMAX ? j.nst : SMAX;
 #if FP8_LOADER_ORDER // (13.ar.556) stage npre's prefetch follows the first weight stage, below
   for (int s = npre + (npre > 0 ? 1 : 0); s < j.nst; s++) {
@@ -125,6 +133,9 @@ __device__ __forceinline__ void
     tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);
     tma3_l2(j.wsf, 0, 0, j.rb * j.ktall + kt, EVICT_LAST);
   }
+#ifdef WS_ON
+  WS_AT(13, true) // wait-split: the later stages' L2 prefetches issued (the weights_after poll begins)
+#endif
   if (wait0) { // weights_after: its node has finished a task
 #ifdef DSV41_SA_QPOLL_DEBUG
     int spin0 = 0;
@@ -138,6 +149,9 @@ __device__ __forceinline__ void
 #endif
     }
   }
+#ifdef WS_ON
+  WS_AT(0, true) // wait-split: the first weight stage is about to be issued
+#endif
   int const g0 = g;
   int st = g % SMAX;
   uint32_t ph = ((g / SMAX) - 1) & 1; // `empty` parity, advanced with g
@@ -196,6 +210,9 @@ __device__ __forceinline__ void
     STAGE_STAMP(FP8_STAMP == 1 && s == 0)
     mbar_expect(rt.full0 + 8 * st, tx);
     weights(s, st);
+#ifdef WS_ON
+    WS_AT(14, s == 0) // wait-split: stage 0's weight tile and scale chunk issued
+#endif
 #if FP8_LOADER_ORDER
     if (s == 0 && npre > 0 && npre < j.nst) { // (13.ar.556) the first stage's load is out: now its successor's L2 prefetch
       int const kt = j.kt0 + 2 * npre;
@@ -208,6 +225,9 @@ __device__ __forceinline__ void
       ph ^= 1u;
     }
   }
+#ifdef WS_ON
+  WS_AT(1, true) // wait-split: the pre-stages' weights are issued (the x_q wait begins)
+#endif
   if (act_cnt || XQ_PREV) {
     if constexpr (!STAGE_READY && MX_TILES == 0) {
       if constexpr (!XQ_PREV) {
@@ -224,11 +244,17 @@ __device__ __forceinline__ void
 #endif
       }
       }
+#ifdef WS_ON
+      WS_AT(2, true) // wait-split: x_q's count seen
+#endif
       STAGE_STAMP(FP8_STAMP == 2)
       asm volatile("fence.proxy.async.global;" ::: "memory");
     }
     for (int s = 0; s < npre; s++) {
       activations(s, (g0 + s) % SMAX);
+#ifdef WS_ON
+      WS_AT(15, s == 0) // wait-split: stage 0's activation tile and scale chunk issued
+#endif
     }
   }
   for (int s = npre; s < j.nst; s++, g++) {
@@ -246,6 +272,9 @@ __device__ __forceinline__ void
       ph ^= 1u;
     }
   }
+#ifdef WS_ON
+  WS_AT(3, true) // wait-split: every stage of the job issued
+#endif
 }
 
 // issuer iss (0 or 1, lane 0): the stages with s % 2 == iss into accumulator
@@ -257,7 +286,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
                                              uint32_t tb,
                                              int iss,
                                              int g,
-                                             int a STAGE_STAMP_PARAM) {
+                                             int a STAGE_STAMP_PARAM WS_PARAM) {
   uint32_t const acc =
       tb + TW * a + ACC_STAGES * TW * iss; // (TW = 8: 8 a + 32 iss)
   bool first = true;
@@ -265,7 +294,15 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
     int const st = g % SMAX;
     mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
     fence_after();
+#ifdef WS_ON
+    { int const wss = s >> 1; // wait-split: stage s landed (this issuer's wait returned)
+      WS_AT(iss == 0 ? 16 + 2 * (wss < 4 ? wss : 3) : 28 + 2 * (wss < 2 ? wss : 1), iss == 0 ? wss < 4 : wss < 2) }
+#endif
     STAGE_STAMP(FP8_STAMP == 1 ? s == 0 : s == j.nst - 1)
+#ifdef WS_ON
+    WS_AT(4, s == 0)            // wait-split: the first stage landed
+    WS_AT(5, s == j.nst - 1)    // wait-split: the last stage landed
+#endif
     if ((s & 1) != iss) { // seen: the loader re-arms the slot only after both
                           // issuers passed it
       mbar_arrive(rt.empty0 + 8 * st);
@@ -276,6 +313,9 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
       uint32_t const sfa = tb + TM_WSF + 4 * c, sfb = tb + TM_XSF + 4 * c;
       cp_sf(sfa, base + OFF_WSF + c * SF_CHUNK);
       cp_sf(sfb, base + OFF_XSF + c * SF_CHUNK);
+#ifdef WS_ON
+      WS_AT(24 + 2 * at, iss == 0 && s == 0) // wait-split: stage 0, K tile `at`: both scale chunks copied
+#endif
       uint64_t const dw = mkdesc(base + st * FSTAGE + at * 16384),
                      dx =
                          mkdesc(base + st * FSTAGE + W_STAGE + at * (TW * 128));
@@ -288,11 +328,21 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
                sfa,
                sfb);
       }
+#ifdef WS_ON
+      WS_AT(25 + 2 * at, iss == 0 && s == 0) // wait-split: stage 0, K tile `at`: its four MMAs issued
+#endif
       first = false;
     }
     tc_commit(rt.empty0 + 8 * st); // `empty` count 2: these MMAs done + the
                                    // other issuer's arrive
+#ifdef WS_ON
+    { int const wss = s >> 1; // wait-split: this issuer's stage s committed
+      WS_AT(iss == 0 ? 17 + 2 * (wss < 4 ? wss : 3) : 29 + 2 * (wss < 2 ? wss : 1), iss == 0 ? wss < 4 : wss < 2) }
+#endif
   }
+#ifdef WS_ON
+  WS_AT(6, true) // wait-split: the last MMA issued
+#endif
   tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: both issuers own a
                                    // stage (nst >= 2)
   return g;
@@ -402,7 +452,7 @@ __device__ __noinline__ int
                   uint32_t const *wait0,
                   void *parts,   // hop: the K parts in slots (buf_slots[1])
                   int parts_n,   // hop: how many (0: no publish)
-                  size_t puboff STAGE_STAMP_PARAM) {
+                  size_t puboff STAGE_STAMP_PARAM WS_PARAM) {
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   // accumulator tick wt: its columns' index a and parity (T = 8 and 16: 4 ticks)
   int const a = ACC_STAGES == 4 ? (wt & 3) : acc_slot(wt),
@@ -410,7 +460,8 @@ __device__ __noinline__ int
   if (warp == 0) {
     if (lane == 0) {
       load_fp8_job<STAGE_READY, MX_TILES, XQ_PREV>(
-          j, base, rg, act_cnt, act_target, wait0 STAGE_STAMP_ARG(stamp));
+          j, base, rg, act_cnt, act_target, wait0 STAGE_STAMP_ARG(stamp)
+              WS_ARG(stamp ? stamp + 2 : nullptr));
     }
   } else if (warp == 1 || warp == 6) {
     if (lane == 0) {
@@ -427,7 +478,7 @@ __device__ __noinline__ int
                         rg,
                         a STAGE_STAMP_ARG((warp == 1 && stamp)
                                               ? stamp + (FP8_STAMP <= 2 ? 1 : 0)
-                                              : nullptr));
+                                              : nullptr) WS_ARG(warp == 1 && stamp ? stamp + 2 : nullptr));
     }
   } else if (warp >= 2 && warp <= 5) {
     float v[TW];
@@ -436,6 +487,9 @@ __device__ __noinline__ int
     if (FP8_STAMP == 3 && threadIdx.x == 64 && stamp) {
       stamp[1] = gtime();
     }
+#endif
+#ifdef WS_ON
+    WS_AT(7, threadIdx.x == 64) // wait-split: thread 64's accumulator drained
 #endif
     int const row0 = j.rb * 128;
 #ifdef DSV41_SA_QPOLL_DEBUG
@@ -469,6 +523,9 @@ __device__ __noinline__ int
         tile_epilogue<COMBINE_STORE>(out, N, row0, split, row, v);
         break;
     }
+#ifdef WS_ON
+    WS_AT(8, threadIdx.x == 64) // wait-split: thread 64's output row stored
+#endif
     if (parts_n && split + 1 == parts_n) {
       // Each epilogue warp acquires completion before loading the earlier K parts.
       if (lane == 0) {
@@ -500,15 +557,24 @@ __device__ __noinline__ int
                     __float2bfloat16(s));
       }
     }
+#ifdef WS_ON
+    WS_AT(9, threadIdx.x == 64) // wait-split: the other K parts of this row block counted
+#endif
     asm volatile(
         "bar.sync 1, 128;" ::
             : "memory"); // the 128 epilogue threads: their stores are done
+#ifdef WS_ON
+    WS_AT(10, threadIdx.x == 64) // wait-split: every epilogue thread's stores done
+#endif
     if (threadIdx.x == 64) {
       if (parts_n && split + 1 != parts_n) {
         cnt_add(cnt + j.rb, 1);
       } else if (mode != COMBINE_SLOTS) {
         cnt_add(cnt + (mode == COMBINE_ADD ? j.rb : 0), 1);
       }
+#ifdef WS_ON
+      WS_AT(11, true) // wait-split: this task's count issued
+#endif
     }
 #if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT
     }
@@ -540,19 +606,108 @@ __device__ __noinline__ int
 // loads at once: the layer kernel's registers are all used, and a spill slows
 // every task type). Every thread polls its own loads (STATIC_POLL_NS apart).
 // Ends with the async-proxy fence (the MMAs read the area). No dry pass: the
-// tasks that start after wo_a find its parts there already
-template <int P, int KA, int SWIGLU_I = 0, int LIMIT_BITS = 0>
+// tasks that start after wo_a find its parts there already.
+// FP8_FUSED_ACT_ALL_LOADS: the K-part lines of ALL the thread's units were requested
+// above (vall); the loop is unrolled by unit so that they stay in registers
+// FP8_FUSED_ACT_ALL_LOADS: NST (the job's stages, a constant of the node: K / 256 / its K splits) makes the
+// thread's unit count NUN a compile-time value, so the hoisted K-part lines live in registers
+#if FP8_FUSED_ACT_ALL_LOADS
+template <int P, int KA, int SWIGLU_I = 0, int LIMIT_BITS = 0, int NST = 0>
+#else
+template <int P, int KA, int SWIGLU_I = 0, int LIMIT_BITS = 0> // (switch off: as before)
+#endif
 __device__ __noinline__ void
     fp8_fused_act(float const *part, int c0, int nst, uint32_t base, int g0) {
   static_assert(TW % 8 == 0 && KA % 256 == 0,
                 "fused act_quant: 8-column units, 256 threads, whole stages");
+#if FP8_FUSED_ACT_ALL_LOADS
+  static_assert(T != 1 && SWIGLU_I == 0 && NST > 0,
+                "fused act_quant, all loads at once: the T > 1 plain path of a node with a constant stage count");
+  constexpr int NUN = (32 * NST * T + 255) / 256; // units per thread (the last round may be partial)
+  static_assert(NUN <= 4, "fused act_quant, all loads at once: at most 4 units (in registers) a thread");
+#endif
   int const i = threadIdx.x, g8 = 32 * nst; // 8-column units of a token
+#if FP8_FUSED_ACT_ALL_LOADS
+  // Every unit of this thread (u = i + 256 q, q < NUN): its P K-part lines pulled into L2, then polled
+  // together -- the same loads, the same validity test (a 16-B chunk is written when it is not all ones)
+  // and the same values as the per-unit path below; only the waiting is shared: one round trip for all
+  // units instead of one per unit. A part once valid is kept (it is not re-read)
+  float4 vall[NUN][P][2];
+  bool okl[NUN][P];
+  size_t const p_stride_l = (size_t)T * KA;
+#pragma unroll
+  for (int q = 0; q < NUN; q++) {
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      vall[q][p][0] = make_float4(0.f, 0.f, 0.f, 0.f);
+      vall[q][p][1] = make_float4(0.f, 0.f, 0.f, 0.f);
+      okl[q][p] = false;
+    }
+  }
+#pragma unroll
+  for (int q = 0; q < NUN; q++) {
+    int const u = i + 256 * q;
+    if (u < 32 * nst * T) {
+      int const t = u / g8, cg = u - t * g8;
+      float const *const src = part + (size_t)t * KA + c0 + 8 * cg;
+#pragma unroll
+      for (int p = 0; p < P; p++) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(src + (size_t)p * p_stride_l) : "memory");
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(src + (size_t)p * p_stride_l + 4) : "memory");
+      }
+    }
+  }
+  bool alll;
+  do {
+    alll = true;
+#pragma unroll
+    for (int q = 0; q < NUN; q++) {
+      int const u = i + 256 * q;
+      if (u < 32 * nst * T) {
+        int const t = u / g8, cg = u - t * g8;
+        float const *const src = part + (size_t)t * KA + c0 + 8 * cg;
+#pragma unroll
+        for (int p = 0; p < P; p++) {
+          if (!okl[q][p]) {
+            float const *const sp = src + (size_t)p * p_stride_l;
+            vall[q][p][0] = ldf4_poll(sp);
+            vall[q][p][1] = ldf4_poll(sp + 4);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int q = 0; q < NUN; q++) {
+      if (i + 256 * q < 32 * nst * T) {
+#pragma unroll
+        for (int p = 0; p < P; p++) {
+          if (!okl[q][p]) {
+            okl[q][p] = validf4(vall[q][p][0]) && validf4(vall[q][p][1]);
+          }
+          alll = alll && okl[q][p];
+        }
+      }
+    }
+    if (!alll) {
+      poll_pause(STATIC_POLL_NS);
+    }
+  } while (!alll);
+#endif
+#if FP8_FUSED_ACT_ALL_LOADS
+#pragma unroll
+  for (int q = 0; q < NUN; q++) {
+    int const u = i + 256 * q;
+    if (u >= 32 * nst * T) {
+      break;
+    }
+#else
 #pragma unroll 1
   // One unit (a token's 8 columns) a thread: 32 nst units a token, T tokens.
   // T >= 8 fills the CTA (nst T / 8 rounds); T < 8 the first 32 nst T threads
   // work and the rest leave -- always whole warps, so the group's shuffle
   // below (__shfl_xor_sync over 4 threads) is safe
   for (int u = i; u < 32 * nst * T; u += 256) {
+#endif
     int t, cg;
     if constexpr (T == 1) {
       // B=1 decode fastpath: token index is constant and address math collapses.
@@ -580,6 +735,9 @@ __device__ __noinline__ void
         for (int k = 0; k < 8; k++) y[k] = 0.f;
       }
     } else {
+#if FP8_FUSED_ACT_ALL_LOADS
+    float4 const (&v)[P][2] = vall[q]; // the unit's K parts, loaded above
+#else
     float const *const src =
         part + (size_t)(T == 1 ? 0 : t) * KA + c0 + 8 * cg;
     // Pull the P K-part lines into L2 before the 0xFF poll (wo_b fused act on the
@@ -637,6 +795,7 @@ __device__ __noinline__ void
         }
       } while (!all);
     }
+#endif
 #pragma unroll
     for (int h = 0; h < 2; h++) {
       y[4 * h] = v[0][h].x;
@@ -1292,7 +1451,7 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
 #endif
                        PARTS >= 0 ? g.buf[PARTS] : nullptr,
                       PARTS >= 0 ? SELF::y : 0,
-                      PUBOFF STAGE_STAMP_ARG(L.stage_stamps));
+                      PUBOFF STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2));
     if (warp == 0) { // the warps' ring counters (lane 0 runs the loops)
       L.gl = rg;
     } else if (warp == 1) {
@@ -1338,6 +1497,9 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
       }
     }
     asm volatile("bar.sync 6, 256;" ::: "memory");
+#ifdef WS_ON
+    WS_PAT(L.stage_stamps + 2, 0, threadIdx.x == 0) // wait-split: the poll for wo_a's K parts begins
+#endif
     // the SM's previous GEMM job was this node's with the same columns (the
     // hand plan's second wo_b task on an SM: 148 SMs, a multiple of the 4 K
     // parts): copy its x_q instead of polling and quantizing again
@@ -1352,11 +1514,22 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
           fq_last[2] == j.kt0) {
         fp8_fused_copy(L.base, fq_last[3], g0, j.nst);
       } else {
+#if FP8_FUSED_ACT_ALL_LOADS
+        fp8_fused_act<ACT::y, K, 0, 0, K / 256 / SELF::y>( // the job's stages as a constant
+            buf_at<float const>(g, ACT::buf), j.kt0 * 128, j.nst, L.base, g0);
+#else
         fp8_fused_act<ACT::y, K>(
             buf_at<float const>(g, ACT::buf), j.kt0 * 128, j.nst, L.base, g0);
+#endif
       }
     }
+#ifdef WS_ON
+    { int const warp_ = threadIdx.x >> 5; WS_PAT(L.stage_stamps + 2, 16 + warp_, warp_ != 0 && (threadIdx.x & 31) == 0) } // wait-split: this warp's x_q columns made
+#endif
     asm volatile("bar.sync 5, 256;" ::: "memory");
+#ifdef WS_ON
+    WS_PAT(L.stage_stamps + 2, 1, threadIdx.x == 0) // wait-split: every warp's x_q columns made
+#endif
     if (!SHARED_FOLD && threadIdx.x == 0) {
       fq_last[0] = L.wt;
       fq_last[1] = ACT::buf;

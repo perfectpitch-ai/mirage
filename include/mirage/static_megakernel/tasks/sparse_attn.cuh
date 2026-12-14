@@ -662,6 +662,9 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
   float2 const *const fs = reinterpret_cast<float2 const *>(sm + SA_OFF_F);
   unsigned char *const es = reinterpret_cast<unsigned char *>(sm + SA_OFF_E);
   float const snk = cx.sink[cx.g * HL + (tid >> 4 < HL ? tid >> 4 : HL - 1)];
+#ifdef DSV41_SA_XDIAG
+  WS_PAT(cx.stamp, 19, real && threadIdx.x == 0);
+#endif
   float *const pml = cx.mlb + (size_t)(cx.t * G + cx.g) * NS * SA_HPT * 4;
   constexpr bool LOCAL_SOFTMAX = false; // this is the default split tail (the task excludes the others)
     int const q4 = tid & 3;
@@ -766,6 +769,9 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
           }
         }
       }
+#ifdef DSV41_SA_XDIAG
+      WS_PAT(stamp, 20, real && threadIdx.x == 0);
+#endif
       __syncthreads();
       if (real) {
         if ((tid & 15) == 0) {
@@ -3092,6 +3098,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       // 1)
 #if DSV41_SA_TAIL_WARM
       {
+#ifdef DSV41_SA_XDIAG
+        WS_PAT(stamp ? stamp + 2 : nullptr, 17, real && threadIdx.x == 0);
+#endif
         SaTailCtx<D, NS, HL, BF16O, V4> cx{sm,     part, mlb, out, sink, t, g, s,
 #ifdef STATIC_TIMING_BUILD
                                         stamp};

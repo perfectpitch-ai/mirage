@@ -100,7 +100,7 @@ class TargetCommit:
         self.ratios=torch.tensor([s.shape[1] for s in self.states],dtype=torch.int32,device=device)
 
     def __call__(self,position,k):
-        assert 0<=k<=5
+        assert 0<=k<=63      # gamma = T-1 for every whitelisted T (1..64); kernel is generic in K
         _commit[(len(self.windows)+len(self.states),)](self.window_ptrs,self.state_ptrs,self.ratios,position,k,len(self.windows),len(self.states))
 
     def run_device(self,position,k):

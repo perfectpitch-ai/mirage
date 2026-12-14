@@ -70,7 +70,7 @@ __device__ __forceinline__ uint32_t xq_scale_word(int ex) {
 // the 4-byte word t / 32 of line t % 32 (the chunk's layout: row r's scales at
 // byte 16 (r % 32) + 4 (r / 32)), the tasks of t < 32 also zero words 2, 3
 constexpr int XQ_LINES = T >= 32 ? 1 : (32 + T - 1) / T;
-static_assert((T == 1 || T == 2 || T == 4 || T == 6 || T == 8 || T == 16 ||
+static_assert((T == 1 || T == 2 || T == 4 || T == 5 || T == 6 || T == 8 || T == 16 ||
                   T == 32 || T == 64) &&
                   SF_CHUNK == 32 * 16,
               "xq_scale_line: the T tasks (one per token) write the chunk's "
@@ -165,7 +165,7 @@ __device__ __forceinline__ void act_quant_task(__nv_bfloat16 const *x,
                                                unsigned char *out,
                                                uint32_t *done_cnt,
                                                int t,
-                                               int cy STAGE_STAMP_PARAM) {
+                                               int cy STAGE_STAMP_PARAM WS_PARAM) {
   // columns [cy NC, (cy + 1) NC): thread i columns 16 i .. 16 i + 15 of each
   // pass of 4096; 2 threads = one 32-column group, 8 threads = one 128-column
   // block, j = the thread's place in the block. NC % 512 == 0: a warp is in a
@@ -232,9 +232,18 @@ __device__ __forceinline__ void act_quant_task(__nv_bfloat16 const *x,
   if (threadIdx.x == 0) {
     STAGE_STAMP_AT(1)
   }
+#ifdef WS_ON
+  WS_AT(16 + (threadIdx.x >> 5), (threadIdx.x & 31) == 0) // wait-split: this warp's stores issued
+#endif
   __syncthreads();
+#ifdef WS_ON
+  WS_AT(14, threadIdx.x == 0) // wait-split: every thread's stores done
+#endif
   if (threadIdx.x == 0) {
     cnt_add(done_cnt, 1); // release: the CTA's stores before (the barrier)
+#ifdef WS_ON
+    WS_AT(15, true) // wait-split: published
+#endif
   }
 }
 
@@ -252,7 +261,7 @@ __device__ __forceinline__ void
                          uint32_t *done_cnt,
                          int t,
                          int cy,
-                         bool warm STAGE_STAMP_PARAM) {
+                         bool warm STAGE_STAMP_PARAM WS_PARAM) {
   // timing build: stamp [0] the dry pass done, [1] thread 0's parts landed
   // TP8: a task may own fewer than 2048 columns (attention's wo_a output is
   // G OL = 1024 there): the loop stride is 8 * 256 = 2048, so with NC < 2048
@@ -272,6 +281,9 @@ __device__ __forceinline__ void
     for (int c = cy * NC + 8 * threadIdx.x; c < (cy + 1) * NC; c += 8 * 256) {
       float y[8];
       add_parts8<K, P>(part, t, c, y, !real);
+#ifdef WS_ON
+      WS_AT(16 + (threadIdx.x >> 5), real && (threadIdx.x & 31) == 0) // wait-split: this warp's threads hold their K parts
+#endif
       if (real && threadIdx.x == 0) {
         STAGE_STAMP_AT(1)
       }
@@ -294,10 +306,19 @@ __device__ __forceinline__ void
         }
       }
     }
+#ifdef WS_ON
+    WS_AT(13, real && threadIdx.x == 0) // wait-split: thread 0's quantized columns stored
+#endif
   }
   __syncthreads();
+#ifdef WS_ON
+  WS_AT(14, threadIdx.x == 0) // wait-split: every thread's stores done
+#endif
   if (threadIdx.x == 0) {
     cnt_add(done_cnt, 1); // release: the CTA's stores before (the barrier)
+#ifdef WS_ON
+    WS_AT(15, true) // wait-split: published
+#endif
   }
   // the parts re-armed after the count (its release does not wait for these
   // stores; the next writers are the next launch's)
@@ -327,7 +348,7 @@ __device__ __forceinline__ void act_quant_swiglu_task(float const *part,
                                                       uint32_t *done_cnt,
                                                       int t,
                                                       bool warm
-                                                          STAGE_STAMP_PARAM) {
+                                                          STAGE_STAMP_PARAM WS_PARAM) {
   // timing build: stamp [0] the dry pass done, [1] thread 0's parts landed
   static_assert(K % 256 == 0 && I % 32 == 0 && I <= K,
                 "act_quant (SwiGLU): whole warps of 8 columns per thread, "
@@ -346,6 +367,9 @@ __device__ __forceinline__ void act_quant_swiglu_task(float const *part,
         float gt[8], up[8];
         add_parts8<2 * I, P>(part, t, c, gt, !real);
         add_parts8<2 * I, P>(part, t, I + c, up, !real);
+#ifdef WS_ON
+        WS_AT(16 + (threadIdx.x >> 5), real && (threadIdx.x & 31) == 0) // wait-split: this warp's threads hold their K parts
+#endif
         if (real && threadIdx.x == 0) {
           STAGE_STAMP_AT(1)
         }
@@ -377,10 +401,19 @@ __device__ __forceinline__ void act_quant_swiglu_task(float const *part,
         }
       }
     }
+#ifdef WS_ON
+    WS_AT(13, real && threadIdx.x == 0) // wait-split: thread 0's quantized columns stored
+#endif
   }
   __syncthreads();
+#ifdef WS_ON
+  WS_AT(14, threadIdx.x == 0) // wait-split: every thread's stores done
+#endif
   if (threadIdx.x == 0) {
     cnt_add(done_cnt, 1); // release: the CTA's stores before (the barrier)
+#ifdef WS_ON
+    WS_AT(15, true) // wait-split: published
+#endif
   }
   for (int c = 8 * threadIdx.x; c < I; c += 8 * 256) { // after the count
     rearm_parts8<2 * I, P>(part, t, c);
@@ -436,7 +469,7 @@ __device__ __forceinline__ void run_act_quant(Maps const &,
         buf_at<unsigned char>(g, SELF::buf),
         g.cnt + SELF::counter,
         tk.x,
-        warm STAGE_STAMP_ARG(L.stage_stamps));
+        warm STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2));
   } else if constexpr (X::buf < 0) { // a graph tensor's bytes (POLL: params[3] = 1)
     // (FUSED SUBLAYERS, FINDINGS 12.51) x is not always a graph INPUT here: the
     // fused build binds the MoE's x to the attention's post, so X is a real node
@@ -459,7 +492,7 @@ __device__ __forceinline__ void run_act_quant(Maps const &,
         buf_at<unsigned char>(g, SELF::buf),
         g.cnt + SELF::counter,
         tk.x,
-        tk.y STAGE_STAMP_ARG(L.stage_stamps));
+        tk.y STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2));
   } else {
     static_assert(X::v[0] == COMBINE_SLOTS && X::v[2] == K && X::y >= 1 &&
                       X::y <= 10,
@@ -471,7 +504,7 @@ __device__ __forceinline__ void run_act_quant(Maps const &,
         g.cnt + SELF::counter,
         tk.x,
         tk.y,
-        warm STAGE_STAMP_ARG(L.stage_stamps));
+        warm STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2));
   }
   }
 }

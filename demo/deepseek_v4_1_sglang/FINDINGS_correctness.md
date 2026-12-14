@@ -27826,3 +27826,60 @@ attention chain, in `tasks/gemm_fp8_tile.cuh`. Artifacts `runs/gemm_startup_2026
 
 **Why it could be wrong.** Instrumentation build; a task-start barrier in that build moves each task's
 "entry" about 1 us later than production; the pre-run comparison is two runs under co-tenant load.
+
+### 13.ar.608 Expert second-stage input scales copied once per entry, default on: B-only 783.09 tok/s against 779.81; checkpoint of the working tree
+
+**What was measured.** `tasks/swiglu_moe_experts.cuh`, switch `DSV41_STATIC_EXPERT_W2_SCALE_ONCE` (the header
+macro `SWIGLU_W2_SCALE_ONCE` defaults to 0; the driver `dsv41_static_layer.py` passes 1 unless
+`DSV41_STATIC_EXPERT_W2_SCALE_ONCE=0`). The expert node's second-stage issuers copy an entry's input scales
+into tensor memory once per entry into per-issuer slots instead of once per stage, and take their lane
+election once a tile instead of once per stage. Issuer 0 goes from 32 to 6 scale copies an entry, issuer 1
+from 8 to 6. Same copies on the same bytes, same MMAs, accumulators and K order.
+
+Why: the expert ring is paced by the consumer's own work per stage. An L2 prefetch of later stages'
+weights (13.ar.604) made nothing faster; new marks showed the issuer spending about half its time in its
+own work (scale copies, MMA issues, fences) and half waiting for stages it frees late.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median |
+| --- | ---: | ---: | ---: | ---: |
+| default with 13.ar.606 (reference) | 779.81 | 5.3537 ms | 5.4533 ms | 4.3653 ms |
+| plus this change (this entry) | 783.09 | 5.3392 ms | 5.3987 ms | 4.3433 ms |
+
+`runs/native_bonly_expert_w2_scale_once_20261214T175954Z`, qualified. About 0.4 percent, at the edge of
+the run-to-run spread, in the direction and of the size the stamps predicted (0.7 to 1.0 percent).
+
+**Correctness.** On the default build (unmodified gate, all 320 MoE units carry the define, no attention
+unit does): full 560 IDs equal to the serial prefix, 424/650, 130 blocks (`e2e40_fmlalink_0cudr7d_.xV3Atm`);
+strict80 80/80 (`e2e40_fmlalink_y4flgqbh.bwkoRc`); legacy dumps 8425/8425 byte-identical. With the switch
+off the MoE kernel's PTX is the baseline.
+
+**Verdict: default on** (the owner's rule for a demonstrated small gain).
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the gain is within
+the spread of default-like runs.
+
+**Closed on the same day, by stamps or timing.**
+
+- The expert node's first-execution cost is about 0.2 us a tile (first tile 1.09 us against 0.75 for a
+  later one), so a stand-in pre-run there is worth about 0.1 to 0.3 us a layer: not built.
+- `hc_post_combine`: a pre-run of the steps after the landing changes nothing (the MoE kernel's combine
+  already has a dry pass and its post-landing steps take the same time as the attention kernel's, which
+  has none), and four orderings of the poll for the other three parts' sums of squares recover at most
+  0.55 us in the attention kernel and 0.1 in the MoE kernel. The four parts store within 0.2 us of each
+  other, yet no ordering gets all four in hand in less than about 0.5 to 0.6 us after the last store: the
+  delay before another SM's store is visible to a load. Nothing gated.
+- kv_post is on sparse attention's chain: across 32 stamp files the splits' prologue end follows kv_post's
+  completion with slope 0.93 to 1.03 (R squared 0.85 to 0.90) and does not follow q_up's (R squared 0.09).
+  The earlier statement that the kv path had slack was wrong.
+
+**Checkpoint.** This commit is the whole working tree as gated on the default build at 20:35 to 20:43 UTC
+on 2026-12-14 (tree hash identical before and after the gates): full 560 IDs, 424/650, 130 blocks
+(`e2e40_fmlalink_gk49ybfq.CgIfAr`), legacy dumps 8425/8425, strict80 80/80 (`e2e40_fmlalink_39z5u1s0.kiBtxO`).
+It carries, besides the change above and the wait-split stamp instrumentation (compiled only with
+`DSV41_STATIC_WAIT_SPLIT=1`): the closed expert L2 prefetch switch, `FP8_FUSED_ACT_ALL_LOADS` (gated, no
+gain by stamps), the MoE tile-ready ordered send (`DSV41_STATIC_MOE_READY_SEND`, gated earlier, 667.18
+tok/s), the `IT_REG` / `IT_TMEM` driver hooks (gated earlier, default off), the T=8 relaxations of
+`target_commit_gpu.py` (T=6 neutral), and `DSV41_X_FLAG_FAST` in `core.cuh`, an inert switch that must
+stay off: its reader side is not wired (13.ar.602).

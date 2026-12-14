@@ -961,7 +961,12 @@ static unsigned long long static_host_get_binding(int r, std::string const &name
   GpuState &s = g_gpus[r];
   auto const bufs = slot_args(s.args, "buf.", MAX_BUFS);
   for (int i = 0; i < MAX_BUFS; i++) {
+#if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
+    if (!bufs[i].empty() && (bufs[i][0] == "tensor" ||
+        bufs[i][1] == "swiglu_moe_experts.ready") && bufs[i][1] == name) {
+#else
     if (!bufs[i].empty() && bufs[i][0] == "tensor" && bufs[i][1] == name) {
+#endif
       return (unsigned long long)(uintptr_t)s.g.buf[i];
     }
   }
@@ -971,6 +976,10 @@ static unsigned long long static_host_get_binding(int r, std::string const &name
 static bool static_host_rebind(int r, std::string const &name, void *p) {
   using namespace static_host;
   GpuState &s = g_gpus[r];
+#if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
+  // Reset exports and captured kernels keep this private allocation's address.
+  if (name == "swiglu_moe_experts.ready") return false;
+#endif
   bool found = false; STATIC_X_FLAG_REBIND(s.g, name, p) STATIC_STAMP_REBIND_(s.g, name, p) // H1, stamps (core.cuh)
 #ifdef STATIC_RESET_IN_KERNEL
   // "@prime": re-arm the buffers the reader re-arms (by_reader: memset once at build and then only by their
@@ -1101,6 +1110,25 @@ static void static_host_reset_share(int r, void const *data, size_t bytes) {
   MKS_CK(cudaMemcpy(s.resets_dev, data, bytes, cudaMemcpyHostToDevice));
   s.resets_dev_n = (int)(bytes / sizeof(ResetEntry));
 }
+// W2 ready scratch is single-epoch storage: every invocation and reset must
+// stay on its original CUDA stream. An independently launched stream could
+// overwrite rows while the preceding epoch's senders still read them.
+#if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
+static const char *static_host_ready_stream(int r, cudaStream_t stream) {
+  // Capture builds a graph, it does not execute an epoch on this stream.
+  // Driver checks the actual replay stream at its normal step/reset entry.
+  cudaStreamCaptureStatus status;
+  MKS_CK(cudaStreamIsCapturing(stream, &status));
+  if (status != cudaStreamCaptureStatusNone) return nullptr;
+  static std::map<int, cudaStream_t> streams;
+  auto it = streams.find(r);
+  if (it != streams.end() && it->second != stream)
+    return "MoE ready-send forbids overlapping epochs on different streams";
+  streams[r] = stream;
+  return nullptr;
+}
+#endif
+
 static void static_host_reset_fire(int r, cudaStream_t st) {
   using namespace static_host;
   if (r < 0 || (size_t)r >= g_gpus.size()) return;

@@ -153,7 +153,7 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
                                                 unsigned long long *pairs,
                                                 int t,
                                                 char *sm,
-                                                bool warm STAGE_STAMP_PARAM) {
+                                                bool warm STAGE_STAMP_PARAM WS_PARAM) {
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   __syncthreads(); // the scratch below is in the ring area: the previous tile's
                    // epilogue must have read every landed stage
@@ -212,6 +212,9 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
 #pragma unroll 1
   for (int pass = warm ? 1 : 0; pass < 2; pass++) {
     bool const real = pass == 1;
+#ifdef WS_ON
+    WS_AT(0, threadIdx.x == 0) // wait-split: the real pass begins (the router's logits are polled next)
+#endif
     // scores: thread q < NE / 4 owns experts 4q .. 4q + 3; the NSPLIT partial
     // sums are loaded together (float4, independent loads)
     if (threadIdx.x < NE / 4) {
@@ -278,6 +281,9 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
       }
     }
     __syncthreads();
+#ifdef WS_ON
+    WS_AT(1, threadIdx.x == 0) // wait-split: every router part landed, the scores and keys formed
+#endif
     // stage 1: warp w ranks its PER_WARP keys among themselves; the K with rank
     // < K go to cand_s[w * K + rank]
     {
@@ -305,6 +311,9 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
       }
     }
     __syncthreads();
+#ifdef WS_ON
+    WS_AT(2, threadIdx.x == 0) // wait-split: stage 1 (each warp's top K) done
+#endif
     // stage 2: NCAND threads rank the NCAND candidates; rank < K -> sel_s[rank]
     // (keys are unique, so ranks are unique)
     if (threadIdx.x < NCAND) {
@@ -327,6 +336,9 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
       }
     }
     __syncthreads();
+#ifdef WS_ON
+    WS_AT(3, threadIdx.x == 0) // wait-split: stage 2 (the candidates ranked, the experts chosen) done
+#endif
     if (threadIdx.x < K) {
       wsel_s[threadIdx.x] = sc_s[sel_s[threadIdx.x]];
     }
@@ -394,6 +406,9 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
         }
     }
     __syncthreads();
+#ifdef WS_ON
+    WS_AT(4, threadIdx.x == 0) // wait-split: the token's routing pairs written
+#endif
     if (pass == 0 && threadIdx.x == 0) {
       STAGE_STAMP_AT(0)
     } // timing build: the dry pass's end
@@ -472,7 +487,7 @@ __device__ __forceinline__ void run_topk_route(Maps const &,
                         buf_at<unsigned long long>(g, SELF::buf),
                         tk.x,
                         L.sm,
-                        warm STAGE_STAMP_ARG(L.stage_stamps));
+                        warm STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2));
 }
 // dynamic shared memory: the scratch, inside the ring area
 template <class SELF,

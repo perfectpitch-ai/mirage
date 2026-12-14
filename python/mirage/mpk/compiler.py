@@ -181,6 +181,13 @@ def gpu_tasks(pk, nodes: List[Node], gpu: int, num_gpus: int) -> List[Task]:
             for i, read in alias_reads.items():
                 slices[i] = read
             task = Task(len(tasks), n.graph_idx, tuple(pos), slices[:len(n.inputs)], slices[len(n.inputs):])
+            # Any score CTA can be the final writer. Model every chunk as
+            # writing token t's logical topk outputs, so readers depend on ALL
+            # chunks despite the unscheduled topk node retaining its identity.
+            for out in n.info.get("fused_topk_outputs", ()):
+                bounds = tuple((pos[0], pos[0] + 1) if d == 0 else (0, out.dim(d))
+                               for d in range(out.num_dims))
+                task.writes.append((tname(pk, out), bounds))
             if n.info.get("publish_split_k") and not grouped_publish and pos[1] == n.grid[1] - 1:
                 # Same tile, earlier K parts. These are adjacent in product order (grid z is one).
                 assert n.grid[2] == 1
@@ -394,6 +401,8 @@ def node_table(nodes: List[Node]) -> Dict[str, dict]:
     "params": [0, 7168, 896, 0]}, None], "buf_slots": [1], "map_slots": [], "dry": True}."""
     table = {}
     for n in nodes:
+        if n.info.get("fused_into_score") is not None:
+            continue  # logical producer kept above; no dead topk case/SMEM frame
         producers = [producer_of(t, nodes) for t in n.inputs]
         table[str(n.graph_idx)] = {"name": n.name, "grid": list(n.grid), "params": list(n.params),
                                    "counter": n.info["counter"], "buf": n.info["buf"],

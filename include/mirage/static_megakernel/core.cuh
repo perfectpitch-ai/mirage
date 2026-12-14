@@ -913,10 +913,20 @@ __device__ __forceinline__ void kernel_resume(G const &g, KernelLocals &L, int l
 #ifdef STATIC_X_FLAG
 // H1: the wait for the kernel before's grid, once per CTA: before its first
 // task that is not pre-wait safe (generated), and in kernel_end
+// (13.ar.598) STATIC_X_FLAG_FAST: skip the grid-level griddepcontrol.wait and
+// rely entirely on x_flag_poll per-task cross-kernel counters. The previous
+// kernel post tasks store their flag words after x is stored (release), so
+// x_flag_poll acquire sees x; no other cross-kernel buffer exists (the
+// mailbox is cross-GPU within one launch, not across launches). Default off.
+#ifndef STATIC_X_FLAG_FAST
+#define STATIC_X_FLAG_FAST 0
+#endif
 __device__ __forceinline__ void x_grid_wait(KernelLocals &) {
   if (!(x_state_s & 1u)) {
     if (threadIdx.x == 0) {
+#if !STATIC_X_FLAG_FAST
       asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
     }
     __syncthreads(); // every thread has read the old state
     if (threadIdx.x == 0) {

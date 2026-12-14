@@ -792,6 +792,42 @@ __device__ __forceinline__ int
 #define STAGE_STAMP_ARG(p)
 #define STAGE_STAMP_T0(i)
 #endif
+// (wait-split measurement, default off) STATIC_WAIT_SPLIT: only a timing build (STATIC_TIMING_BUILD) whose
+// generated layer.cu defines STATIC_WAIT_SPLIT has WS_ON. The per-task stamp area then carries STATIC_WS_SLOTS
+// more slots after the two stage stamps (python/mirage/mpk/static_schedule.py TIME_SLOTS; the area starts 2 slots
+// after KernelLocals::stage_stamps), zeroed at the task's start by thread 0. A task's roles write their own
+// marks: WS_AT(i, cond) / WS_SET(i, cond, v): the threads with cond write gtime() / a value into slot i.
+// Functions take the area through WS_PARAM / WS_ARG(p) (nothing without WS_ON).
+#if defined(STATIC_TIMING_BUILD) && defined(STATIC_WAIT_SPLIT)
+#define WS_ON 1
+#define WS_PARAM , unsigned long long *__ws = nullptr
+#define WS_ARG(p) , (p)
+#define WS_PAT(p, i, cond)                                                        \
+  do {                                                                            \
+    unsigned long long *__wsp_ = (p);                                             \
+    if (__wsp_ && (cond)) {                                                       \
+      asm volatile("" ::: "memory");                                              \
+      __wsp_[i] = gtime();                                                        \
+    }                                                                             \
+  } while (0);
+#define WS_PSET(p, i, cond, v)                                                    \
+  do {                                                                            \
+    unsigned long long *__wsp_ = (p);                                             \
+    if (__wsp_ && (cond)) {                                                       \
+      asm volatile("" ::: "memory");                                              \
+      __wsp_[i] = (v);                                                            \
+    }                                                                             \
+  } while (0);
+#define WS_AT(i, cond) WS_PAT(__ws, i, cond)
+#define WS_SET(i, cond, v) WS_PSET(__ws, i, cond, v)
+#else
+#define WS_PARAM
+#define WS_ARG(p)
+#define WS_PAT(p, i, cond)
+#define WS_PSET(p, i, cond, v)
+#define WS_AT(i, cond)
+#define WS_SET(i, cond, v)
+#endif
 // A job = one output tile of 128 rows x T tokens, streamed through the ring:
 // `nst` stages, each holding weights (+ activations), consumed by the two
 // issuer warps into TMEM accumulator stage `a`, drained by the 128 epilogue

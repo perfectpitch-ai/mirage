@@ -109,13 +109,26 @@ __device__ __forceinline__ void hcp_write_xq8(unsigned char *xq, int c, int t, u
 #ifndef HCP_EXTRA_DRY
 #define HCP_EXTRA_DRY 0
 #endif
+// (wait-split) the same marks by their number into the task's wait-split slots (hc_post_combine.cuh only)
+#ifdef WS_ON
+#define HCP_WS(p)                                                                \
+  {                                                                              \
+    int const hcp_ws_slot_ =                                                     \
+        (p) == 0 ? 3 : (p) == 5 ? 4 : (p) == 6 ? 5 : (p) == 1 ? 6                \
+                                      : (p) == 2 ? 7 : (p) == 3 ? 8 : (p) == 4 ? 9 : -1; \
+    WS_AT(hcp_ws_slot_, hcp_ws_slot_ >= 0)                                       \
+  }
+#else
+#define HCP_WS(p)
+#endif
 #define HCP_MARK(p)                                                            \
   if ((p) == HCP_STAMP0) {                                                     \
     STAGE_STAMP_AT(0)                                                          \
   }                                                                            \
   if ((p) == HCP_STAMP1) {                                                     \
     STAGE_STAMP_AT(1)                                                          \
-  }
+  } \
+  HCP_WS(p)
 // (13.ar.576) MEASUREMENT ONLY (-DHCP_PACK=1, a timing build; default 0: nothing is compiled): the
 // two 64-bit slots of a combine task as 4 fields of 32 bits, a time in ns mod 2^32 (the difference of
 // two fields as an unsigned 32-bit number is right), so that one launch records four marks after the
@@ -243,7 +256,7 @@ __device__ HC_TASK_INLINE void
                          int q,
                          int t,
                          float norm_eps,
-                         bool warm STAGE_STAMP_PARAM) {
+                         bool warm STAGE_STAMP_PARAM WS_PARAM) {
   constexpr int ELEM_BYTES = FP32_MAILBOX ? 4 : 2;
   constexpr size_t S_RANK = (size_t)T * H * ELEM_BYTES;
   constexpr int COLS = H / Q, CB = HC * HC;
@@ -340,6 +353,9 @@ __device__ HC_TASK_INLINE void
     }
 #endif
     cnt_wait(coef_cnt, coef_need); // acquire: the coefficients of every token
+#ifdef WS_ON
+    WS_AT(0, true) // wait-split: the coefficients counted
+#endif
 #ifdef DSV41_HCP_DEBUG
     if (threadIdx.x == 0) {
       printf("[hcp] t=%d after wait cnt=%u coef0=%.7f\n", (int)t, (unsigned)cnt_ld(coef_cnt),
@@ -357,6 +373,9 @@ __device__ HC_TASK_INLINE void
     coef_s[v] = real ? coef[(size_t)t * HC_COEF + v] : 0.f;
   }
   __syncthreads();
+#ifdef WS_ON
+  WS_AT(1, threadIdx.x == 0) // wait-split: the coefficients in shared memory (the own sums that need no mailbox follow)
+#endif
   float ss = 0.f;
 #ifdef I1_BF16
   // I1 (11-19): y's bf16 roundings packed (4 registers, not 8 floats): they
@@ -396,12 +415,18 @@ __device__ HC_TASK_INLINE void
     }
 #endif
     float s[8];
+#ifdef WS_ON
+    WS_AT(2, v == 0) // wait-split: the poll of the GPUs' mailbox sums begins
+#endif
     if (real) {
       if constexpr (FP32_MAILBOX) {
         allreduce_land_fp32<S_RANK>(row, v, s);
       } else {
         allreduce_land_bf16<S_RANK, CHECK_WORDS, LAMPORT>(g, row, v, s);
       }
+#ifdef WS_ON
+      WS_AT(16 + (v >> 5), lane == 0) // wait-split: this warp's threads' columns of every GPU landed
+#endif
 #ifdef STATIC_HOP_DIAG
       if constexpr (CHECK_WORDS) {
         if (g.rank == 0 && t == 0 && v == 0 && c == 0) {
@@ -763,6 +788,9 @@ __device__ HC_TASK_INLINE void
       HCP_MARK(4)
     }
   }
+#ifdef WS_ON
+  WS_AT(10, threadIdx.x == 0) // wait-split: this task's own work past its x stores (before the re-arm)
+#endif
   if constexpr (REARM || LAMPORT) {
 #if !defined(HCP_FAST_END) && !defined(HCP_FAST_REARM) // (else re-armed after
                                                          // the landing)
@@ -784,6 +812,9 @@ __device__ HC_TASK_INLINE void
   }
   __syncthreads();
   }
+#ifdef WS_ON
+  WS_AT(11, threadIdx.x == 0) // wait-split: the task's closing barrier passed
+#endif
 #if HCP_SLEEP_NS > 0
   __nanosleep(HCP_SLEEP_NS);   // every thread: uniform, so no barrier is needed here
 #endif
@@ -796,6 +827,9 @@ __device__ HC_TASK_INLINE void
     }
 #else
     cnt_add(done_cnt, 1); // release: this task's columns
+#endif
+#ifdef WS_ON
+    WS_AT(12, true) // wait-split: published
 #endif
   }
 }
@@ -1151,7 +1185,7 @@ __device__ __forceinline__ void run_hc_post_combine(
       tk.x,
       tk.y,
       __int_as_float(PARAMS::v[3]),
-      warm STAGE_STAMP_ARG(L.stage_stamps));
+      warm STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2));
 #ifdef STATIC_X_FLAG
   // H1: one flag per output partition. With re-arm, the data rank published
   // before resetting its mailbox slots; otherwise publish here.
