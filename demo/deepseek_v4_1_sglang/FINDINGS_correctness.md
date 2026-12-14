@@ -26891,3 +26891,59 @@ qualification. No performance improvement is claimed.
 full-layer register pressure, producer/readiness edges and inter-GPUstate.
 CPUtoken-equivalence andcode/scaleoracle successes do not replace strictmodel
 gates. Newbarriers/counters may regress performance despite exact outputs.
+
+### 13.ar.589 Score last-finisher top-k: full560/424, strict80 and8425legacy dumps pass
+
+**What was tested.** Integrated the four privately compiled source files from
+`runs/native_score_topk_fused/private` by fresh-original+compiled-candidatehash
+admission and per-fileatomicrename, preserving pre-existingT5/TMEM opt-ins.
+Default remainsOFF. `IS_FUSED_TOPK=1`, IT_REG/IT_TMEM=0, expert-front=1,
+draft-small-grid=0, other currentdefaults. B1/TP8/eightB300,targetT6/gamma5,
+approximately28Kcontext, same independentserialreference and original gates.
+One parent-owned serializedchain ran full130 thenstrict80 under experimentlock,
+3300s watchdog and exactUID/start-time descendantcleanup. It returned0 after
+613.0s with no owned leftovers and no sourcehashchanges.
+
+Artifacts:
+- `runs/native_score_topk_tp8_gates_20261214T045113Z/`
+- `runs/native_score_topk_fused/private/qualification.json`
+- Full `runs/e2e40_scorelast_full_4137258.VGvUrV/`
+- Strict `runs/e2e40_scorelast_strict_4137258.8ex5Jm/`
+
+| Check | Result |
+| --- | --- |
+| Full output IDs |560/560 exact|
+| Full blocks |130/130|
+| Accepted/proposed |424/650, unchanged|
+| Anchor/proposal/target/accept/bonus records |all130 exact|
+| Strict blocks/allranks/sixrows |80/80 ×8ranks PASS|
+| Strict rowaudit and emittedIDs vs qualifiedreference |exact|
+| Mandatory legacydumpfiles |8425/8425 byte-identical|
+| Actualtargetnvccdefine |IS_FUSED_TOPK=1|
+| Actualindexsource schedules |no standaloneindexer_topk entries|
+| Sourcehashes / owned leftovers |unchanged / none|
+
+The logical topk producer identity and readycounter remain; its scheduled
+selection/candidate tasks are gone. Every scorechunk release-publishes its
+scores through a dedicated reset0,by_readerFalse acq_rel arrivalcounter. The
+last scoreCTA overlays deadscoreSMEM with exact shared-memory topk, writes
+candidate mask when required, then publishes the original topk readiness once.
+No global waiting CTA is added. The compiler models everychunk as a potential
+logicaloutputwriter so downstreamreaders depend on allscorechunks. Original
+score IS_SHARDS counters remain separate. IT_TMEM and unsupported alternate
+selection/diagnosticmodes are explicitly rejected. RawBF16key order, low-index
+ties, outputpositionorder and candidatebytes are preserved by the passing gates.
+
+**Verdict: progress, full correctness qualified.** No speedup/defaultpromotion
+claimed. Next performance comparison requires profiler-off adjacentA/B; the
+correctness chain is not reused as timing evidence.
+
+**Why it could be wrong.** External processes4145509-4145516 showed realGPU
+activity during this run, spanning the scheduledhourly saturation window;
+their launch provenance was not established by this runner, so no signals were
+sent. These times are invalid performance evidence. Completion with exact assertions
+still qualifies correctness. The test fixture has limited positions/workloads;
+standalone covers threeCAPs/rawNaNbits/ties/graphresets but is not an exhaustive
+scheduleproof. Whole-layer255regs and smallstack/spill increases from13.ar.588
+remain; correctness does not establish a speedwin. Scratch addsdumpfiles; all
+8425oldreferencefiles were mandatory, not an intersection-onlycomparison.
