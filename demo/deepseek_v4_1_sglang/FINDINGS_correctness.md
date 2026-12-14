@@ -27070,3 +27070,71 @@ schedules. Intermediateformatschangedandneedexplicitsemantics,nowfully
 accountedratherthansilentlydroppingfiles. Apre-existingGPU0contexthad
 unavailableprocessactivitycounters; noadditionalforeignactivityobserved,but
 thiswasnotanexclusiveperformancegate. Nobenchmarkedthroughputispublished.
+
+### 13.ar.592 MoE token/tile-ready ordered send: full560/424, strict80 and8425 dumps pass
+
+**What was tested.** Default-off target-only env
+`DSV41_STATIC_MOE_READY_SEND=1`, adding `DSV41_MOE_READY_SEND=1` only to
+mainT6/E384 builds. Scorefusion,sparserawpipe,WOAproducerquant,IT_REG,
+IT_TMEM,draftT5 explicitlyOFF; expert-frontON. B1/TP8/eightB300,targetT6,
+gamma5,approximately28Kcontext. Atomicfresh9filemerge preserved previously
+integrated candidatehunks. Full130 thenstrict80 were serialized under the
+parent experimentlock with3300s watchdog and exactidentitycleanup.
+
+Artifacts:
+- `runs/native_moe_ready_tp8_gates_20261214T052935Z/`
+- `runs/native_moe_ready_send/private/rebased_after_woa/gate_plan/qualification.json`
+- `.../build_qualification.json`, `.../fresh_hashes.json`, `.../header_identity.json`
+- Full `runs/e2e40_moeready_full_4183274.AA6Lg8/`
+- Strict `runs/e2e40_moeready_strict_4183274.MwkFOU/`
+
+| Check | Result |
+| --- | --- |
+| Full output IDs / blocks |560/560 exact,130/130|
+| Accepted/proposed |424/650 unchanged|
+| Entirefullspecblocks/outputIDs |exact|
+| Strict80,sixrows,allranks |80/80 ×8ranksPASS|
+| Entirestrictspecblocks/outputIDs/blockaudit/branchaudit |byte-identical|
+| Mandatorylegacydumps |8425/8425 byte-identical|
+| Actualtargetreadybuilds |320each in full andstrict|
+| ActualdraftT6/E128/K3readyOFFbuilds |24each in full andstrict|
+| Runtime resetblob address/size/fill/uniqueness checks |driver assertions passed|
+| Sourcehashes / chainrc / ownedleftovers |unchanged /0 /none|
+
+**Protocol.** EachmainMoEmodule allocates5760Bprivateflagstorage,
+`ready[((t*6+k)*40)+output_tile]`,registered reset0/by_readerFalse.
+For eachW2item, all128epiloguethreads join namedbarrier3 after scalarstores,
+then leaderrelease-publishes the actualgen_sm epoch for each validtokenroute.
+Before publicationflagmustbe0; epoch0isrefusedratherthanaliasedafterwrap.
+Tokenwarp leader acquire-waits all6contributorflags for each128coltile it
+reads, then syncwarp and performs unchanged loads/adds/rounding/send.
+Originalexpertcounterisnotreusedorweakened. Senderworkremainsafteritsown
+producerwork in residentplan; standalonepartialtile/delayedcontributor tests
+preceded modelgates. Stream/resetexport guards refuse unsupportedreplay,
+rebind/pin/shared/fused/alternative-routing paths rather than acceptingstaleepochs.
+
+The actualsharedresetblob pointer,5760Blength,zero-fill anduniqueentry are
+checkedbeforefirstreset_share, andbindingsremainchecked. Theblobwasnot
+independentlyexported asaseparateartifact; passingfull/strict proves these
+runtimeassertions executed without failure, not an independentbinaryblobdump.
+
+**Freshcompiler evidence.** ThreeCPUarms isolateoriginal_OFF,registeredslot_OFF
+andregisteredslot_ON withsamegeneratedMoEsource. Normal245regs/head243regs
+unchanged;4096BstaticSMEMandzerostack/spills unchanged; barriers2→4.
+IncreasingMAX_BUFS21→22/24→25 alonehas0resourceeffectinthischeck. Earlier
+ON-onlyresourceswerenotcomparedtohistorical255; freshcomparisoncloses that
+specificmeasurementgap. AfterWOArebasefourkernel/hostheaderswerebyte-identical
+tothosecompiled; noafterWOAcompilerresultisfabricated. Actualfullmodelcompiled
+thefreshintegrationandpasseditsgates.
+
+**Verdict: progress, fourth individual full correctness gate qualified.**
+Allfournewdirectionsnowhaveindependentfull/strictproofs. Theircombination
+hasnotbeenqualified,andnoneisautomaticallypromoted. Nextisprofiler-off
+singlecandidateA/B,onepairfirst,repeatsinterleavedonlyifclose/inconsistent.
+Thelatestvaliddefaultremains771.52tok/sfrom13.ar.586.
+
+**Why it could be wrong.** Flags/barriersaddoverheadandmightslowtheloop;
+correctnessdoesnotprovebenefit. Samefixedmodeltrajectoryandfiniteepochtests
+arenotallpossibleschedules. Pre-existingGPU0contexthadunavailableprocess
+metrics;noadditionalforeignactivityobserved,butnotexclusiveperformanceproof.
+621.0schainruntimeisnotakernelbenchmark.No neighbour was signalled.
