@@ -28418,3 +28418,34 @@ microbenchmark: all four variants 200/200 bit-exact; old counting 1.119 us, Q=2 
 (89b6e694).
 
 Defaults unchanged (code 70cf79c / 860.23 tok/s).
+
+### 13.ar.623 Fused DraftHead plan kernel (DSV41_DRAFT_HEAD_FUSED), default on; B-only 865.61 tok/s against 860.23
+
+**What was measured.** The draft head graph built its inputs with 17 tiny torch elementwise kernels + ~10 D2D memcpy
+nodes (graph envelope 35.9 us vs 23.5 us kernel sum; stage0 started ~4 us later). `DSV41_DRAFT_HEAD_FUSED` (now
+default on unless `=0`) replaces that set with one Triton plan kernel (`DraftHead` plan in target_commit_gpu.py,
+wiring in draft_stage_graph.py) that writes all draft stage tables (pos[T], window_loc[T], window_rows[T,W] broadcast
+history, draft_rows[T,5], draft_history_len[T]), pk.ids fill/anchor, prep.pos, and pre.anchor/plen/prefix, preserving
+the exact int64->int32 casts and floor-mod (including negative P=0). H2D stage/prefix copies and the existing prep
+kernel stay. Unit test bit-exact: 6 eager cases + 6 CUDA-graph capture/replay cases.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.620 (reference) | 860.23 | 4.8961 ms | 4.9434 ms | 4.0913 ms | 0.5150 ms |
+| plus DRAFT_HEAD_FUSED (this entry) | 865.61 | 4.8695 ms | 4.9079 ms | 4.0898 ms | 0.4840 ms |
+
+Run `runs/native_bonly_draft_head_fused_20261215T091851Z` (model `e2e40_fmlalink_6zdplpue.Ne1cDI`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +0.63 percent, block median -26.5 us,
+p90 -35.5 us, draft median -31 us (matches the predicted ~25-30 us), verify median -1.4 us (noise).
+
+**Correctness (`DSV41_DRAFT_HEAD_FUSED=1`).** Full gate rc=0: 560 IDs equal to the serial prefix, 424/650, 130
+blocks (`e2e40_fmlalink_dqez_w8o.kIji0Q`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks rc=0
+(`e2e40_fmlalink_99ze17tr.sYyVAE`); unit test bit-exact incl graph replay. Default build not re-gated after flipping
+the default selection (the same code path was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the draft median moved by the
+predicted amount.

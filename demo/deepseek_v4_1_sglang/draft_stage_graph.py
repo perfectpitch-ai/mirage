@@ -199,6 +199,17 @@ class DraftHead:
         self.pre.set_inputs_host(anchor, hash_prefix)
 
     def launch(self):
+        if os.environ.get("DSV41_DRAFT_HEAD_FUSED", "1") == "1":
+            if getattr(self, "_dh_plan", None) is None:
+                from target_commit_gpu import DraftHeadTables
+                self._dh_plan = DraftHeadTables(self.stage, self.pos, self.atts, self.pk.ids,
+                                                self.prep.pos, self.pre.anchor, self.pre.plen,
+                                                self.T, self.W, self.NOISE)
+            self.stage.copy_(self.pin, non_blocking=True)
+            self._dh_plan.launch()
+            self.pk.launch()
+            self.pre.prefix.copy_(self.pre.pin_prefix, non_blocking=True)
+            return
         T, W = self.T, self.W
         self.stage.copy_(self.pin, non_blocking=True)
         P = self.stage[0:1]

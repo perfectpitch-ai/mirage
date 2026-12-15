@@ -467,3 +467,116 @@ def get_p2p_barrier(group, device):
         b = P2PBarrier(gname, device)
         _P2P_BARRIERS[key] = b
     return b
+
+# ----------------------------------------------------------------------------
+# DSV41_DRAFT_HEAD_FUSED (default on since 13.ar.623; 0 restores the torch path): the draft head graph's integer tables, ids
+# and pre-verify inputs as one Triton kernel instead of 17 torch elementwise
+# kernels + ~10 small D2D copies.  Values are identical to DraftHead.launch's torch
+# arithmetic:
+#   pos[t] = int32(stage[0] + 1 + t)
+#   window_loc[t] = int32(W + t)
+#   window_rows[t, j] = int32(floor_mod(stage[0] - j, W))
+#   draft_rows[t, d] = int32(W + d)
+#   draft_history_len[t] = int32(stage[3])
+#   ids[0] = stage[1], ids[t>0] = NOISE (int64)
+#   prep.pos[0] = int32(stage[0] + 1); pre.anchor[0] = stage[1]; pre.plen[0] = stage[2]
+# Stage is the device copy the graph's H2D copy fills; the descriptors are built
+# once in __init__ (nothing allocated or synchronized inside the graph).
+@triton.jit
+def _dh_tables_kernel(STAGE, SELF_POS, POS_PTRS, WLOC_PTRS, WROWS_PTRS, DROWS_PTRS, HLEN_PTRS,
+                      IDS, PREP_POS, PRE_ANCHOR, PRE_PLEN,
+                      T: tl.constexpr, W: tl.constexpr, TP: tl.constexpr, TW_N: tl.constexpr,
+                      TW_PAD: tl.constexpr, DR_N: tl.constexpr, DR_PAD: tl.constexpr,
+                      NOISE: tl.constexpr):
+    pid = tl.program_id(0)
+    p = tl.load(STAGE + 0)
+    offs_t = tl.arange(0, TP)
+    mt = offs_t < T
+    posv = (p + 1 + offs_t).to(tl.int32)
+    if pid == 0:
+        tl.store(SELF_POS + offs_t, posv, mask=mt)
+        anchor = tl.load(STAGE + 1)
+        anchor_v = tl.zeros((TP,), tl.int64) + anchor
+        noise = tl.full((TP,), NOISE, tl.int64)
+        idsv = tl.where(offs_t == 0, anchor_v, noise)
+        tl.store(IDS + offs_t, idsv, mask=mt)
+        tl.store(PREP_POS + 0, (p + 1).to(tl.int32))
+        tl.store(PRE_ANCHOR + 0, anchor)
+        tl.store(PRE_PLEN + 0, tl.load(STAGE + 2))
+    else:
+        d = pid - 1
+        pos_p = tl.load(POS_PTRS + d).to(tl.pointer_type(tl.int32))
+        wloc_p = tl.load(WLOC_PTRS + d).to(tl.pointer_type(tl.int32))
+        wrows_p = tl.load(WROWS_PTRS + d).to(tl.pointer_type(tl.int32))
+        drows_p = tl.load(DROWS_PTRS + d).to(tl.pointer_type(tl.int32))
+        hlen_p = tl.load(HLEN_PTRS + d).to(tl.pointer_type(tl.int32))
+        tl.store(pos_p + offs_t, posv, mask=mt)
+        tl.store(wloc_p + offs_t, W + offs_t, mask=mt)
+        offs_tw = tl.arange(0, TW_PAD)
+        col = offs_tw % W
+        x = p - col
+        r = x % W
+        r = tl.where(r < 0, r + W, r)
+        tl.store(wrows_p + offs_tw, r.to(tl.int32), mask=offs_tw < TW_N)
+        offs_dr = tl.arange(0, DR_PAD)
+        tl.store(drows_p + offs_dr, W + (offs_dr % 5), mask=offs_dr < DR_N)
+        hl = tl.load(STAGE + 3).to(tl.int32)
+        tl.store(hlen_p + offs_t, tl.zeros((TP,), tl.int32) + hl, mask=mt)
+
+
+class DraftHeadTables:
+    """Descriptor plan for DraftHead's fused integer tables, ids and pre-verify inputs."""
+
+    def __init__(self, stage, self_pos, atts, ids, prep_pos, pre_anchor, pre_plen, T, W, noise):
+        T, W = int(T), int(W)
+        def ok(t, dtype, shape):
+            return (isinstance(t, torch.Tensor) and t.dtype == dtype and t.is_contiguous()
+                    and tuple(t.shape) == tuple(shape))
+        if not (isinstance(stage, torch.Tensor) and stage.dtype == torch.int64 and stage.is_contiguous()
+                and tuple(stage.shape) == (4,)):
+            raise ValueError("DraftHeadTables: bad stage")
+        dev = stage.device
+        if not ok(self_pos, torch.int32, (T,)):
+            raise ValueError("DraftHeadTables: bad self_pos")
+        if not ok(ids, torch.int64, (T,)):
+            raise ValueError("DraftHeadTables: bad ids")
+        if not ok(prep_pos, torch.int32, (1,)):
+            raise ValueError("DraftHeadTables: bad prep_pos")
+        if not ok(pre_anchor, torch.int64, (1,)) or not ok(pre_plen, torch.int64, (1,)):
+            raise ValueError("DraftHeadTables: bad pre anchor/plen")
+        if not atts:
+            raise ValueError("DraftHeadTables: no draft attention stages")
+        pp, wl, wr, dr, hl = [], [], [], [], []
+        for a in atts:
+            w = a.w
+            pos_t, loc_t = w.get("positions"), w.get("window_loc")
+            rows_t, dr_t, hl_t = w.get("window_rows"), w.get("draft_rows"), w.get("draft_history_len")
+            if not ok(pos_t, torch.int32, (T,)) or not (isinstance(loc_t, torch.Tensor)
+                    and loc_t.dtype == torch.int32 and loc_t.is_contiguous() and loc_t.numel() >= T):
+                raise ValueError("DraftHeadTables: draft positions/window_loc mismatch")
+            if not ok(rows_t, torch.int32, (T, W)) or not ok(dr_t, torch.int32, (T, 5)) or not ok(hl_t, torch.int32, (T,)):
+                raise ValueError("DraftHeadTables: draft window_rows/draft_rows/draft_history_len mismatch")
+            pp.append(pos_t.data_ptr()); wl.append(loc_t.data_ptr()); wr.append(rows_t.data_ptr())
+            dr.append(dr_t.data_ptr()); hl.append(hl_t.data_ptr())
+        self.T, self.W, self.na = T, W, len(atts)
+        self.stage, self.self_pos, self.ids = stage, self_pos, ids
+        self.prep_pos, self.pre_anchor, self.pre_plen = prep_pos, pre_anchor, pre_plen
+        self.TP = _next_pow2(T)
+        self.TW_N = T * W
+        self.TW_PAD = _next_pow2(self.TW_N)
+        self.DR_N = T * 5
+        self.DR_PAD = _next_pow2(self.DR_N)
+        self.pos_ptrs = torch.tensor(pp, dtype=torch.int64, device=dev)
+        self.wloc_ptrs = torch.tensor(wl, dtype=torch.int64, device=dev)
+        self.wrows_ptrs = torch.tensor(wr, dtype=torch.int64, device=dev)
+        self.drows_ptrs = torch.tensor(dr, dtype=torch.int64, device=dev)
+        self.hlen_ptrs = torch.tensor(hl, dtype=torch.int64, device=dev)
+        self.noise = int(noise)
+
+    def launch(self):
+        _dh_tables_kernel[(self.na + 1,)](
+            self.stage, self.self_pos, self.pos_ptrs, self.wloc_ptrs, self.wrows_ptrs,
+            self.drows_ptrs, self.hlen_ptrs, self.ids, self.prep_pos, self.pre_anchor,
+            self.pre_plen, T=self.T, W=self.W, TP=self.TP, TW_N=self.TW_N,
+            TW_PAD=self.TW_PAD, DR_N=self.DR_N, DR_PAD=self.DR_PAD, NOISE=self.noise,
+            num_warps=4)
