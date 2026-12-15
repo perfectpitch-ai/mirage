@@ -28315,3 +28315,44 @@ default selection (the same code path was gated).
 
 **Why it could be wrong.** One B-only run against the previous default's single run; the isolated per-layer tail
 saving was not separately measured without instrumentation.
+
+### 13.ar.620 indexer score: exact page k-wait skip + overlapped weights poll + 32-col TMEM epilogue (IS_SCORE_FAST), default on; B-only 860.23 tok/s against 856.68
+
+**What was measured.** In `indexer_score.cuh` (compile flag `IS_SCORE_FAST`, now header default 1; `-DIS_SCORE_FAST=0`
+restores the old path): (1) for a score chunk whose physical K pages are all old rows (chunks 0-14 of 16 at this
+position), skip the SA_SHARED_RING k-counter wait and its CTA barrier entirely; when a chunk's pages do intersect the
+page written this launch, wait only those tokens' k counters (page ids from the pages table vs each firing token's
+written page); (2) warp 1 polls the weights_proj K parts while thread 0 waits on the k counters; (3) the TMEM
+epilogue issues two 16-column loads before the tied waits (32-column batching) instead of four serialized x8 wait
+loads. Keys, scores and outputs are bit-identical by construction and by gates.
+
+**Stamp comparison (layer 20, blocks 16/32/64, same tree on/off).** score_last 34.67 -> 32.78 us (-1.89), top-k
+ready 35.76 -> 33.92 (-1.84), top-k list 57.89 -> 55.73 (-2.16), sparse_attn exit 72.22 -> 70.03 (-2.19); K issue
+3.46 -> 2.91 us, w poll 0.86 -> 0.06, MMA rounds 6.98 -> 6.24, k-counter wait slot0 20.16 -> 18.08. On run
+`runs/e2e40_fmlalink_irc1oi9z.PSJU1f`, same-tree off `runs/e2e40_fmlalink_ii47u1cd.yMxuiV`. Rejected along the way:
+IS_KLOAD_FAST per-page cp.async loop (slower K issue 3.46 -> 4.26, score_last 35.3 -> 36.5), earlier 16-column-only
+IS_KWAIT_FAST (superseded).
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.619 (reference) | 856.68 | 4.9118 ms | 4.9619 ms | 4.1024 ms | 0.5224 ms |
+| plus IS_SCORE_FAST (this entry) | 860.23 | 4.8961 ms | 4.9434 ms | 4.0913 ms | 0.5150 ms |
+
+Run `runs/native_bonly_is_score_fast_20261215T074906Z` (model `e2e40_fmlalink_m0uxi2ej.9TfGAW`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +0.42 percent, block median -15.7 us,
+p90 -18.5 us, verify median -11.1 us, draft median -7.4 us.
+
+**Correctness (`-DIS_SCORE_FAST=1`).** Full gate rc=0: 560 IDs equal to the serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_g34_o92y.zWm6HT`); legacy dumps 8425/8425 byte-identical (`irc1oi9z.PSJU1f`); strict80 80/80
+all-rank blocks rc=0 on 8e6e761 (`e2e40_fmlalink_phddw526.K3ql88`); switch-off default build binary identical to the
+original except two nvcc temp-ID symbol strings (6 bytes, no code difference). `indexer_q.cuh`, `index_k_post.cuh`,
+`ckv_post.cuh` carry default-off IS_WS measurement macros only (no codegen when IS_WS=0). Default build not re-gated
+after flipping the default selection (the same code path was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the stamp predicted ~1.9 us on
+each of 8 indexer layers (~15 us a block) and the block median moved 15.7 us, so the size matches, though only layer
+20 was stamped.

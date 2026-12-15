@@ -17,6 +17,28 @@
 #include "../core.cuh"
 #include "kv_post.cuh"
 
+#ifndef IS_WS
+#define IS_WS 0
+#endif
+#ifndef IWS_MACROS
+#define IWS_MACROS 1
+#if IS_WS && defined(STATIC_TIMING_BUILD) && defined(STATIC_WAIT_SPLIT)
+#define IWS_PARAM , unsigned long long *__iws = nullptr
+#define IWS_ARG(p) , (p)
+#define IWS_AT(i, cond)                                                        \
+  do {                                                                         \
+    if (__iws && (cond)) {                                                     \
+      asm volatile("" ::: "memory");                                           \
+      __iws[i] = gtime();                                                      \
+    }                                                                          \
+  } while (0)
+#else
+#define IWS_PARAM
+#define IWS_ARG(p)
+#define IWS_AT(i, cond)
+#endif
+#endif
+
 namespace static_mk {
 
 template <int D, int RD, int R, int CAP, bool MEGA = false>
@@ -28,7 +50,7 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
                                               uint32_t const *l_cnt,
                                               uint32_t l_target,
                                               uint32_t *done_cnt,
-                                              int t) {
+                                              int t IWS_PARAM) {
   static_assert(D == 512 && RD == 64,
                 "ckv_post: 512 columns, 16 per lane of warp 0; RoPE on the "
                 "last 64 (lanes 28..31)");
@@ -62,6 +84,7 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
       cnt_wait(l_cnt, l_target); // the compressor's tasks (all tokens)
     }
     __syncwarp();
+    IWS_AT(0, threadIdx.x == 0);
     unsigned char const *src =
         reinterpret_cast<unsigned char const *>(latent + (size_t)t * D + c);
     uint4 const v0 = ld16_relaxed(src), v1 = ld16_relaxed(src + 16);
@@ -76,6 +99,7 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
         x[2 * k + 1] = f.y;
       }
     }
+    IWS_AT(4, threadIdx.x == 0);
     if (rope) {
 #ifdef I1B_FQ
       float4 fq[4];
@@ -128,10 +152,13 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
     *reinterpret_cast<uint2 *>(row + 8 * l) = make_uint2(q[0], q[1]);
     row[D / 2 + l] = (unsigned char)(sb2 & 0xFFu);
     }
+    IWS_AT(1, threadIdx.x == 0);
   }
   __syncthreads();
+  IWS_AT(2, threadIdx.x == 0);
   if (threadIdx.x == 0) {
     cnt_add(done_cnt + t, 1); // release: the CTA's stores before (the barrier)
+    IWS_AT(3, true);
   }
 }
 
@@ -149,7 +176,7 @@ template <class SELF,
           class... REST>
 __device__ __forceinline__ void run_ckv_post(Maps const &,
                                              G const &g,
-                                             KernelLocals &,
+                                             KernelLocals &L,
                                              StaticTask const &tk) {
   constexpr int D = PARAMS::v[0], RD = PARAMS::v[1], R = PARAMS::v[2],
                 CAP = PARAMS::v[3];
@@ -171,7 +198,7 @@ __device__ __forceinline__ void run_ckv_post(Maps const &,
       g.cnt + LT::counter,
       LT::x * LT::y * LT::z,
       g.cnt + SELF::counter,
-      tk.x);
+      tk.x IWS_ARG(L.stage_stamps + 2));
 }
 
 template <class SELF,

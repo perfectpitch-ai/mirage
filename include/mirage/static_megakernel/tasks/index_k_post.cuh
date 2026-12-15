@@ -16,6 +16,28 @@
 #include "act_quant.cuh"
 #include "indexer_common.cuh"
 
+#ifndef IS_WS
+#define IS_WS 0
+#endif
+#ifndef IWS_MACROS
+#define IWS_MACROS 1
+#if IS_WS && defined(STATIC_TIMING_BUILD) && defined(STATIC_WAIT_SPLIT)
+#define IWS_PARAM , unsigned long long *__iws = nullptr
+#define IWS_ARG(p) , (p)
+#define IWS_AT(i, cond)                                                        \
+  do {                                                                         \
+    if (__iws && (cond)) {                                                     \
+      asm volatile("" ::: "memory");                                           \
+      __iws[i] = gtime();                                                      \
+    }                                                                          \
+  } while (0)
+#else
+#define IWS_PARAM
+#define IWS_ARG(p)
+#define IWS_AT(i, cond)
+#endif
+#endif
+
 namespace static_mk {
 
 template <int HD, int RD, int R, int CAP, int P, int EPS_BITS>
@@ -26,7 +48,7 @@ __device__ __forceinline__ void index_k_post_task(float const *part,
                                                   unsigned char *cache,
                                                   int const *pages,
                                                   uint32_t *done_cnt,
-                                                  int t) {
+                                                  int t IWS_PARAM) {
   static_assert(HD == IX_HD && RD == 64,
                 "index_k_post: 128 columns, 4 per lane of warp 0; RoPE on the "
                 "last 64 (lanes 16..31)");
@@ -77,6 +99,7 @@ __device__ __forceinline__ void index_k_post_task(float const *part,
         poll_pause(STATIC_POLL_NS);
       }
     } while (!all);
+    IWS_AT(0, threadIdx.x == 0);
     if constexpr (REARM) { // the one reader of these parts (config.cuh)
 #pragma unroll
       for (int q = 0; q < P; q++) {
@@ -147,10 +170,13 @@ __device__ __forceinline__ void index_k_post_task(float const *part,
             (unsigned char)(e + 127);
       }
     }
+    IWS_AT(1, threadIdx.x == 0);
   }
   __syncthreads();
+  IWS_AT(2, threadIdx.x == 0);
   if (threadIdx.x == 0) {
     cnt_add(done_cnt + t, 1); // release: the CTA's stores before (the barrier)
+    IWS_AT(3, true);
   }
 }
 
@@ -169,7 +195,7 @@ template <class SELF,
           class... REST>
 __device__ __forceinline__ void run_index_k_post(Maps const &,
                                                  G const &g,
-                                                 KernelLocals &,
+                                                 KernelLocals &L,
                                                  StaticTask const &tk) {
   constexpr int HD = PARAMS::v[0], RD = PARAMS::v[1], R = PARAMS::v[2],
                 CAP = PARAMS::v[3];
@@ -189,7 +215,7 @@ __device__ __forceinline__ void run_index_k_post(Maps const &,
       buf_at<unsigned char>(g, slot_at<BUF_SLOTS, 3>()),
       buf_at<int const>(g, slot_at<BUF_SLOTS, 4>()),
       g.cnt + SELF::counter,
-      tk.x);
+      tk.x IWS_ARG(L.stage_stamps + 2));
 }
 
 template <class SELF,

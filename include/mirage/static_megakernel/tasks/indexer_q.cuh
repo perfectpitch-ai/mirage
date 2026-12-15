@@ -13,6 +13,29 @@
 #include "act_quant.cuh"
 #include "indexer_common.cuh"
 
+// Private measurement-only marks (default off; -DIS_WS=1 with the wait-split timing build)
+#ifndef IS_WS
+#define IS_WS 0
+#endif
+#ifndef IWS_MACROS
+#define IWS_MACROS 1
+#if IS_WS && defined(STATIC_TIMING_BUILD) && defined(STATIC_WAIT_SPLIT)
+#define IWS_PARAM , unsigned long long *__iws = nullptr
+#define IWS_ARG(p) , (p)
+#define IWS_AT(i, cond)                                                        \
+  do {                                                                         \
+    if (__iws && (cond)) {                                                     \
+      asm volatile("" ::: "memory");                                           \
+      __iws[i] = gtime();                                                      \
+    }                                                                          \
+  } while (0)
+#else
+#define IWS_PARAM
+#define IWS_ARG(p)
+#define IWS_AT(i, cond)
+#endif
+#endif
+
 namespace static_mk {
 
 template <int H, int HD, int RD, int P>
@@ -21,7 +44,7 @@ __device__ __forceinline__ void indexer_q_task(float const *part,
                                                float const *freqs,
                                                __nv_bfloat16 *out,
                                                uint32_t *done_cnt,
-                                               int t) {
+                                               int t IWS_PARAM) {
   static_assert(H * HD == 256 * 16 && HD == 128 && RD == 64,
                 "indexer_q: 32 heads of 128 columns, 16 per thread; RoPE on "
                 "the last 64 (threads i % 8 >= 4)");
@@ -81,6 +104,7 @@ __device__ __forceinline__ void indexer_q_task(float const *part,
       poll_pause(STATIC_POLL_NS);
     }
   } while (!all);
+  IWS_AT(0, threadIdx.x == 0);
   float x[16];
 #pragma unroll
   for (int k = 0; k < 4; k++) {
@@ -150,9 +174,12 @@ __device__ __forceinline__ void indexer_q_task(float const *part,
                      make_float4(d[4], d[5], d[6], d[7]));
   o[1] = pack_bf16x8(make_float4(d[8], d[9], d[10], d[11]),
                      make_float4(d[12], d[13], d[14], d[15]));
+  IWS_AT(1, threadIdx.x == 0);
   __syncthreads();
+  IWS_AT(2, threadIdx.x == 0);
   if (threadIdx.x == 0) {
     cnt_add(done_cnt + t, 1); // release: the CTA's stores before (the barrier)
+    IWS_AT(3, true);
   }
 }
 
@@ -168,7 +195,7 @@ template <class SELF,
           class... REST>
 __device__ __forceinline__ void run_indexer_q(Maps const &,
                                               G const &g,
-                                              KernelLocals &,
+                                              KernelLocals &L,
                                               StaticTask const &tk) {
   constexpr int H = PARAMS::v[0], HD = PARAMS::v[1], RD = PARAMS::v[2];
   static_assert(SELF::x == T && SELF::y == 1 && SELF::z == 1,
@@ -185,7 +212,7 @@ __device__ __forceinline__ void run_indexer_q(Maps const &,
       buf_at<float const>(g, slot_at<BUF_SLOTS, 1>()),
       buf_at<__nv_bfloat16>(g, SELF::buf),
       g.cnt + SELF::counter,
-      tk.x);
+      tk.x IWS_ARG(L.stage_stamps + 2));
 }
 
 template <class SELF,

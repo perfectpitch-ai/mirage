@@ -23,6 +23,35 @@
 #include "act_quant.cuh"
 #include "indexer_common.cuh"
 
+#ifndef IS_WS
+#define IS_WS 0
+#endif
+#ifndef IWS_MACROS
+#define IWS_MACROS 1
+#if IS_WS && defined(STATIC_TIMING_BUILD) && defined(STATIC_WAIT_SPLIT)
+#define IWS_PARAM , unsigned long long *__iws = nullptr
+#define IWS_ARG(p) , (p)
+#define IWS_AT(i, cond)                                                        \
+  do {                                                                         \
+    if (__iws && (cond)) {                                                     \
+      asm volatile("" ::: "memory");                                           \
+      __iws[i] = gtime();                                                      \
+    }                                                                          \
+  } while (0)
+#else
+#define IWS_PARAM
+#define IWS_ARG(p)
+#define IWS_AT(i, cond)
+#endif
+#endif
+
+// IS_SCORE_FAST (default on since 13.ar.620; -DIS_SCORE_FAST=0 restores the old path):
+// exact k-counter wait skip by physical page, warp-1 weights_proj poll overlapped with the k wait, and
+// 32-column TMEM epilogue loads; same keys/scores/bit-exact outputs.
+#ifndef IS_SCORE_FAST
+#define IS_SCORE_FAST 1
+#endif
+
 #ifndef IS_FUSED_TOPK
 #define IS_FUSED_TOPK 0
 #endif
@@ -36,6 +65,54 @@ static_assert(!IT_CSRC_NOP && !IT_CSRC_SKIP && !IT_CSRC_PRE && !IT_CSRC_CODEBLOA
 #endif
 
 namespace static_mk {
+
+#if IS_SCORE_FAST
+// 16 columns of this thread's TMEM lane, without the wait; tie the wait to
+// the loaded registers so no use of them moves above it
+__device__ __forceinline__ void is_tmem_ld16_nw(uint32_t addr, float *v) {
+  asm volatile(
+      "tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+      "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];"
+      : "=f"(v[0]),
+        "=f"(v[1]),
+        "=f"(v[2]),
+        "=f"(v[3]),
+        "=f"(v[4]),
+        "=f"(v[5]),
+        "=f"(v[6]),
+        "=f"(v[7]),
+        "=f"(v[8]),
+        "=f"(v[9]),
+        "=f"(v[10]),
+        "=f"(v[11]),
+        "=f"(v[12]),
+        "=f"(v[13]),
+        "=f"(v[14]),
+        "=f"(v[15])
+      : "r"(addr));
+}
+__device__ __forceinline__ void is_tmem_wait16(float *v) {
+  asm volatile("tcgen05.wait::ld.sync.aligned;"
+               : "+f"(v[0]),
+                 "+f"(v[1]),
+                 "+f"(v[2]),
+                 "+f"(v[3]),
+                 "+f"(v[4]),
+                 "+f"(v[5]),
+                 "+f"(v[6]),
+                 "+f"(v[7]),
+                 "+f"(v[8]),
+                 "+f"(v[9]),
+                 "+f"(v[10]),
+                 "+f"(v[11]),
+                 "+f"(v[12]),
+                 "+f"(v[13]),
+                 "+f"(v[14]),
+                 "+f"(v[15])
+               :
+               : "memory");
+}
+#endif
 
 // timing build: the task's 2 stage stamps at step boundaries IS_STAMP0 and IS_STAMP1 (thread 0): 1 the inputs seen (the K row,
 // the weights, q's count), 2 q and the K pages in shared memory, 3 the MMAs and the head sums done (scores stored), 4 the end
@@ -456,7 +533,7 @@ __device__ __forceinline__ void
                         int c,
                         char *sm,
                         uint32_t base,
-                        uint32_t tb STAGE_STAMP_PARAM) {
+                        uint32_t tb STAGE_STAMP_PARAM IWS_PARAM) {
   constexpr int CH = is_ch(CAP, NCH);
   static_assert(H == 32 && HD == IX_HD && CAP % 256 == 0 &&
                     (CAP / 256 + CH / 256 - 1) / (CH / 256) == NCH,
@@ -470,6 +547,86 @@ __device__ __forceinline__ void
   __syncthreads(); // the shared memory may be the ring's of a GEMM before
   if (k0 < n) {
     float *const ws = reinterpret_cast<float *>(sm + is5_off_w(CH));
+#if IS_SCORE_FAST
+    // w: warp 1 polls the weights_proj K parts while thread 0 waits for the
+    // index K counters (the same loads and sum as the block below)
+    if (tid >= 32 && tid < 32 + H) {
+      int const wi = tid - 32;
+      float v[WP];
+      bool ok[WP];
+#pragma unroll
+      for (int k = 0; k < WP; k++) {
+        ok[k] = false;
+      }
+      bool all;
+      do {
+        all = true;
+#pragma unroll
+        for (int k = 0; k < WP; k++) {
+          if (!ok[k]) {
+            float const *a = wpart + ((size_t)k * T + t) * WN + wi;
+            asm volatile("ld.relaxed.gpu.global.f32 %0, [%1];"
+                         : "=f"(v[k])
+                         : "l"(a));
+            ok[k] = validf(v[k]);
+          }
+          all = all && ok[k];
+        }
+        if (!all) {
+          poll_pause(STATIC_POLL_NS);
+        }
+      } while (!all);
+      float s = v[0];
+#pragma unroll
+      for (int k = 1; k < WP; k++) { // in part order
+        s += v[k];
+      }
+      ws[wi] = bf16r(s) * 0x1p-6f;
+    }
+#endif
+#if IS_SCORE_FAST
+    int const nh =
+        CH == 256 ? 1 : min(CH, min((n + 255) / 256 * 256, CAP) - k0) / 256;
+    if constexpr (KNODE) { // wait only for tokens whose write lands in a page this chunk loads
+      uint64_t kmask = 0;
+      if ((tid & 31) == 0) {
+        int wpg[T];
+#pragma unroll
+        for (int tt = 0; tt < T; tt++) {
+          int const ptt = pos[tt];
+          wpg[tt] = ((ptt + 1) % R == 0 && ptt / R < CAP)
+                        ? pages[(size_t)tt * (CAP / IX_PAGE) +
+                                (ptt / R) / IX_PAGE]
+                        : -1;
+        }
+        int const *const pt0 =
+            pages + (size_t)t * (CAP / IX_PAGE) + k0 / IX_PAGE;
+        for (int g = 0; g < 2 * nh; ++g) {
+          int const phys = pt0[g];
+#pragma unroll
+          for (int tt = 0; tt < T; tt++) {
+            if (wpg[tt] == phys) {
+              kmask |= (uint64_t)1 << tt;
+            }
+          }
+        }
+      }
+      uint32_t klo = (uint32_t)kmask, khi = (uint32_t)(kmask >> 32);
+      klo = __shfl_sync(0xffffffffu, klo, 0);
+      khi = __shfl_sync(0xffffffffu, khi, 0);
+      kmask = ((uint64_t)khi << 32) | klo;
+      if (kmask) {
+        if (tid == 0) {
+          for (int tt = 0; tt < T; ++tt) {
+            if ((kmask >> tt) & 1u) {
+              cnt_wait(k_cnt + tt, 1);
+            }
+          }
+        }
+        __syncthreads();
+      }
+    }
+#else
     if constexpr (KNODE) { // index_k_post wrote token t's row this launch
       if (tid == 0) {
         cnt_wait(k_cnt + t, 1);
@@ -482,11 +639,15 @@ __device__ __forceinline__ void
       }
       __syncthreads();
     }
+#endif
+    IWS_AT(0, threadIdx.x == 0);
     // the chunk's halves below n (inside CAP): their 2 pages each, whole
     // (cp.async.cg: L2): position o's 4 chunks of e2m1 to MMA row 32 (o % 4)
     // + o / 4 (swizzled), the 32 scale chunks as they are
+#if !IS_SCORE_FAST
     int const nh =
         CH == 256 ? 1 : min(CH, min((n + 255) / 256 * 256, CAP) - k0) / 256;
+#endif
     {
       constexpr int PG16 = IX_PAGE * IX_ROW / 16, // a page's 16-B chunks
           KV16 = IS5_PG / 16;                     // of them, the e2m1 bytes'
@@ -506,6 +667,7 @@ __device__ __forceinline__ void
       }
       asm volatile("cp.async.commit_group;" ::: "memory");
     }
+    IWS_AT(1, threadIdx.x == 0);
     if (tid == 0) { // a page's MMAs done: one commit
 #pragma unroll
       for (int g = 0; g < 4; g++) {
@@ -513,6 +675,7 @@ __device__ __forceinline__ void
       }
       asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
+#if !IS_SCORE_FAST
     if (tid < H) { // w: weights_proj's K parts (polled) -> bf16 -> x 2^-6
       float v[WP];
       bool ok[WP];
@@ -545,10 +708,14 @@ __device__ __forceinline__ void
       }
       ws[tid] = bf16r(s) * 0x1p-6f;
     }
+#endif
+    IWS_AT(2, threadIdx.x == 0);
     if (tid == 0) {
       cnt_wait(q_cnt + t, 1); // indexer_q wrote token t's q
     }
+    IWS_AT(3, threadIdx.x == 0);
     __syncthreads();
+    IWS_AT(4, threadIdx.x == 0);
     IS_MARK(1)
     // q: head tid / 8, columns 16 (tid % 8) .. + 15 (2 threads a group of 32;
     // relaxed: written this launch) -> 8 bytes of e2m1, the group's scale byte
@@ -601,6 +768,7 @@ __device__ __forceinline__ void
     // the tensor core (the async proxy) reads q, the pages and the scales
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     __syncthreads();
+    IWS_AT(5, threadIdx.x == 0);
     IS_MARK(2)
     // rounds of 2 halves (4 pages: the TMEM columns and the mbarriers of a
     // round; CH <= 512: one round). A later round starts when every thread
@@ -616,6 +784,7 @@ __device__ __forceinline__ void
         __syncthreads();
       }
       if (tid == 0) { // the scale chunks -> TMEM, per page 2 MMAs, a commit
+        IWS_AT(8 + (r & 3), true);
         fence_after();
         uint64_t const dq = is5_desc(base + is5_off_q(CH));
         uint32_t const sfb = tb + IS5_QSF;
@@ -633,6 +802,7 @@ __device__ __forceinline__ void
           is5_mma(acc, dk + 2, dq + 2, is5_idesc(2), 1u, sfa, sfb); // + 32 B
           tc_commit(bar + 8 * g);
         }
+        IWS_AT(12 + (r & 3), true);
       }
       __syncwarp(); // warp 0 waits below as one
 #pragma unroll 1
@@ -666,6 +836,29 @@ __device__ __forceinline__ void
         for (int g8 = 0; g8 < 8; g8++) {
           u[g8] = 0.f;
         }
+#if IS_SCORE_FAST
+        {
+          float v[32];
+          is_tmem_ld16_nw(acol, v);
+          is_tmem_ld16_nw(acol + 16, v + 16);
+          is_tmem_wait16(v);
+          is_tmem_wait16(v + 16);
+#pragma unroll
+          for (int j = 0; j < 2; j++) {
+            float const *const wj = ws + 16 * j;
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+              int const ui = (2 * i) & 7;
+              is5_term2(v[16 * j + 2 * i],
+                        v[16 * j + 2 * i + 1],
+                        wj[2 * i],
+                        wj[2 * i + 1],
+                        u[ui],
+                        u[ui + 1]);
+            }
+          }
+        }
+#else
 #pragma unroll 1
         for (int j = 0; j < 4; j++) {
           float v[8];
@@ -681,6 +874,7 @@ __device__ __forceinline__ void
                       u[2 * i + 1]);
           }
         }
+#endif
         float const sum =
             __fadd_rn(__fadd_rn(__fadd_rn(u[0], u[1]), __fadd_rn(u[2], u[3])),
                       __fadd_rn(__fadd_rn(u[4], u[5]), __fadd_rn(u[6], u[7])));
@@ -688,13 +882,16 @@ __device__ __forceinline__ void
           out[(size_t)t * CAP + kk] = __float2bfloat16_rn(in ? sum : -INFINITY);
         }
       }
+      IWS_AT(16 + (r & 3), threadIdx.x == 0);
     }
+    IWS_AT(6, threadIdx.x == 0);
     fence_before(); // the TMEM reads, before the MMAs of a later task
     // the ring area's next TMA writes come after these generic stores
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   }
   __syncthreads();
   if (k0 < n) {
+    IWS_AT(7, threadIdx.x == 0);
     IS_MARK(3)
   }
   static_assert(IS_SHARDS == 1 || !REARM,
@@ -851,7 +1048,7 @@ __device__ __forceinline__ void run_indexer_score(Maps const &,
       tk.y,
       L.sm,
       L.base,
-      L.tb STAGE_STAMP_ARG(L.stage_stamps));
+      L.tb STAGE_STAMP_ARG(L.stage_stamps) IWS_ARG(L.stage_stamps + 2));
 #else
   indexer_score_task<H, HD, CAP, R, CAND, WP::y, WP::v[2], KNODE, SELF::y>(
       buf_at<__nv_bfloat16 const>(g, QI::buf),
