@@ -3104,8 +3104,10 @@ def _p2p_barrier():
     return get_p2p_barrier(GROUP, dev)
 
 
-def _reset_step_modules(rendezvous=True):
-    """Reset all executed target modules, on the current launch stream, before a whole-chain pass."""
+def _reset_step_modules(rendezvous=True, target_fill=True):
+    """Reset all executed target modules, on the current launch stream, before a whole-chain pass.
+    target_fill=False (DSV41_RESET_SIDE_EARLY): the target modules' fill was already queued on the
+    dedicated reset side stream; only the Engram KV fill and the rendezvous run here."""
     if _MOE_READY_SEND and not torch.cuda.is_current_stream_capturing():
         _stream = torch.cuda.current_stream().cuda_stream
         _previous = globals().setdefault("_MOE_READY_LAUNCH_STREAM", _stream)
@@ -3160,11 +3162,12 @@ def _reset_step_modules(rendezvous=True):
                 for _module, _ptr in globals().get("_MOE_READY_RESET_BINDINGS", []):
                     if _module.sk.get_binding("swiglu_moe_experts.ready") != _ptr:
                         raise RuntimeError("MoE ready-send: stale reset export after address change")
-            _fill_plan = globals().get("_SRST_FILL_PLAN")
-            if _fill_plan is not None:
-                _fill_plan.launch()
-            else:
-                globals()["_SRST_OWNER"].sk.reset_fire(_st_rst)
+            if target_fill:
+                _fill_plan = globals().get("_SRST_FILL_PLAN")
+                if _fill_plan is not None:
+                    _fill_plan.launch()
+                else:
+                    globals()["_SRST_OWNER"].sk.reset_fire(_st_rst)
         else:
             for _la in _mods:
                 if _rmode >= 2:
@@ -3298,6 +3301,19 @@ _HEAD_IN_POST = {"on": False, "armed": False, "wrapped": False}
 # DSV41_SPEC_EAGER3_EARLY_DRAFT: shared state (module scope) between the spec loop's post-verify hook and
 # _draft_forward_graphed (different nested scopes).
 _EARLY_DRAFT = {"armed": False, "done": False}
+
+
+def _reset_side_enabled():
+    """DSV41_RESET_SIDE_EARLY (default on since 13.ar.628; 0 restores the serial reset): after the verify graph is queued, a side stream waits for
+    its completion and runs the draft reset fill -> ch1 rendezvous -> target module reset fill; the main
+    stream waits that side stream's event before the post-verify graph so the fill runs in the
+    verify->post host gap, not against the post-verify projection.  The Engram KV fill stays after ch2."""
+    return (os.environ.get("DSV41_RESET_SIDE_EARLY", "1") == "1"
+            and _SPEC_EARLY_DRAFT and _EAGER3["on"] and not _EAGER3["audit"]
+            and not _HEAD_IN_POST["on"]
+            and os.environ.get("DSV41_E2E_STEP_RESET", "0") == "1"
+            and os.environ.get("DSV41_FAST_RESET_FILL", "1") == "1"
+            and os.environ.get("DSV41_RESET_EXTERNAL_ENGRAM", "1") != "0")
 
 
 def _eager3_step_rendezvous():
@@ -5113,6 +5129,42 @@ if _GEN_N > 0:
 
         _skip_verify_prep_sync = os.environ.get("DSV41_SPEC_SKIP_VERIFY_PREP_SYNC", "0") == "1"
 
+        def _reset_side_begin():
+            """DSV41_RESET_SIDE_EARLY: after the verify graph replay is queued on the main stream, record
+            its completion event, fork the draft reset fill + ch1 rendezvous + target reset fill onto a
+            dedicated side stream, and leave the main stream to wait the side event before the post graph."""
+            _dg = _draft_graph[0] if _draft_graph else None
+            _ok = (_reset_side_enabled()
+                   and _dg is not None and globals().get("__DRAFT_HEAD") is not None
+                   and getattr(_dg, "tail_graph", None) is not None
+                   and globals().get("_SRST_FILL_PLAN") is not None
+                   and getattr(_dg, "_reset_plan", None) is not None)
+            if not _ok:
+                globals()["_RESET_SIDE_PENDING"] = False
+                return False
+            _rside = globals().get("_RESET_SIDE_STREAM")
+            if _rside is None:
+                _rside = torch.cuda.Stream(device=dev)
+                globals()["_RESET_SIDE_STREAM"] = _rside
+                globals()["_RESET_SIDE_EVENT"] = torch.cuda.Event()
+                globals()["_RESET_VERIFY_EVENT"] = torch.cuda.Event()
+            _vev = globals()["_RESET_VERIFY_EVENT"]
+            _vev.record(torch.cuda.current_stream(dev))
+            _rside.wait_event(_vev)
+            with torch.cuda.stream(_rside):
+                _dg.reset_fill()
+                _dg.reset_drain()
+                globals()["_SRST_FILL_PLAN"].launch()
+            globals()["_RESET_SIDE_EVENT"].record(_rside)
+            globals()["_RESET_SIDE_PENDING"] = True
+            if not globals().get("_RESET_SIDE_LOGGED"):
+                globals()["_RESET_SIDE_LOGGED"] = True
+                if RANK == 0:
+                    log("[reset-side-early] draft reset fill + ch1 rendezvous + target reset fill forked after "
+                        "the verify graph on a side stream; main waits it before the post-verify graph; Engram KV "
+                        "fill stays after ch2")
+            return True
+
         def _eager3_target_reset():
             """DSV41_SPEC_EAGER_GRAPHS=3: step()'s generation bump, its step reset and the reset's rank
             rendezvous, on the stream right behind the draft graph (DraftStageGraph.run calls this before it
@@ -5130,14 +5182,22 @@ if _GEN_N > 0:
             if STEP_GEN_OFF is not None:
                 STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
             globals()["_EAGER3_GEN_DONE"] = True
-            _g = globals().get("_EAGER3_RESET_GRAPH")
+            _side_rst = bool(globals().get("_RESET_SIDE_ACTIVE"))
+            _gkey = "_EAGER3_RESET_GRAPH_SIDE" if _side_rst else "_EAGER3_RESET_GRAPH"
+            _g = globals().get(_gkey)
             if _g is None:
-                _EAGER3["reset_fn"]()                    # this block: eager, rendezvous included, as step() does it
-                _g = torch.cuda.CUDAGraph()              # the same launches, without the rendezvous, as one replay
-                with torch.cuda.graph(_g):
-                    _EAGER3["reset_fn"](rendezvous=False)
+                if _side_rst:
+                    _EAGER3["reset_fn"](rendezvous=True, target_fill=False)   # target fill is on the side stream
+                    _g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(_g):
+                        _EAGER3["reset_fn"](rendezvous=False, target_fill=False)
+                else:
+                    _EAGER3["reset_fn"]()                # this block: eager, rendezvous included, as step() does it
+                    _g = torch.cuda.CUDAGraph()          # the same launches, without the rendezvous, as one replay
+                    with torch.cuda.graph(_g):
+                        _EAGER3["reset_fn"](rendezvous=False)
                 torch.cuda.synchronize(dev)
-                globals()["_EAGER3_RESET_GRAPH"] = _g
+                globals()[_gkey] = _g
             else:
                 _g.replay()
                 _eager3_step_rendezvous()
@@ -5181,12 +5241,21 @@ if _GEN_N > 0:
             _c.post.precomputed = _precomputed
             if _HEAD_IN_POST["on"]:
                 _head_into_post_verify(_c, _P, _out, _k)
+            _side_rst = bool(globals().get("_RESET_SIDE_PENDING"))
+            if _side_rst:
+                torch.cuda.current_stream(dev).wait_event(globals()["_RESET_SIDE_EVENT"])
+                globals()["_RESET_SIDE_PENDING"] = False
             _c.post.run(_k + 1, _P, _k)
-            _draft_graph[0].reset_fill()
-            _draft_graph[0].reset_drain()
+            if not _side_rst:
+                _draft_graph[0].reset_fill()
+                _draft_graph[0].reset_drain()
+            globals()["_RESET_SIDE_ACTIVE"] = _side_rst
             globals()["_EAGER3_DRAFT_RESET_DONE"] = True   # the draft graph's run() does not repeat it
             if _SPEC_EARLY_DRAFT and _EAGER3["on"] and not _EAGER3["audit"]:
-                _early_draft_launch(_P, _out, _k)
+                if not _early_draft_launch(_P, _out, _k):
+                    globals()["_RESET_SIDE_PENDING"] = False
+                    if _side_rst:
+                        raise RuntimeError("DSV41_RESET_SIDE_EARLY: side reset queued without early draft launch")
             return _k
 
         def _head_into_post_verify(_c, _P, _out, _k):
@@ -5249,7 +5318,10 @@ if _GEN_N > 0:
                     _eager3_verify_replay()
                 finally:
                     globals()["_SPEC_GPU_TABLES_ACTIVE"] = False
-                torch.cuda.synchronize(dev)
+                if _reset_side_begin():
+                    torch.cuda.current_stream(dev).synchronize()
+                else:
+                    torch.cuda.synchronize(dev)
                 return [int(v) for v in _EAGER_ARGMAX[2].tolist()]   # the graph's tail filled the pinned copy
             # (fix 13.ar.288) DO NOT set _GEN_PENDING: step() then runs positions.add_(1) (the gen loop's own
             # advance), and the rows would be verified at p+1 -- the measured symptom was the row 0 of a block

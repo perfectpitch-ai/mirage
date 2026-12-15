@@ -28559,3 +28559,37 @@ after flipping the default selection (the same code paths were gated).
 
 **Why it could be wrong.** One B-only run against the previous default's single run; the draft median moved by the
 predicted amount.
+
+### 13.ar.628 Side-stream early reset in the verify->post host gap (DSV41_RESET_SIDE_EARLY), default on; B-only 892.93 tok/s against 886.07
+
+**What was measured.** After the verify graph is queued, a side stream waits for its event and runs draft reset fill
+-> ch1 P2P barrier -> target module reset fill; the main stream waits the side event before the post-verify graph;
+the verify sync waits main only; the Engram KV fill stays after ch2 as before (target fill split from the Engram
+fill). This places the 39.8 us target reset sequence in the ~100 us verify->post host gap (GPU otherwise idle) with
+no contention against the 136 us post projection (the previous A experiment overlapped the fill with the post graph
+and was HBM-contended/neutral, 13.ar.625).
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.627 (reference) | 886.07 | 4.7593 ms | 4.8000 ms | 4.0172 ms | 0.4388 ms |
+| plus RESET_SIDE_EARLY (this entry) | 892.93 | 4.7168 ms | 4.7556 ms | 3.9788 ms | 0.4785 ms |
+
+Run `runs/native_bonly_reset_side_early_20261215T120302Z` (model `e2e40_fmlalink_y5523b8g.1QtbQw`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +0.77 percent, block median -42.6 us,
+p90 -44.4 us, verify median -38.4 us; draft median +39.7 us is a span accounting shift (the side reset sequence now
+overlaps the early-draft head/tail wait counted in the draft span), while block/p90 both improved by the predicted
+~40 us.
+
+**Correctness (`DSV41_RESET_SIDE_EARLY=1`).** Unit (8 ranks, timing events): t_sync 9.73 ms, main_pre 10.50, side
+start 10.51, side_end 25.31, main_total 26.31, PASS (main waits the side sequence; side barrier follows the side
+stream). Full gate rc=0: 560 IDs equal serial prefix, 424/650, 130 blocks (`e2e40_fmlalink_04xl86kr.ORu7Xj`); legacy
+dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks rc=0 (`e2e40_fmlalink_uz6235gb.2Q1wSA`). Only
+e2e_decode.py changed (+89/-17). Default build not re-gated after flipping the default selection (the same code path
+was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the draft-median shift is
+explained as span accounting, and block median/p90 both moved consistently.
