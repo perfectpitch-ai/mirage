@@ -122,6 +122,13 @@ class PostVerify:
         self.side_on = os.environ.get("DSV41_POSTVERIFY_SIDE_STREAM", "0") == "1"
         if self.side_on:
             self.side_stream = torch.cuda.Stream(device=dev)
+        # DSV41_FUSED_PV_TABLES (default on since 13.ar.613; 0 restores the torch path): the draft
+        # pos/window tables and integer fills as one kernel, with the same values and the same place
+        # in the graph before _commit_dev.
+        self.tables_plan = None
+        if os.environ.get("DSV41_FUSED_PV_TABLES", "1") == "1":
+            from target_commit_gpu import PostVerifyTables
+            self.tables_plan = PostVerifyTables(self.pos_dev, self.pos, self.drafts, self.width)
 
     def _fill_qd6(self):
         hid = self.mx.shape[1]
@@ -133,6 +140,10 @@ class PostVerify:
 
     def _fill_tables_commit(self, n):
         """Draft stages pos/window tables and the target commit. Reads only pos_dev/k_dev."""
+        if self.tables_plan is not None:
+            self.tables_plan.launch(self.pos_dev, self.pos, n)
+            self.commit.run_device(self.pos_dev, self.k_dev)
+            return
         dev = self.pos.device
         base = self.pos_dev + (n - 1)
         self.pos.copy_(base.expand(self.pos.numel()))

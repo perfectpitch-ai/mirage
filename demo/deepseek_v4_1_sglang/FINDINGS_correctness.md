@@ -28049,3 +28049,37 @@ flipping the default selection (the same code path was gated).
 
 **Why it could be wrong.** One B-only run against the previous default's single run; the median moved by the
 predicted amount (~29 us block, ~20 us verify), and the p90 moved the other way by 59 us (tail noise).
+
+### 13.ar.613 Post-verify draft tables + fills fused into one Triton kernel (DSV41_FUSED_PV_TABLES), default on; B-only 826.12 tok/s against 814.64
+
+**What was measured.** Post-verify's `_fill_tables_commit` built the draft pos/window tables and their integer fills
+with ~24 torch nodes (kernels + D2D copies) before `_commit_dev`: 31.1-31.5 us in isolation (n=1,3,6). The new Triton
+kernel `_pv_tables_kernel` + `PostVerifyTables` (`target_commit_gpu.py`) writes the same tensors with the same values
+(`pos[i] = pos_dev + (i if i < n else n-1)`, `loc = pos % width`, `rows[i,j] = (pos[i]-j) % width`, `draft_rows = -1`,
+`draft_history_len = 0`) in one launch at the same graph position before `_commit_dev` (2.8 us, unchanged, still after
+the tables kernel in the same stream slot). Descriptor arrays are built once in `PostVerify.__init__`; no allocation
+or host sync inside capture. Isolated microbenchmark under lock: 31.1-31.5 us -> 1.55-1.60 us (~29.5 us a block).
+`DSV41_FUSED_PV_TABLES=1` is now the default (`=0` restores the torch path); files device_chain_graph.py,
+target_commit_gpu.py.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.612 (reference) | 814.64 | 5.1164 ms | 5.2755 ms | 4.2314 ms | 0.3922 ms |
+| plus fused tables+commit (this entry) | 826.12 | 5.0800 ms | 5.1480 ms | 4.2360 ms | 0.3446 ms |
+
+Run `runs/native_bonly_fused_pv_tables_20261215T034213Z` (model `e2e40_fmlalink_8gsmwjka.fyrKD2`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +1.4 percent, block median -36 us,
+p90 -128 us, draft span median -48 us; verify median +4.7 us (noise; verify kernels unchanged).
+
+**Correctness (`DSV41_FUSED_PV_TABLES=1`).** Full gate rc=0: 560 IDs equal to the serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_v4l3xc_t.MbrAKr`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks
+(`e2e40_fmlalink_1rq6u3bl.2VqNfA`); unit test: fused kernel bit-equal to the torch reference for n=1..6 x positions
+0..100000 x 3 drafts, all five tables, CUDA graph capture/replay with changing pinned position passed. Switch off:
+torch path unchanged. Default build not re-gated after flipping the default selection (the same code path was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the block median moved by a bit
+more than the isolated 29.5 us prediction (tail/p90 also improved), verify median flat within noise.

@@ -175,3 +175,105 @@ class ResetFillPlan:
         if self.n_chunks:
             _reset_fill_chunks64[(self.n_chunks,)](
                 self.ptrs, self.nbs, self.words, BLOCK=self.block, num_warps=self.num_warps)
+
+
+# ----------------------------------------------------------------------------
+# DSV41_FUSED_PV_TABLES (default on since 13.ar.613; 0 restores the torch path): the post-verify draft tables and their
+# integer fills as one kernel instead of ~24 torch nodes (kernels + D2D copies).
+# Values are identical to PostVerify._fill_tables_commit's torch arithmetic:
+#   pos[i] = pos_dev + (i if i < n else n - 1)
+#   loc = pos % width; rows[i, j] = (pos[i] - j) % width (floor modulo)
+#   draft_rows = -1, draft_history_len = 0
+# Writes go to the same tensors, on the same stream slot before _commit_dev; the
+# graph arguments are the existing device tensors plus descriptor arrays built
+# once in __init__ (nothing is allocated or synchronized inside the graph).
+def _next_pow2(x):
+    return 1 << max(0, int(x) - 1).bit_length()
+
+
+@triton.jit
+def _pv_tables_kernel(POS_DEV, SELF_POS, N_PTR, POS_PTR, WLOC_PTR, WROWS_PTR, DROWS_PTR, HLEN_PTR,
+                      T: tl.constexpr, W: tl.constexpr, TP: tl.constexpr, TW_N: tl.constexpr,
+                      TW_PAD: tl.constexpr, DR_N: tl.constexpr, DR_PAD: tl.constexpr):
+    d = tl.program_id(0)
+    pos_dev = tl.load(POS_DEV)
+    n = tl.load(N_PTR)
+    offs_t = tl.arange(0, TP)
+    mt = offs_t < T
+    vals = tl.where(offs_t < n, pos_dev + offs_t, pos_dev + (n - 1))
+    tl.store(SELF_POS + offs_t, vals, mask=mt & (d == 0))
+    pos_p = tl.load(POS_PTR + d).to(tl.pointer_type(tl.int32))
+    wloc_p = tl.load(WLOC_PTR + d).to(tl.pointer_type(tl.int32))
+    wrows_p = tl.load(WROWS_PTR + d).to(tl.pointer_type(tl.int32))
+    drows_p = tl.load(DROWS_PTR + d).to(tl.pointer_type(tl.int32))
+    hlen_p = tl.load(HLEN_PTR + d).to(tl.pointer_type(tl.int32))
+    tl.store(pos_p + offs_t, vals, mask=mt)
+    loc = vals % W
+    loc = tl.where(loc < 0, loc + W, loc)
+    tl.store(wloc_p + offs_t, loc, mask=mt)
+    offs_tw = tl.arange(0, TW_PAD)
+    row = offs_tw // W
+    col = offs_tw % W
+    prow = tl.where(row < n, pos_dev + row, pos_dev + (n - 1))
+    x = prow - col
+    r = x % W
+    r = tl.where(r < 0, r + W, r)
+    tl.store(wrows_p + offs_tw, r, mask=offs_tw < TW_N)
+    offs_dr = tl.arange(0, DR_PAD)
+    tl.store(drows_p + offs_dr, tl.full((DR_PAD,), -1, tl.int32), mask=offs_dr < DR_N)
+    tl.store(hlen_p + offs_t, tl.zeros((TP,), tl.int32), mask=mt)
+
+
+class PostVerifyTables:
+    """Descriptor plan for the fused draft pos/window tables and fills."""
+
+    def __init__(self, pos_dev, pos, drafts, width):
+        def ok(t, shape):
+            return (isinstance(t, torch.Tensor) and t.dtype == torch.int32 and t.is_contiguous()
+                    and tuple(t.shape) == tuple(shape))
+        rows = int(pos.numel())
+        W = int(width)
+        if not ok(pos_dev, (1,)) or not ok(pos, (rows,)) or not drafts or W <= 0:
+            raise ValueError("PostVerifyTables: unsupported pos/pos_dev/width/drafts")
+        dev = pos.device
+        pp, wl, wr, dr, hl = [], [], [], [], []
+        dr_n = None
+        for d in drafts:
+            w = d.w
+            pos_t, loc_t, rows_t = w.get("positions"), w.get("window_loc"), w.get("window_rows")
+            dr_t, hl_t = w.get("draft_rows"), w.get("draft_history_len")
+            if not ok(pos_t, (rows,)) or not ok(loc_t, (rows,)) or not ok(rows_t, (rows, W)):
+                raise ValueError("PostVerifyTables: draft positions/window_loc/window_rows mismatch")
+            if not ok(dr_t, (rows, 5)) or not ok(hl_t, (rows,)):
+                raise ValueError("PostVerifyTables: draft_rows/draft_history_len mismatch")
+            if dr_n is None:
+                dr_n = dr_t.numel()
+            elif dr_t.numel() != dr_n:
+                raise ValueError("PostVerifyTables: draft_rows sizes differ")
+            pp.append(pos_t.data_ptr())
+            wl.append(loc_t.data_ptr())
+            wr.append(rows_t.data_ptr())
+            dr.append(dr_t.data_ptr())
+            hl.append(hl_t.data_ptr())
+        self.nd = len(drafts)
+        self.T = rows
+        self.W = W
+        self.TP = _next_pow2(rows)
+        self.TW_N = rows * W
+        self.TW_PAD = _next_pow2(self.TW_N)
+        self.DR_N = int(dr_n)
+        self.DR_PAD = _next_pow2(self.DR_N)
+        self.pos_ptrs = torch.tensor(pp, dtype=torch.int64, device=dev)
+        self.wloc_ptrs = torch.tensor(wl, dtype=torch.int64, device=dev)
+        self.wrows_ptrs = torch.tensor(wr, dtype=torch.int64, device=dev)
+        self.drows_ptrs = torch.tensor(dr, dtype=torch.int64, device=dev)
+        self.hlen_ptrs = torch.tensor(hl, dtype=torch.int64, device=dev)
+        self.n_vals = [None] + [torch.tensor([i], dtype=torch.int32, device=dev)
+                                for i in range(1, rows + 1)]
+
+    def launch(self, pos_dev, pos, n):
+        _pv_tables_kernel[(self.nd,)](
+            pos_dev, pos, self.n_vals[n], self.pos_ptrs, self.wloc_ptrs, self.wrows_ptrs,
+            self.drows_ptrs, self.hlen_ptrs,
+            T=self.T, W=self.W, TP=self.TP, TW_N=self.TW_N, TW_PAD=self.TW_PAD,
+            DR_N=self.DR_N, DR_PAD=self.DR_PAD, num_warps=4)
