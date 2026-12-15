@@ -27963,3 +27963,49 @@ flipping the default selection (the same code path was gated).
 
 **Why it could be wrong.** One B-only run against the previous default's single run; the tok/s figure is flat
 within the run-to-run spread, the median distribution is what shows the gain.
+
+### 13.ar.611 Step resets: chunked Triton fill (DSV41_FAST_RESET_FILL), default on; B-only 809.79 tok/s against 795.25
+
+**What was measured.** The per-step reset fills were writing 270.13 MB (target reset list: 80 modules, 984
+ResetEntry records, 864 entries 0xFF + 40 routed_rows 0x00 + 80 zeroed counters) and 17.92 MB (draft reset list:
+6 modules, 70 entries) through the single native `static_reset_fill_kernel` (148 CTAs, one CTA per entry strided by
+grid), at only 2.53 TB/s and 0.53 TB/s: 106.5 us and 34.0 us median in the 14:08 trace. `ResetFillPlan`
+(target_commit_gpu.py) parses the same reset-export blob (same entries and words, 24-byte ResetEntry) into 16 KiB
+chunk descriptors and launches the same writes as one Triton kernel (`_reset_fill_chunks64`, 8-byte stores, 4 warps,
+one program per chunk) in the same stream position, graph-capturable. Same bytes, same values; only the work
+distribution changes. `DSV41_FAST_RESET_FILL=1` is now the default (`=0` restores `reset_fire`); files
+target_commit_gpu.py, draft_stage_graph.py, e2e_decode.py (reset region; the other modules' code is Python-only for
+this change).
+
+Isolated microbenchmark (GPU0, graph-timed, buffers matching the profile run's 80 target + 6 draft layers): target
+fill 106.48 -> 42.02 us (6.43 TB/s), draft fill 33.98 -> 6.86 us. Predicted ~91 us a block.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured; the
+co-tenant jobs were not running.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.610 (reference) | 795.25 | 5.2475 ms | 5.3203 ms | 4.3222 ms | 0.4887 ms |
+| plus fast reset fill (this entry) | 809.79 | 5.1454 ms | 5.2169 ms | 4.2516 ms | 0.3995 ms |
+
+Runs `runs/native_bonly_fast_reset_fill_20261215T024813Z` (model `e2e40_fmlalink_k0v69sq8.8DUwEg`), qualified. +1.8
+percent, block median -102 us, p90 -103 us, consistent with the prediction.
+
+**Correctness (`DSV41_FAST_RESET_FILL=1`).** Full gate 560 IDs equal to the serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_uiip0ie4.kRxtaQ`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank
+(`e2e40_fmlalink_mmvjub1i.rB1mCA`); GPU unit test of ResetFillPlan (fill values incl. 0xFF/0x00/0x80008000 and chunk
+boundaries, CUDA graph capture/replay, custom stream, misalignment rejection) passed. Switch off: Python-only, the
+original reset_fire path executes unchanged.
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the block median and p90 both
+dropped by the predicted amount. The target-reset phase also includes two NCCL 1-int all-reduces (~40 us of kernel
+time): not changed by this entry.
+
+**Also measured in the same analysis (not built).** Post-verify tables+commit are 24 ops / 30.7 us (fuse estimate
+25-28 us saved); the 3 KV writers 38.9 us at low SM utilization (side-stream estimate 20-25 us saved, needs
+multi-stream capture); the verify-to-post host gap 101 us (15.5 us sync wake + 46.1 us Python + 36.0 us graph
+launch, nsys-profiled); 3 cross-rank 1-int all-reduces ~18-20 us intrinsic each; the projection cuBLAS GEMM 127 us
+reads 314.6 MB at 2.5 TB/s but M=6 vs M=n are not bit-equal (13.ar.601), so a custom GEMM would have to match
+cuBLAS's accumulation order; left untouched.

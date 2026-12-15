@@ -3127,6 +3127,9 @@ def _reset_step_modules(rendezvous=True):
                     globals()["_MOE_READY_RESET_BINDINGS"] = list(zip(_ready_mods, _addresses))
                 _owner = _mods[0]
                 _owner.sk.reset_share(_blob)
+                if os.environ.get("DSV41_FAST_RESET_FILL", "1") == "1":
+                    from target_commit_gpu import ResetFillPlan
+                    globals()["_SRST_FILL_PLAN"] = ResetFillPlan(_blob, dev)
                 torch.cuda.synchronize(dev)
                 globals()["_SRST_OWNER"] = _owner
                 if RANK == 0:
@@ -3135,7 +3138,11 @@ def _reset_step_modules(rendezvous=True):
                 for _module, _ptr in globals().get("_MOE_READY_RESET_BINDINGS", []):
                     if _module.sk.get_binding("swiglu_moe_experts.ready") != _ptr:
                         raise RuntimeError("MoE ready-send: stale reset export after address change")
-            globals()["_SRST_OWNER"].sk.reset_fire(_st_rst)
+            _fill_plan = globals().get("_SRST_FILL_PLAN")
+            if _fill_plan is not None:
+                _fill_plan.launch()
+            else:
+                globals()["_SRST_OWNER"].sk.reset_fire(_st_rst)
         else:
             for _la in _mods:
                 if _rmode >= 2:

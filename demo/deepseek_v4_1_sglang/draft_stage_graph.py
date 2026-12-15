@@ -22,6 +22,12 @@ class DraftStageGraph:
         # Full mode0 includes all exchange generations, unlike unsafe mode2.
         blob=b''.join(m.sk.reset_export(0) for m in [*atts,*moes])
         self.reset_owner.sk.reset_share(blob)
+        # DSV41_FAST_RESET_FILL (default on since 13.ar.611; 0 restores the single reset_fire kernel):
+        # the same entries and words, chunked over the grid.
+        self._reset_plan=None
+        if os.environ.get("DSV41_FAST_RESET_FILL","1")=="1":
+            from target_commit_gpu import ResetFillPlan
+            self._reset_plan=ResetFillPlan(blob,device)
         self.reset_rendezvous=torch.zeros(1,dtype=torch.int32,device=device)
         torch.cuda.synchronize(device)
 
@@ -31,7 +37,10 @@ class DraftStageGraph:
 
     def reset_fill(self):
         """The reset fill of every stage module, on the current stream."""
-        self.reset_owner.sk.reset_fire(torch.cuda.current_stream(self.device).cuda_stream)
+        if self._reset_plan is not None:
+            self._reset_plan.launch()
+        else:
+            self.reset_owner.sk.reset_fire(torch.cuda.current_stream(self.device).cuda_stream)
 
     def reset_drain(self):
         """Every rank's reset fill has landed before any rank continues on its stream."""
