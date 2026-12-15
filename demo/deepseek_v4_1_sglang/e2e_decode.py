@@ -133,6 +133,14 @@ for _name, _flag in (("DSV41_STATIC_SA_PROLOGUE_FAST", "-DSA_PROLOGUE_FAST=1"),)
     if os.environ.get(_name, "1") != "0" and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
         os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
 
+#   DSV41_STATIC_FP8_PREFETCH_LATE  gemm_fp8_tile.cuh: the later stages' L2 prefetches issued by the idle epilogue
+#                                   warps 2..5 (split 4 ways) instead of the loader warp 0, so the loader does not stall
+#                                   on prefetch issue before arming stage 0 (13.ar.615; default 2, 0 turns it off).
+#                                   Same boxes, same cache hint, same arithmetic.
+for _name, _flag in (("DSV41_STATIC_FP8_PREFETCH_LATE", "-DFP8_PREFETCH_LATE=2"),):
+    if os.environ.get(_name, "1") != "0" and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
+        os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
+
 import torch
 import numpy as _np
 
@@ -3231,6 +3239,7 @@ _QD6_BUF = None
 _EAGER_GRAPHS = os.environ.get("DSV41_SPEC_EAGER_GRAPHS", "3")   # default 3 (13.ar.566): 624-626 tok/s; 1: 611-612; 0: 548-551
 _EAGER_GRAPHS_ON = _EAGER_GRAPHS != "0"
 _EAGER_ARGMAX = None      # (device int64 [rows], pinned int64 [rows]): the verify graph's tail fills both
+_EAGER_ARGMAX_PLAN = None  # DSV41_VERIFY_TAIL_FAST: Triton argmax plan (target_commit_gpu.ArgmaxPlan)
 # "2" adds the two step resets with their rank rendezvous: the draft graph opens with its reset fill and
 # all-reduce, the verify graph with the step's entry barrier (an all-reduce of ones, the collective
 # torch's barrier performs), the target reset fill and its rendezvous. step() then skips its host barrier
@@ -3339,15 +3348,44 @@ def _eager_verify_head():
 
 def _eager_argmax_tail():
     """End of the verify graph: torch.argmax(logits[:rows], dim=1) and its copy to pinned memory, the same
-    kernel and values as the host path's torch.argmax(...).cpu()."""
+    kernel and values as the host path's torch.argmax(...).cpu().
+    DSV41_VERIFY_TAIL_FAST=1 (default off): a two-kernel Triton argmax with torch.argmax's exact order
+    (first maximum; first NaN), same int32 ids copied to pinned memory."""
     _logits, _gpu, _host = _EAGER_ARGMAX
+    if os.environ.get("DSV41_VERIFY_TAIL_FAST", "0") == "1":
+        global _EAGER_ARGMAX_PLAN
+        _p = _EAGER_ARGMAX_PLAN
+        if _p is None:
+            from target_commit_gpu import ArgmaxPlan
+            _p = ArgmaxPlan(_gpu.shape[0], _logits.shape[1], _gpu)
+            _EAGER_ARGMAX_PLAN = _p
+        _p.launch(_logits)
+        _host.copy_(_gpu, non_blocking=True)
+        return
     torch.argmax(_logits[:_gpu.shape[0]], dim=1, out=_gpu)
     _host.copy_(_gpu, non_blocking=True)
 
 
+_QD_TAIL_PLAN = None
+
+
 def _dev_chain_qd_tail():
     """main_hidden of layers 37-39 for every row and its act_quant, at the end of
-    the verify graph. Per-row arithmetic identical to _main_x's quantization."""
+    the verify graph. Per-row arithmetic identical to _main_x's quantization.
+    DSV41_VERIFY_TAIL_FAST=1 (default off): the same arithmetic in one Triton kernel."""
+    global _QD_TAIL_PLAN
+    if os.environ.get("DSV41_VERIFY_TAIL_FAST", "0") == "1":
+        _p = _QD_TAIL_PLAN
+        if _p is None:
+            from target_commit_gpu import QDTailPlan
+            _srcs = []
+            for _L in (37, 38, 39):
+                _w = moe[_L - 1].w
+                _srcs.append(_w["streams_eg"] if "streams_eg" in _w else _w["streams_out"])
+            _p = QDTailPlan(_srcs, _QD6_BUF, T, HID)
+            _QD_TAIL_PLAN = _p
+        _p.launch()
+        return
     _parts = []
     for _L in (37, 38, 39):
         _w = moe[_L - 1].w
@@ -3363,7 +3401,7 @@ def capture_graph() -> None:
     """One uncaptured pass over every segment (the warm-up a capture needs), then one graph per segment. The first
     segment's graph opens with a reset_gen: every replay then starts at launch number 1, which is what the kernel's
     start barrier (`hello >= gen`) and its exchange-set parity are relative to."""
-    global _CAP, _G, _SEGS, _SX, _SR, _GRAPH_ARGMAX
+    global _CAP, _G, _SEGS, _SX, _SR, _GRAPH_ARGMAX, _EAGER_ARGMAX_PLAN
     assert not _CAP and not _G
     _SEGS = _segments()
     if _DEV_CHAIN_ON:
@@ -3373,8 +3411,13 @@ def capture_graph() -> None:
     if _EAGER_GRAPHS_ON:
         # DSV41_SPEC_EAGER_GRAPHS: the verify rows' argmax + host copy as the graph's last nodes
         global _EAGER_ARGMAX, _EAGER_BARRIER
-        _EAGER_ARGMAX = (moe[-1].w["logits"], torch.empty(T, dtype=torch.int64, device=dev),
-                         torch.zeros(T, dtype=torch.int64, pin_memory=True))
+        _EAGER_ARGMAX_PLAN = None
+        if os.environ.get("DSV41_VERIFY_TAIL_FAST", "0") == "1":
+            _EAGER_ARGMAX = (moe[-1].w["logits"], torch.empty(T, dtype=torch.int32, device=dev),
+                             torch.zeros(T, dtype=torch.int32, pin_memory=True))
+        else:
+            _EAGER_ARGMAX = (moe[-1].w["logits"], torch.empty(T, dtype=torch.int64, device=dev),
+                             torch.zeros(T, dtype=torch.int64, pin_memory=True))
         assert not _GRAPH_ARGMAX_REQUESTED and T in (6, 8, 16)
         if _EAGER_GRAPHS_2:
             assert len(_SEGS) == 1, "DSV41_SPEC_EAGER_GRAPHS=2 needs one verify graph"
@@ -3428,6 +3471,8 @@ def capture_graph() -> None:
             _argmax_tail()
         if _EAGER_GRAPHS_ON:
             _eager_argmax_tail()
+        if _DEV_CHAIN_ON and os.environ.get("DSV41_VERIFY_TAIL_FAST", "0") == "1":
+            _dev_chain_qd_tail()
         if os.environ.get("DSV41_CAPTURE_GATE_LOG", "0") == "1":
             log("[capture-gate] warmup enqueued; waiting for device completion")
         torch.cuda.synchronize(dev)

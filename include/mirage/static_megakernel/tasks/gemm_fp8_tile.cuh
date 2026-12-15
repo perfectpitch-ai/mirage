@@ -88,6 +88,14 @@ __device__ __forceinline__ void
 #ifndef FP8_LOADER_ORDER // the first weight stage before the later stages' L2 prefetches (default off)
 #define FP8_LOADER_ORDER 0
 #endif
+// FP8_PREFETCH_LATE (default 0 here; the driver e2e_decode.py adds -DFP8_PREFETCH_LATE=2 since 13.ar.615): 2 issues the later stages' L2 prefetches (the stages the ring cannot take
+// before x_q is ready) from the otherwise idle epilogue warps 2..5 instead of the loader warp 0 (split 4 ways,
+// one elected lane a warp), so the loader neither stalls on prefetch issue before stage 0 nor before the ring's
+// later stages are armed. Same weight/scale boxes, same cache hint, no change to the loads, MMAs, tiles or
+// arithmetic; switch-off output is unchanged.
+#ifndef FP8_PREFETCH_LATE
+#define FP8_PREFETCH_LATE 0
+#endif
 #ifndef FP8_POLL_NS // the loader's sleep between reads of x_q's counter
 #define FP8_POLL_NS STATIC_CNT_POLL_NS
 #endif
@@ -124,6 +132,7 @@ __device__ __forceinline__ void
   WS_AT(12, true) // wait-split: the loader entered (nothing armed yet)
 #endif
   int const npre = j.nst < SMAX ? j.nst : SMAX;
+#if FP8_PREFETCH_LATE != 2
 #if FP8_LOADER_ORDER // (13.ar.556) stage npre's prefetch follows the first weight stage, below
   for (int s = npre + (npre > 0 ? 1 : 0); s < j.nst; s++) {
 #else
@@ -135,6 +144,7 @@ __device__ __forceinline__ void
   }
 #ifdef WS_ON
   WS_AT(13, true) // wait-split: the later stages' L2 prefetches issued (the weights_after poll begins)
+#endif
 #endif
   if (wait0) { // weights_after: its node has finished a task
 #ifdef DSV41_SA_QPOLL_DEBUG
@@ -213,7 +223,7 @@ __device__ __forceinline__ void
 #ifdef WS_ON
     WS_AT(14, s == 0) // wait-split: stage 0's weight tile and scale chunk issued
 #endif
-#if FP8_LOADER_ORDER
+#if FP8_LOADER_ORDER && FP8_PREFETCH_LATE != 2
     if (s == 0 && npre > 0 && npre < j.nst) { // (13.ar.556) the first stage's load is out: now its successor's L2 prefetch
       int const kt = j.kt0 + 2 * npre;
       tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);
@@ -481,6 +491,23 @@ __device__ __noinline__ int
                                               : nullptr) WS_ARG(warp == 1 && stamp ? stamp + 2 : nullptr));
     }
   } else if (warp >= 2 && warp <= 5) {
+#if FP8_PREFETCH_LATE == 2
+    // (FP8_PREFETCH_LATE=2) the later stages' L2 prefetches run on the epilogue warps (2..5), not the loader
+    // warp 0: the loader arms the pre-stages and the ring without stalling on the prefetch issue queue, and the
+    // epilogue warps are otherwise idle until the last stage lands. One elected lane a warp, stages split 4 ways;
+    // the same weight/scale boxes and cache hint as the loader's early loop, no change to loads/MMAs/values.
+    if (lane == 0) {
+      int const npre_ = j.nst < SMAX ? j.nst : SMAX;
+      for (int s = npre_ + (warp - 2); s < j.nst; s += 4) {
+        int const kt = j.kt0 + 2 * s;
+        tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);
+        tma3_l2(j.wsf, 0, 0, j.rb * j.ktall + kt, EVICT_LAST);
+      }
+#ifdef WS_ON
+      WS_AT(13, warp == 2) // wait-split: the epilogue warps' later-stage L2 prefetches issued
+#endif
+    }
+#endif
     float v[TW];
     int const row = drain_acc<128>(tb, a, par, v);
 #ifdef STATIC_TIMING_BUILD

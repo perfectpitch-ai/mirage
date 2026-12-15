@@ -28116,3 +28116,46 @@ kernels' PTX unchanged (only label renumbering), `mk_tile` not launched; both ru
 
 **Why it could be wrong.** One B-only run against the previous default's single run; the gain is small (0.3 percent,
 within run-to-run spread) and the draft median was 17 us higher while the isolated product was 4.8 us a step faster.
+
+### 13.ar.615 GEMM later-stage L2 prefetch issued from the epilogue warps (FP8_PREFETCH_LATE=2), default on; B-only 834.59 tok/s against 828.78
+
+**What was measured.** In `gemm_fp8_tile.cuh` the loader warp 0 issued the later-stage `tma3_l2` L2 prefetches
+(stages the ring cannot take before x_q is ready) before arming stage 0; per stamp, `kv_projection` spent 3.39 us
+there (first weight stage about-to-issue at 4.51 us on L10). `FP8_PREFETCH_LATE=2` moves those same boxes (same
+bytes, `EVICT_LAST`, 10 instructions in attn10) to the otherwise idle epilogue warps 2..5, split 4 ways, one elected
+lane per warp, issued before `drain_acc`; the loader warp no longer issues them. A first attempt that only moved the
+loop later on warp 0 was flat (~-0.4 us) because the loader still stalled on prefetch issue; the epilogue-warps
+version is the one kept. Switch-off identity: attn10_t6 PTX `14a9bec3b168dc2b9c14b37c1da4d2fb`, attn20_t6
+`47500c517ab7fdfff88879be3598c578`, moe10_t6 `141ef4e65860a0a42206f4f271077b23` byte-identical to HEAD; candidate
+PTX differs only by the moved prefetches; resources unchanged (255 regs, 7 barriers, 184 B stack).
+
+**Stamp comparison (control vs late-epilogue).** Attention kernel span L10 43.72 -> 42.72 us (-0.83), L20 92.64 ->
+91.78 (-0.69); kv_projection complete 11.93 -> 10.94 (-0.94) and 12.31 -> 10.93 (-1.47); kv_post 13.94 -> 12.94
+(-0.97) and 14.86 -> 13.41 (-1.46); sparse_attn 25.30 -> 24.84 (-0.43) and 71.82 -> 71.31 (-0.79); wo_a -0.41 /
+-0.60; wo_b -0.67 / -0.12; inside kv_projection L10 W0 4.51 -> 1.38 us, W4 6.43 -> 4.64, W5 11.04 -> 10.14.
+Control `runs/e2e40_fmlalink_rut82p0f.6d5J2k`, late `runs/e2e40_fmlalink_rt02z3ju.dPnlEA`.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.614 (reference) | 828.78 | 5.0671 ms | 5.1431 ms | 4.2303 ms | 0.3618 ms |
+| plus FP8_PREFETCH_LATE=2 (this entry) | 834.59 | 5.0448 ms | 5.0862 ms | 4.2235 ms | 0.3374 ms |
+
+Run `runs/native_bonly_lookahead_prefetch_late_20261215T051107Z` (model `e2e40_fmlalink_r7ar_jiv.FWEhjO`),
+qualified (`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +0.70 percent, block median
+-22.3 us, p90 -57 us, verify median -6.8 us, draft median -24 us (draft kernels contain gemm_fp8_tile builds too).
+An earlier window (`time_window_lookahead_prefetch_late_20261215T050753Z`) failed immediately because
+`run_switch_bonly.py` asserted compile defines end with `=1`; the assertion now accepts `-D<name>=<value>` and the
+window was rerun; no neighbour job had been stopped in the failed attempt.
+
+**Correctness (`-DFP8_PREFETCH_LATE=2`).** Full gate rc=0: 560 IDs equal to the serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_ea5dm3z9.VZv2M2`), legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks rc=0
+(`e2e40_fmlalink_1vw_8__6.nzuXVN`); candidate flag confirmed in the build argv of both runs. Default build not
+re-gated after flipping the default selection (the same code path was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; stamp predicted ~30 us a block
+from the 40 attention kernels, the measured block median moved 22 us and verify median only 7 us (other spans moved
+too); the p90 improved by 57 us.
