@@ -3245,12 +3245,14 @@ _SPEC_HEAD_IN_POSTVERIFY = os.environ.get("DSV41_SPEC_HEAD_IN_POSTVERIFY", "0") 
 # reset's rendezvous and the draft head (measured 26-400 us a block, the loop's Python under the reset).
 _SPEC_EARLY_DRAFT = os.environ.get("DSV41_SPEC_EAGER3_EARLY_DRAFT", "1") == "1"
 
-# DSV41_SPEC_MARKOV_KERNEL=1 (default off): the five Markov steps of the pre-verify work are five kernel launches
-# (preverify_fused.py: the product over the head, the add, the argmax and the next row in one kernel) in torch.mv's
-# own order of additions, so bit-identical. "2" is a faster order that is not bit-identical. Works with or without
+# DSV41_SPEC_MARKOV_KERNEL (default "3" in this driver since 15 December 2026: B-only 796.09 against 783.09 tok/s,
+# the gain in the draft span; outputs bit-identical). "3": each Markov step's product over the head is the kernel
+# mk_pair of preverify_fused.py, two lanes to a row in torch.mv's own order of additions, and the add, the argmax and
+# the next row stay in the default's second kernel. "1": the product, the add, the argmax and the next row in one
+# kernel, also torch.mv's order. "0": torch.mv. "2": a faster order that is NOT bit-identical. Works with or without
 # DSV41_SPEC_PREVERIFY_FUSED; only for the graph path with the draft head graph; ignored elsewhere.
-_SPEC_MARKOV_KERNEL = os.environ.get("DSV41_SPEC_MARKOV_KERNEL", "0")   # "1": exact order; "2": the faster order
-assert _SPEC_MARKOV_KERNEL in ("0", "1", "2"), "DSV41_SPEC_MARKOV_KERNEL: 0, 1 or 2"
+_SPEC_MARKOV_KERNEL = os.environ.get("DSV41_SPEC_MARKOV_KERNEL", "3")   # "1", "3": exact order; "2": the faster order
+assert _SPEC_MARKOV_KERNEL in ("0", "1", "2", "3"), "DSV41_SPEC_MARKOV_KERNEL: 0, 1, 2 or 3"
 _HEAD_IN_POST = {"on": False, "armed": False, "wrapped": False}
 # DSV41_SPEC_EAGER3_EARLY_DRAFT: shared state (module scope) between the spec loop's post-verify hook and
 # _draft_forward_graphed (different nested scopes).
@@ -5583,8 +5585,10 @@ if _GEN_N > 0:
                 _f = PreVerifyFused(_c.pre, rest_fused=_SPEC_PREVERIFY_FUSED, markov_kernel=_SPEC_MARKOV_KERNEL)
                 globals()["__PV_FUSED"] = _f
                 log("[preverify-fused] markov kernel %s; rest fused %s: the tail graph's pre-verify work is %s"
-                    % (("on, %s order (one kernel a step)" % ("torch.mv's" if _f.markov_kernel == 1 else "the faster, "
-                        "different")) if _f.markov_kernel else "off (torch.mv + one kernel a step)",
+                    % (("on (DSV41_SPEC_MARKOV_KERNEL=%d), torch.mv's order: the product by mk_pair, then one kernel "
+                        "a step for the rest" % _f.markov_kernel) if _f.markov_kernel == 3 else
+                       (("on, %s order (one kernel a step)" % ("torch.mv's" if _f.markov_kernel == 1 else "the faster, "
+                        "different")) if _f.markov_kernel else "off (torch.mv + one kernel a step)"),
                        "on" if _f.rest_fused else "off (the default path's torch operations)",
                        ("1 rows/hash kernel, %d Engram lookups, 1 input-norm kernel, the tables and the draft-id copy"
                         % len(_f.lookups)) if _f.rest_fused else "the default path's torch operations"))

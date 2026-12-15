@@ -27883,3 +27883,46 @@ gain by stamps), the MoE tile-ready ordered send (`DSV41_STATIC_MOE_READY_SEND`,
 tok/s), the `IT_REG` / `IT_TMEM` driver hooks (gated earlier, default off), the T=8 relaxations of
 `target_commit_gpu.py` (T=6 neutral), and `DSV41_X_FLAG_FAST` in `core.cuh`, an inert switch that must
 stay off: its reader side is not wired (13.ar.602).
+
+### 13.ar.609 Markov chain product: a bit-identical kernel at 4.7 TB/s, default on; B-only 796.09 tok/s against 783.09
+
+**What was measured.** `preverify_fused.py`: `DSV41_SPEC_MARKOV_KERNEL=3` (the driver's default
+since this commit; `DSV41_SPEC_MARKOV_KERNEL=0` restores `torch.mv`). Each of the five Markov steps'
+product `MW2 * MW1[row]` (both 129280 x 256 bf16, 132.4 MB read a step) is a new kernel `mk_pair`
+with two lanes per row in `torch.mv`'s own order of additions; the add, the argmax and the next
+row's gather stay in the existing second kernel. The five steps are serial; one step was 55.0 us with
+`torch.mv` and 37.5 us with the new product in isolation (same run).
+
+**Exactness.** Element e of a row belongs to partial e mod 8, an FMA chain from zero in increasing
+e div 8; the eight partials combine as ((v0+v4)+(v2+v6)) + ((v1+v5)+(v3+v7)). The module self-test
+on the real head: 0 of 3,102,720 output words differ from torch, argmax equal in 12 of 12 steps; the
+non-exact variant differs in 474,254 of 655,360 words, so the comparison is sensitive. Three
+divisions of a row between lanes (one, two and eight) each reproduce torch.mv bit for bit.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111
+measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.608 (reference) | 783.09 | 5.3392 ms | 5.3987 ms | 4.3433 ms | 0.5686 ms |
+| plus Markov kernel value 3 (this entry) | 796.09 | 5.2638 ms | 5.3328 ms | 4.3431 ms | 0.4782 ms |
+
+Run `runs/native_bonly_markov_pair_20261215T004029Z`, qualified; window
+`runs/time_window_markov_pair_20261215T003853Z` (the co-tenant jobs were not running). +1.7 percent,
+all of it in the draft span (-0.09 ms), as predicted by the isolated measurement.
+
+**Correctness (switch value 3).** Full gate rc=0: 560 IDs equal to the serial prefix, 130 blocks,
+424/650 accepted (`e2e40_fmlalink_ghm8i9gn.bOtAAZ`); strict80 80/80 all-rank (`e2e40_fmlalink_kn_9oe6v.U970Ie`);
+legacy dumps 8425/8425 byte-identical. With the default off, the other kernels' PTX is unchanged and
+the only new kernel is `mk_pair`. The default build was not re-gated after flipping the default value
+to 3: the gates above ran the same value-3 code path, and the commit also flips only the default
+selection.
+
+**Why it could be wrong.** One B-only run against the previous default's single run. Absolute times
+of the isolated product move 44 to 53 us with GPU state, so the fraction of the plain read is the
+more stable figure (74 to 76 percent of the 20.9 to 21.6 us a plain read takes).
+
+**Still open on this operator.** The product reaches 4.7 TB/s against a plain read's 6.3 TB/s; a
+shared-memory tile path with a repack might take it to about 6 TB/s (estimated 6 to 8 us a step), not
+built. A fused product/add/argmax kernel was slower than the split (60.6 against 37.5 us) because of
+a memory fence before the cross-block ticket; not used.

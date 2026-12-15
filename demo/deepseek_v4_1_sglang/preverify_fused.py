@@ -28,7 +28,8 @@ Here the same values come from three CUDA kernels plus the launches that stay as
 Everything written is what the default path writes, value for value; only the launches differ.
 `python preverify_fused.py --selftest` compares each kernel with the torch operations it replaces.
 
-DSV41_SPEC_MARKOV_KERNEL (default 0) rewrites the Markov step itself: one kernel a step for the product of the head
+DSV41_SPEC_MARKOV_KERNEL (default 0 here; the end-to-end driver e2e_decode.py sets "3" unless the environment
+sets the variable) rewrites the Markov step itself: one kernel a step for the product of the head
 with the markov embedding row, the add, the argmax and the next step's row. "1" is mk_exact and keeps torch.mv's
 result bit for bit: its order of additions is cuBLAS's, found by trying 55 candidate orders against torch.mv on the
 real head (markov_order_probe.py; one candidate, and only it, matched every one of 129280 x 15 rows): eight lanes to a
@@ -38,6 +39,13 @@ block sums which row, which no sum depends on. "2" is mk_step, a wider-read orde
 differ in its last bits, so a proposal can change where two draft logits are within that distance; the draft tokens
 are proposals that the target verifies, so the emitted text cannot change except through which tokens are proposed).
 It works with or without DSV41_SPEC_PREVERIFY_FUSED.
+"3" is the product by mk_pair and the default path's second kernel (the add, argmax and the next step's row stay in
+pv_amax). It keeps the same order of additions as "1" with another division of a row between lanes: two lanes to a
+row, so that a pair reads 32 consecutive bytes of it a step (a lane alone on a row makes a warp touch 32 cache lines
+at once, which the load unit serves at about half the rate). Isolated on one GPU (runs/markov_mv, 15 December 2026):
+the 132.4 MB head costs torch.mv 43.9 to 52.8 us by GPU state, a plain read of the same bytes 20.9 to 21.6, the
+mk_pair product 28.2 to 29.4; in one run, the default step (torch.mv, then pv_amax) took 55.0 us and mk_pair followed
+by pv_amax 37.5. Every output word equal to torch.mv's on the real head.
 
 Built with nvcc into a cached .so and called through ctypes, the way engram_pre_norm.py builds (no ninja,
 no C++ ABI); each rank builds in its own directory under DSV41_SPEC_PV_BUILD_DIR (default
@@ -468,6 +476,66 @@ int mk_exact_launch(const void* A, const void* MW1, const void* idx, const void*
   return (int)cudaGetLastError();
 }
 
+// ---- the lane-pair product (DSV41_SPEC_MARKOV_KERNEL=3): torch.mv's order of additions, two lanes to a row ----
+// One thread alone on a row reads 16 bytes of it at a time while the other 31 lanes read 31 other rows: a warp's load
+// touches 32 cache lines, and the load unit served that at 3.5 TB/s (measured, runs/markov_mv, 15 December 2026).
+// Two lanes to a row read 32 consecutive bytes a step and reach 4.7 TB/s; a plain read of the matrix reaches 6.3,
+// torch.mv 3.0. Lane 0 of a pair takes the row's even float4s, lane 1 its odd ones: chunk m (elements 8m..8m+7,
+// step k = m of every partial) is the pair's two float4s, so lane 0 holds partials 0..3 and lane 1 partials 4..7,
+// each a whole chain in step order. The tree's first level, (v0+v4), (v1+v5), (v2+v6), (v3+v7), is one xor shuffle
+// between the two lanes; the rest is mk_exact's. Bit-identical to torch.mv. Four chunks are loaded before their
+// FMAs; the chunk count is a compile-time 32 (a run-time bound from K halved the loads in flight).
+// The kernel is the product alone: it writes mv[r] for every row and the step's add, argmax and next row are the
+// default path's second kernel (pv_amax). Fusing them into this kernel (one launch a step, with the cross-block
+// reduction of mk_exact) measured 60.6 us a step against 37.5 for the product followed by pv_amax, and torch.mv
+// followed by pv_amax 55.0, so the fusion is not used. 148 blocks of 256 threads: one block an SM.
+__global__ __launch_bounds__(256) void mk_pair(
+    const float* __restrict__ A, const float* __restrict__ MW1, const int64_t* __restrict__ idx_ptr,
+    float* __restrict__ mv, int V, int K) {
+  __shared__ float4 xs[64];
+  const int tid = threadIdx.x, pair = tid >> 1, half = tid & 1;
+  {
+    const float* x = MW1 + (*idx_ptr) * K;
+    for (int i = tid; i < K / 4; i += 256) xs[i] = reinterpret_cast<const float4*>(x)[i];
+  }
+  __syncthreads();
+  const float4* x4 = xs + half;
+  for (int r = blockIdx.x * 128 + pair; r < V; r += gridDim.x * 128) {
+    const float4* a4 = reinterpret_cast<const float4*>(A + (size_t)r * K) + half;
+    float c[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int m0 = 0; m0 < 32; m0 += 4) {
+      float4 a[4], x[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        a[q] = a4[2 * (m0 + q)];
+        x[q] = x4[2 * (m0 + q)];
+      }
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        c[0] = fmaf(a[q].x, x[q].x, c[0]);
+        c[1] = fmaf(a[q].y, x[q].y, c[1]);
+        c[2] = fmaf(a[q].z, x[q].z, c[2]);
+        c[3] = fmaf(a[q].w, x[q].w, c[3]);
+      }
+    }
+    float t[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) t[q] = __fadd_rn(c[q], __shfl_xor_sync(0xffffffffu, c[q], 1));
+    const float v = __fadd_rn(__fadd_rn(t[0], t[2]), __fadd_rn(t[1], t[3]));
+    if (half == 0) {
+      mv[r] = v;
+    }
+  }
+}
+
+int mk_pair_launch(const void* A, const void* MW1, const void* idx, void* mv, int V, int K, int blocks,
+                   const void* stream) {
+  mk_pair<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+      (const float*)A, (const float*)MW1, (const int64_t*)idx, (float*)mv, V, K);
+  return (int)cudaGetLastError();
+}
+
 int mk_step_launch(const void* A, const void* MW1, const void* idx, const void* lg, void* slog, void* dt,
                    void* part, void* ticket, int V, int K, int blocks, int lg_f32, const void* stream) {
   mk_step<<<blocks, 256, 0, (cudaStream_t)stream>>>(
@@ -554,6 +622,8 @@ def build(verbose=False):
     lib.mk_step_launch.restype = i
     lib.mk_exact_launch.argtypes = [v] * 8 + [i] * 4 + [v]
     lib.mk_exact_launch.restype = i
+    lib.mk_pair_launch.argtypes = [v] * 4 + [i] * 3 + [v]
+    lib.mk_pair_launch.restype = i
     _LIB = lib
     return lib
 
@@ -572,7 +642,7 @@ class PreVerifyFused:
     def __init__(self, pre, rest_fused=True, markov_kernel=False):
         self.pre = pre
         self.markov_kernel = int(markov_kernel)
-        assert self.markov_kernel in (0, 1, 2), "DSV41_SPEC_MARKOV_KERNEL: 0, 1 (exact) or 2 (fast order)"
+        assert self.markov_kernel in (0, 1, 2, 3), "DSV41_SPEC_MARKOV_KERNEL: 0, 1 or 3 (exact), 2 (fast order)"
         self.rest_fused = bool(rest_fused)
         self.lib = build()
         dev = pre.dt.device
@@ -594,6 +664,10 @@ class PreVerifyFused:
             assert self.K == 256, "mk_step and mk_exact are written for a 256-wide markov embedding"
             # mk_exact: 64 rows a block pass; mk_step: 128 rows a block pass. Four passes over the head a block.
             self.mk_blocks = min(1024, max(1, -(-self.V // (256 if self.markov_kernel == 1 else 512))))
+            if self.markov_kernel == 3:
+                # mk_pair: 128 rows a block pass; one block an SM was the fastest grid in isolation (two a SM: 2.5 percent slower)
+                self.mk_blocks = max(1, min(-(-self.V // 128), torch.cuda.get_device_properties(dev).multi_processor_count))
+                self.mv = torch.empty(self.V, dtype=torch.float32, device=dev)
             self.mpart = torch.empty(pre.n_draft, self.mk_blocks, 12, dtype=torch.uint8, device=dev)
             self.mticket = torch.zeros(pre.n_draft, dtype=torch.int32, device=dev)
         if not self.rest_fused:
@@ -645,13 +719,35 @@ class PreVerifyFused:
         """DSV41_SPEC_MARKOV_KERNEL: five launches, one a step."""
         pre, lib = self.pre, self.lib
         stream = self._p(torch.cuda.current_stream().cuda_stream)
-        launch = lib.mk_exact_launch if self.markov_kernel == 1 else lib.mk_step_launch
+        launch = {1: lib.mk_exact_launch, 2: lib.mk_step_launch}[self.markov_kernel]
         idx = pre.anchor
         for j in range(pre.n_draft):
             _check(launch(
                 self._p(pre.mw2), self._p(pre.mw1), self._p(idx), self._p(pre.logits[j]), self._p(pre.slog[j]),
                 self._p(pre.dt[j:j + 1]), self._p(self.mpart[j]), self._p(self.mticket[j:j + 1]), self.V, self.K,
                 self.mk_blocks, self.lg_f32, stream), "markov step")
+            idx = pre.dt[j:j + 1]
+
+    def _markov_pair(self):
+        """DSV41_SPEC_MARKOV_KERNEL=3: the default path's five steps with the product by mk_pair (torch.mv's order of
+        additions, another division of a row between lanes) in place of torch.mv; the add, argmax and the next step's
+        row are pv_amax, as on the default path. mv, slog, dt and the gathered row are bit-identical."""
+        pre, lib = self.pre, self.lib
+        stream = self._p(torch.cuda.current_stream().cuda_stream)
+        n_draft, K, V = pre.n_draft, self.K, self.V
+        per = -(-(V // 4) // self.blocks) * 4            # a multiple of four
+        blocks = -(-V // per)
+        logits = pre.logits
+        idx = pre.anchor                                  # step 0 reads the anchor's row
+        for j in range(n_draft):
+            _check(lib.mk_pair_launch(self._p(pre.mw2), self._p(pre.mw1), self._p(idx), self._p(self.mv), V, K,
+                                      self.mk_blocks, stream), "markov product")
+            nxt = self.vecs[j + 1] if j + 1 < n_draft else None
+            _check(lib.pv_amax_launch(
+                self._p(self.mv), self._p(logits[j]), self._p(pre.slog[j]), self._p(pre.dt[j:j + 1]), self._p(pre.mw1),
+                self._p(nxt) if nxt is not None else ctypes.c_void_p(0),
+                self._p(self.part[j]), self._p(self.ticket[j:j + 1]), V, K, blocks, self.lg_f32, stream),
+                "add/argmax/gather")
             idx = pre.dt[j:j + 1]
 
     def _markov_torch_mv(self):
@@ -740,7 +836,9 @@ class PreVerifyFused:
 
     def launch(self):
         """Replaces PreVerify._launch inside the tail graph."""
-        if self.markov_kernel:
+        if self.markov_kernel == 3:
+            self._markov_pair()
+        elif self.markov_kernel:
             self._markov_kernel()
         elif self.rest_fused:
             self._markov_torch_mv()
@@ -855,7 +953,7 @@ def _selftest():
 
 
 def _selftest_markov_exact(lib):
-    """mk_exact against torch.mv + add + argmax on the real head: every fp32 word and every index."""
+    """mk_exact and mk_pair against torch.mv + add + argmax on the real head: every fp32 word and every index."""
     import json
     from safetensors import safe_open
     torch.manual_seed(5)
@@ -871,7 +969,13 @@ def _selftest_markov_exact(lib):
     P = lambda t: ctypes.c_void_p(t)
     s = torch.cuda.current_stream().cuda_stream
     words, total, bad_arg, bad_ticket = 0, 0, 0, 0
-    for t in range(12):
+    results = {}
+    mv = torch.empty(V, device=dev)
+    nxt = torch.empty(K, device=dev)
+    for name, launch, per in (("mk_exact", lib.mk_exact_launch, 256), ("mk_pair", lib.mk_pair_launch, 128)):
+      words, total, bad_arg, bad_ticket = 0, 0, 0, 0
+      blocks = max(1, min(-(-m // per), torch.cuda.get_device_properties(dev).multi_processor_count)) if name == "mk_pair" else -(-m // per)
+      for t in range(12):
         idx = torch.randint(0, MW1.shape[0], (1,), device=dev)
         lg = (torch.randn(V, device=dev) * 4).bfloat16().contiguous()
         ref = torch.add(lg.float(), torch.mv(A, MW1[idx[0]]))
@@ -881,16 +985,29 @@ def _selftest_markov_exact(lib):
         ticket = torch.zeros(1, dtype=torch.int32, device=dev)
         lg_in = lg.float() if t % 2 else lg          # the draft logits as fp32 (what the driver has), and as bf16
         ref = torch.add(lg_in.float(), torch.mv(A, MW1[idx[0]]))
-        _check(lib.mk_exact_launch(P(A.data_ptr()), P(MW1.data_ptr()), P(idx.data_ptr()), P(lg_in.data_ptr()),
-                                   P(slog.data_ptr()), P(dt.data_ptr()), P(part.data_ptr()), P(ticket.data_ptr()),
-                                   V, K, blocks, t % 2, P(s)), "mk_exact", sync=True)
+        if name == "mk_pair":   # the product by mk_pair, then the default path's add/argmax/next-row kernel
+            _check(launch(P(A.data_ptr()), P(MW1.data_ptr()), P(idx.data_ptr()), P(mv.data_ptr()), V, K, blocks, P(s)),
+                   name, sync=True)
+            words += int((mv.view(torch.int32) != torch.mv(A, MW1[idx[0]]).view(torch.int32)).sum())
+            total += V
+            _check(lib.pv_amax_launch(P(mv.data_ptr()), P(lg_in.data_ptr()), P(slog.data_ptr()), P(dt.data_ptr()),
+                                      P(MW1.data_ptr()), P(nxt.data_ptr()), P(part.data_ptr()), P(ticket.data_ptr()),
+                                      V, K, 16, t % 2, P(s)), "pv_amax", sync=True)
+            bad_ticket += int(ticket[0]) != 0   # and the next row pv_amax gathered: the embedding row of the argmax
+            _row = MW1[int(torch.argmax(ref))]
+            bad_ticket += int((nxt.view(torch.int32) != _row.view(torch.int32)).sum() != 0)
+        else:
+            _check(launch(P(A.data_ptr()), P(MW1.data_ptr()), P(idx.data_ptr()), P(lg_in.data_ptr()),
+                          P(slog.data_ptr()), P(dt.data_ptr()), P(part.data_ptr()), P(ticket.data_ptr()),
+                          V, K, blocks, t % 2, P(s)), name, sync=True)
         words += int((slog.view(torch.int32) != ref.view(torch.int32)).sum())
         total += V
         bad_arg += int(dt[0]) != int(torch.argmax(ref))
         bad_ticket += int(ticket[0]) != 0
-    print("markov exact kernel on the real head: slog words differing %d of %d; argmax differs in %d of 12 steps; "
-          "ticket left non-zero %d times" % (words, total, bad_arg, bad_ticket))
-    return int(words != 0 or bad_arg != 0 or bad_ticket != 0)
+      print("markov exact kernel %s on the real head: output words differing from torch's %d of %d; argmax differs in %d of 12 steps; "
+            "ticket left non-zero or next row wrong %d times" % (name, words, total, bad_arg, bad_ticket))
+      results[name] = int(words != 0 or bad_arg != 0 or bad_ticket != 0)
+    return max(results.values())
 
 
 def _selftest_markov(lib):
