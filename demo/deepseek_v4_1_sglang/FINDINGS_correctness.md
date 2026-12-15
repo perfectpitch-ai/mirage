@@ -28689,3 +28689,40 @@ flipping the default selection (the same code path was gated).
 **Why it could be wrong.** One B-only run against the previous default's single run; headline tok/s went down
 0.25 percent while block/verify/draft medians and means moved down 8-16 us; the outlier block 39 (9.1 ms) was not
 investigated.
+
+### 13.ar.632 Expert first-stage late claim (SWIGLU_STAGE1_LATE_CLAIM), default on; B-only 908.04 tok/s against 891.70 (block median -53 us)
+
+**What was measured.** `swiglu_moe_experts.cuh` under `SWIGLU_STAGE1_SPREAD`: a CTA claims its next first-stage item
+(`take(en)`) after all of the current item's W13 stages have been issued instead of after the first `W13_TAKE_AT`
+stages, so early CTAs no longer reserve the extra first-stage items before the late-starting CTAs arrive. Same
+entries, same arithmetic, only which CTA serves them (bit-identical outputs confirmed by the gates).
+
+**Stamp comparison (layer 20, blocks 16/17/32/64 x 8 ranks, control base5 qj4p73cx.z4JqSu).** Front unchanged
+(router end 6.45 -> 6.50, topk 7.46 -> 7.50, x_q 14.42 -> 14.46, shared up 17.78 -> 18.16 us). Expert node end
+43.06 -> 40.42 (-2.64 us), sum_store send 44.62 -> 41.82 (-2.80), combine span 51.30 -> 49.38 (-1.92), within-rank
+expert finish spread 24.26 -> 20.06 (-4.20), sum_store rows wait 8.82 -> 6.35. Better in all 4 blocks; pooled 3
+default runs expert end 42.42+-1.57 -> 40.65+-0.82.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.631 (reference) | 891.70 | 4.6932 ms | 4.7340 ms | 3.9546 ms | 0.4761 ms |
+| plus SWIGLU_STAGE1_LATE_CLAIM (this entry) | 908.04 | 4.6402 ms | 4.6983 ms | 3.9026 ms | 0.4753 ms |
+
+Run `runs/native_bonly_swiglu_stage1_late_claim_20261215T150306Z` (model `e2e40_fmlalink_g5ulcczp.rtmUm5`),
+qualified (`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +1.83 percent, block median
+-53.0 us, p90 -35.7 us, verify median -52.0 us, draft median -0.8 us. An earlier run of the same window
+(`native_bonly_swiglu_stage1_late_claim_20261215T145003Z`, 908.35 tok/s, block median 4.6345 ms) was marked INVALID
+because another default-off file was edited mid-series (`source_stable=false`); the clean rerun above is the result.
+
+**Correctness (`-DSWIGLU_STAGE1_LATE_CLAIM=1`).** Full gate rc=0: 560 IDs equal serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_cf5386fz.yOPvF8`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks rc=0
+(`e2e40_fmlalink_v1oh08j8.wlFP6T`); switch-off binary identical (ndiff=0, 1631984 bytes both). Default build not
+re-gated after flipping the default selection (the same code path was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run (which itself had one 9.1 ms
+outlier block); the stamp explanation (expert tail spread) and the measured block/verify median drop agree, and the
+earlier invalidated run reproduced the same numbers within noise.

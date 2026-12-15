@@ -117,6 +117,15 @@
 #error "SWIGLU_STAGE1_SPREAD=1 needs SWIGLU_EXPERT_TWO_RANGE=1 (the second-stage range a CTA falls back to)"
 #endif
 
+#ifndef SWIGLU_STAGE1_LATE_CLAIM
+// (stage1_late_claim) default ON since 13.ar.632; only with SWIGLU_STAGE1_SPREAD. 1: a CTA
+// claims its next first-stage item after all of the current item's W13 stages
+// have been issued, instead of after the first W13_TAKE_AT stages: the early
+// CTAs no longer reserve the extra first-stage items before the late-starting
+// CTAs arrive. Same entries, same arithmetic, only which CTA serves them.
+#define SWIGLU_STAGE1_LATE_CLAIM 1
+#endif
+
 #ifndef SWIGLU_STAGE2_TICKET
 // (stage2_ticket) default OFF; needs SWIGLU_EXPERT_TWO_RANGE = 1. 1: the second-stage (W2) entries are no longer a CTA's
 // static cut of the plan's W2 order [n13, nentries) by CTA rank. Each serving CTA takes them one at a time from a second
@@ -1299,9 +1308,14 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           unsigned long long const ws_t_ = __ws ? gtime() : 0; // wait-split: a first-stage load (its issues, any back-pressure)
 #endif
           if (w13mk && !w13mk[2]) w13mk[0] = gtime();
+#if SWIGLU_STAGE1_LATE_CLAIM && SWIGLU_STAGE1_SPREAD
+          load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, 0);
+          take(en);
+#else
                     load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, 0, W13_TAKE_AT);
           take(en);
           load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, W13_TAKE_AT);
+#endif
           if (w13mk && !w13mk[2]) w13mk[1] = gtime();
 #ifdef WS_ON
           WS_SET(19, true, __ws[19] + gtime() - ws_t_)
