@@ -100,6 +100,12 @@ constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
 #ifndef SA_HEAD_MAX_POLL
 #define SA_HEAD_MAX_POLL 0
 #endif
+// SA_TAIL_COMPACT (default on since 13.ar.619; -DSA_TAIL_COMPACT=0 restores the full PART_ROWS tail):
+// the split tail stores/polls/merges only the live HL rows and live blocks (SA_TAIL_PR=HL, SA_TAIL_NB=HL*D/128)
+// and quantizes only active quads; same arithmetic order, merge factors, quantization and output bytes.
+#ifndef SA_TAIL_COMPACT
+#define SA_TAIL_COMPACT 1
+#endif
 #ifndef SA_SLEEP_NS
 // (13.ar.171) DIAGNOSTIC ONLY, never a default: a pure delay inside a window task, just before its tail stores O. This
 // is the *additive* probe. 13.ar.169 measured that removing half the rounds changes the step by 0.0 us, which says the
@@ -652,9 +658,19 @@ struct SaTailCtx {
   int t, g, s;
   unsigned long long *stamp;
 };
-template <int H, int D, int NS, int HL, bool BF16O, bool V4>
+template <int H, int D, int NS, int HL, bool BF16O, bool V4
+#if SA_TAIL_COMPACT
+          , bool TC
+#endif
+>
 __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, bool real, float bs0, float bs1) {
-  constexpr int G = H / HL, NB = SA_HPT * D / 128, PART_ROWS = SA_HPT;
+  constexpr int G = H / HL;
+#if SA_TAIL_COMPACT
+  constexpr int NB = TC ? HL * D / 128 : SA_HPT * D / 128;
+  constexpr int PART_ROWS = TC ? HL : SA_HPT;
+#else
+  constexpr int NB = SA_HPT * D / 128, PART_ROWS = SA_HPT;
+#endif
   constexpr size_t N = (size_t)H * D;
   constexpr int RD = 64; // the task's (static_asserted)
   int const tid = threadIdx.x;
@@ -695,8 +711,13 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
           float amax = 0.f;
 #pragma unroll
           for (int e = 0; e < 8; ++e) amax = fmaxf(amax, fabsf(x[e]));
+#if SA_TAIL_COMPACT
+          amax = fmaxf(amax, __shfl_xor_sync(TC ? (0xFu << (tid & 28)) : 0xffffffffu, amax, 1));
+          amax = fmaxf(amax, __shfl_xor_sync(TC ? (0xFu << (tid & 28)) : 0xffffffffu, amax, 2));
+#else
           amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
           amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+#endif
           int const ex = xq_exponent(amax);
           float const scale = __uint_as_float(uint32_t(127 + ex) << 23);
 #pragma unroll
@@ -742,8 +763,13 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
       for (int e = 0; e < 8; e++) {
         amax = fmaxf(amax, fabsf(x[e]));
       }
+#if SA_TAIL_COMPACT
+      amax = fmaxf(amax, __shfl_xor_sync(TC ? (0xFu << (tid & 28)) : 0xffffffffu, amax, 1));
+      amax = fmaxf(amax, __shfl_xor_sync(TC ? (0xFu << (tid & 28)) : 0xffffffffu, amax, 2));
+#else
       amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
       amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+#endif
       int const ex = xq_exponent(amax);
       uint2 const qb = make_uint2(xq_pack4(x, ex), xq_pack4(x + 4, ex));
       if (real && st && r < HL) { // (a tile row past this task's heads: its bytes are not this token's)
@@ -808,7 +834,11 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
 #pragma unroll
         for (int s2 = 0; s2 < NS; s2++) {
           ok[s2] = !act || s2 == cx.s; // (the dry run loads once: its loop ends after the first round)
+#if SA_TAIL_COMPACT
+          oks[s2] = !(sumt && (!TC || rh < HL));
+#else
           oks[s2] = !sumt;
+#endif
           v[s2][0] = *reinterpret_cast<float4 const *>(own);
           v[s2][1] = *reinterpret_cast<float4 const *>(own + 4);
           sv[s2] = make_float4(0.f, 0.f, 1.f, 1.f);
@@ -844,7 +874,11 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
           }
         }
       }
+#if SA_TAIL_COMPACT
+      if (sumt && (!TC || rh < HL)) {
+#else
       if (sumt) {
+#endif
         float m = -1.0e30f, sum = 0.f;
 #pragma unroll
         for (int s2 = 0; s2 < NS; s2++) {
@@ -877,6 +911,9 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
       // O = pair 0's, then O = O sc0 sc1 + pair s2's (pair 0's: the
       // official's bits)
       {
+#if SA_TAIL_COMPACT
+        if (!TC || act) {
+#endif
         float x[8];
 #pragma unroll
         for (int s2 = 0; s2 < NS; s2++) {
@@ -900,6 +937,9 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
           }
         }
         quant8(r, gi, x, rs[4 * r + 3], real && act);
+#if SA_TAIL_COMPACT
+        }
+#endif
       }
   }
 }
@@ -1807,6 +1847,12 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                 "sparse_attn: split, a task per pair of a compressed layer");
   static_assert(NS * SA_HPT * 2 * 4 <= 2 * 512 * 2,
                 "sparse_attn: the combine's weights in the dequant scratch");
+#if SA_TAIL_COMPACT
+  constexpr bool SA_TAIL_COMPACT_ON = SPLIT && !WINDOW_CLUSTER && !LOCAL_SOFTMAX && !V4_TILE && !BF16K &&
+                                      DRAFT_TAIL == 0 && !COMPACT_PARTIALS;
+  constexpr int SA_TAIL_PR = SA_TAIL_COMPACT_ON ? HL : PART_ROWS;
+  constexpr int SA_TAIL_NB = SA_TAIL_COMPACT_ON ? HL * D / 128 : NB;
+#endif
   uint32_t peer = 0;
   if constexpr (WINDOW_CLUSTER) {
     asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(peer));
@@ -1987,7 +2033,13 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   auto sa_dry_tail = [&] {
     if constexpr (SA_TAIL_WARM_OK) {
       if (warm) { // a cold task runs the whole dry pass anyway
-        int const q4 = tid & 3, b0 = s * NB / NS, nb = (s + 1) * NB / NS - b0, qq = tid >> 2, act = qq < 4 * nb;
+        int const q4 = tid & 3,
+#if SA_TAIL_COMPACT
+                  b0 = s * SA_TAIL_NB / NS, nb = (s + 1) * SA_TAIL_NB / NS - b0,
+#else
+                  b0 = s * NB / NS, nb = (s + 1) * NB / NS - b0,
+#endif
+                  qq = tid >> 2, act = qq < 4 * nb;
         int const gq = 4 * b0 + (act ? qq : 0), r = gq >> 4, gi = gq & 15;
         float *const os = reinterpret_cast<float *>(sm + SA_OFF_O);
         // the stand-in: this thread's pair of the share as 0 (an inactive thread's pair is the share's first, which the
@@ -2001,7 +2053,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #else
                                          nullptr};
 #endif
-        sa_tail_split<H, D, NS, HL, BF16O, V4>(cx, false, 0.f, 0.f);
+        sa_tail_split<H, D, NS, HL, BF16O, V4
+#if SA_TAIL_COMPACT
+                       , SA_TAIL_COMPACT_ON
+#endif
+                       >(cx, false, 0.f, 0.f);
       }
     }
   };
@@ -2990,6 +3046,29 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     }
     // O -> fp32 rows os [16][SA_OSLD]; tile-local PV writes these from TMEM.
     if constexpr (!TILE_SOFTMAX) {
+#if SA_TAIL_COMPACT
+    if constexpr (SA_TAIL_COMPACT_ON) {
+      if (gr < HL) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          int const c = 64 * w + 8 * j + 2 * qd;
+          *reinterpret_cast<float2 *>(os + gr * SA_OSLD + c) =
+              make_float2(acc[j][0], acc[j][1]);
+        }
+      }
+      if constexpr (HL > 8) {
+        if (gr + 8 < HL) {
+#pragma unroll
+          for (int j = 0; j < 8; j++) {
+            int const c = 64 * w + 8 * j + 2 * qd;
+            *reinterpret_cast<float2 *>(os + (gr + 8) * SA_OSLD + c) =
+                make_float2(acc[j][2], acc[j][3]);
+          }
+        }
+      }
+    } else
+#endif
+    {
 #pragma unroll
     for (int j = 0; j < 8; j++) {
       int const c = 64 * w + 8 * j + 2 * qd;
@@ -2997,6 +3076,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           make_float2(acc[j][0], acc[j][1]);
       *reinterpret_cast<float2 *>(os + (gr + 8) * SA_OSLD + c) =
           make_float2(acc[j][2], acc[j][3]);
+    }
     }
     }
     __syncthreads();
@@ -3201,10 +3281,19 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #else
                                         nullptr};
 #endif
-        sa_tail_split<H, D, NS, HL, BF16O, V4>(cx, true, bs0, bs1);
+        sa_tail_split<H, D, NS, HL, BF16O, V4
+#if SA_TAIL_COMPACT
+                       , SA_TAIL_COMPACT_ON
+#endif
+                       >(cx, true, bs0, bs1);
       }
+#if SA_TAIL_COMPACT
+      lb0 = s * SA_TAIL_NB / NS;
+      lnb = (s + 1) * SA_TAIL_NB / NS - lb0;
+#else
       lb0 = s * NB / NS;
       lnb = (s + 1) * NB / NS - lb0;
+#endif
 #else
       int const b0 = s * NB / NS, b1 = (s + 1) * NB / NS, nb = b1 - b0;
       size_t const grp = (size_t)(t * G + g) * NS;
@@ -3506,6 +3595,22 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     // launch's): the other partials' share values this task polled, and q's
     // parts of its share (every split read them before its maxima)
     int const b0 = s * NB / NS, nb = (s + 1) * NB / NS - b0, qq = tid >> 2;
+#if SA_TAIL_COMPACT
+    if constexpr (SA_TAIL_COMPACT_ON) {
+      int const pb0 = s * SA_TAIL_NB / NS, pnb = (s + 1) * SA_TAIL_NB / NS - pb0;
+      if (!WINDOW_CLUSTER && qq < 4 * pnb) {
+        float *const src = part + (size_t)(t * G + g) * NS * (SA_TAIL_PR * D) +
+                           32 * (4 * pb0 + qq) + 8 * (tid & 3);
+#pragma unroll
+        for (int s2 = 0; s2 < NS; s2++) {
+          if (s2 != s) {
+            rearm16(src + (size_t)s2 * SA_TAIL_PR * D);
+            rearm16(src + (size_t)s2 * SA_TAIL_PR * D + 4);
+          }
+        }
+      }
+    } else
+#endif
     if (!WINDOW_CLUSTER && qq < 4 * nb) {
       float *const src = part + (size_t)(t * G + g) * NS * (PART_ROWS * D) +
                          32 * (4 * b0 + qq) + 8 * (tid & 3);

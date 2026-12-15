@@ -28280,3 +28280,38 @@ path was gated).
 
 **Why it could be wrong.** One B-only run against the previous default's single run; the draft-median anomaly above
 was not explained.
+
+### 13.ar.619 sparse_attn compact split tail (SA_TAIL_COMPACT), default on; B-only 856.68 tok/s against 850.95
+
+**What was measured.** With `SA_HEAD_TASK=4`, split attention layers have `HL=4`, but `sa_tail_split` still exchanged
+and merged the full `SA_HPT=16` rows: only rows 0..3 were stored, splits 2-4 merged only discarded blocks, and all
+256 threads ran the quantization. `SA_TAIL_COMPACT=1` (now the header default; `-DSA_TAIL_COMPACT=0` restores the old
+tail) uses `SA_TAIL_PR=HL` and `SA_TAIL_NB=HL*D/128` (4 and 16 instead of 16 and 64), stores/polls/merges only live
+blocks and live rows of O, limits denominator polling to `rh<HL`, and runs merge/quant only on active quads with a
+per-quad shuffle mask (scale block shares and dry-tail stand-ins use the same compact layout). Arithmetic order,
+per-block merge factors, quantization and output bytes are unchanged. Fresh wait-split showed the split tail at
+~4.4-4.7 us/layer (store ~1.3, poll/chain ~1.5, merge+quant ~0.9, publish ~0.7); compact removes about three
+quarters of the store/poll/quant work on the 38 split layers.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.618 (reference) | 850.95 | 4.9363 ms | 4.9791 ms | 4.1252 ms | 0.5277 ms |
+| plus SA_TAIL_COMPACT (this entry) | 856.68 | 4.9118 ms | 4.9619 ms | 4.1024 ms | 0.5224 ms |
+
+Run `runs/native_bonly_sa_tail_compact_20261215T073745Z` (model `e2e40_fmlalink_0mqe5m0q.WwMK99`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +0.67 percent, block median -24.5 us,
+p90 -17.2 us, verify median -22.8 us; draft median 0.5224 vs 0.5277 ms (both include the P2P barrier span shift
+documented in 13.ar.618).
+
+**Correctness (`-DSA_TAIL_COMPACT=1`).** Full gate rc=0: 560 IDs equal to the serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_vsrx554s.ZdCN9s`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks rc=0
+(`e2e40_fmlalink_aiq2il5g.yw1nBP`); built layer argv confirms `-DSA_TAIL_COMPACT=1` with `SA_HEAD_TASK=4`; switch-off
+PTX/cubin byte-identical to HEAD (`936367b2...`, `357a719f...`). Default build not re-gated after flipping the
+default selection (the same code path was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the isolated per-layer tail
+saving was not separately measured without instrumentation.
