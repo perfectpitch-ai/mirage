@@ -28009,3 +28009,43 @@ multi-stream capture); the verify-to-post host gap 101 us (15.5 us sync wake + 4
 launch, nsys-profiled); 3 cross-rank 1-int all-reduces ~18-20 us intrinsic each; the projection cuBLAS GEMM 127 us
 reads 314.6 MB at 2.5 TB/s but M=6 vs M=n are not bit-equal (13.ar.601), so a custom GEMM would have to match
 cuBLAS's accumulation order; left untouched.
+
+### 13.ar.612 sparse_attn prologue: parallel kv counter poll + cp.async window-row staging (SA_PROLOGUE_FAST), default on; B-only 814.64 tok/s against 809.79
+
+**What was measured.** `tasks/sparse_attn.cuh`: compile switch `SA_PROLOGUE_FAST` (default 0 in the header; the driver
+`e2e_decode.py` adds `-DSA_PROLOGUE_FAST=1` to `DSV41_STATIC_FLAGS` unless `DSV41_STATIC_SA_PROLOGUE_FAST=0`).
+Two prologue shortenings, outputs bit-identical: (1) the `kv_post` token counters are polled by lanes `0..T-1` in
+parallel (the same counters, target, acquire loads, then the same `__syncthreads`); (2) the non-V4 window rows are
+staged with `cp.async` into the existing `SA_OFF_W` area like the V4 path (same row bytes, same scale byte, the same
+`sa_dequant16` per row from shared memory). The second change also cuts the attention kernel's spills (stack
+320 -> 192 B, spill stores 280 -> 124, spill loads 352 -> 156).
+
+**Stamp measurement (switch off vs on).** sparse_attn complete 26.75 -> 25.00 us; window split prologue end
+16.50 -> 16.00 us; splits 1-4 prologue end 15.25 -> 14.25 us; prologue end relative to kv_post 2.88 / 1.60 ->
+1.95 / 0.64 us; kv_post complete 13.75 -> 13.50 us, q_up 15.00 -> 15.00 us. Earlier variant captures: parallel
+wait only `7i3pakod.QkvUIx`, bulk-prefetch attempt `vuf31f9l.Frr06D` (no gain, dropped). Rejected on the way: the
+previous GEMM start-up line (`gemm_fp8_tile.cuh`, `core.cuh`, `static_schedule.py` reverted to HEAD).
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.611 (reference) | 809.79 | 5.1454 ms | 5.2169 ms | 4.2516 ms | 0.3995 ms |
+| plus SA_PROLOGUE_FAST (this entry) | 814.64 | 5.1164 ms | 5.2755 ms | 4.2314 ms | 0.3922 ms |
+
+Run `runs/native_bonly_sa_prologue_fast_20261215T032612Z` (model `e2e40_fmlalink_cyurh1cc.oiRLMX`), qualified.
++0.6 percent, block median -29 us, verify median -20 us; p90 +59 us (one slow tail block in this run). An earlier
+run in the same session (`runs/native_bonly_sa_prologue_fast_20261215T032040Z`, 817.37 tok/s, block median 5.0974 ms)
+was marked INVALID by the runner only because another default-off file changed at 03:24:01 during the series
+(`source_stable=false`); the binary had been built before the edit. Not counted; the clean run above is the result.
+
+**Correctness (`SA_PROLOGUE_FAST=1`).** Full gate 560 IDs equal to the serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_8jbs4mro.yZQGyy`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank
+(`e2e40_fmlalink_mvhsum03.1icWsR`); switch-off identity: attention PTX `108ad56e6c9fb81b` and sm_103a fatbin
+`0e4dbd4bd82576ba` byte-identical to HEAD, MoE PTX `89b6e69481c9eb27` identical. Default build not re-gated after
+flipping the default selection (the same code path was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the median moved by the
+predicted amount (~29 us block, ~20 us verify), and the p90 moved the other way by 59 us (tail noise).

@@ -151,6 +151,9 @@ constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
 #if DSV41_SA_TAIL_WARM && defined(I1C_SA)
 #error "sparse_attn: DSV41_SA_TAIL_WARM replaces the default split tail; not with I1C_SA"
 #endif
+#ifndef SA_PROLOGUE_FAST
+#define SA_PROLOGUE_FAST 0
+#endif
 #ifndef SA_WINDOW_EARLY
 // (native_window_early) default off: SA_WINDOW_EARLY=1 issues a window task's older rounds (every round but the last:
 // K at list positions 0 .. 95, the cache rows of the positions 32 .. 127 before the token's) at the task's start, before
@@ -662,9 +665,6 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
   float2 const *const fs = reinterpret_cast<float2 const *>(sm + SA_OFF_F);
   unsigned char *const es = reinterpret_cast<unsigned char *>(sm + SA_OFF_E);
   float const snk = cx.sink[cx.g * HL + (tid >> 4 < HL ? tid >> 4 : HL - 1)];
-#ifdef DSV41_SA_XDIAG
-  WS_PAT(cx.stamp, 19, real && threadIdx.x == 0);
-#endif
   float *const pml = cx.mlb + (size_t)(cx.t * G + cx.g) * NS * SA_HPT * 4;
   constexpr bool LOCAL_SOFTMAX = false; // this is the default split tail (the task excludes the others)
     int const q4 = tid & 3;
@@ -769,9 +769,6 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
           }
         }
       }
-#ifdef DSV41_SA_XDIAG
-      WS_PAT(stamp, 20, real && threadIdx.x == 0);
-#endif
       __syncthreads();
       if (real) {
         if ((tid & 15) == 0) {
@@ -2025,6 +2022,36 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     int pid[4];
     (void)pa; (void)pb; (void)ps; (void)pid;
 #if SA_V4_STAGE
+#if SA_PROLOGUE_FAST
+    // (SA_PROLOGUE_FAST) the non-V4 (e4m3) window rows staged the same way: cp.async of each row's 512 B (a lane's
+    // 16 B) and its 16 scale bytes (lane 0) into SA_OFF_W, four rows in flight at once; the dequant reads them from
+    // shared memory. Same bytes, same scale, same sa_dequant16 per row: the same values
+    static_assert(SA_V4_STAGE && SA_WST_ROW >= D + D / 32, "SA_PROLOGUE_FAST: the window staging area");
+    if constexpr (!V4) {
+      char *const wst = sm + SA_OFF_W;
+      uint32_t const wb = su32(wst);
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        int const li = w + 8 * (4 * h + i);
+        if (li < W - 1 && li >= lo && (DRAFT_TAIL == 0 || wr[W - 1 - li] >= 0)) {
+          int const id = wr[W - 1 - li];
+          auto const *row = cache + (size_t)id * ROW;
+          uint32_t const d = wb + (uint32_t)((w * 4 + i) * SA_WST_ROW);
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;" ::"r"(d + 16 * l),
+                       "l"(row + 16 * l)
+                       : "memory");
+          if (l == 0) {
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16, 16;" ::"r"(d + D),
+                         "l"(row + D)
+                         : "memory");
+          }
+        }
+      }
+      asm volatile("cp.async.commit_group;" ::: "memory");
+      asm volatile("cp.async.wait_group 0;" ::: "memory");
+      __syncwarp();
+    }
+#endif
     // (13.ar.153) the round's rows into SMEM first, all four copies in flight: cp.async writes the destination, so no
     // row is held in a register while the next one loads. A rope lane's 32 B are two copies; a row's 8 scale bytes
     // are one more, issued by its lane 0, which the __syncwarp after the wait publishes to the row's other lanes.
@@ -2075,9 +2102,13 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       if (li < W - 1 && li >= lo &&
           (DRAFT_TAIL == 0 || wr[W - 1 - li] >= 0)) {
         if constexpr (!V4) {
+#if SA_PROLOGUE_FAST
+          // staged above into SA_OFF_W
+#else
           unsigned char const *row = cache + (size_t)wr[W - 1 - li] * ROW;
           v[i] = *reinterpret_cast<uint4 const *>(row + 16 * l);
           s[i] = row[D + l / 2];
+#endif
         } else if (SA_V4_PIPE) {
           pid[i] = wr[W - 1 - li];
           sa_v4_issue(cache, pid[i], l, pa[i], pb[i], ps[i]);
@@ -2118,7 +2149,16 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           if (SA_V4_PIPE) sa_v4_place(pa[i], pb[i], ps[i], l, pid[i], dst);
           else sa_v4_load16(cache, pid[i], l, dst);
 #endif
+#if SA_PROLOGUE_FAST
+        } else {
+          char const *const st = sm + SA_OFF_W + (w * 4 + i) * SA_WST_ROW;
+          uint4 const vv = *reinterpret_cast<uint4 const *>(st + 16 * l);
+          uint32_t const ss = (uint32_t)(unsigned char)st[D + (l >> 1)];
+          sa_dequant16(vv, ss, dst);
+        }
+#else
         } else sa_dequant16(v[i], s[i], dst);
+#endif
       } else if (li < W - 1) {
         reinterpret_cast<uint4 *>(dst)[0] = make_uint4(0, 0, 0, 0);
         reinterpret_cast<uint4 *>(dst)[1] = make_uint4(0, 0, 0, 0);
@@ -2162,13 +2202,31 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // one launch, so row t reads peers' staged KV through wr[1..]: without this wait those loads race the peer's
   // kv_post (measured: with both rows' KV bytes verified correct, row 1 exact and row 2 off by 0.398 relRMS in
   // L0's attention). Wait for every row's kv_post HERE, before any window row is loaded.
+#if SA_PROLOGUE_FAST
+  // (SA_PROLOGUE_FAST) the T token counters polled in parallel: lane _tt < T waits for token _tt's; the same
+  // counter, target and acquire load per word; the block barrier below orders the data as before
+  static_assert(T <= 32, "SA_PROLOGUE_FAST: one lane a token");
+  if (tid < T) {
+    cnt_wait(kv_cnt + tid, 1);
+    if constexpr (NC > 0 && CCNODE) {
+      cnt_wait(cc_cnt + tid, 1);
+    }
+#ifdef WS_ON
+    WS_PAT(stamp ? stamp + 2 : nullptr, 22, tid == 0); // (prologue probe) kv counters all seen
+#endif
+  }
+#else
   if (tid == 0) {
     for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);
     if constexpr (NC > 0 && CCNODE) {
       // same defect on the compressed side: row t reads compressed rows peers ckv_post wrote this launch
       for (int _tt = 0; _tt < T; ++_tt) cnt_wait(cc_cnt + _tt, 1);
     }
+#ifdef WS_ON
+    WS_PAT(stamp ? stamp + 2 : nullptr, 22, true); // (prologue probe) kv counters all seen by thread 0
+#endif
   }
+#endif
   __syncthreads();
 #endif
   };
@@ -2176,19 +2234,40 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   for (int h = key0 / 32; !V4_TILE && win &&
        h < key0 / 32 + (SA_WROUND_HALF ? 1 : (key1 - key0) / 32); h++) {
     if (h == key0 / 32 + sa_early_n) { // sa_early_n rounds before the wait (0: the original order)
+#ifdef WS_ON
+      WS_PAT(stamp ? stamp + 2 : nullptr, 17, threadIdx.x == 0); // (prologue probe) before the tail stand-in
+#endif
 #if DSV41_SA_TAIL_WARM
       sa_dry_tail();
 #endif
+#ifdef WS_ON
+      WS_PAT(stamp ? stamp + 2 : nullptr, 20, threadIdx.x == 0); // (prologue probe) tail stand-in done
+#endif
       sa_kv_wait();
+#ifdef WS_ON
+      WS_PAT(stamp ? stamp + 2 : nullptr, 21, threadIdx.x == 0); // (prologue probe) kv wait passed
+#endif
     }
     sa_window_round(h);
   }
   if (V4_TILE || !win) {
+#ifdef WS_ON
+    WS_PAT(stamp ? stamp + 2 : nullptr, 17, threadIdx.x == 0); // (prologue probe) before the tail stand-in
+#endif
 #if DSV41_SA_TAIL_WARM
     sa_dry_tail();
 #endif
+#ifdef WS_ON
+    WS_PAT(stamp ? stamp + 2 : nullptr, 20, threadIdx.x == 0); // (prologue probe) tail stand-in done
+#endif
     sa_kv_wait();
+#ifdef WS_ON
+    WS_PAT(stamp ? stamp + 2 : nullptr, 21, threadIdx.x == 0); // (prologue probe) kv wait passed
+#endif
   }
+#ifdef WS_ON
+  WS_PAT(stamp ? stamp + 2 : nullptr, 23, threadIdx.x == 0); // (prologue probe) window rounds done
+#endif
 #else
 #if DSV41_SA_TAIL_WARM
   sa_dry_tail(); // (no early rounds in this build): at the task's entry, before its rounds and its waits
@@ -2200,13 +2279,31 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // one launch, so row t reads peers' staged KV through wr[1..]: without this wait those loads race the peer's
   // kv_post (measured: with both rows' KV bytes verified correct, row 1 exact and row 2 off by 0.398 relRMS in
   // L0's attention). Wait for every row's kv_post HERE, before any window row is loaded.
+#if SA_PROLOGUE_FAST
+  // (SA_PROLOGUE_FAST) the T token counters polled in parallel: lane _tt < T waits for token _tt's; the same
+  // counter, target and acquire load per word; the block barrier below orders the data as before
+  static_assert(T <= 32, "SA_PROLOGUE_FAST: one lane a token");
+  if (tid < T) {
+    cnt_wait(kv_cnt + tid, 1);
+    if constexpr (NC > 0 && CCNODE) {
+      cnt_wait(cc_cnt + tid, 1);
+    }
+#ifdef WS_ON
+    WS_PAT(stamp ? stamp + 2 : nullptr, 22, tid == 0); // (prologue probe) kv counters all seen
+#endif
+  }
+#else
   if (tid == 0) {
     for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);
     if constexpr (NC > 0 && CCNODE) {
       // same defect on the compressed side: row t reads compressed rows peers ckv_post wrote this launch
       for (int _tt = 0; _tt < T; ++_tt) cnt_wait(cc_cnt + _tt, 1);
     }
+#ifdef WS_ON
+    WS_PAT(stamp ? stamp + 2 : nullptr, 22, true); // (prologue probe) kv counters all seen by thread 0
+#endif
   }
+#endif
   __syncthreads();
 #endif
 #pragma unroll 1
@@ -3098,9 +3195,6 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       // 1)
 #if DSV41_SA_TAIL_WARM
       {
-#ifdef DSV41_SA_XDIAG
-        WS_PAT(stamp ? stamp + 2 : nullptr, 17, real && threadIdx.x == 0);
-#endif
         SaTailCtx<D, NS, HL, BF16O, V4> cx{sm,     part, mlb, out, sink, t, g, s,
 #ifdef STATIC_TIMING_BUILD
                                         stamp};

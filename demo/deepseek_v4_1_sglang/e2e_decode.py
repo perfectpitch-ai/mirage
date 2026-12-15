@@ -125,6 +125,14 @@ for _name, _flag in (("DSV41_STATIC_IT_TOPK_FAST", "-DIT_TOPK_FAST=1"),):
     if os.environ.get(_name, "1") != "0" and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
         os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
 
+#   DSV41_STATIC_SA_PROLOGUE_FAST  the sparse_attn prologue (sparse_attn.cuh): the T kv_post token counters polled by
+#                                  lanes 0..T-1 in parallel, and the non-V4 window rows staged with cp.async into the V4
+#                                  staging area (same bytes, scale byte and per-row dequantization; 13.ar.612; default
+#                                  on, 0 turns it off). Same counters, memory ordering and arithmetic.
+for _name, _flag in (("DSV41_STATIC_SA_PROLOGUE_FAST", "-DSA_PROLOGUE_FAST=1"),):
+    if os.environ.get(_name, "1") != "0" and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
+        os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
+
 import torch
 import numpy as _np
 
