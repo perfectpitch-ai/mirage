@@ -3349,10 +3349,10 @@ def _eager_verify_head():
 def _eager_argmax_tail():
     """End of the verify graph: torch.argmax(logits[:rows], dim=1) and its copy to pinned memory, the same
     kernel and values as the host path's torch.argmax(...).cpu().
-    DSV41_VERIFY_TAIL_FAST=1 (default off): a two-kernel Triton argmax with torch.argmax's exact order
+    DSV41_VERIFY_TAIL_FAST (default on since 13.ar.616; 0 restores the torch path): a two-kernel Triton argmax with torch.argmax's exact order
     (first maximum; first NaN), same int32 ids copied to pinned memory."""
     _logits, _gpu, _host = _EAGER_ARGMAX
-    if os.environ.get("DSV41_VERIFY_TAIL_FAST", "0") == "1":
+    if os.environ.get("DSV41_VERIFY_TAIL_FAST", "1") == "1":
         global _EAGER_ARGMAX_PLAN
         _p = _EAGER_ARGMAX_PLAN
         if _p is None:
@@ -3372,9 +3372,9 @@ _QD_TAIL_PLAN = None
 def _dev_chain_qd_tail():
     """main_hidden of layers 37-39 for every row and its act_quant, at the end of
     the verify graph. Per-row arithmetic identical to _main_x's quantization.
-    DSV41_VERIFY_TAIL_FAST=1 (default off): the same arithmetic in one Triton kernel."""
+    DSV41_VERIFY_TAIL_FAST (default on since 13.ar.616; 0 restores the torch path): the same arithmetic in one Triton kernel."""
     global _QD_TAIL_PLAN
-    if os.environ.get("DSV41_VERIFY_TAIL_FAST", "0") == "1":
+    if os.environ.get("DSV41_VERIFY_TAIL_FAST", "1") == "1":
         _p = _QD_TAIL_PLAN
         if _p is None:
             from target_commit_gpu import QDTailPlan
@@ -3412,7 +3412,7 @@ def capture_graph() -> None:
         # DSV41_SPEC_EAGER_GRAPHS: the verify rows' argmax + host copy as the graph's last nodes
         global _EAGER_ARGMAX, _EAGER_BARRIER
         _EAGER_ARGMAX_PLAN = None
-        if os.environ.get("DSV41_VERIFY_TAIL_FAST", "0") == "1":
+        if os.environ.get("DSV41_VERIFY_TAIL_FAST", "1") == "1":
             _EAGER_ARGMAX = (moe[-1].w["logits"], torch.empty(T, dtype=torch.int32, device=dev),
                              torch.zeros(T, dtype=torch.int32, pin_memory=True))
         else:
@@ -3471,7 +3471,7 @@ def capture_graph() -> None:
             _argmax_tail()
         if _EAGER_GRAPHS_ON:
             _eager_argmax_tail()
-        if _DEV_CHAIN_ON and os.environ.get("DSV41_VERIFY_TAIL_FAST", "0") == "1":
+        if _DEV_CHAIN_ON and os.environ.get("DSV41_VERIFY_TAIL_FAST", "1") == "1":
             _dev_chain_qd_tail()
         if os.environ.get("DSV41_CAPTURE_GATE_LOG", "0") == "1":
             log("[capture-gate] warmup enqueued; waiting for device completion")

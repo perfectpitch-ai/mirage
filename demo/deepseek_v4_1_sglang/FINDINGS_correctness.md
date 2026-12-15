@@ -28159,3 +28159,47 @@ re-gated after flipping the default selection (the same code path was gated).
 **Why it could be wrong.** One B-only run against the previous default's single run; stamp predicted ~30 us a block
 from the 40 attention kernels, the measured block median moved 22 us and verify median only 7 us (other spans moved
 too); the p90 improved by 57 us.
+
+### 13.ar.616 verify tail: Triton qd6 and argmax plans (DSV41_VERIFY_TAIL_FAST), default on; B-only 846.54 tok/s against 834.59
+
+**What was measured.** The verify graph's tail ran `_dev_chain_qd_tail` (main_hidden of layers 37-39 for every row and
+its act_quant, 23 torch kernels, 42.5 us in the 14:08 trace) and `torch.argmax(logits[:6], dim=1)` + pinned copy
+(33.4 us in trace; 20.94 us isolated). `DSV41_VERIFY_TAIL_FAST` (now default on unless `=0`) replaces them with
+`QDTailPlan` (one Triton kernel) and `ArgmaxPlan` (two Triton kernels), both in `target_commit_gpu.py`; the wiring
+in `e2e_decode.py` (`_eager_argmax_tail`, `_dev_chain_qd_tail`, `capture_graph`) was already in 33fb075. Same
+arithmetic and order: bit-equal to the torch path on real dump sources (ranks 0/5), 5 bounded wide-exponent
+adversarial trials, real logits, and tie/NaN/-0/+inf/-inf cases, all with CUDA graph capture/replay; exhaustive finite
+input checks covered all 32,639 positive bf16 patterns for the scale and all 34,754 in-range finite bf16 values for
+E4M3 conversion (0 mismatches). Isolated graph timing: qd6 tail 42.5 us -> 1.88-2.22 us (one kernel); argmax
+20.94 us isolated (33.4 us trace) -> 3.93 us (two kernels).
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.615 (reference) | 834.59 | 5.0448 ms | 5.0862 ms | 4.2235 ms | 0.3374 ms |
+| plus VERIFY_TAIL_FAST (this entry) | 846.54 | 4.9711 ms | 5.0190 ms | 4.1477 ms | 0.3326 ms |
+
+Run `runs/native_bonly_verify_tail_fast_20261215T053252Z` (model `e2e40_fmlalink_ftic7hux.IhcAIF`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +1.43 percent, block median -73.7 us,
+p90 -67.2 us, verify median -75.8 us, draft median -4.8 us.
+
+**Correctness (`DSV41_VERIFY_TAIL_FAST=1`).** Full gate rc=0: 560 IDs equal to the serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_1oef9l5u.5AWRPA`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks rc=0
+(`e2e40_fmlalink_f75can78.Jnkpec`); worker environment verified `DSV41_VERIFY_TAIL_FAST=1`, `DSV41_E2E_SPEC=80`;
+unit tests listed above. Default build not re-gated after flipping the default selection (the same code path was
+gated). No static kernel build change.
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the block median moved by more
+than the isolated estimate (the trace tail was 42.5 + 33.4 us; the verify median dropped 75.8 us), which is
+consistent with the tail kernels' launch gaps also disappearing.
+
+**Not bundled (measured, left out).** Host-gap microbench: pinned tensor assignment 3.62 us -> numpy view 0.10 us
+each (~7 us for two writes); device/stream/event sync wake 19.8/19.2/19.1 us (<1 us difference), so host-gap upside
+is only ~4-8 us. `DSV41_SPEC_GRAPH_ARGMAX=1` (13.ar.523-524) is unusable with current defaults (it disables the
+device chain and trips the `_EAGER_GRAPHS_ON` capture assert, and still uses torch.argmax in-graph).
+`DSV41_HEAD_ARGMAX` in gather_f32 also touches the draft stage2 head and would add a dump-visible `logits_am`
+buffer. KV-writer side-stream is drafted locally but not installed; the 3 one-int all-reduces (~18-20 us each) are
+pure barriers and remain candidates for a P2P handshake.

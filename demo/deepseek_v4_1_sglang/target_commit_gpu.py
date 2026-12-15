@@ -277,3 +277,161 @@ class PostVerifyTables:
             self.drows_ptrs, self.hlen_ptrs,
             T=self.T, W=self.W, TP=self.TP, TW_N=self.TW_N, TW_PAD=self.TW_PAD,
             DR_N=self.DR_N, DR_PAD=self.DR_PAD, num_warps=4)
+
+
+# ----------------------------------------------------------------------------
+# DSV41_FUSED_QD_TAIL (default off): the verify graph's tail (main_hidden mean of
+# layers 36..38 streams + per-32 FP8 quantisation, feeding the post-verify projection)
+# as one Triton kernel instead of 23 torch kernels.  Exact arithmetic of
+# _dev_chain_qd_tail, including the mean-summation order and the E4M3 conversion,
+# verified bit-equal on the real streams dumps and over all bf16 inputs.
+@triton.jit
+def _qv_qd_tail_kernel(SRC_PTRS, OUT, T: tl.constexpr, HC: tl.constexpr, HID: tl.constexpr,
+                       BLOCK: tl.constexpr, NG: tl.constexpr, ORDER: tl.constexpr):
+    t = tl.program_id(0)
+    p = tl.program_id(1)
+    b = tl.program_id(2)
+    base = tl.load(SRC_PTRS + p).to(tl.pointer_type(tl.bfloat16))
+    offs = b * BLOCK + tl.arange(0, BLOCK)
+    o0 = (t * HC + 0) * HID + offs
+    o1 = (t * HC + 1) * HID + offs
+    o2 = (t * HC + 2) * HID + offs
+    o3 = (t * HC + 3) * HID + offs
+    v0 = tl.load(base + o0).to(tl.float32)
+    v1 = tl.load(base + o1).to(tl.float32)
+    v2 = tl.load(base + o2).to(tl.float32)
+    v3 = tl.load(base + o3).to(tl.float32)
+    if ORDER == 0:
+        ssum = ((v0 + v1) + v2) + v3
+    elif ORDER == 1:
+        ssum = (v0 + v1) + (v2 + v3)
+    elif ORDER == 2:
+        ssum = ((v0 + v2) + v1) + v3
+    elif ORDER == 3:
+        ssum = ((v0 + v3) + v1) + v2
+    else:
+        ssum = (v0 + v2) + (v1 + v3)
+    zf = (ssum * 0.25).to(tl.bfloat16).to(tl.float32)
+    z2 = tl.reshape(zf, (NG, 32))
+    amax = tl.max(tl.abs(z2), axis=1)
+    amax = tl.maximum(amax, 1e-4)
+    sc = tl.exp2(tl.ceil(tl.log2(amax / 448.0)))
+    q = z2 / sc[:, None]
+    q = tl.minimum(tl.maximum(q, -448.0), 448.0)
+    q = q.to(tl.float8e4nv).to(tl.float32) * sc[:, None]
+    q = tl.reshape(q, (BLOCK,))
+    tl.store(OUT + (t * 3 + p) * HID + offs, q)
+
+
+class QDTailPlan:
+    ORDER = 0
+    BLOCK = 256
+    NUM_WARPS = 4
+
+    def __init__(self, sources, out, T, HID):
+        if len(sources) != 3:
+            raise ValueError("QDTailPlan: expected 3 sources")
+        if not (isinstance(out, torch.Tensor) and out.dtype == torch.float32 and out.is_contiguous()
+                and tuple(out.shape) == (int(T), 3 * int(HID))):
+            raise ValueError("QDTailPlan: bad output tensor")
+        dev = out.device
+        T, HID = int(T), int(HID)
+        ptrs = []
+        HC = None
+        for s in sources:
+            if not (isinstance(s, torch.Tensor) and s.dtype == torch.bfloat16 and s.is_contiguous()
+                    and s.numel() % (T * HID) == 0):
+                raise ValueError("QDTailPlan: source tensor mismatch")
+            hc = s.numel() // (T * HID)
+            if HC is None:
+                HC = hc
+            elif hc != HC:
+                raise ValueError("QDTailPlan: source HC differs")
+            ptrs.append(s.data_ptr())
+        if HC != 4:
+            raise ValueError("QDTailPlan: expected HC=4, got %r" % (HC,))
+        if HID % self.BLOCK:
+            raise ValueError("QDTailPlan: HID not a multiple of BLOCK")
+        self.T, self.HC, self.HID = T, HC, HID
+        self.block = self.BLOCK
+        self.ng = self.BLOCK // 32
+        self.nblk = HID // self.BLOCK
+        self.src_ptrs = torch.tensor(ptrs, dtype=torch.int64, device=dev)
+        self.out = out
+
+    def launch(self):
+        _qv_qd_tail_kernel[(self.T, 3, self.nblk)](
+            self.src_ptrs, self.out, T=self.T, HC=self.HC, HID=self.HID,
+            BLOCK=self.block, NG=self.ng, ORDER=self.ORDER, num_warps=self.NUM_WARPS)
+
+
+# ----------------------------------------------------------------------------
+# DSV41_TRITON_ARGMAX (default off): the verify graph's torch.argmax(logits, dim=1)
+# (one kernel, 6 CTAs, 33.4 us) as two small Triton kernels: a block-partial argmax
+# over the vocabulary (many CTAs) and a tiny merge, with torch.argmax's exact order
+# (first maximum wins; the first NaN wins).
+@triton.jit
+def _qv_argmax_part(LOGITS, PVAL, PIDX, PNAN, T: tl.constexpr, VOCAB: tl.constexpr,
+                    BLOCK: tl.constexpr, NCH: tl.constexpr):
+    t = tl.program_id(0)
+    c = tl.program_id(1)
+    offs = c * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < VOCAB
+    v = tl.load(LOGITS + t * VOCAB + offs, mask=mask, other=0.0)
+    nans = mask & (v != v)
+    any_nan = tl.max(nans.to(tl.int32), axis=0)
+    vsafe = tl.where(nans, -float("inf"), v)
+    maxv = tl.max(tl.where(mask, vsafe, -float("inf")), axis=0)
+    first_idx = tl.min(tl.where(mask & (vsafe == maxv), offs, 0x7fffffff), axis=0)
+    nan_idx = tl.min(tl.where(nans, offs, 0x7fffffff), axis=0)
+    base = t * NCH + c
+    tl.store(PVAL + base, maxv)
+    tl.store(PNAN + base, any_nan)
+    tl.store(PIDX + base, tl.where(any_nan != 0, nan_idx, first_idx))
+
+
+@triton.jit
+def _qv_argmax_reduce(PVAL, PIDX, PNAN, OUT, T: tl.constexpr, NCH: tl.constexpr, NPAD: tl.constexpr):
+    t = tl.program_id(0)
+    offs = tl.arange(0, NPAD)
+    mask = offs < NCH
+    pnan = tl.load(PNAN + t * NCH + offs, mask=mask, other=0)
+    pval = tl.load(PVAL + t * NCH + offs, mask=mask, other=-float("inf"))
+    pidx = tl.load(PIDX + t * NCH + offs, mask=mask, other=0x7fffffff)
+    any_nan = tl.max(pnan, axis=0)
+    nan_idx = tl.min(tl.where((pnan != 0) & mask, pidx, 0x7fffffff), axis=0)
+    vsafe = tl.where(pnan != 0, -float("inf"), pval)
+    maxv = tl.max(tl.where(mask, vsafe, -float("inf")), axis=0)
+    first_idx = tl.min(tl.where(mask & (pnan == 0) & (vsafe == maxv), pidx, 0x7fffffff), axis=0)
+    tl.store(OUT + t, tl.where(any_nan != 0, nan_idx, first_idx))
+
+
+class ArgmaxPlan:
+    BLOCK = 2048
+    NUM_WARPS = 4
+
+    def __init__(self, rows, vocab, out_ids, block=None):
+        if not (isinstance(out_ids, torch.Tensor) and out_ids.dtype == torch.int32
+                and out_ids.is_contiguous() and tuple(out_ids.shape) == (int(rows),)):
+            raise ValueError("ArgmaxPlan: bad out_ids")
+        self.rows, self.vocab = int(rows), int(vocab)
+        self.block = int(block or self.BLOCK)
+        self.warps = self.NUM_WARPS
+        self.nch = (self.vocab + self.block - 1) // self.block
+        self.npad = _next_pow2(self.nch)
+        dev = out_ids.device
+        self.pval = torch.empty(self.rows * self.nch, dtype=torch.float32, device=dev)
+        self.pidx = torch.empty(self.rows * self.nch, dtype=torch.int32, device=dev)
+        self.pnan = torch.empty(self.rows * self.nch, dtype=torch.int32, device=dev)
+        self.out = out_ids
+
+    def launch(self, logits):
+        if not (logits.dtype == torch.float32 and logits.is_contiguous()
+                and tuple(logits.shape) == (self.rows, self.vocab)):
+            raise ValueError("ArgmaxPlan: logits mismatch")
+        _qv_argmax_part[(self.rows, self.nch)](
+            logits, self.pval, self.pidx, self.pnan,
+            T=self.rows, VOCAB=self.vocab, BLOCK=self.block, NCH=self.nch, num_warps=self.warps)
+        _qv_argmax_reduce[(self.rows,)](
+            self.pval, self.pidx, self.pnan, self.out,
+            T=self.rows, NCH=self.nch, NPAD=self.npad, num_warps=1)
