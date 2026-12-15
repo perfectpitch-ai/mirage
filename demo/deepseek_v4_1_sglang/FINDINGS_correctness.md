@@ -28386,3 +28386,35 @@ p90 +4.1 us, verify -1.4 us, draft +5.7 us. The predicted ~22.9 us block saving 
 materialize (the block-start fill is likely hidden behind the reset barrier/host time, and the in-task stores add a
 little contention), so the candidate is negative. The three working-tree files (hc_post_combine.cuh, e2e_decode.py,
 static_megakernel.py) were reverted to HEAD; defaults unchanged.
+
+### 13.ar.622 Negative batch: SA_WIN_LAST_EARLY, Rank-4 reuse-KV lookahead, IS_K_KBULK, TOPK_ROUTE_FAST
+
+**1. SA_WIN_LAST_EARLY (sparse_attn.cuh): stamps looked positive, B-only was a regression; reverted.**
+Post-compact wait-split on layer 10 showed spl0 early rounds 6.82 us, dry tail 5.50, kv wait 0.93, exposed last
+window round 1.54 us; the safe-row split moved the split0 slot0 15.14 -> 14.05 (-1.09), S 17.01 -> 16.16 (-0.85),
+critical max-end across splits 24.00 -> 23.46 (-0.54 us/layer; predicted ~16 us/block on 30 non-index layers).
+Gates passed (full dekfzoxh.0FUZi8 560/424, 8425/8425 dumps, strict80 3xxj7z0u.KXzeka 80/80), switch-off PTX/cubin
+identical; switch-on layer10 stack 192 -> 200 B, spill stores 124 -> 136, loads 156 -> 168. But B-only qualified
+`runs/native_bonly_sa_win_last_early_20261215T090455Z` (2cumzi9q.vIlmgR): 854.94 tok/s against 860.23 (-0.62%),
+block median 4.9312 vs 4.8961 ms (+35.0 us), p90 4.9823 vs 4.9434 (+38.9 us), verify 4.1221 vs 4.0913 (+30.8 us),
+draft 0.5239 vs 0.5150 (+8.9 us). Reverted.
+
+**2. Rank-4 reuse-layer compressed-KV lookahead: negative, no candidate.** All 30 reuse layers share the exact
+same compress_idx/compress_cache tensor pointer as their source (6/6 rows identical, overlap 1.0; groups
+[2..7]...[36..39]); source-layer transitions have only 24.8-61.4% previous-list overlap and cannot be exact before their
+own top-k. Measured exposure: with `-DSA_NO_PF_CK=1` vs control (both full 560/424/130, 8425/8425 dumps identical),
+compressed prologue ends at ~5.2-5.4 us hidden behind q/window/kv/tail waits (tail warm/kv wait ~13.3 us, q/pass
+15.1-15.7 us); attention spans changed only -0.80/+0.62/+0.32/+0.58 us noise across L2/L10/L20/L21 and stage marks
+<=0.3 us. No exposed latency to hide; source-layer compressed staging is ~1.8-1.9 us after top-k and in-prologue
+prefetch contributes ~0.1-0.2 us.
+
+**3. IS_K_KBULK (indexer_score.cuh): TMA bulk page copy for K, negative.** K cp.async issue 2.85 -> 6.34 us,
+score-last 31.92 -> 36.25 us; per-page TMA bulk latency serializes on this SM path and loses to the existing
+cp.async loop. Default-off; not promoted.
+
+**4. TOPK_ROUTE_FAST (topk_route.cuh): repeated warp-max selection, negative.** Corrected unsigned-reference
+microbenchmark: all four variants 200/200 bit-exact; old counting 1.119 us, Q=2 counting 1.105 us, repeated-max
+1.655 us (unroll 1) / 1.651 us (unrolled). topk_route.cuh restored to HEAD (63c8247d); default PTX unchanged
+(89b6e694).
+
+Defaults unchanged (code 70cf79c / 860.23 tok/s).
