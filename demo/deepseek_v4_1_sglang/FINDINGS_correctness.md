@@ -28758,3 +28758,36 @@ exposed gap (verify/draft spans got slightly longer, consistent with the extra c
 the host spin costing more than the sync it replaces in this configuration).
 
 **Verdict: not default (stays default off, `DSV41_SPEC_POST_DEVCOUNT=0`).**
+
+### 13.ar.634 Post-commit epilogue fusion (DSV41_POST_COMMIT_FUSED), default on; B-only 909.91 tok/s, block median -22 us
+
+**What was measured.** `device_chain_graph.py`: after the post-verify projection the eager path ran ~12 separate
+torch kernels + D2D copies (RMS epilogue: square/mean/rsqrt/mul/mul/bf16 cast, mx/xf copies, history append, and
+when not on the side stream the KV buffer copies). The candidate replaces them with one Triton kernel
+`_pc_epilogue_kernel`: the square and mean stay torch's own kernels (their reduction order is torch's), and the
+kernel evaluates `((prod * rsqrt(mean + eps)) * mn_w).bfloat16()` in the same fp32 order with `libdevice.rsqrt`
+(= CUDA rsqrtf, bit-matching torch on all normal inputs; only a subnormal 1e-38 differs and cannot occur since
+mean + eps >= 1e-6). All outputs bit-identical to the torch path (bit-exact unit test).
+
+**Correctness (`DSV41_POST_COMMIT_FUSED=1`).** Unit `test_pc_fused.py` PASS: n=1..6 sequence 100 steps, hist wrap at
+hcnt 250, HID 512 and 5120, CUDA graph capture + 2 replays, bit-exact vs the torch path. Full gate rc=0: 560 IDs
+equal serial prefix, 424/650, 130 blocks (`e2e40_fmlalink_k347z2vi.DphQ6D`); legacy dumps 8425/8425 byte-identical;
+strict80 80/80 all-rank blocks rc=0 (`e2e40_fmlalink_wkjr6ufb.KgMQFv`).
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default 13.ar.632 (reference) | 908.04 | 4.6402 ms | 4.6983 ms | 3.9026 ms | 0.4753 ms |
+| plus DSV41_POST_COMMIT_FUSED (this entry) | 909.91 | 4.6178 ms | 4.6737 ms | 3.8953 ms | 0.4645 ms |
+
+Run `runs/native_bonly_post_commit_fused_20261215T161012Z` (model `e2e40_fmlalink_mdy32tp6.K2E8CB`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +1.87 tok/s (+0.21 percent), block median
+-22.4 us, p90 -24.6 us, verify median -7.3 us, draft median -10.8 us. Default build not re-gated after flipping the
+default selection (the same code path was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the gain is small (+0.21
+percent) but block median/p90 and verify/draft medians all move down consistently; the candidate is a pure
+launch-count reduction with bit-identical outputs.

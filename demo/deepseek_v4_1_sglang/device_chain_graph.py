@@ -12,6 +12,94 @@ arithmetic is the eager arithmetic; only the host dispatch disappears.
 import os
 
 import torch
+import triton
+import triton.language as tl
+from triton.language.extra import libdevice
+
+# DSV41_POST_COMMIT_FUSED (default ON since 13.ar.634): the post-projection RMS epilogue, the
+# mx/xf copies, the history append and the KV buffer copies as one Triton kernel
+# instead of ~12 torch elementwise kernels + D2D copies.  The square and mean
+# stay torch's own kernels (their reduction order is torch's), and the kernel
+# evaluates ((prod * rsqrt(mean + eps)) * mn_w).bfloat16() in the same fp32
+# order; all outputs are bit-identical to the torch path.
+@triton.jit
+def _pc_epilogue_kernel(MEAN, PROD, MN_W, MX, XF, HIST, HCNT, KV_XF, KV_POS, POS_DEV,
+                        N: tl.constexpr, T: tl.constexpr, HID: tl.constexpr,
+                        BLOCK: tl.constexpr, HIST_ROWS: tl.constexpr, EPS: tl.constexpr,
+                        KV_COPY: tl.constexpr):
+    t = tl.program_id(0)
+    b = tl.program_id(1)
+    offs = b * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < HID
+    rs = tl.minimum(t, N - 1)
+    mean = tl.load(MEAN + rs)
+    inv = libdevice.rsqrt(mean + EPS)
+    v = tl.load(PROD + rs * HID + offs, mask=mask, other=0.0)
+    w = tl.load(MN_W + offs, mask=mask, other=0.0)
+    y = ((v * inv) * w).to(tl.bfloat16)
+    tl.store(XF + t * HID + offs, y, mask=mask)
+    if KV_COPY:
+        tl.store(KV_XF + t * HID + offs, y, mask=mask)
+        if b == 0:
+            p = tl.load(POS_DEV)
+            tl.store(KV_POS + t, p + rs)
+    if t < N:
+        tl.store(MX + t * HID + offs, y, mask=mask)
+        hc = tl.load(HCNT)
+        idx = ((hc + t) % HIST_ROWS).to(tl.int32)
+        tl.store(HIST + idx * HID + offs, y, mask=mask)
+
+
+class PostCommitFused:
+    """Descriptor plan for the fused post-projection epilogue (DSV41_POST_COMMIT_FUSED)."""
+
+    BLOCK = 512
+    NUM_WARPS = 4
+
+    def __init__(self, mx, xf, hist, hcnt, kv_xf, kv_pos, pos_dev, mn_w, eps, T, HID, kv_copy=True):
+        T, HID = int(T), int(HID)
+        def ok(t, dtype, shape):
+            return (isinstance(t, torch.Tensor) and t.dtype == dtype and t.is_contiguous()
+                    and tuple(t.shape) == tuple(shape))
+        if not ok(mx, torch.bfloat16, (T, HID)) or not ok(xf, torch.bfloat16, (T, HID)):
+            raise ValueError("PostCommitFused: bad mx/xf")
+        if not (isinstance(hist, torch.Tensor) and hist.dtype == torch.bfloat16 and hist.is_contiguous()
+                and hist.ndim == 2 and hist.shape[1] == HID and hist.shape[0] > 0):
+            raise ValueError("PostCommitFused: bad hist")
+        if not ok(hcnt, torch.int64, (1,)):
+            raise ValueError("PostCommitFused: bad hcnt")
+        if not ok(mn_w, torch.float32, (HID,)):
+            raise ValueError("PostCommitFused: bad mn_w")
+        if not ok(pos_dev, torch.int32, (1,)):
+            raise ValueError("PostCommitFused: bad pos_dev")
+        if kv_copy:
+            if not ok(kv_xf, torch.bfloat16, (T, HID)) or not ok(kv_pos, torch.int32, (T,)):
+                raise ValueError("PostCommitFused: bad kv buffers")
+        if HID % self.BLOCK:
+            raise ValueError("PostCommitFused: HID not a multiple of BLOCK")
+        self.T, self.HID = T, HID
+        self.mx, self.xf, self.hist, self.hcnt = mx, xf, hist, hcnt
+        self.kv_xf, self.kv_pos, self.pos_dev = kv_xf, kv_pos, pos_dev
+        self.mn_w = mn_w
+        self.eps = float(eps)
+        self.hist_rows = int(hist.shape[0])
+        self.kv_copy = bool(kv_copy)
+
+    def launch(self, prod, mean, n):
+        n = int(n)
+        if not 1 <= n <= self.T:
+            raise ValueError("PostCommitFused: n out of range")
+        if not (isinstance(prod, torch.Tensor) and prod.dtype == torch.float32 and prod.is_contiguous()
+                and tuple(prod.shape) == (n, self.HID)):
+            raise ValueError("PostCommitFused: bad prod")
+        if not (isinstance(mean, torch.Tensor) and mean.dtype == torch.float32 and mean.is_contiguous()
+                and mean.numel() == n):
+            raise ValueError("PostCommitFused: bad mean")
+        _pc_epilogue_kernel[(self.T, self.HID // self.BLOCK)](
+            mean, prod, self.mn_w, self.mx, self.xf, self.hist, self.hcnt,
+            self.kv_xf, self.kv_pos, self.pos_dev,
+            N=n, T=self.T, HID=self.HID, BLOCK=self.BLOCK, HIST_ROWS=self.hist_rows,
+            EPS=self.eps, KV_COPY=self.kv_copy, num_warps=self.NUM_WARPS)
 
 
 class PreVerify:
@@ -129,6 +217,14 @@ class PostVerify:
         if os.environ.get("DSV41_FUSED_PV_TABLES", "1") == "1":
             from target_commit_gpu import PostVerifyTables
             self.tables_plan = PostVerifyTables(self.pos_dev, self.pos, self.drafts, self.width)
+        # DSV41_POST_COMMIT_FUSED (default on): fuse the post-projection RMS epilogue,
+        # copies and history append (plus the kv copies when not on the side stream).
+        self.pc_plan = None
+        if os.environ.get("DSV41_POST_COMMIT_FUSED", "1") == "1":
+            self.pc_plan = PostCommitFused(self.mx, self.xf, self.hist, self.hcnt,
+                                           self.kv.xf, self.kv.pos, self.pos_dev, self.mn_w,
+                                           self.eps, self.mx.shape[0], self.mx.shape[1],
+                                           kv_copy=not self.side_on)
 
     def _fill_qd6(self):
         hid = self.mx.shape[1]
@@ -163,6 +259,11 @@ class PostVerify:
         """Accepted-row main_x: the cuBLAS large-K GEMM plus RMS in the eager path order."""
         dev = self.pos.device
         mx = self.qd6[:n] @ self.w_proj.t()
+        if self.pc_plan is not None:
+            mean = mx.square().mean(-1, keepdim=True)
+            self.pc_plan.launch(mx, mean, n)
+            self.hcnt += n
+            return
         mx = (mx * torch.rsqrt(mx.square().mean(-1, keepdim=True) + self.eps) * self.mn_w).bfloat16()
         self.mx[:n].copy_(mx)
         self.xf[:n].copy_(self.mx[:n])
@@ -172,8 +273,9 @@ class PostVerify:
 
     def _run_writers(self):
         dev = self.pos.device
-        self.kv.xf.copy_(self.xf)
-        self.kv.pos.copy_(self.pos)
+        if not (self.pc_plan is not None and self.pc_plan.kv_copy):
+            self.kv.xf.copy_(self.xf)
+            self.kv.pos.copy_(self.pos)
         stream = torch.cuda.current_stream(dev).cuda_stream
         for w in self.writers:
             w.sk.reset_state_mode(stream, 0)
