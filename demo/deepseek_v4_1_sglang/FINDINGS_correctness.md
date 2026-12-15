@@ -28726,3 +28726,35 @@ re-gated after flipping the default selection (the same code path was gated).
 **Why it could be wrong.** One B-only run against the previous default's single run (which itself had one 9.1 ms
 outlier block); the stamp explanation (expert tail spread) and the measured block/verify median drop agree, and the
 earlier invalidated run reproduced the same numbers within noise.
+
+### 13.ar.633 Negative: device-side accepted count + host poll (DSV41_SPEC_POST_DEVCOUNT), default off
+
+**Hypothesis.** After the verify graph ends the host synchronised the device, read the argmax ids, waited for the
+side reset event and then queued the post-verify graph (host path ~64-82 us, ~31 us exposed after the ~51 us side
+reset). The candidate puts a Triton count kernel after the argmax copy at the verify tail: it compares the six
+rows' argmax ids with the draft ids and publishes `(generation << 32) | k` to a host-pinned word with a system-scope
+release store. The host polls that word (numpy view, 250 ms timeout fallback to the old drain), then queues the
+post-verify graph without a device sync. `_eager3_post_verify` still recomputes k on the host and raises on a
+mismatch; zero/stale tags are ignored.
+
+**Correctness (`DSV41_SPEC_POST_DEVCOUNT=1`).** Unit `q_unit.py` Q_UNIT_OK: k=0..5, tie/NaN/-inf/zero vs
+torch.argmax, timeout/stale-tag/zero-sentinel, 8 graph replays with changing logits/drafts, host read without a
+sync. Shared-tree full gate rc=0: 560 IDs equal serial prefix, 424/650, 130 blocks (`e2e40_fmlalink_hte3hats.vteah1`);
+legacy dumps 8425/8425 byte-identical (compare on that run: reference=8425 ok=8425 missing=0 mismatch=0 extra=0);
+strict80 80/80 all-rank blocks rc=0 (`e2e40_fmlalink_n6bk141q.jiTlzQ`). Run log confirms the fast path ran
+(`[post-devcount] verify tail publishes accepted count...`).
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default 13.ar.632 (reference) | 908.04 | 4.6402 ms | 4.6983 ms | 3.9026 ms | 0.4753 ms |
+| plus DSV41_SPEC_POST_DEVCOUNT (this candidate) | 906.61 | 4.6432 ms | 4.7011 ms | 3.9180 ms | 0.4968 ms |
+
+Run `runs/native_bonly_spec_post_devcount_20261215T160302Z` (model `e2e40_fmlalink_luvn7vpo.ryBMDl`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). tok/s -1.4 (-0.16 percent), block median
++3.0 us, p90 +2.7 us, verify median +15.3 us, draft median +21.5 us. No gain: the host poll did not shorten the
+exposed gap (verify/draft spans got slightly longer, consistent with the extra count kernel at the verify tail and
+the host spin costing more than the sync it replaces in this configuration).
+
+**Verdict: not default (stays default off, `DSV41_SPEC_POST_DEVCOUNT=0`).**
