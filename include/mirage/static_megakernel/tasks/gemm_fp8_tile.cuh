@@ -99,6 +99,24 @@ __device__ __forceinline__ void
 #ifndef FP8_POLL_NS // the loader's sleep between reads of x_q's counter
 #define FP8_POLL_NS STATIC_CNT_POLL_NS
 #endif
+#ifndef FP8_ACT_LD32
+// (FP8_ACT_LD32, default off) the fused input quant polls each K part's 8 floats with one 32-byte relaxed
+// vector load instead of two 16-byte ones: adjacent, 32-B aligned, the same bytes, the same validity test
+// (every word not 0xFFFFFFFF) and the same values.
+#define FP8_ACT_LD32 0
+#endif
+#if FP8_ACT_LD32
+__device__ __forceinline__ void ldf8_poll32(float const *p, float4 &a, float4 &b) {
+  unsigned long long r0, r1, r2, r3;
+  asm volatile("ld.relaxed.gpu.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+               : "=l"(r0), "=l"(r1), "=l"(r2), "=l"(r3)
+               : "l"(p));
+  a = make_float4(__uint_as_float((uint32_t)r0), __uint_as_float((uint32_t)(r0 >> 32)),
+                  __uint_as_float((uint32_t)r1), __uint_as_float((uint32_t)(r1 >> 32)));
+  b = make_float4(__uint_as_float((uint32_t)r2), __uint_as_float((uint32_t)(r2 >> 32)),
+                  __uint_as_float((uint32_t)r3), __uint_as_float((uint32_t)(r3 >> 32)));
+}
+#endif
 #ifndef FP8_FUSED_ACT_ALL_LOADS // fused input quant (T > 1): every unit's K-part lines requested together
 // (default off): a thread's 1 or 2 units (8 columns of a token each) are loaded in ONE round of polling instead of
 // one round per unit, so the quantized x_q is ready one memory round trip sooner after the K parts landed
@@ -697,8 +715,12 @@ __device__ __noinline__ void
         for (int p = 0; p < P; p++) {
           if (!okl[q][p]) {
             float const *const sp = src + (size_t)p * p_stride_l;
+#if FP8_ACT_LD32
+            ldf8_poll32(sp, vall[q][p][0], vall[q][p][1]);
+#else
             vall[q][p][0] = ldf4_poll(sp);
             vall[q][p][1] = ldf4_poll(sp + 4);
+#endif
           }
         }
       }
@@ -787,8 +809,12 @@ __device__ __noinline__ void
 #pragma unroll
         for (int p = 0; p < P; p++) {
           float const *const sp = src + (size_t)p * KA;
+#if FP8_ACT_LD32
+          ldf8_poll32(sp, v[p][0], v[p][1]);
+#else
           v[p][0] = ldf4_poll(sp);
           v[p][1] = ldf4_poll(sp + 4);
+#endif
           all = all && validf4(v[p][0]) && validf4(v[p][1]);
         }
         if (!all) {
@@ -804,8 +830,12 @@ __device__ __noinline__ void
         for (int p = 0; p < P; p++) {
           if (!ok[p]) {
             float const *const sp = src + (size_t)p * p_stride;
+#if FP8_ACT_LD32
+            ldf8_poll32(sp, v[p][0], v[p][1]);
+#else
             v[p][0] = ldf4_poll(sp);
             v[p][1] = ldf4_poll(sp + 4);
+#endif
           }
         }
 #pragma unroll

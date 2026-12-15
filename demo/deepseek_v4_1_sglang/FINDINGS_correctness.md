@@ -28650,3 +28650,42 @@ topk real pass 3.39 [3.78] -> 3.23 [3.62]; early swiglu pair read - pairs_ready 
 (worse/noise). These polls were already relaxed and (topk) 16-B, unlike HCP_VPOLL's four scalar acquire loads;
 removing the clobber/sentinel ordering moved nothing. Both switches reverted (topk_route.cuh = HEAD 63c8247d;
 swiglu keeps ad0a's SWIGLU_STAGE1_LATE_CLAIM). Defaults unchanged.
+
+### 13.ar.631 32-byte relaxed poll in the fused input quant (FP8_ACT_LD32), default on; B-only block median -16 us
+
+**What was measured.** `gemm_fp8_tile.cuh`: wo_b's fused input quant waited on each wo_a K part's 8 floats with two
+adjacent 16-byte relaxed loads (`ldf4_poll(sp)`, `ldf4_poll(sp+4)`); `FP8_ACT_LD32` reads the same 32 bytes (32-B
+aligned 8-float units) with one `ld.relaxed.gpu.global.v4.u64`, the same `validf4` test per half and same values.
+Applied to the T=1 path, the T>1 path and the FP8_FUSED_ACT_ALL_LOADS path. Switch-off PTX byte-identical
+(attn10 `56be4a1a...`, moe10 `f5e1f4d0...`), registers/spills unchanged.
+
+**Stamp comparison (layer 10, same tree off vs on).** Attention node ends: wo_a 27.74 -> 27.33 (-0.41), wo_b 32.10 ->
+31.65 (-0.45), sum_store 33.60 -> 33.38 (-0.22), hc_post_combine 40.06 -> 39.20 (-0.86); MoE: swiglu 42.19 -> 41.98,
+sum_store 44.30 -> 44.19, hc_post_combine 49.58 -> 49.34 (-0.24). Off `runs/e2e40_hcp_fastend.z9MdKP`, on
+`runs/e2e40_fp8_ld32.gU7JcG`. Estimated ~1.1 us/layer ~44 us/block.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.629 (reference) | 893.95 | 4.7091 ms | 4.7574 ms | 3.9662 ms | 0.4848 ms |
+| plus FP8_ACT_LD32 (this entry) | 891.70 | 4.6932 ms | 4.7340 ms | 3.9546 ms | 0.4761 ms |
+
+Run `runs/native_bonly_fp8_act_ld32_20261215T144323Z` (model `e2e40_fmlalink_ekpgwynv.xvHxxq`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). Block median -15.9 us (-0.34%), p90
+-23.4 us, verify median -11.6 us, draft median -8.6 us; mean verify over the 96 profiled blocks 3.9679 -> 3.9542
+(-13.7 us) and mean draft 0.4751 -> 0.4665 (-8.6 us). The headline tok/s is 0.25 percent lower because the 130-block
+elapsed includes one outlier block 39 at 9.1 ms (reference run 6.6 ms) and block 0 at 21.3 ms (20.5): excluding the
+profiled distribution moving down, the mean was dragged by blocks outside 16-111. Promoted per the owner rule that a
+small improvement counts ("一点点提升也是提升"), consistent with the earlier IT_TOPK_FAST promotion.
+
+**Correctness (`-DFP8_ACT_LD32=1`).** Full gate rc=0: 560 IDs equal serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_cjug7vz7.wyfq6j`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks rc=0
+(`e2e40_fmlalink_br_1ylw7.nqy77K`); built argv contains `-DFP8_ACT_LD32=1`. Default build not re-gated after
+flipping the default selection (the same code path was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; headline tok/s went down
+0.25 percent while block/verify/draft medians and means moved down 8-16 us; the outlier block 39 (9.1 ms) was not
+investigated.

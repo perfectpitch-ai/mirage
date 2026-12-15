@@ -149,6 +149,13 @@ for _name, _flag in (("DSV41_STATIC_HCP_FAST_END", "-DHCP_FAST_END=1"),):
     if os.environ.get(_name, "1") != "0" and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
         os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
 
+#   DSV41_STATIC_FP8_ACT_LD32  gemm_fp8_tile.cuh: the fused input quant polls each K part's 8 floats with one
+#                              32-byte relaxed vector load instead of two 16-byte loads (13.ar.631; default on,
+#                              0 turns it off). Same bytes, same validity test, same values.
+for _name, _flag in (("DSV41_STATIC_FP8_ACT_LD32", "-DFP8_ACT_LD32=1"),):
+    if os.environ.get(_name, "1") != "0" and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
+        os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
+
 import torch
 import numpy as _np
 
