@@ -28083,3 +28083,36 @@ torch path unchanged. Default build not re-gated after flipping the default sele
 
 **Why it could be wrong.** One B-only run against the previous default's single run; the block median moved by a bit
 more than the isolated 29.5 us prediction (tail/p90 also improved), verify median flat within noise.
+
+### 13.ar.614 Markov product: shared-memory tile kernel (DSV41_SPEC_MARKOV_TILE), default on; B-only 828.78 tok/s against 826.12
+
+**What was measured.** `preverify_fused.py`: the five serial Markov steps' product `MW2 * MW1[row]` (both 129280 x 256
+bf16, 132.4 MB read a step) used `mk_pair` (two lanes a row, 28.17-28.23 us isolated). The new kernel `mk_tile`
+(`DSV41_SPEC_MARKOV_TILE`, now default on unless `=0`; only under `DSV41_SPEC_MARKOV_KERNEL=3`) streams each block's
+contiguous row range in slabs of 64 rows through padded shared memory with 16-byte `cp.async` (128 threads, 4 warps)
+and keeps x in registers; the arithmetic is `mk_pair`'s own order of additions. Isolated on one GPU: best config
+S64 B2 T128 P1 U4 C0 X1, 148 blocks = 23.35-23.39 us, against `mk_pair` 28.17-28.23 us and `torch.mv` 43.8 us; every
+tested config was bit-identical to `torch.mv` (0 words differing). About 4.8 us a step, about 24 us a block predicted.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.613 (reference) | 826.12 | 5.0800 ms | 5.1480 ms | 4.2360 ms | 0.3446 ms |
+| plus markov tile (this entry) | 828.78 | 5.0671 ms | 5.1431 ms | 4.2303 ms | 0.3618 ms |
+
+Run `runs/native_bonly_markov_tile_20261215T041141Z` (model `e2e40_fmlalink_mu8whj9t.3CiMqv`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +0.32 percent, block median -12.9 us,
+p90 -4.9 us; draft median +17 us in this run (noise; the product is in the draft span and the isolated saving was
+24 us). The mean moved less than the isolated prediction; the block median still improved.
+
+**Correctness (`DSV41_SPEC_MARKOV_TILE=1`).** Full gate rc=0: 560 IDs equal to the serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_774w1cww.jAwAJO`, built on c362264); strict80 80/80 all-rank blocks rc=0 on 2fc2bbc
+(`e2e40_fmlalink_blo3njqo.Cf0zVn`); legacy dumps 8425/8425 byte-identical; module self-test `mk_tile` 0 of
+3,102,720 words differing from torch.mv + add, argmax 12/12, next row and ticket correct; switch off: existing
+kernels' PTX unchanged (only label renumbering), `mk_tile` not launched; both run logs show the tile path active.
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the gain is small (0.3 percent,
+within run-to-run spread) and the draft median was 17 us higher while the isolated product was 4.8 us a step faster.

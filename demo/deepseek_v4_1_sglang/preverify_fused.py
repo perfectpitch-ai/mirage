@@ -466,7 +466,106 @@ __global__ __launch_bounds__(256) void mk_exact(
   mk_finish(bv, bi, nn, dt, part, ticket, V);
 }
 
+// ---- the shared-memory tile path (DSV41_SPEC_MARKOV_TILE=1, default on since 13.ar.614; DSV41_SPEC_MARKOV_KERNEL=3 only) ----
+// mk_pair's arithmetic (two lanes a row, torch.mv's order of additions: see its note) with the head staged through
+// shared memory: a block streams its contiguous range of rows in slabs of MKT_SLAB rows, each copied from global by
+// all MKT_T threads with cp.async (16 bytes a thread, a warp reading 512 contiguous bytes: the coalesced pattern a
+// plain read uses), into padded rows of shared memory so the two-lane reads of a warp spread over all banks. Isolated
+// on one GPU it reached 23.4 us for the 132.4 MB head against mk_pair's 28 to 29 and torch.mv's 44 to 53
+// (runs/markov_mv, 15 December 2026). The product is the same arithmetic on the same bytes in the same order:
+// bit-identical to torch.mv.
+constexpr int MKT_SLAB = 64, MKT_NBUF = 2, MKT_T = 128, MKT_PADW = 1;
+constexpr int MKT_U = 4; constexpr bool MKT_CA = false, MKT_XR = true;
+constexpr int MKT_SMEM = MKT_NBUF * MKT_SLAB * (64 + MKT_PADW) * 16 + 1024;
+__device__ __forceinline__ void mkt_cp16(uint32_t sdst, const void* gsrc) {
+  if constexpr (MKT_CA) asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(sdst), "l"((uint64_t)gsrc) : "memory");
+  else asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sdst), "l"((uint64_t)gsrc) : "memory");
+}
+
+__global__ void __launch_bounds__(MKT_T) mk_tile(const float* __restrict__ A, const float* __restrict__ MW1,
+                                                 const int64_t* __restrict__ idx_ptr, float* __restrict__ mv,
+                                                 int V) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  constexpr int K4 = 64;                 // K = 256: 64 float4 a row
+  constexpr int SB = (K4 + MKT_PADW) * 16; // bytes a row in shared memory
+  float* xs = reinterpret_cast<float*>(smem + MKT_NBUF * MKT_SLAB * SB);
+  const int tid = threadIdx.x, pair = tid >> 1, half = tid & 1, pairs = MKT_T >> 1;
+  {
+    const float* x = MW1 + (*idx_ptr) * 256;
+    for (int i = tid; i < K4; i += MKT_T) reinterpret_cast<float4*>(xs)[i] = reinterpret_cast<const float4*>(x)[i];
+  }
+  __syncthreads();
+  const int per = (V + (int)gridDim.x - 1) / (int)gridDim.x;
+  const int r_lo = min(V, (int)blockIdx.x * per), r_hi = min(V, r_lo + per);
+  const int nslab = (r_hi - r_lo + MKT_SLAB - 1) / MKT_SLAB;
+  const unsigned char* sbase = smem;
+  auto issue = [&](int s) {
+    const int buf = s % MKT_NBUF;
+    const int r0 = r_lo + s * MKT_SLAB, rows = min(MKT_SLAB, r_hi - r0);
+    const float4* src = reinterpret_cast<const float4*>(A + (size_t)r0 * 256);
+    const int n4 = rows * K4;
+    for (int idx = tid; idx < n4; idx += MKT_T) {
+      const int row = idx >> 6, c = idx & 63;
+      const uint32_t dst = (uint32_t)__cvta_generic_to_shared(sbase + (buf * MKT_SLAB + row) * SB + c * 16);
+      mkt_cp16(dst, src + idx);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+  };
+  int issued = 0;
+  for (; issued < nslab && issued < MKT_NBUF; ++issued) issue(issued);
+  const float4* x4 = reinterpret_cast<const float4*>(xs) + half;
+  float4 xr[32];
+  if constexpr (MKT_XR) {
+#pragma unroll
+    for (int m = 0; m < 32; ++m) xr[m] = x4[2 * m];
+  }
+  for (int done = 0; done < nslab; ++done) {
+    // wait_group MKT_NBUF-1 guarantees the oldest group only while MKT_NBUF groups are outstanding; near the end wait all
+    if (done + MKT_NBUF <= nslab) asm volatile("cp.async.wait_group %0;" :: "n"(MKT_NBUF - 1) : "memory");
+    else asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    const int buf = done % MKT_NBUF;
+    const int r0 = r_lo + done * MKT_SLAB, rows = min(MKT_SLAB, r_hi - r0);
+    for (int row0 = pair; row0 < MKT_SLAB; row0 += pairs) {   // MKT_SLAB a multiple of 16: warp-uniform counts
+      const int row = row0 < rows ? row0 : 0;
+      const float4* a4 = reinterpret_cast<const float4*>(sbase + (buf * MKT_SLAB + row) * SB) + half;
+      float c[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int m0 = 0; m0 < 32; m0 += MKT_U) {
+        float4 a[MKT_U], x[MKT_U];
+#pragma unroll
+        for (int q = 0; q < MKT_U; ++q) { a[q] = a4[2 * (m0 + q)]; if constexpr (MKT_XR) x[q] = xr[m0 + q]; else x[q] = x4[2 * (m0 + q)]; }
+#pragma unroll
+        for (int q = 0; q < MKT_U; ++q) {
+          c[0] = fmaf(a[q].x, x[q].x, c[0]); c[1] = fmaf(a[q].y, x[q].y, c[1]);
+          c[2] = fmaf(a[q].z, x[q].z, c[2]); c[3] = fmaf(a[q].w, x[q].w, c[3]);
+        }
+      }
+      float tt[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) tt[q] = __fadd_rn(c[q], __shfl_xor_sync(0xffffffffu, c[q], 1));
+      const float v = __fadd_rn(__fadd_rn(tt[0], tt[2]), __fadd_rn(tt[1], tt[3]));
+      if (half == 0 && row0 < rows) mv[r0 + row0] = v;
+    }
+    __syncthreads();
+    if (issued < nslab) {
+      issue(issued);
+      ++issued;
+    }
+  }
+}
+
 extern "C" {
+
+int mk_tile_init(void) {   // the dynamic shared memory size, set once when the module loads
+  return (int)cudaFuncSetAttribute(mk_tile, cudaFuncAttributeMaxDynamicSharedMemorySize, MKT_SMEM);
+}
+
+int mk_tile_launch(const void* A, const void* MW1, const void* idx, void* mv, int V, int blocks, const void* stream) {
+  mk_tile<<<blocks, MKT_T, (size_t)MKT_SMEM, (cudaStream_t)stream>>>(
+      (const float*)A, (const float*)MW1, (const int64_t*)idx, (float*)mv, V);
+  return (int)cudaGetLastError();
+}
 
 int mk_exact_launch(const void* A, const void* MW1, const void* idx, const void* lg, void* slog, void* dt,
                     void* part, void* ticket, int V, int K, int blocks, int lg_f32, const void* s) {
@@ -624,6 +723,12 @@ def build(verbose=False):
     lib.mk_exact_launch.restype = i
     lib.mk_pair_launch.argtypes = [v] * 4 + [i] * 3 + [v]
     lib.mk_pair_launch.restype = i
+    lib.mk_tile_init.argtypes = []
+    lib.mk_tile_init.restype = i
+    lib.mk_tile_launch.argtypes = [v] * 4 + [i] * 2 + [v]
+    lib.mk_tile_launch.restype = i
+    if lib.mk_tile_init() != 0:
+        raise RuntimeError("preverify_fused: mk_tile_init failed")
     _LIB = lib
     return lib
 
@@ -668,6 +773,14 @@ class PreVerifyFused:
                 # mk_pair: 128 rows a block pass; one block an SM was the fastest grid in isolation (two a SM: 2.5 percent slower)
                 self.mk_blocks = max(1, min(-(-self.V // 128), torch.cuda.get_device_properties(dev).multi_processor_count))
                 self.mv = torch.empty(self.V, dtype=torch.float32, device=dev)
+                # (DSV41_SPEC_MARKOV_TILE) the shared-memory tile path for the product, default on since 13.ar.614
+                # (0 restores mk_pair); the same arithmetic
+                self.markov_tile = os.environ.get("DSV41_SPEC_MARKOV_TILE", "1") != "0"
+                if self.markov_tile:
+                    print("[preverify-fused] markov product: shared-memory tile kernel (DSV41_SPEC_MARKOV_TILE=1)", flush=True)
+                    self.mk_blocks = max(1, min(-(-self.V // 128), torch.cuda.get_device_properties(dev).multi_processor_count))
+            else:
+                self.markov_tile = False
             self.mpart = torch.empty(pre.n_draft, self.mk_blocks, 12, dtype=torch.uint8, device=dev)
             self.mticket = torch.zeros(pre.n_draft, dtype=torch.int32, device=dev)
         if not self.rest_fused:
@@ -740,8 +853,12 @@ class PreVerifyFused:
         logits = pre.logits
         idx = pre.anchor                                  # step 0 reads the anchor's row
         for j in range(n_draft):
-            _check(lib.mk_pair_launch(self._p(pre.mw2), self._p(pre.mw1), self._p(idx), self._p(self.mv), V, K,
-                                      self.mk_blocks, stream), "markov product")
+            if self.markov_tile:
+                _check(lib.mk_tile_launch(self._p(pre.mw2), self._p(pre.mw1), self._p(idx), self._p(self.mv), V,
+                                          self.mk_blocks, stream), "markov product (tile)")
+            else:
+                _check(lib.mk_pair_launch(self._p(pre.mw2), self._p(pre.mw1), self._p(idx), self._p(self.mv), V, K,
+                                          self.mk_blocks, stream), "markov product")
             nxt = self.vecs[j + 1] if j + 1 < n_draft else None
             _check(lib.pv_amax_launch(
                 self._p(self.mv), self._p(logits[j]), self._p(pre.slog[j]), self._p(pre.dt[j:j + 1]), self._p(pre.mw1),
@@ -972,9 +1089,10 @@ def _selftest_markov_exact(lib):
     results = {}
     mv = torch.empty(V, device=dev)
     nxt = torch.empty(K, device=dev)
-    for name, launch, per in (("mk_exact", lib.mk_exact_launch, 256), ("mk_pair", lib.mk_pair_launch, 128)):
+    for name, launch, per in (("mk_exact", lib.mk_exact_launch, 256), ("mk_pair", lib.mk_pair_launch, 128),
+                              ("mk_tile", lib.mk_tile_launch, 128)):
       words, total, bad_arg, bad_ticket = 0, 0, 0, 0
-      blocks = max(1, min(-(-m // per), torch.cuda.get_device_properties(dev).multi_processor_count)) if name == "mk_pair" else -(-m // per)
+      blocks = max(1, min(-(-m // per), torch.cuda.get_device_properties(dev).multi_processor_count)) if name != "mk_exact" else -(-m // per)
       for t in range(12):
         idx = torch.randint(0, MW1.shape[0], (1,), device=dev)
         lg = (torch.randn(V, device=dev) * 4).bfloat16().contiguous()
@@ -985,9 +1103,13 @@ def _selftest_markov_exact(lib):
         ticket = torch.zeros(1, dtype=torch.int32, device=dev)
         lg_in = lg.float() if t % 2 else lg          # the draft logits as fp32 (what the driver has), and as bf16
         ref = torch.add(lg_in.float(), torch.mv(A, MW1[idx[0]]))
-        if name == "mk_pair":   # the product by mk_pair, then the default path's add/argmax/next-row kernel
-            _check(launch(P(A.data_ptr()), P(MW1.data_ptr()), P(idx.data_ptr()), P(mv.data_ptr()), V, K, blocks, P(s)),
-                   name, sync=True)
+        if name in ("mk_pair", "mk_tile"):   # the product, then the default path's add/argmax/next-row kernel
+            if name == "mk_tile":
+                _check(launch(P(A.data_ptr()), P(MW1.data_ptr()), P(idx.data_ptr()), P(mv.data_ptr()), V, blocks, P(s)),
+                       name, sync=True)
+            else:
+                _check(launch(P(A.data_ptr()), P(MW1.data_ptr()), P(idx.data_ptr()), P(mv.data_ptr()), V, K, blocks, P(s)),
+                       name, sync=True)
             words += int((mv.view(torch.int32) != torch.mv(A, MW1[idx[0]]).view(torch.int32)).sum())
             total += V
             _check(lib.pv_amax_launch(P(mv.data_ptr()), P(lg_in.data_ptr()), P(slog.data_ptr()), P(dt.data_ptr()),
