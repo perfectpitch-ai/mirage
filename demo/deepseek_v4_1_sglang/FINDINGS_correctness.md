@@ -28449,3 +28449,17 @@ the default selection (the same code path was gated).
 
 **Why it could be wrong.** One B-only run against the previous default's single run; the draft median moved by the
 predicted amount.
+
+### 13.ar.624 indexer_score follow-ups: IS_RBAR neutral and TMEM round double-buffer bound
+
+**IS_RBAR (indexer_score.cuh, default off): one tc_commit/mbarrier per MMA round instead of one per page.**
+Capture rbar_ws4 `e2e40_fmlalink_986spoev.nIrWZx` passes full gate 560/130/424; same-tree control base_ws5
+`e2e40_fmlalink_d_1d7k2j.14KgNV`. Rounds 6.37 -> 6.30 us (-0.07); score-last 31.92 -> 32.16 us (candidate run at
+2fb897b vs control at 70cf79c; upstream indexer_q/index_k_post drift +0.4-0.6 us). Effectively neutral, not
+promoted; switch reverted from indexer_score.cuh (working tree clean = HEAD 2fb897b).
+
+**Full TMEM round double-buffering: analysed, not implemented.** Fine marks show each round is warp-0 serialized:
+MMA issue 0.55-0.87 us plus warp-0 epilogue 0.83-1.34 us. TMEM lane-slice access ties warps w and w+4 to the same
+32-lane slice, so dedicating a warp to issue forces its partner to double its epilogue (~1.7 us), bounding any gain
+to ~0.1-0.7 us (estimated, not measured), well short of the 1.5 us earlier estimate. IS_K_KBULK negative is in
+13.ar.622.
