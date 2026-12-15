@@ -23,6 +23,12 @@
 #ifndef HCP_BATCH
 #define HCP_BATCH 1 // 13.ar.219: the Q part sums polled with every load in flight
 #endif
+// (HCP_VPOLL, default on since 13.ar.626; -DHCP_VPOLL=0 restores the acquire loop): poll the Q part sums of squares
+// with 16-B relaxed loads, all parts in one vector load per round instead of Q acquire loads. The same words, the
+// same sentinel checks, the same part-order sum; for Q a multiple of 4 (the model's Q=4). Same values, bit-identical.
+#ifndef HCP_VPOLL
+#define HCP_VPOLL 1
+#endif
 
 #ifndef HCP_SLEEP_NS
 // (13.ar.172) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every hc_post_combine task. The node owns
@@ -689,7 +695,7 @@ __device__ HC_TASK_INLINE void
         for (int p = 0; p < Q; p++) { // in part order: the same on every GPU
           all += __uint_as_float(up[p]);
         }
-#elif defined(HCP_VPOLL)
+#elif HCP_VPOLL
         // the token's Q sums as 16-B vectors, all loads of a round in flight
         // together (cnt_ld: one round trip a part)
         static_assert(Q % 4 == 0, "HCP_VPOLL: the parts in fours");

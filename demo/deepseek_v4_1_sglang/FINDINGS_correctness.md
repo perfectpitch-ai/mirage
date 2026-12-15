@@ -28490,3 +28490,39 @@ block median did not move, so the gain is largely span-boundary accounting (the 
 across the measured spans) and/or HBM contention between the 37.6 us reset fill and the 136 us post projection
 (reads 314.6 MB) cancelled the overlap. Not promoted; e2e_decode.py reverted to HEAD (working tree clean of the
 switch).
+
+### 13.ar.626 16-byte vector ssq poll in hc_post_combine (HCP_VPOLL), default on; B-only 876.08 tok/s against 865.61
+
+**What was measured.** `hc_post_combine.cuh`: the four part sums-of-squares were polled with four scalar `ld.acquire`
+loads per round; `HCP_VPOLL` polls them with one 16-byte relaxed vector load (`ld16_poll`) per round, checking the
+same words with the same `0xFFFFFFFF` sentinel and summing parts in the same fp32 order from zero; bit-identical for
+Q a multiple of 4 (model Q=4). Applies to 40 attention NORM combines and 38 MoE NORM combines (two MoE NORM=0 layers
+have no ssq exchange).
+
+**Stamp comparison (layer 10, same tree off vs on).** Attention hc_post_combine `ssq_wait` 1.47 -> 1.06 us, landing
+-> task end 3.90 -> 3.62, task duration 10.66 -> 10.18, node end relative 11.09 -> 10.56 (p90 12.13 -> 10.91); MoE
+hc_post_combine `ssq_wait` 1.28 -> 0.74, landing -> task end 3.50 -> 3.01, task duration 15.26 -> 14.94, node end
+relative 25.36 -> 24.50. Off `runs/e2e40_hcp_off.Mvx0Ww`, on `runs/e2e40_hcp_vpoll.sTTk4f`.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.623 (reference) | 865.61 | 4.8695 ms | 4.9079 ms | 4.0898 ms | 0.4840 ms |
+| plus HCP_VPOLL (this entry) | 876.08 | 4.7994 ms | 4.8361 ms | 4.0179 ms | 0.4832 ms |
+
+Run `runs/native_bonly_hcp_vpoll_20261215T101817Z` (model `e2e40_fmlalink_735_4se0.Yjmvjp`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +1.21 percent, block median -70.1 us,
+p90 -71.8 us, verify median -71.9 us, draft -0.8 us. Larger than the 20-35 us stamp estimate; the polling traffic
+reduction likely also shortens the remote sum visibility/contention beyond the ssq_wait itself.
+
+**Correctness (`-DHCP_VPOLL=1`).** Full gate rc=0: 560 IDs equal to the serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_qdd_q9sc.ZcRzBw`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks rc=0
+(`e2e40_fmlalink_rdgs2d2y.LgGaod`); switch-off PTX byte-identical to base (attn10 `3927e95b...`, moe10 `75d2f299...`;
+ptxas MoE fatbin is nondeterministic between builds, PTX is the attestation). Default build not re-gated after
+flipping the default selection (the same code path was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the block/verify median and p90
+all moved ~70 us, consistent with each other.
