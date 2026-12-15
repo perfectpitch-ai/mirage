@@ -28633,3 +28633,20 @@ Default build not re-gated after flipping the default selection (the same code p
 
 **Why it could be wrong.** One B-only run against the previous default's single run; the tok/s gain is 0.11 percent
 and the block median moved 7.6 us out of a 32-37 us stamp estimate.
+
+### 13.ar.630 Negative follow-ups: IT_FILL_HIST, TOPK_POLL_INFLIGHT + SWIGLU_PAIR_POLL_INFLIGHT
+
+**IT_FILL_HIST (indexer_topk.cuh, default off): fusing the 256-bin high-byte histogram into the fill loop is
+negative.** Matched pair on 16a295f with fixed nd-bounded counting: control (73c4yq3p.FezTov, full pass) top-k own
+21.57 us (p10 19.78, p90 23.07), list 0.70; IT_FILL_HIST=1 (yl2t9pb3.79RdNs, full pass 560/424/130) top-k own
+22.77 us (p10 20.77, p90 24.35), list 0.70 — 1.20 us slower: shared-memory atomic cost exceeds the 2.08 us separate
+vector pass it removes. Earlier illegal-access did not reproduce with the nd-bounded histogram on a quiet tree.
+indexer_topk.cuh restored to committed content (92e9cac2...); indexer_topk line closed (kept IT_TOPK_FAST).
+
+**TOPK_POLL_INFLIGHT + SWIGLU_PAIR_POLL_INFLIGHT (topk_route.cuh, swiglu_moe_experts.cuh, default off): negative.**
+Same-tree A/B (pibase DMPEup vs pi1 RKgCYs, layer 10 medians [p90] us from MoE first task): router last store 4.48
+[4.86] -> 4.64 [4.90]; pairs ready 7.30 [7.49] -> 7.33 [7.62]; topk ws0->ws1 1.95 [2.43] -> 1.89 [2.27];
+topk real pass 3.39 [3.78] -> 3.23 [3.62]; early swiglu pair read - pairs_ready 1.86 [6.91] -> 2.24 [6.75]
+(worse/noise). These polls were already relaxed and (topk) 16-B, unlike HCP_VPOLL's four scalar acquire loads;
+removing the clobber/sentinel ordering moved nothing. Both switches reverted (topk_route.cuh = HEAD 63c8247d;
+swiglu keeps ad0a's SWIGLU_STAGE1_LATE_CLAIM). Defaults unchanged.
