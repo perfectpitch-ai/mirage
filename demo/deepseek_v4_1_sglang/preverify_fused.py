@@ -47,6 +47,17 @@ the 132.4 MB head costs torch.mv 43.9 to 52.8 us by GPU state, a plain read of t
 mk_pair product 28.2 to 29.4; in one run, the default step (torch.mv, then pv_amax) took 55.0 us and mk_pair followed
 by pv_amax 37.5. Every output word equal to torch.mv's on the real head.
 
+DSV41_SPEC_MARKOV_FUSED=1 (default on since 13.ar.627; only with DSV41_SPEC_MARKOV_KERNEL=3 and DSV41_SPEC_MARKOV_TILE=1) replaces
+the mk_tile + pv_amax pair of each step with mk_tile_fused: mk_tile's product, the slab's fp32 logits prefetched into
+shared memory with 4-byte cp.async alongside the weight slab, the same fp32 add and slog store, torch's argmax rule
+and a 64-bit atomicMax key for the cross-block winner (NaN category on top, smaller index in the low bits). slog,
+mv and dt are the same bits, the next row is read by the kernel from dt as mk_tile does; isolated on one GPU it took
+26.6 us against mk_tile 23.1 plus pv_amax 6.4, and the five-step graph 132.5 against 151.4 us.
+DSV41_SPEC_PREVERIFY_FAST=1 (default on since 13.ar.627; with DSV41_SPEC_PREVERIFY_FUSED) overlaps the independent rest work:
+the verify tables run on side1 under the Markov chain, the draft-id copy on side2 under rows/hash, lookup 0 on side1
+and lookup 1 on side2 with the norm on the main stream, all joined before the tail graph ends; the pv_amax gather of
+self.vecs (unused by mk_tile/mk_pair) is skipped. Same values written, fewer launches on the critical path.
+
 Built with nvcc into a cached .so and called through ctypes, the way engram_pre_norm.py builds (no ninja,
 no C++ ABI); each rank builds in its own directory under DSV41_SPEC_PV_BUILD_DIR (default
 /tmp/sx_draft_impl/build/preverify_fused).
@@ -555,7 +566,179 @@ __global__ void __launch_bounds__(MKT_T) mk_tile(const float* __restrict__ A, co
   }
 }
 
+// ---- DSV41_SPEC_MARKOV_FUSED (default off): mk_tile plus the logits add, argmax and next row ----
+// The shared-memory tile product of mk_tile; the logits of the same slab are prefetched into shared memory
+// with the weight slab by cp.async (4-byte copies, fp32 logits), so the add sees no extra HBM latency. In the
+// half-0 thread that has the row's value v: slog[r] = fp32(logits[r]) + v (one fp32 add, the same bits as
+// pv_amax), torch.argmax's rule (first maximal value, first NaN), and dt[0] from a 64-bit atomicMax key
+// (NaN category on top, smaller index in the higher low bits). No pv_amax launch and no mv round trip in the
+// launch path; mv is written only when the pointer is not null (the selftest).
+__device__ __forceinline__ unsigned long long pv_key(float v, int idx) {
+  unsigned int b = __float_as_uint(v);
+  unsigned int ord;
+  if (isnan(v)) ord = 0xFFFFFFFFu;
+  else {
+    if (v == 0.0f) b = 0u;                    // -0 and +0 are equal: same key, index breaks the tie
+    ord = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+  }
+  return ((unsigned long long)ord << 32) | (unsigned long long)(0xFFFFFFFFu - (unsigned int)idx);
+}
+
+__global__ void __launch_bounds__(MKT_T) mk_tile_fused(
+    const float* __restrict__ A, const float* __restrict__ MW1, const int64_t* __restrict__ idx_ptr,
+    const void* __restrict__ lg, float* __restrict__ slog, int64_t* __restrict__ dt,
+    float* __restrict__ mv, unsigned long long* __restrict__ key, int* __restrict__ ticket,
+    int V, int K, int lg_f32) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  __shared__ float sv[4];
+  __shared__ int si[4];
+  __shared__ int sn[4];
+  __shared__ int slast;
+  __shared__ float slg[MKT_NBUF][MKT_SLAB];
+  constexpr int K4 = 64;
+  constexpr int SB = (K4 + MKT_PADW) * 16;
+  float* xs = reinterpret_cast<float*>(smem + MKT_NBUF * MKT_SLAB * SB);
+  const int tid = threadIdx.x, pair = tid >> 1, half = tid & 1, pairs = MKT_T >> 1;
+  const int lane = tid & 31, warp = tid >> 5;
+  {
+    const float* x = MW1 + (*idx_ptr) * K;
+    for (int i = tid; i < K4; i += MKT_T) reinterpret_cast<float4*>(xs)[i] = reinterpret_cast<const float4*>(x)[i];
+  }
+  __syncthreads();
+  const int per = (V + (int)gridDim.x - 1) / (int)gridDim.x;
+  const int r_lo = min(V, (int)blockIdx.x * per), r_hi = min(V, r_lo + per);
+  const int nslab = (r_hi - r_lo + MKT_SLAB - 1) / MKT_SLAB;
+  const unsigned char* sbase = smem;
+  auto issue = [&](int s) {
+    const int buf = s % MKT_NBUF;
+    const int r0 = r_lo + s * MKT_SLAB, rows = min(MKT_SLAB, r_hi - r0);
+    const float4* src = reinterpret_cast<const float4*>(A + (size_t)r0 * 256);
+    const int n4 = rows * K4;
+    for (int idx = tid; idx < n4; idx += MKT_T) {
+      const int row = idx >> 6, c = idx & 63;
+      const uint32_t dst = (uint32_t)__cvta_generic_to_shared(sbase + (buf * MKT_SLAB + row) * SB + c * 16);
+      mkt_cp16(dst, src + idx);
+    }
+    if (lg_f32) {
+      const float* lgrow = reinterpret_cast<const float*>(lg) + r0;
+      for (int r = tid; r < rows; r += MKT_T) {
+        const uint32_t sdst = (uint32_t)__cvta_generic_to_shared(&slg[buf][r]);
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"(sdst), "l"((uint64_t)(lgrow + r)) : "memory");
+      }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+  };
+  int issued = 0;
+  for (; issued < nslab && issued < MKT_NBUF; ++issued) issue(issued);
+  const float4* x4 = reinterpret_cast<const float4*>(xs) + half;
+  float4 xr[32];
+  if constexpr (MKT_XR) {
+#pragma unroll
+    for (int m = 0; m < 32; ++m) xr[m] = x4[2 * m];
+  }
+  float bv = NEG_INF;
+  int bi = 0, nn = V;
+  for (int done = 0; done < nslab; ++done) {
+    if (done + MKT_NBUF <= nslab) asm volatile("cp.async.wait_group %0;" :: "n"(MKT_NBUF - 1) : "memory");
+    else asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    const int buf = done % MKT_NBUF;
+    const int r0 = r_lo + done * MKT_SLAB, rows = min(MKT_SLAB, r_hi - r0);
+    for (int row0 = pair; row0 < MKT_SLAB; row0 += pairs) {
+      const int row = row0 < rows ? row0 : 0;
+      const float4* a4 = reinterpret_cast<const float4*>(sbase + (buf * MKT_SLAB + row) * SB) + half;
+      float c[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int m0 = 0; m0 < 32; m0 += MKT_U) {
+        float4 a[MKT_U], x[MKT_U];
+#pragma unroll
+        for (int q = 0; q < MKT_U; ++q) { a[q] = a4[2 * (m0 + q)]; if constexpr (MKT_XR) x[q] = xr[m0 + q]; else x[q] = x4[2 * (m0 + q)]; }
+#pragma unroll
+        for (int q = 0; q < MKT_U; ++q) {
+          c[0] = fmaf(a[q].x, x[q].x, c[0]); c[1] = fmaf(a[q].y, x[q].y, c[1]);
+          c[2] = fmaf(a[q].z, x[q].z, c[2]); c[3] = fmaf(a[q].w, x[q].w, c[3]);
+        }
+      }
+      float tt[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) tt[q] = __fadd_rn(c[q], __shfl_xor_sync(0xffffffffu, c[q], 1));
+      const float v = __fadd_rn(__fadd_rn(tt[0], tt[2]), __fadd_rn(tt[1], tt[3]));
+      if (half == 0 && row0 < rows) {
+        const int r = r0 + row0;
+        if (mv != nullptr) mv[r] = v;
+        // logits prefetched with the weight slab (fp32 driver); bf16 falls back to the global read
+        const float lgv = lg_f32 ? slg[buf][row0] : pv_lg(lg, r, 0);
+        const float s = __fadd_rn(v, lgv);
+        slog[r] = s;
+        if (isnan(s)) nn = min(nn, r);
+        if (pv_better(s, r, bv, bi)) { bv = s; bi = r; }
+      }
+    }
+    __syncthreads();
+    if (issued < nslab) {
+      issue(issued);
+      ++issued;
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    float ov = __shfl_down_sync(0xffffffffu, bv, off);
+    int oi = __shfl_down_sync(0xffffffffu, bi, off);
+    if (pv_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    nn = min(nn, __shfl_down_sync(0xffffffffu, nn, off));
+  }
+  if (lane == 0) { sv[warp] = bv; si[warp] = bi; sn[warp] = nn; }
+  __syncthreads();
+  nn = sn[0];
+  for (int w = 1; w < 4; ++w) nn = min(nn, sn[w]);
+  if (warp == 0) {
+    bv = lane < 4 ? sv[lane] : NEG_INF;
+    bi = lane < 4 ? si[lane] : V;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float ov = __shfl_down_sync(0xffffffffu, bv, off);
+      int oi = __shfl_down_sync(0xffffffffu, bi, off);
+      if (pv_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) {
+      unsigned long long k = (nn < V) ? pv_key(__int_as_float(0x7fc00000), nn) : pv_key(bv, bi);
+      atomicMax(key, k);
+    }
+  }
+  if (tid == 0) {
+    __threadfence();
+    slast = atomicAdd(ticket, 1) == (int)gridDim.x - 1;
+  }
+  __syncthreads();
+  if (!slast) return;
+  __threadfence();
+  if (tid == 0) {
+    unsigned long long k = *key;
+    int i = (int)(0xFFFFFFFFu - (unsigned int)k);
+    dt[0] = (int64_t)i;
+    *key = 0ULL;
+    *ticket = 0;
+  }
+}
+
+static int mk_tile_fused_init_one() {
+  return (int)cudaFuncSetAttribute(mk_tile_fused, cudaFuncAttributeMaxDynamicSharedMemorySize, MKT_SMEM);
+}
+
 extern "C" {
+
+int mk_tile_fused_init(void) {
+  return mk_tile_fused_init_one();
+}
+
+int mk_tile_fused_launch(const void* A, const void* MW1, const void* idx, const void* lg,
+                         void* slog, void* dt, void* mv, void* key, void* ticket,
+                         int V, int K, int blocks, int lg_f32, const void* stream) {
+  mk_tile_fused<<<blocks, MKT_T, (size_t)MKT_SMEM, (cudaStream_t)stream>>>(
+      (const float*)A, (const float*)MW1, (const int64_t*)idx, lg, (float*)slog, (int64_t*)dt,
+      (float*)mv, (unsigned long long*)key, (int*)ticket, V, K, lg_f32);
+  return (int)cudaGetLastError();
+}
 
 int mk_tile_init(void) {   // the dynamic shared memory size, set once when the module loads
   return (int)cudaFuncSetAttribute(mk_tile, cudaFuncAttributeMaxDynamicSharedMemorySize, MKT_SMEM);
@@ -727,8 +910,14 @@ def build(verbose=False):
     lib.mk_tile_init.restype = i
     lib.mk_tile_launch.argtypes = [v] * 4 + [i] * 2 + [v]
     lib.mk_tile_launch.restype = i
+    lib.mk_tile_fused_init.argtypes = []
+    lib.mk_tile_fused_init.restype = i
+    lib.mk_tile_fused_launch.argtypes = [v] * 9 + [i] * 4 + [v]
+    lib.mk_tile_fused_launch.restype = i
     if lib.mk_tile_init() != 0:
         raise RuntimeError("preverify_fused: mk_tile_init failed")
+    if lib.mk_tile_fused_init() != 0:
+        raise RuntimeError("preverify_fused: mk_tile_fused_init failed")
     _LIB = lib
     return lib
 
@@ -749,6 +938,13 @@ class PreVerifyFused:
         self.markov_kernel = int(markov_kernel)
         assert self.markov_kernel in (0, 1, 2, 3), "DSV41_SPEC_MARKOV_KERNEL: 0, 1 or 3 (exact), 2 (fast order)"
         self.rest_fused = bool(rest_fused)
+        self.fast = self.rest_fused and os.environ.get("DSV41_SPEC_PREVERIFY_FAST", "1") == "1"
+        self.side1 = self.side2 = None
+        if self.fast:
+            self.side1 = torch.cuda.Stream(device=pre.dt.device)
+            self.side2 = torch.cuda.Stream(device=pre.dt.device)
+            print("[preverify-fused] fast rest schedule (DSV41_SPEC_PREVERIFY_FAST=1): tables and draft-id copy "
+                  "on side streams, Engram lookups parallel with the norm", flush=True)
         self.lib = build()
         dev = pre.dt.device
         self.K = int(pre.mw1.shape[1])
@@ -765,6 +961,8 @@ class PreVerifyFused:
         self.ticket = torch.zeros(pre.n_draft, dtype=torch.int32, device=dev)
         self.launches = 0
         self.mk_blocks = 0
+        self.markov_fused = False
+        self.markov_tile = False
         if self.markov_kernel:
             assert self.K == 256, "mk_step and mk_exact are written for a 256-wide markov embedding"
             # mk_exact: 64 rows a block pass; mk_step: 128 rows a block pass. Four passes over the head a block.
@@ -777,8 +975,14 @@ class PreVerifyFused:
                 # (0 restores mk_pair); the same arithmetic
                 self.markov_tile = os.environ.get("DSV41_SPEC_MARKOV_TILE", "1") != "0"
                 if self.markov_tile:
-                    print("[preverify-fused] markov product: shared-memory tile kernel (DSV41_SPEC_MARKOV_TILE=1)", flush=True)
                     self.mk_blocks = max(1, min(-(-self.V // 128), torch.cuda.get_device_properties(dev).multi_processor_count))
+                    self.markov_fused = os.environ.get("DSV41_SPEC_MARKOV_FUSED", "1") == "1"
+                    if self.markov_fused:
+                        self.mkey = torch.zeros(pre.n_draft, dtype=torch.uint64, device=dev)
+                        print("[preverify-fused] markov product: fused tile kernel with add/argmax (logits prefetched, "
+                              "atomic finalize; DSV41_SPEC_MARKOV_FUSED=1)", flush=True)
+                    else:
+                        print("[preverify-fused] markov product: shared-memory tile kernel (DSV41_SPEC_MARKOV_TILE=1)", flush=True)
             else:
                 self.markov_tile = False
             self.mpart = torch.empty(pre.n_draft, self.mk_blocks, 12, dtype=torch.uint8, device=dev)
@@ -853,13 +1057,22 @@ class PreVerifyFused:
         logits = pre.logits
         idx = pre.anchor                                  # step 0 reads the anchor's row
         for j in range(n_draft):
+            if self.markov_fused:
+                _check(lib.mk_tile_fused_launch(
+                    self._p(pre.mw2), self._p(pre.mw1), self._p(idx), self._p(logits[j]), self._p(pre.slog[j]),
+                    self._p(pre.dt[j:j + 1]), ctypes.c_void_p(0), self._p(self.mkey[j:j + 1]),
+                    self._p(self.mticket[j:j + 1]), V, K, self.mk_blocks, self.lg_f32, stream), "markov fused")
+                idx = pre.dt[j:j + 1]
+                continue
             if self.markov_tile:
                 _check(lib.mk_tile_launch(self._p(pre.mw2), self._p(pre.mw1), self._p(idx), self._p(self.mv), V,
                                           self.mk_blocks, stream), "markov product (tile)")
             else:
                 _check(lib.mk_pair_launch(self._p(pre.mw2), self._p(pre.mw1), self._p(idx), self._p(self.mv), V, K,
                                           self.mk_blocks, stream), "markov product")
-            nxt = self.vecs[j + 1] if j + 1 < n_draft else None
+            # mk_pair and mk_tile read the MW1 row themselves from dt; self.vecs is otherwise unused (and under
+            # the fast schedule the gather tail is skipped: the same dt and slog bits)
+            nxt = self.vecs[j + 1] if (j + 1 < n_draft and not self.fast) else None
             _check(lib.pv_amax_launch(
                 self._p(self.mv), self._p(logits[j]), self._p(pre.slog[j]), self._p(pre.dt[j:j + 1]), self._p(pre.mw1),
                 self._p(nxt) if nxt is not None else ctypes.c_void_p(0),
@@ -951,8 +1164,54 @@ class PreVerifyFused:
         if pre.pin_dt is not None:
             pre.pin_dt.copy_(pre.dt, non_blocking=True)
 
+    def _rest_fused_fast(self):
+        """DSV41_SPEC_PREVERIFY_FAST: the same values as _rest_fused, with the independent work overlapped.
+        side1: tables (started in launch() under the Markov chain), then lookup 0; side2: draft-id copy under
+        the rows/hash kernel, then lookup 1; main: rows/hash, norm. Joined before the tail graph ends."""
+        from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
+        from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
+        pre, lib, n_draft = self.pre, self.lib, self.pre.n_draft
+        cur = torch.cuda.current_stream()
+        stream = self._p(cur.cuda_stream)
+        s1, s2 = self.side1, self.side2
+        used2 = False
+        if pre.pin_dt is not None:                     # dt is complete after the Markov chain on cur
+            s2.wait_stream(cur)
+            with torch.cuda.stream(s2):
+                pre.pin_dt.copy_(pre.dt, non_blocking=True)
+            used2 = True
+        h = pre.spec_eg.hasher
+        _check(lib.pv_rows_hash_launch(
+            self._p(pre.anchor), self._p(pre.dt), self._p(pre.prefix), self._p(pre.plen), self._p(h.token_map),
+            self._p(h.multipliers), self._p(h.primes), self._p(h.offsets), self.pad_id, self.n, n_draft,
+            self.count, pre.prep.ids.numel(), self.layers, self.heads, self._p(pre.prep.ids), self._p(self.hptr),
+            min(1024, self.count * self.layers * self.cols), stream), "rows/hash")
+        for k, (i, shard, out) in enumerate(self.lookups):
+            side = s1 if (k & 1) == 0 else s2
+            side.wait_stream(cur)                      # hcols ready after rows/hash
+            with torch.cuda.stream(side):
+                engram_gather_peer(self.hcols[i], out, shard.w_bias, shard.s_bias, shard.starts, shard.dim,
+                                   FP8_BLOCK_SIZE, mxfp4=shard.mxfp4)
+            if side is s2:
+                used2 = True
+        _check(lib.pv_norm_launch(
+            self._p(self.emb), self._p(pre.prep.ids), self._p(self.g), self.eps, self.N, self._p(pre.prep.x),
+            self._p(pre.prep.zeros_R), self._p(self.ax) if self.ax is not None else ctypes.c_void_p(0),
+            self._p(self.aR) if self.aR is not None else ctypes.c_void_p(0), self.N, self.HC, self.count,
+            stream), "norm")
+        cur.wait_stream(s1)
+        if used2:
+            cur.wait_stream(s2)
+
     def launch(self):
         """Replaces PreVerify._launch inside the tail graph."""
+        if self.fast:
+            # verify tables depend only on pos_dev (written by the draft head graph): start them on side1
+            # after the stages queued on cur, so they run under the Markov chain
+            cur = torch.cuda.current_stream()
+            self.side1.wait_stream(cur)
+            with torch.cuda.stream(self.side1):
+                self.pre.prep.tables.run_dev(self.pre.pos_dev)
         if self.markov_kernel == 3:
             self._markov_pair()
         elif self.markov_kernel:
@@ -962,7 +1221,10 @@ class PreVerifyFused:
         else:
             self._markov_torch()
         if self.rest_fused:
-            self._rest_fused()
+            if self.fast:
+                self._rest_fused_fast()
+            else:
+                self._rest_fused()
         else:
             self._rest_torch()
         self.launches += 1
@@ -1066,7 +1328,79 @@ def _selftest():
     bad += _selftest_hash(lib)
     _selftest_markov(lib)
     bad += _selftest_markov_exact(lib)
+    bad += _selftest_markov_fused(lib)
     return bad
+
+
+def _selftest_markov_fused(lib):
+    """mk_tile_fused against torch.mv + add + argmax on the real head (fp32 and bf16 logits) and edge rows."""
+    import json
+    from safetensors import safe_open
+    torch.manual_seed(11)
+    dev = torch.device("cuda")
+    ckpt = "/opt/dlami/nvme/saboxu/models/DeepSeek-V4.1-Flash-1017"
+    idx_map = json.load(open(os.path.join(ckpt, "model.safetensors.index.json")))["weight_map"]
+    with safe_open(os.path.join(ckpt, idx_map["mtp.2.markov_head.head.weight"]), "pt") as h:
+        A = h.get_slice("mtp.2.markov_head.head.weight")[:].to(dev).float().contiguous()
+    with safe_open(os.path.join(ckpt, idx_map["mtp.2.markov_head.embed.weight"]), "pt") as h:
+        MW1 = h.get_slice("mtp.2.markov_head.embed.weight")[:].to(dev).float().contiguous()
+    m, K = A.shape
+    V = m
+    blocks = max(1, min(-(-m // 128), torch.cuda.get_device_properties(dev).multi_processor_count))
+    P = lambda t: ctypes.c_void_p(t)
+    s = torch.cuda.current_stream().cuda_stream
+    mv = torch.empty(V, device=dev)
+    ticket = torch.zeros(1, dtype=torch.int32, device=dev)
+    key = torch.zeros(1, dtype=torch.uint64, device=dev)
+    words = total = bad_arg = bad_ticket = bad_mv = 0
+    for t in range(12):
+      idx = torch.randint(0, MW1.shape[0], (1,), device=dev)
+      lg = (torch.randn(V, device=dev) * 4).bfloat16().contiguous()
+      lg_in = lg.float() if t % 2 else lg
+      ref = torch.add(lg_in.float(), torch.mv(A, MW1[idx[0]]))
+      slog = torch.empty(V, device=dev)
+      dt = torch.zeros(1, dtype=torch.int64, device=dev)
+      ticket.zero_(); key.zero_(); mv.zero_()
+      _check(lib.mk_tile_fused_launch(P(A.data_ptr()), P(MW1.data_ptr()), P(idx.data_ptr()),
+          P(lg_in.data_ptr()), P(slog.data_ptr()), P(dt.data_ptr()), P(mv.data_ptr()), P(key.data_ptr()),
+          P(ticket.data_ptr()), V, K, blocks, t % 2, P(s)), "mk_tile_fused", sync=True)
+      words += int((slog.view(torch.int32) != ref.view(torch.int32)).sum()); total += V
+      bad_mv += int((mv.view(torch.int32) != torch.mv(A, MW1[idx[0]]).view(torch.int32)).sum() != 0)
+      bad_arg += int(dt[0]) != int(torch.argmax(ref))
+      bad_ticket += int(ticket[0]) != 0 or int(key[0]) != 0
+    print("markov fused kernel on the real head: slog words differing %d of %d; argmax differs %d of 12; "
+          "mv mismatch steps %d; ticket/key nonzero %d" % (words, total, bad_arg, bad_mv, bad_ticket))
+    idx2 = torch.randint(0, MW1.shape[0], (1,), device=dev)
+    mv_ref = torch.mv(A, MW1[idx2[0]])
+    base_lg = torch.randn(V, device=dev)
+    edge_cases = {
+        "nan_mid": torch.where(torch.arange(V, device=dev) == 50000,
+                               torch.tensor(float("nan"), device=dev), base_lg),
+        "nan_first": torch.where(torch.arange(V, device=dev) == 7,
+                                 torch.tensor(float("nan"), device=dev), base_lg),
+        "all_neg_inf": torch.full((V,), float("-inf"), device=dev),
+        "tie": -mv_ref,
+    }
+    bad_edge = 0
+    for name, lg2 in edge_cases.items():
+      ref2 = torch.add(lg2, mv_ref)
+      slog2 = torch.empty(V, device=dev)
+      dt2 = torch.zeros(1, dtype=torch.int64, device=dev)
+      ticket.zero_(); key.zero_(); mv.zero_()
+      _check(lib.mk_tile_fused_launch(P(A.data_ptr()), P(MW1.data_ptr()), P(idx2.data_ptr()),
+          P(lg2.data_ptr()), P(slog2.data_ptr()), P(dt2.data_ptr()), P(mv.data_ptr()), P(key.data_ptr()),
+          P(ticket.data_ptr()), V, K, blocks, 1, P(s)), "mk_tile_fused edge", sync=True)
+      if name.startswith("nan"):
+        sl_ok = bool((torch.isnan(slog2) == torch.isnan(ref2)).all())
+        fin = ~torch.isnan(ref2)
+        sl_ok = sl_ok and bool((slog2.view(torch.int32)[fin] == ref2.view(torch.int32)[fin]).all())
+      else:
+        sl_ok = torch.equal(slog2, ref2)
+      ok = (sl_ok and int(dt2[0]) == int(torch.argmax(ref2))
+            and int(ticket[0]) == 0 and int(key[0]) == 0)
+      bad_edge += not ok
+    print("markov fused edge cases: %d of %d differ" % (bad_edge, len(edge_cases)))
+    return int(words != 0 or bad_arg != 0 or bad_ticket != 0 or bad_mv != 0 or bad_edge != 0)
 
 
 def _selftest_markov_exact(lib):

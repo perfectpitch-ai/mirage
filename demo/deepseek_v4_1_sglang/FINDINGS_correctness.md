@@ -28526,3 +28526,36 @@ flipping the default selection (the same code path was gated).
 
 **Why it could be wrong.** One B-only run against the previous default's single run; the block/verify median and p90
 all moved ~70 us, consistent with each other.
+
+### 13.ar.627 Fused Markov product+argmax and overlapped preverify rest (MARKOV_FUSED + PREVERIFY_FAST), default on; B-only 886.07 tok/s against 876.08
+
+**What was measured.** (1) `DSV41_SPEC_MARKOV_FUSED=1` (preverify_fused.py, only with MARKOV_KERNEL=3 and MARKOV_TILE=1):
+`mk_tile_fused` folds the logits add, first-max/NaN argmax and next-row gather into the Markov product kernel;
+each slab's fp32 logits are prefetched into shared memory with 4-byte `cp.async` alongside the weight slab and the
+cross-block argmax uses an atomicMax-key finalize. Isolated: mk_tile 23.13 + pv_amax 6.38 us = 29.51 us vs fused
+26.58 us; five-step Markov graph 132.54 vs 151.38 us (-18.84 us/block). Bit-exact on the real head (0 of 1,551,360
+slog words, argmax 0/12, mv 0; NaN/tie/inf edges 0/4; fp32 and bf16). (2) `DSV41_SPEC_PREVERIFY_FAST=1`: overlaps
+the independent rest work with side streams (tables under the Markov chain, pin_dt copy under rows/hash, lookup 0/1
+on side streams, norm on main, unused vecs gather skipped), same values.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.626 (reference) | 876.08 | 4.7994 ms | 4.8361 ms | 4.0179 ms | 0.4832 ms |
+| plus MARKOV_FUSED + PREVERIFY_FAST | 886.07 | 4.7593 ms | 4.8000 ms | 4.0172 ms | 0.4388 ms |
+
+Run `runs/native_bonly_markov_fused_preverify_fast_20261215T104233Z` (model `e2e40_fmlalink_p1zzx3rf.SBV8PG`),
+qualified (`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +1.14 percent, block median
+-40.1 us, p90 -36.1 us, draft median -44.4 us (matches the isolated -18.8 us Markov plus the ~20-25 us preverify
+overlap), verify flat (-0.7 us).
+
+**Correctness (both switches on).** Module selftest rc=0 (fused real-head bit-exact + edge cases); full gate rc=0:
+560 IDs equal to the serial prefix, 424/650, 130 blocks (`e2e40_fmlalink_1c4idc7p.xSkGfW`); strict80 80/80 all-rank
+blocks rc=0 (`e2e40_fmlalink_wbkhwidn.zs1Bqm`); legacy dumps 8425/8425 byte-identical. Default build not re-gated
+after flipping the default selection (the same code paths were gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the draft median moved by the
+predicted amount.
