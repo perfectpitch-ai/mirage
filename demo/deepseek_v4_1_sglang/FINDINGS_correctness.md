@@ -28593,3 +28593,43 @@ was gated).
 
 **Why it could be wrong.** One B-only run against the previous default's single run; the draft-median shift is
 explained as span accounting, and block median/p90 both moved consistently.
+
+### 13.ar.629 Relaxed hc_post_combine end counter (HCP_FAST_END), default on; B-only 893.95 tok/s against 892.93
+
+**What was measured.** `hc_post_combine.cuh`: under `HCP_FAST_END` the fallback four-task `hc_post_combine_task`
+publishes its node counter with `red.relaxed.gpu.global.add` instead of `red.release.gpu.global.add`, dropping the
+release fence after the x/R' stores (next-kernel visibility is covered by the kernel/PDL boundary; in the current
+static graphs no attention hc_post counter has a consumer). The template `#error` now rejects only `HCP_FAST_REARM`
+(so `HCP_FAST_END` compiles and leaves `hc_post_combine_one_task` release). `dsv41_static_layer.py` strips the flag
+from the engram/head MoE builds (layers 0, 13, 39) for both `-DHCP_FAST_END` and `-DHCP_FAST_END=...`; the driver
+`e2e_decode.py` adds `-DHCP_FAST_END=1` by default (`DSV41_STATIC_HCP_FAST_END=0` turns it off).
+
+**Stamp comparison (layer 10, HCP_VPOLL on vs plus FAST_END).** Release segment slot11->12: attention 0.512 ->
+0.032 us (-0.48), MoE 0.448 -> 0.000 us (-0.45). Attention hc_post_combine landing->task end 3.62 -> 3.17, task
+duration 10.18 -> 9.76, node end relative 10.56 -> 10.22 (p90 10.91 -> 10.62); MoE landing->task end 3.01 -> 2.53,
+task duration 14.94 -> 14.53, node end relative 24.50 -> 23.98 (p90 28.26 -> 26.66). Predicted 32-37 us/block.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.628 (reference) | 892.93 | 4.7168 ms | 4.7556 ms | 3.9788 ms | 0.4785 ms |
+| plus HCP_FAST_END (this entry) | 893.95 | 4.7091 ms | 4.7574 ms | 3.9662 ms | 0.4848 ms |
+
+Run `runs/native_bonly_hcp_fast_end_20261215T130306Z` (model `e2e40_fmlalink_fa2purt0.9A0KE2`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +0.11 percent, block median -7.6 us,
+verify median -12.6 us, p90 +1.8 us (noise), draft +6.3 us (span accounting). Much smaller than the 32-37 us stamp
+estimate: the release fence was mostly hidden behind other waits; only ~8 us shows in the block median. A first
+timing attempt (`native_bonly_hcp_fast_end_20261215T121849Z`) was INVALID (rc=1) because the runner passed
+`-DHCP_FAST_END=1` while `dsv41_static_layer.py` stripped only the exact no-value spelling, tripping the
+`engram_gate.cuh` `#error`; the strip now matches both spellings and the window was rerun.
+
+**Correctness (`-DHCP_FAST_END=1`).** Full gate rc=0: 560 IDs equal serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink__vjocofp.Avhsvj`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks rc=0
+(`e2e40_fmlalink_496vrh46.TKjz5r`); switch-off PTX byte-identical (attn10 `697de894...`, moe10 `d60f1024...`).
+Default build not re-gated after flipping the default selection (the same code path was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the tok/s gain is 0.11 percent
+and the block median moved 7.6 us out of a 32-37 us stamp estimate.

@@ -141,6 +141,14 @@ for _name, _flag in (("DSV41_STATIC_FP8_PREFETCH_LATE", "-DFP8_PREFETCH_LATE=2")
     if os.environ.get(_name, "1") != "0" and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
         os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
 
+#   DSV41_STATIC_HCP_FAST_END  hc_post_combine.cuh: the fallback four-task combine publishes its node counter with
+#                              red.relaxed instead of red.release (the kernel/PDL boundary orders next-kernel
+#                              visibility; driver strips it from the engram/head MoE builds) (13.ar.629; default on,
+#                              0 turns it off).
+for _name, _flag in (("DSV41_STATIC_HCP_FAST_END", "-DHCP_FAST_END=1"),):
+    if os.environ.get(_name, "1") != "0" and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
+        os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
+
 import torch
 import numpy as _np
 

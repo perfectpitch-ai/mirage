@@ -954,8 +954,8 @@ __device__ HC_TASK_INLINE void hc_post_combine_one_task(
 #if defined(STATIC_X_FLAG)
 #error "hc_post_combine_one_task: not with STATIC_X_FLAG (H1)"
 #endif
-#if defined(HCP_FAST_END) || defined(HCP_FAST_REARM)
-#error "hc_post_combine_one_task: not with HCP_FAST_END / HCP_FAST_REARM"
+#if defined(HCP_FAST_REARM)
+#error "hc_post_combine_one_task: not with HCP_FAST_REARM"
 #endif
   int const v = threadIdx.x, lane = v & 31;
   // R and gamma of the four parts into L1 ahead of their use (a prefetch holds no

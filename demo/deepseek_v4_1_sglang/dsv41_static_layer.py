@@ -1275,8 +1275,8 @@ class StaticMoE(MhcMixin):
         # kernel keeps the validated default reset -- REARM is documented as unsafe for buffers with several readers
         # (config.cuh), and the MoE's mHC/hc and exchange have several.
         if engram or head:   # the gate / the head's GEMM waits on the post's counter: a release (tasks/engram_gate.cuh)
-            fast = "-DHCP_FAST_END" in flags
-            flags = [f for f in flags if f != "-DHCP_FAST_END"]
+            fast = any(f == "-DHCP_FAST_END" or f.startswith("-DHCP_FAST_END=") for f in flags)
+            flags = [f for f in flags if not (f == "-DHCP_FAST_END" or f.startswith("-DHCP_FAST_END="))]
             if fast and os.environ.get("DSV41_FAST_REARM", "0") != "0":   # (11-20) its early re-arm only
                 flags.append("-DHCP_FAST_REARM")
         if head:   # its GEMM tasks behind the experts prefill their weights before the wait; the post's x (generic stores)
@@ -2120,7 +2120,8 @@ class StaticFusedLayer:
             # C: no start wait (each CTA polls the previous layer's x flag before the first task that reads x) and
             # no HCP_FAST_END/HCP_FAST_REARM (they #error with STATIC_X_FLAG: the fast end re-arms the ring that
             # the flag protocol needs intact). Losing the fast re-arm is the price of the flag.
-            flags = [f for f in flags if f not in ("-DHCP_FAST_END", "-DHCP_FAST_REARM")]
+            flags = [f for f in flags if f not in ("-DHCP_FAST_END", "-DHCP_FAST_REARM")
+                     and not f.startswith(("-DHCP_FAST_END=", "-DHCP_FAST_REARM="))]
             flags += ["-DSTATIC_X_FLAG", "-DSTATIC_NO_START_BARRIER"]
         self.flags = flags
         # Cluster placement and balance can reorder queues after the fused plan is assembled.
