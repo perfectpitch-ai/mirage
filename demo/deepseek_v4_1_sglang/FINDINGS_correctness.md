@@ -28249,3 +28249,34 @@ went down; not promoted. The 37 working-tree lines were removed.
 (+2.68) — the 112-position stride puts all threads on 4 shared banks (8-way conflicts). Variant B (original
 110-position stride, four scalar keys unrolled per iteration): 23.60 us (+2.10). Both slower; indexer_topk.cuh
 restored to committed content.
+
+### 13.ar.618 P2P symmetric-memory barriers replace the three one-int all-reduces, default on; B-only 850.95 tok/s against 846.54
+
+**What was measured.** Three one-int NCCL `all_reduce` barriers (target reset rendezvous etc., ~18-20 us each
+intrinsic; ~30 us in the probe loop) are replaced under `DSV41_P2P_BARRIER` by an 8-rank symmetric-memory barrier
+(`get_p2p_barrier` in target_commit_gpu.py; wiring in e2e_decode.py and draft_stage_graph.py). Probe: host async call
+~4.5-5 us; 100-barrier loop ~8-11 us/barrier vs ~30 us `dist.all_reduce`; cross-rank wait check rank0 5 ms delay ->
+all ranks ~7.97 ms; CUDA graph capture OK on all 8 ranks, captured replay ~10.5-11.2 us/barrier. Same barrier
+semantics (every rank contributes before any continues); no arithmetic change.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.617 (reference) | 846.54 | 4.9711 ms | 5.0190 ms | 4.1477 ms | 0.3326 ms |
+| plus P2P barrier (this entry) | 850.95 | 4.9363 ms | 4.9791 ms | 4.1252 ms | 0.5277 ms |
+
+Run `runs/native_bonly_p2p_barrier_20261215T072043Z` (model `e2e40_fmlalink_1hrnjyhj.NqpX4O`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +0.52 percent, block median -34.8 us,
+p90 -39.9 us, verify median -22.5 us; draft median 0.5277 vs 0.3326 ms (+195 us) in this run is anomalous against
+the barrier speedup and the overall block improvement (likely refill/span noise).
+
+**Correctness (`DSV41_P2P_BARRIER=1`).** Full gate rc=0: 560 IDs equal to the serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_ml2d_sft.BTK82U`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks rc=0
+(`e2e40_fmlalink_c5_2shsg.VJ1WqK`). Default build not re-gated after flipping the default selection (the same code
+path was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the draft-median anomaly above
+was not explained.

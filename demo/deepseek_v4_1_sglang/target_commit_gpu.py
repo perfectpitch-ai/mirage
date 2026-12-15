@@ -435,3 +435,35 @@ class ArgmaxPlan:
         _qv_argmax_reduce[(self.rows,)](
             self.pval, self.pidx, self.pnan, self.out,
             T=self.rows, NCH=self.nch, NPAD=self.npad, num_warps=1)
+
+
+# ----------------------------------------------------------------------------
+# DSV41_P2P_BARRIER (default on since 13.ar.618; 0 restores dist.all_reduce): the three one-int barrier all-reduces in the
+# block (draft reset rendezvous, draft->target rendezvous, target->verify rendezvous)
+# replaced by a stream-ordered symmetric-memory barrier kernel on a dedicated
+# signal-pad allocation. Same barrier semantics: the preceding work on this rank's
+# stream is ordered before arrival, and no rank continues until every rank has
+# arrived. Allocated lazily once (outside graph capture) with a small symmetric
+# buffer; per-channel barrier calls follow the current torch CUDA stream and are
+# graph-capturable.
+class P2PBarrier:
+    def __init__(self, group_name, device):
+        from torch._C._distributed_c10d import _SymmetricMemory
+        self.buf = _SymmetricMemory.empty_strided_p2p((256,), (1,), torch.uint8, device, group_name)
+        self.hdl = _SymmetricMemory.rendezvous(self.buf)
+
+    def barrier(self, channel=0):
+        self.hdl.barrier(int(channel))
+
+
+_P2P_BARRIERS = {}
+
+
+def get_p2p_barrier(group, device):
+    gname = group.group_name
+    key = (gname, str(device))
+    b = _P2P_BARRIERS.get(key)
+    if b is None:
+        b = P2PBarrier(gname, device)
+        _P2P_BARRIERS[key] = b
+    return b

@@ -3098,6 +3098,12 @@ def _pdl_edges(g, *, cross_layer_edges=0, verify_argmax=False) -> None:
         log("[pdl] failed (%r)" % (e,))
 
 
+def _p2p_barrier():
+    """DSV41_P2P_BARRIER (default on since 13.ar.618; 0 restores dist.all_reduce): the process's symmetric-memory barrier handle (created once, outside capture)."""
+    from target_commit_gpu import get_p2p_barrier
+    return get_p2p_barrier(GROUP, dev)
+
+
 def _reset_step_modules(rendezvous=True):
     """Reset all executed target modules, on the current launch stream, before a whole-chain pass."""
     if _MOE_READY_SEND and not torch.cuda.is_current_stream_capturing():
@@ -3177,14 +3183,17 @@ def _reset_step_modules(rendezvous=True):
         # reset has, and the collective completes only when every rank contributed -- i.e. when every rank s reset is
         # done. The host barrier this replaces showed multi-millisecond spikes from rank skew (13.ar.252-254).
         if rendezvous:   # DSV41_SPEC_EAGER_GRAPHS=3: or by the caller right behind a replayed fill
-            _rdt = globals().get("_RST_RDV")
-            if _rdt is None:
-                _rdt = torch.zeros(1, dtype=torch.int32, device=dev)
-                globals()["_RST_RDV"] = _rdt
-            if WORLD > 1:
-                dist.all_reduce(_rdt, op=dist.ReduceOp.SUM)
+            if WORLD > 1 and os.environ.get("DSV41_P2P_BARRIER", "1") == "1":
+                _p2p_barrier().barrier(0)
             else:
-                torch.cuda.current_stream().synchronize()
+                _rdt = globals().get("_RST_RDV")
+                if _rdt is None:
+                    _rdt = torch.zeros(1, dtype=torch.int32, device=dev)
+                    globals()["_RST_RDV"] = _rdt
+                if WORLD > 1:
+                    dist.all_reduce(_rdt, op=dist.ReduceOp.SUM)
+                else:
+                    torch.cuda.current_stream().synchronize()
         _t2r = time.perf_counter()
         _t3r = _t2r
         if RANK == 0 and os.environ.get("DSV41_E2E_STEP_RESET_TIME"):
@@ -3294,9 +3303,12 @@ _EARLY_DRAFT = {"armed": False, "done": False}
 def _eager3_step_rendezvous():
     """DSV41_SPEC_EAGER_GRAPHS=3: the step reset's rank rendezvous (13.ar.255) for a replayed reset fill: the
     same all-reduce on the same tensor as _reset_step_modules, on the stream behind the fill."""
-    _rdt = globals()["_RST_RDV"]
     if WORLD > 1:
-        dist.all_reduce(_rdt, op=dist.ReduceOp.SUM)
+        if os.environ.get("DSV41_P2P_BARRIER", "1") == "1":
+            _p2p_barrier().barrier(3)
+        else:
+            _rdt = globals()["_RST_RDV"]
+            dist.all_reduce(_rdt, op=dist.ReduceOp.SUM)
     else:
         torch.cuda.current_stream().synchronize()
 
@@ -3306,12 +3318,15 @@ def _eager3_draft_rendezvous():
     all-reduce queued behind the draft graph: it completes only when every rank's draft graph (with its
     pre-verify tail, which reads the peers' Engram KV) is complete, so the step reset behind it -- the target
     modules' fill and the Engram KV's empty sentinel -- never runs while a peer still reads this rank's."""
-    _rd = globals().get("_EAGER3_DRAFT_RDV")
-    if _rd is None:
-        _rd = torch.zeros(1, dtype=torch.int32, device=dev)
-        globals()["_EAGER3_DRAFT_RDV"] = _rd
     if WORLD > 1:
-        dist.all_reduce(_rd, op=dist.ReduceOp.SUM)
+        if os.environ.get("DSV41_P2P_BARRIER", "1") == "1":
+            _p2p_barrier().barrier(2)
+        else:
+            _rd = globals().get("_EAGER3_DRAFT_RDV")
+            if _rd is None:
+                _rd = torch.zeros(1, dtype=torch.int32, device=dev)
+                globals()["_EAGER3_DRAFT_RDV"] = _rd
+            dist.all_reduce(_rd, op=dist.ReduceOp.SUM)
     else:
         torch.cuda.current_stream().synchronize()
 
@@ -3342,7 +3357,10 @@ def _eager_verify_head():
     """First nodes of the verify graph (DSV41_SPEC_EAGER_GRAPHS=2): what step() otherwise does on the host
     before the replay, in the same order."""
     if os.environ.get("DSV41_E2E_STEP_BARRIER") and WORLD > 1:
-        dist.all_reduce(_EAGER_BARRIER, op=dist.ReduceOp.SUM)
+        if os.environ.get("DSV41_P2P_BARRIER", "1") == "1":
+            _p2p_barrier().barrier(4)
+        else:
+            dist.all_reduce(_EAGER_BARRIER, op=dist.ReduceOp.SUM)
     _reset_step_modules()
 
 

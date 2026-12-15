@@ -49,7 +49,10 @@ class DraftStageGraph:
         if os.environ.get("DSV41_DRAFT_DEVICE_RESET", "0") == "1":
             # Reset fill completes before this rank contributes. Completion of
             # the allreduce onthecurrentstreammeansallranksresetbeforereplay.
-            if dist.is_initialized():
+            if os.environ.get("DSV41_P2P_BARRIER", "1") == "1" and dist.is_initialized():
+                from target_commit_gpu import get_p2p_barrier
+                get_p2p_barrier(dist.group.WORLD, self.device).barrier(1)
+            elif dist.is_initialized():
                 dist.all_reduce(self.reset_rendezvous,op=dist.ReduceOp.SUM)
             else:
                 torch.cuda.current_stream(self.device).synchronize()
