@@ -127,6 +127,15 @@ __host__ __device__ constexpr size_t it_cta_scratch_bytes(int tokens, int ktop,
 #ifndef IT_NO_DRY
 #define IT_NO_DRY (T == 1)
 #endif
+// (indexer top-k, 2026-12-15) IT_TOPK_FAST (default off), on top of the committed task: (1) the task runs its dry pass
+// whenever its token's scores are not complete yet (whether or not the runtime marks the task warm: the runtime skips
+// the dry pass at T > 1), so the code the real pass runs is fetched during the ~34 us the task waits for the scores;
+// (2) the fill loads the scores 16 B at a time with all of a thread's loads in flight; (3) the selection's two passes
+// read the keys 16 B at a time. The keys, the histograms, the threshold key and its above-count, and the position-ordered
+// compaction are the same as the default path's, bit for bit.
+#ifndef IT_TOPK_FAST
+#define IT_TOPK_FAST 0
+#endif
 #ifndef IT_SPIN_PRE_NS
 #define IT_SPIN_PRE_NS 0
 #endif
@@ -556,7 +565,7 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
   for (int pass = 0; pass < 2; pass++) {
     hist[tid] = 0; // 256 threads, 256 bins
     __syncthreads();
-    if (IT_SEL_VEC) { // 8 keys a load; the tail is the same scalar loop
+    if (IT_SEL_VEC || IT_TOPK_FAST) { // 8 keys a load; the tail is the same scalar loop
       uint4 const *const src = reinterpret_cast<uint4 const *>(keys);
       int const nw = n >> 3;
 #pragma unroll 1
@@ -842,7 +851,23 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
   __syncthreads(); // the shared memory may be the ring's of a GEMM before
   int *const out = idx + (size_t)t * KTOP;
 #pragma unroll 1
+#if IT_TOPK_FAST
+  __shared__ bool it_ready_s; // the token's scores complete: the real pass starts now, a dry pass would only delay it
+  if (tid == 0) {
+    bool ready = true;
+#pragma unroll 1
+    for (int sh = 0; sh < IS_SHARDS; ++sh) {
+      uint32_t const tgt = s_target > (uint32_t)sh ? (s_target - sh + IS_SHARDS - 1) / IS_SHARDS : 0u;
+      ready = ready && cnt_ld(s_cnt + t * IS_SHARDS + sh) >= tgt;
+    }
+    it_ready_s = ready;
+  }
+  __syncthreads();
+  bool const it_dry = !it_ready_s; // the task's code is cold on its SM (at T = 6 one task of the node an SM)
+  for (int pass = it_dry ? 0 : 1; pass < 2; pass++) {
+#else
   for (int pass = (warm || IT_NO_DRY) ? 1 : 0; pass < 2; pass++) {
+#endif
     bool const real = pass == 1;
     // the dry pass has stand-ins, so it only needs to reach every loop body once; the real pass uses n
     int const nd = (!real && IT_DRY_N && n > IT_DRY_N) ? IT_DRY_N : n;
@@ -868,7 +893,7 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       // dry pass: stand-ins, a key per position
       unsigned char const *sb =
           reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
-      if (IT_FILL_VEC) { // 16 B a load, no clobber (the loads pipeline), one 16-B store
+      if (IT_FILL_VEC || IT_TOPK_FAST) { // 16 B a load, no clobber (the loads pipeline), one 16-B store
 #pragma unroll 4
         for (int i = 8 * tid; i < nd; i += 8 * 256) {
           uint4 const v = real ? ld16_poll(sb + 2 * i)

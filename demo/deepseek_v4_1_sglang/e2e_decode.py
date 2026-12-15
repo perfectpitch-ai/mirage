@@ -117,6 +117,14 @@ for _name, _flag in (("DSV41_STATIC_SA_TAIL_WARM", "-DDSV41_SA_TAIL_WARM=1"),
     if os.environ.get(_name, "1") != "0" and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
         os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
 
+#   DSV41_STATIC_IT_TOPK_FAST    the indexer top-k task (indexer_topk.cuh): dry pass in its wait (the runtime's NODRY
+#                                skips it for indexer_topk, so the real pass was cold), 16-byte key fill with loads in
+#                                flight and 16-byte select reads (13.ar.610; default on, 0 turns it off). Same keys,
+#                                histograms, threshold key and count, position-order compaction.
+for _name, _flag in (("DSV41_STATIC_IT_TOPK_FAST", "-DIT_TOPK_FAST=1"),):
+    if os.environ.get(_name, "1") != "0" and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
+        os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
+
 import torch
 import numpy as _np
 

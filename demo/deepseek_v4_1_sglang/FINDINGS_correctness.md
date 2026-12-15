@@ -27926,3 +27926,40 @@ more stable figure (74 to 76 percent of the 20.9 to 21.6 us a plain read takes).
 shared-memory tile path with a repack might take it to about 6 TB/s (estimated 6 to 8 us a step), not
 built. A fused product/add/argmax kernel was slower than the split (60.6 against 37.5 us) because of
 a memory fence before the cross-block ticket; not used.
+
+### 13.ar.610 Indexer top-k: dry pass in the wait and 16-byte fill/select reads, default on; verify median -21 us
+
+**What was measured.** `tasks/indexer_topk.cuh`: compile switch `IT_TOPK_FAST` (default 0 in the header; the driver
+`e2e_decode.py` adds `-DIT_TOPK_FAST=1` to `DSV41_STATIC_FLAGS` unless `DSV41_STATIC_IT_TOPK_FAST=0`). Three
+changes: (1) the task's dry pass runs in its idle wait before the token's scores are complete (the runtime's
+NODRY list skips indexer_topk, so its real pass was always cold code); (2) the key fill reads 16 bytes at a time
+with all of a thread's loads in flight; (3) the two radix select passes read keys 16 bytes at a time. The keys,
+histograms, threshold key and above-count, and the position-order compaction are the same arithmetic.
+
+**Stamp measurement (layer 20, 384 tasks).** top-k own time (scores ready -> list ready) 26.91 -> 23.01 us,
+3.9 us per indexer layer; exit 60.96 -> 57.41 us. Fill 5.63 -> 4.70, pass 1 3.20 -> 2.05, pass 2 6.88 -> 6.64,
+counts 3.74 -> 3.10, emit 6.75 -> 6.35. Rejected on the way: IT_MASK and IT_WARP_COMPACT (compaction slower),
+a vectorized compaction with all-in-flight fill (fill 8.7 us from register pressure, emit 10.6 us);
+IT_FILL_VEC alone ~1.0 us and IT_SEL_VEC alone ~1.5 us.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.609 (reference) | 796.09 | 5.2638 ms | 5.3328 ms | 4.3431 ms | 0.4782 ms |
+| plus IT_TOPK_FAST (this entry) | 795.25 | 5.2475 ms | 5.3203 ms | 4.3222 ms | 0.4887 ms |
+
+Runs `runs/native_bonly_it_topk_fast_20261215T021829Z` (model `e2e40_fmlalink_ka2s7nx7.ZzKsHv`), qualified. Verify
+median -20.9 us (two thirds of the stamp prediction of 31 us for the 8 indexer layers); block median -16.3 us and
+p90 -12.5 us. tok/s is 0.1 percent lower only because of one 11.65 ms outlier block (the reference run's slowest
+block was 10.01 ms); the draft median difference is noise (the draft kernels are unchanged).
+
+**Correctness (`IT_TOPK_FAST=1` through EXTRA).** Full gate 560 IDs equal to the serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_l8fc_52l.JYsfy5`); strict80 80/80 all-rank; legacy dumps 8425/8425 byte-identical. Switch off: the
+layer 20 attention unit's PTX and cubin byte-identical to the committed header. Default build not re-gated after
+flipping the default selection (the same code path was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the tok/s figure is flat
+within the run-to-run spread, the median distribution is what shows the gain.
