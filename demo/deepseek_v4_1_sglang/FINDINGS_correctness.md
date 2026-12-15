@@ -28203,3 +28203,49 @@ device chain and trips the `_EAGER_GRAPHS_ON` capture assert, and still uses tor
 `DSV41_HEAD_ARGMAX` in gather_f32 also touches the draft stage2 head and would add a dump-visible `logits_am`
 buffer. KV-writer side-stream is drafted locally but not installed; the 3 one-int all-reduces (~18-20 us each) are
 pure barriers and remain candidates for a P2P handshake.
+
+### 13.ar.617 Negative batch: GVR top-k, draft gemm_tile prefetch, PV-writer side streams, DRAFT_SA_OPT, IT_COMPACT_FAST
+
+All candidates were default-off/gated as noted; none was promoted, and their working-tree edits were reverted.
+
+**1. GVR-style indexer top-k (IT_GVR_TOPK in indexer_topk.cuh), closed negative.** Layer-20 top-k own time
+(scores ready -> list ready, 192 tasks): existing two-pass 16-byte radix baseline 21.94 us (later matched 22.45 us;
+same-tree control 21.50 us). GVR v2 (2048-key sample threshold + one verify pass + candidate mask) was 66 us own:
+diagnostics showed C median 1054, threshold ~16,564, but candidates clustered (max 72 bits in a single thread's run
+against 4 average), so the bit loops serialized. Balanced v3 (strided histogram chunks, per-32-position word prefix
+scan, word-strided emit) cut it to 35.8 us own: fill 4.58, guess/sample 1.47, verify pass 2.48, high-byte hist+C
+6.90, refine 7.36, count+scan+prefix 5.44, emit 7.26, list 0.74. The four masked candidate passes (~27 us) do not
+beat the baseline's pass2 + counts + emit (15.3 us) on this 28K-row single-CTA/8-warp shape. Switch removed;
+indexer_topk.cuh restored to committed content. A whole-v3 full gate still passed all checks (qdxjuplh.u3ZMnX,
+560/424) before the revert.
+
+**2. Draft gemm_tile L2 prefetch (DSV41_DRAFT_GEMM_PREFETCH / GT_L2_PREFETCH), reverted.** Prefetching the
+remaining weight stages of draft wo_a (16 stages) and the moe2 head GEMM behind the activation wait: wo_a
+post-activation-wait time 6.84->6.66 / 6.80->7.15 / 7.36->6.47 us (flat); head post-wait improved 23.76->18.91 us,
+but prefetching during the expert phase slowed the experts (swiglu max end 38.27->43.94, sum_store 40.35->46.19,
+hc_post 46.66->57.01, moe2 span 76.58->82.74, +6.16 us), and attn l0 span regressed badly (51.54->114.98 us median,
+likely L2 EVICT_LAST pollution/skew). Net negative. Switch-off PTX was byte-identical.
+
+**3. PV-writer side streams (DSV41_PV_WRITERS_PARALLEL=1, device_chain_graph.py), negative, reverted.** The three
+prefix-KV writers (~38.9 us sequential in the 14:08 trace) were launched on three captured side streams forked with
+events after kv.xf/kv.pos copies and joined on the post-verify stream. Gates passed (full 0dk5vygk.whc6E4 560/424,
+strict80 i_v72o_5.eky2R8 80/80, 8425 dumps identical; multi-stream graph-capture unit test OK). B-only qualified
+`runs/native_bonly_pv_writers_parallel_20261215T061812Z` (ko6e147q.IqagQO): 843.37 tok/s against 846.54, block
+median 4.9714 vs 4.9711 ms (flat), p90 5.0491 vs 5.0190 ms (+30 us), verify 4.1472 vs 4.1477 ms, draft median
+0.3493 vs 0.3326 ms (+17 us). The fork/join cost and draft tail ate the overlap. 18 working-tree lines removed.
+
+**4. DRAFT_SA_OPT (sparse_attn.cuh), inconclusive/not promoted, reverted.** Part A enabled SA_WINDOW_EARLY rounds
+for DRAFT_TAIL==5 (draft history rows 0..W-1 vs kv_post staging rows W..W+T-1, so the existing guard passes);
+Part B narrowed the draft-tail second pair to 16 rows/keys with skipped QK/PV tiles. Gates passed (full
+ih0oklje.7TADPc 560/424, strict80 b4t4jn_c.fk4Cis 80/80, 8425 dumps identical, switch-off draft attn0 PTX/cubin
+identical, target DRAFT_TAIL==0 PTX identical). Stamp estimate was 21-24 us/block. B-only qualified
+`runs/native_bonly_draft_sa_opt_20261215T062257Z` (pqrmgw30.l680mq): 844.88 tok/s against 846.54 (-0.20%),
+block median 4.9628 vs 4.9711 ms (-8.3 us), p90 5.0460 vs 5.0190 ms (+27 us), verify 4.1512 vs 4.1477 ms (+3.5 us),
+draft median 0.3274 vs 0.3326 ms (-5.2 us). Only a fraction of the predicted saving appeared and the headline tok/s
+went down; not promoted. The 37 working-tree lines were removed.
+
+**5. IT_COMPACT_FAST (indexer_topk.cuh compaction loops), negative, reverted.** Matched same-tree switch-off control
+21.50 us (p10 19.94, p90 23.01) on layer 20. Variant A (16-byte aligned loads, run padded to 112 positions): 24.18 us
+(+2.68) — the 112-position stride puts all threads on 4 shared banks (8-way conflicts). Variant B (original
+110-position stride, four scalar keys unrolled per iteration): 23.60 us (+2.10). Both slower; indexer_topk.cuh
+restored to committed content.
