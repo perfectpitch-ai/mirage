@@ -28356,3 +28356,33 @@ after flipping the default selection (the same code path was gated).
 **Why it could be wrong.** One B-only run against the previous default's single run; the stamp predicted ~1.9 us on
 each of 8 indexer layers (~15 us a block) and the block median moved 15.7 us, so the size matches, though only layer
 20 was stamped.
+
+### 13.ar.621 Deferred module-private resets in hc_post_combine idle threads (DSV41_HCP_DEFER_RESET): negative B-only
+
+**What was measured.** Rank 2 from the lookahead analysis. 78/80 target modules' module-private reset entries
+(723 descriptors, 145.1 MB: out/scratch, exchange excluded; L0 attention private and MoE39 private kept) were moved
+out of the block-start `ResetFillPlan` (270.13 -> 125.02 MB, `[srst]` blob 23616 -> 6264 bytes) into the idle
+threads (v >= NV=160) of 24 `hc_post_combine` tasks, writing 16-byte coalesced stores from a 1024-B descriptor slot
+(attention hc_post resets the previous MoE module; MoE hc_post resets the same-layer attention module). Synthetic
+fill: 4.2 MB in 3.25 us at 1.29 TB/s aggregate; stamps showed attention hc_post idle window capacity ~7.5-8.2 MB and
+MoE ~14.7-15.6 MB, fill ending 0.7-7.7 us before the mailbox landing/WS5 barrier.
+
+**Gates (`DSV41_HCP_DEFER_RESET=1`).** Full gate rc=0: 560 IDs equal serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_olwwth8j.TGTA5p`); strict80 80/80 all-rank blocks rc=0 (`e2e40_fmlalink_806pj4j8.bdNj0u`);
+switch-off PTX identical on attn10/moe10/moe0. 8425 dump audit: names/sizes equal; 5417 byte-identical, 3008 differ
+exactly as 376 deferred-module `out`-buffer reset names x 8 ranks, every differing file constant at its reset byte
+(0xFF/0x00), 0 unexpected differences; all 1937 non-buf files and 96 kept boundary out-reset files identical.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.620 (reference) | 860.23 | 4.8961 ms | 4.9434 ms | 4.0913 ms | 0.5150 ms |
+| plus HCP_DEFER_RESET (this entry) | 859.50 | 4.9011 ms | 4.9475 ms | 4.0899 ms | 0.5207 ms |
+
+Run `runs/native_bonly_hcp_defer_reset_20261215T081228Z` (model `e2e40_fmlalink_des29gue.TQBr2w`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). -0.09 percent, block median +5.0 us,
+p90 +4.1 us, verify -1.4 us, draft +5.7 us. The predicted ~22.9 us block saving from the 42 us reset fill did not
+materialize (the block-start fill is likely hidden behind the reset barrier/host time, and the in-task stores add a
+little contention), so the candidate is negative. The three working-tree files (hc_post_combine.cuh, e2e_decode.py,
+static_megakernel.py) were reverted to HEAD; defaults unchanged.
