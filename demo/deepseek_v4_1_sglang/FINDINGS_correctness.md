@@ -28463,3 +28463,30 @@ MMA issue 0.55-0.87 us plus warp-0 epilogue 0.83-1.34 us. TMEM lane-slice access
 32-lane slice, so dedicating a warp to issue forces its partner to double its epilogue (~1.7 us), bounding any gain
 to ~0.1-0.7 us (estimated, not measured), well short of the 1.5 us earlier estimate. IS_K_KBULK negative is in
 13.ar.622.
+
+### 13.ar.625 Side-stream reset overlap (DSV41_RESET_SIDE_OVERLAP): span shifts but no block gain; reverted
+
+**What was measured.** After the verify sync, draft reset fill (3.95 us) -> ch1 P2P barrier (9.4 us) -> target module
+reset fill (37.57 us) queued on a dedicated side stream; main stream queues the post graph and waits the side event
+before draft head; Engram-only fill stays after ch2. Predicted net ~35-45 us/block (side sequence ~51 us under the
+202 us post graph). Unit on 8 ranks proved hdl.barrier follows the side stream and main wait_event orders it
+(rank0 15.74 ms vs others 4.14-4.37 ms; delayed barrier ranks all 15.5-15.8 ms; rank1 post work 20.5/20.7 ms).
+
+**Gates (`DSV41_RESET_SIDE_OVERLAP=1`).** Full gate rc=0: 560 IDs equal serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_5wo91qw2.obkz7h`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks rc=0
+(`e2e40_fmlalink_by745ver.1fGOKv`).
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default with 13.ar.623 (reference) | 865.61 | 4.8695 ms | 4.9079 ms | 4.0898 ms | 0.4840 ms |
+| plus RESET_SIDE_OVERLAP (this entry) | 865.05 | 4.8708 ms | 4.9043 ms | 4.0628 ms | 0.4592 ms |
+
+Run `runs/native_bonly_reset_side_overlap_20261215T100304Z` (model `e2e40_fmlalink_vqd909ei.oHpMBR`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). -0.07 percent, block median +1.3 us,
+p90 -3.6 us, verify median -27.1 us, draft median -24.8 us. Verify and draft spans each dropped ~25 us but the
+block median did not move, so the gain is largely span-boundary accounting (the side-stream sequence moved work
+across the measured spans) and/or HBM contention between the 37.6 us reset fill and the 136 us post projection
+(reads 314.6 MB) cancelled the overlap. Not promoted; e2e_decode.py reverted to HEAD (working tree clean of the
+switch).
