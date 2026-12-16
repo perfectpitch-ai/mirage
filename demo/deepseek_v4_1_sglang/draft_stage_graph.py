@@ -85,12 +85,9 @@ class DraftStageGraph:
         _dh_side = (os.environ.get("DSV41_DRAFT_HEAD_SIDE_COPY", "1") == "1"
                     and os.environ.get("DSV41_DRAFT_HEAD_FUSED", "1") == "1"
                     and _hobj is not None and hasattr(_hobj, "side_copy"))
-        _dh_merge = (os.environ.get("DSV41_DRAFT_HEAD_MERGE", "0") == "1"
-                     and head is not None and tail is not None
-                     and _hobj is not None and hasattr(_hobj, "side_copy"))
         if not prepared:
             self.x.copy_(x);self.R.view_as(R).copy_(R)
-        if head is not None and not _dh_merge:
+        if head is not None:
             if getattr(self,"head_graph",None) is None:
                 from dsv41_static_layer import set_launch_stream
                 set_launch_stream();head();torch.cuda.synchronize(self.device)
@@ -129,29 +126,17 @@ class DraftStageGraph:
         # pre-verify graph). It is captured after the six stage launches, so the
         # host does not synchronize between the draft and that work.
         if tail is not None:
-            _tail_merge = bool(_dh_merge and head is not None)
-            _tail_side = bool(_tail_merge and _dh_side and _hobj is not None)
             if getattr(self,"tail_graph",None) is None:
                 from dsv41_static_layer import set_launch_stream
-                if _tail_side:
-                    _hobj.side_copy(); torch.cuda.synchronize(self.device)
-                set_launch_stream()
-                if _tail_merge:
-                    head()
-                self._launch();tail();torch.cuda.synchronize(self.device)
+                set_launch_stream();self._launch();tail();torch.cuda.synchronize(self.device)
                 self.reset()
                 self.tail_graph=torch.cuda.CUDAGraph()
                 with torch.cuda.graph(self.tail_graph):
                     set_launch_stream()
-                    if _tail_merge:
-                        head()
                     if self.graph_reset:self.reset()
                     self._launch();tail()
                 torch.cuda.synchronize(self.device)
                 self.reset()
-            if _tail_side:
-                _sev = _hobj.side_copy()
-                torch.cuda.current_stream(self.device).wait_event(_sev)
             self.tail_graph.replay()
             if after_tail is None:
                 if wait:
