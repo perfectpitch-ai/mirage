@@ -81,9 +81,16 @@ class DraftStageGraph:
         # replayed first, so the order on the stream is the host path's: head, reset, stage launches. It is
         # NOT put in front of the stages inside their graph: measured, the draft logits are then all NaN
         # although every input the head writes is bit-equal to the host path's (DSV41_SPEC_EAGER_GRAPHS).
+        _hobj = getattr(head, "__self__", None) if head is not None else None
+        _dh_side = (os.environ.get("DSV41_DRAFT_HEAD_SIDE_COPY", "1") == "1"
+                    and os.environ.get("DSV41_DRAFT_HEAD_FUSED", "1") == "1"
+                    and _hobj is not None and hasattr(_hobj, "side_copy"))
+        _dh_merge = (os.environ.get("DSV41_DRAFT_HEAD_MERGE", "0") == "1"
+                     and head is not None and tail is not None
+                     and _hobj is not None and hasattr(_hobj, "side_copy"))
         if not prepared:
             self.x.copy_(x);self.R.view_as(R).copy_(R)
-        if head is not None:
+        if head is not None and not _dh_merge:
             if getattr(self,"head_graph",None) is None:
                 from dsv41_static_layer import set_launch_stream
                 set_launch_stream();head();torch.cuda.synchronize(self.device)
@@ -91,6 +98,9 @@ class DraftStageGraph:
                 with torch.cuda.graph(self.head_graph):
                     set_launch_stream();head()
                 torch.cuda.synchronize(self.device)
+            if _dh_side:
+                _sev = _hobj.side_copy()
+                torch.cuda.current_stream(self.device).wait_event(_sev)
             self.head_graph.replay()
             head=None
         _first=(tail is None and self.graph is None) or (tail is not None and getattr(self,"tail_graph",None) is None)
@@ -119,17 +129,29 @@ class DraftStageGraph:
         # pre-verify graph). It is captured after the six stage launches, so the
         # host does not synchronize between the draft and that work.
         if tail is not None:
+            _tail_merge = bool(_dh_merge and head is not None)
+            _tail_side = bool(_tail_merge and _dh_side and _hobj is not None)
             if getattr(self,"tail_graph",None) is None:
                 from dsv41_static_layer import set_launch_stream
-                set_launch_stream();self._launch();tail();torch.cuda.synchronize(self.device)
+                if _tail_side:
+                    _hobj.side_copy(); torch.cuda.synchronize(self.device)
+                set_launch_stream()
+                if _tail_merge:
+                    head()
+                self._launch();tail();torch.cuda.synchronize(self.device)
                 self.reset()
                 self.tail_graph=torch.cuda.CUDAGraph()
                 with torch.cuda.graph(self.tail_graph):
                     set_launch_stream()
+                    if _tail_merge:
+                        head()
                     if self.graph_reset:self.reset()
                     self._launch();tail()
                 torch.cuda.synchronize(self.device)
                 self.reset()
+            if _tail_side:
+                _sev = _hobj.side_copy()
+                torch.cuda.current_stream(self.device).wait_event(_sev)
             self.tail_graph.replay()
             if after_tail is None:
                 if wait:
@@ -198,6 +220,21 @@ class DraftHead:
         self.pin[3] = int(history_len)
         self.pre.set_inputs_host(anchor, hash_prefix)
 
+    def side_copy(self):
+        """DSV41_DRAFT_HEAD_SIDE_COPY: queue the two small pinned H2D copies on a side stream and
+        return the event recorded behind them; the caller's stream waits it before replaying the head."""
+        dev = self.stage.device
+        st = getattr(self, "_side_stream", None)
+        if st is None:
+            st = torch.cuda.Stream(device=dev)
+            self._side_stream = st
+            self._side_ev = torch.cuda.Event()
+        with torch.cuda.stream(st):
+            self.stage.copy_(self.pin, non_blocking=True)
+            self.pre.prefix.copy_(self.pre.pin_prefix, non_blocking=True)
+        self._side_ev.record(st)
+        return self._side_ev
+
     def launch(self):
         if os.environ.get("DSV41_DRAFT_HEAD_FUSED", "1") == "1":
             if getattr(self, "_dh_plan", None) is None:
@@ -205,10 +242,13 @@ class DraftHead:
                 self._dh_plan = DraftHeadTables(self.stage, self.pos, self.atts, self.pk.ids,
                                                 self.prep.pos, self.pre.anchor, self.pre.plen,
                                                 self.T, self.W, self.NOISE)
-            self.stage.copy_(self.pin, non_blocking=True)
+            _side_copy = os.environ.get("DSV41_DRAFT_HEAD_SIDE_COPY", "1") == "1"
+            if not _side_copy:
+                self.stage.copy_(self.pin, non_blocking=True)
             self._dh_plan.launch()
             self.pk.launch()
-            self.pre.prefix.copy_(self.pre.pin_prefix, non_blocking=True)
+            if not _side_copy:
+                self.pre.prefix.copy_(self.pre.pin_prefix, non_blocking=True)
             return
         T, W = self.T, self.W
         self.stage.copy_(self.pin, non_blocking=True)

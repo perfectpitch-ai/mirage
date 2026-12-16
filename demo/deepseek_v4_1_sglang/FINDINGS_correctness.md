@@ -28831,3 +28831,38 @@ are n=1 and unchanged, and part of the saving overlaps the reset side stream).
 
 **Why it could be wrong.** One B-only run against the previous default's single run; n=1 still costs ~84 us on
 cuBLAS; the n=1 kernel's accumulation order was not reverse-engineered, so those 17 blocks are left as is.
+
+### 13.ar.636 DraftHead pinned H2D copies on a side stream (DSV41_DRAFT_HEAD_SIDE_COPY), default on; B-only 918.19 tok/s, block median -7 us
+
+**What was measured.** `draft_stage_graph.py`: DraftHead.launch queued two small pinned H2D copies on the main
+stream before the head graph (the stage position rows and the pre-verify prefix), and the head graph boundary
+exposed them between the post graph and the first draft stage kernel (~8.8 us median post-KV-writer -> draft-head).
+`DSV41_DRAFT_HEAD_SIDE_COPY` moves both copies to a side stream (`DraftHead.side_copy()`), recorded event waited by
+the main stream just before the head graph replay, so they hide under the ~165 us post graph. The
+`DSV41_DRAFT_HEAD_MERGE` companion (capture head nodes in front of the tail graph) is default off: both switched on
+together failed the full gate (accepted 10/650 at blocks 121-127, draft ids intermittently zero — the historical
+merged-head ordering issue). Side-copy alone passed all gates.
+
+**Correctness (`DSV41_DRAFT_HEAD_SIDE_COPY=1`).** Unit `/tmp/dh_side_unit.log` PASS: SIDE_EAGER_OK 6, SIDE_GRAPH_OK 6
+(eager and graph capture/replay bit-exact vs the main-stream copies, HID 5120). Full gate rc=0: 560 IDs equal serial
+prefix, 424/650, 130 blocks (`e2e40_fmlalink_n2a_yrgx.EllHXW`); legacy dumps 8425/8425 byte-identical; strict80 80/80
+all-rank blocks rc=0 (`e2e40_fmlalink_4k_1va_j.l8BzAv`).
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default 13.ar.635 (reference) | 914.84 | 4.5677 ms | 4.6310 ms | 3.8941 ms | 0.4129 ms |
+| plus DSV41_DRAFT_HEAD_SIDE_COPY (this entry) | 918.19 | 4.5604 ms | 4.6210 ms | 3.8943 ms | 0.3646 ms |
+
+Run `runs/native_bonly_draft_head_side_copy_20261216T020310Z` (model `e2e40_fmlalink_geey3s1s.us0oSa`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +3.35 tok/s (+0.37 percent), block median
+-7.3 us, p90 -10.0 us, verify median +0.2 us (flat), draft median -48.3 us (most of the side-copy hiding shows in
+the draft span accounting). Default build not re-gated after flipping the default selection (the same code path was
+gated).
+
+**Verdict: default on (`DSV41_DRAFT_HEAD_SIDE_COPY`, `=0` disables); `DSV41_DRAFT_HEAD_MERGE` stays default off.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the gain is small (+0.37
+percent), the block/p90 medians and the draft span move down consistently; the merge companion remains unqualified
+and disabled.
