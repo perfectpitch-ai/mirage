@@ -29000,3 +29000,24 @@ No real gain: the set_host host work happens while the 136 us post graph runs on
 kept default off.
 
 **Verdict: default off (neutral).**
+
+### 13.ar.642 Negative/neutral: fused writer reset fill (DSV41_FUSED_WRITER_RESET), default off
+
+**Hypothesis.** The three prefix-KV writers' reset fills (3 x ~1.8 us launches) fusing into 1 kernel in
+`device_chain_graph.py` (default off; same entries/words, fake-writer unit) would save the theoretical ~3.5 us/block.
+Gated: full 560 IDs serial prefix, 424/650, 130 blocks (`e2e40_fmlalink_p6pizemu.gJC52P`); legacy dumps 8425/8425
+byte-identical; strict80 80/80 (`e2e40_fmlalink_l7qoo1ys.jkTs6I`).
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default 13.ar.640/641 (reference) | 928.16 | 4.5151 ms | 4.5671 ms | 3.8615 ms | 0.3612 ms |
+| plus DSV41_FUSED_WRITER_RESET (this candidate) | 927.22 | 4.5148 ms | 4.5675 ms | 3.8672 ms | 0.3524 ms |
+
+Run `runs/native_bonly_fused_writer_reset_20261216T044041Z` (model `e2e40_fmlalink_w6o53uta.h8OFif`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). tok/s -0.94 (-0.10 percent), block median
+-0.3 us (flat), p90 +0.4 us (flat), mean 4.5548 -> 4.5595 ms (+4.7 us), verify median +5.7 us, draft median -8.8 us
+(span shift). No gain: kept default off.
+
+**Verdict: default off (neutral).**
