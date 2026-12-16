@@ -28973,3 +28973,30 @@ median was flat (p90/verify/mean moved down).
 **Why it could be wrong.** Block median is flat (+0.7 us) — the tok/s rise comes from the mean/p90 tail moving down;
 single B-only run against the previous default's single run; the overlapped target fill's DRAM contention was not
 separated from the host trim.
+
+### 13.ar.641 Negative/neutral: cached numpy pinned writes (DSV41_FAST_PIN_WRITES), default off
+
+**Hypothesis.** `DraftHead.set_host` (4 pinned int64 `__setitem__`) and `PreVerify.set_inputs_host` (pinned
+`zero_` + assignment) cost ~12.1 us per block on the host (microbench on board: set_host 12.089 -> 0.937 us with
+cached numpy views; PreVerify.set_inputs_host alone 4.133 -> 0.568 us); the host-latency path was a candidate
+(from the 13:03 profile host-late post->draft-head jitter). Unit VALUE_EQUIV_OK / GRAPH_REPLAY_OK (numpy views alias
+the pinned buffers; capture/replay sees updated values).
+
+**Correctness (`DSV41_FAST_PIN_WRITES=1`).** Full gate rc=0: 560 IDs equal serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_wzqo8r8s.ZXmSHd`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks rc=0
+(`e2e40_fmlalink_ymdkh4b5.mcX3fM`).
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default 13.ar.640 (reference) | 928.16 | 4.5151 ms | 4.5671 ms | 3.8615 ms | 0.3612 ms |
+| plus DSV41_FAST_PIN_WRITES (this candidate) | 928.42 | 4.5161 ms | 4.5612 ms | 3.8629 ms | 0.3938 ms |
+
+Run `runs/native_bonly_fast_pin_writes_20261216T042829Z` (model `e2e40_fmlalink_8hu_xwdu.shH38E`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). tok/s +0.26 (+0.03 percent), block median
++1.0 us (flat/noise; p10 -0.8, p25 +11.8, p75 +0.3, p90 -5.9), verify mean -1.2 us, draft mean +34 us (span shift).
+No real gain: the set_host host work happens while the 136 us post graph runs on the GPU, so trimming it is hidden;
+kept default off.
+
+**Verdict: default off (neutral).**
