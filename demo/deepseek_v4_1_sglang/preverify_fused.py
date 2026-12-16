@@ -57,6 +57,10 @@ DSV41_SPEC_PREVERIFY_FAST=1 (default on since 13.ar.627; with DSV41_SPEC_PREVERI
 the verify tables run on side1 under the Markov chain, the draft-id copy on side2 under rows/hash, lookup 0 on side1
 and lookup 1 on side2 with the norm on the main stream, all joined before the tail graph ends; the pv_amax gather of
 self.vecs (unused by mk_tile/mk_pair) is skipped. Same values written, fewer launches on the critical path.
+DSV41_SPEC_PREVERIFY_FAST2=1 (default on since 13.ar.639; with DSV41_SPEC_PREVERIFY_FAST): the draft-id copy runs on side3 so
+lookup 1 starts right after rows/hash like lookup 0; the norm writes its output in 16-byte chunks with the same
+reduction order; and the two Engram lookups are one fused kernel on side1 (dim 256, FP8_BLOCK_SIZE 32, mxfp4 off),
+with the same FP8/E8M0 decode and bf16 rounding as engram_gather_peer. Same values bit for bit.
 
 Built with nvcc into a cached .so and called through ctypes, the way engram_pre_norm.py builds (no ninja,
 no C++ ABI); each rank builds in its own directory under DSV41_SPEC_PV_BUILD_DIR (default
@@ -721,6 +725,174 @@ __global__ void __launch_bounds__(MKT_T) mk_tile_fused(
   }
 }
 
+
+// ---- DSV41_SPEC_PREVERIFY_FAST2 (default on since 13.ar.639): fused Engram gather and vectorised norm output ----
+static __device__ __forceinline__ float pv_eg_fp8(uint8_t b) {
+  uint32_t s = (b >> 7) & 1u, e = (b >> 3) & 0xFu, m = b & 0x7u;
+  if (e == 15u && m == 7u) return __uint_as_float((s << 31) | 0x7fc00000u);
+  if (e == 0u) {
+    if (m == 0u) return __uint_as_float(s << 31);
+    float v = (float)m * 0.001953125f;
+    return s ? -v : v;
+  }
+  return __uint_as_float((s << 31) | ((e + 120u) << 23) | (m << 20));
+}
+static __device__ __forceinline__ float pv_eg_scale(uint8_t ex) {
+  return ex == 0u ? __uint_as_float(0x00400000u) : __uint_as_float((uint32_t)ex << 23);
+}
+__global__ __launch_bounds__(64) void pv_engram_gather2(
+    const int64_t* __restrict__ ids0, __nv_bfloat16* __restrict__ out0,
+    const int64_t* __restrict__ wb0, const int64_t* __restrict__ sb0, const int64_t* __restrict__ st0,
+    int rows0, int P0,
+    const int64_t* __restrict__ ids1, __nv_bfloat16* __restrict__ out1,
+    const int64_t* __restrict__ wb1, const int64_t* __restrict__ sb1, const int64_t* __restrict__ st1,
+    int rows1, int P1, int total_rows) {
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int row = blockIdx.x * 2 + warp;
+  if (row >= total_rows) return;
+  const int64_t* ids; __nv_bfloat16* out; const int64_t* wb; const int64_t* sb; const int64_t* st;
+  int r, P;
+  if (row < rows0) {
+    ids = ids0; out = out0; wb = wb0; sb = sb0; st = st0; r = row; P = P0;
+  } else {
+    ids = ids1; out = out1; wb = wb1; sb = sb1; st = st1; r = row - rows0; P = P1;
+  }
+  const int64_t id = ids[r];
+  int owner = 0;
+  if (lane == 0) {
+    for (int j = 0; j < P; ++j) if (st[j] <= id) owner = j;
+  }
+  owner = __shfl_sync(0xffffffffu, owner, 0);
+  const uint64_t waddr = (uint64_t)wb[owner] + (uint64_t)id * 256ULL;
+  const uint64_t saddr = (uint64_t)sb[owner] + (uint64_t)id * 8ULL;
+  const uint8_t* wp = (const uint8_t*)(uintptr_t)waddr + (size_t)lane * 8;
+  const uint8_t* sp = (const uint8_t*)(uintptr_t)saddr + (size_t)(lane >> 2);
+  const uint2 w8 = *reinterpret_cast<const uint2*>(wp);
+  const float sc = pv_eg_scale(*sp);
+  const uint32_t wx = w8.x, wy = w8.y;
+  __nv_bfloat16 o8[8];
+#pragma unroll
+  for (int q = 0; q < 8; ++q) {
+    const uint32_t word = q < 4 ? wx : wy;
+    const uint8_t b = (uint8_t)((word >> (8 * (q & 3))) & 0xFFu);
+    float v = __fmul_rn(pv_eg_fp8(b), sc);
+    if (v == 0.0f) v = 0.0f;
+    o8[q] = __float2bfloat16(v);
+  }
+  uint4* dst = reinterpret_cast<uint4*>(out + (int64_t)r * 256 + (size_t)lane * 8);
+  const uint32_t* src = reinterpret_cast<const uint32_t*>(o8);
+  *dst = make_uint4(src[0], src[1], src[2], src[3]);
+}
+__global__ __launch_bounds__(64) void pv_engram_gather1(
+    const int64_t* __restrict__ ids, __nv_bfloat16* __restrict__ out,
+    const int64_t* __restrict__ wb, const int64_t* __restrict__ sb, const int64_t* __restrict__ st,
+    int rows, int P) {
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int r = blockIdx.x * 2 + warp;
+  if (r >= rows) return;
+  const int64_t id = ids[r];
+  int owner = 0;
+  if (lane == 0) {
+    for (int j = 0; j < P; ++j) if (st[j] <= id) owner = j;
+  }
+  owner = __shfl_sync(0xffffffffu, owner, 0);
+  const uint64_t waddr = (uint64_t)wb[owner] + (uint64_t)id * 256ULL;
+  const uint64_t saddr = (uint64_t)sb[owner] + (uint64_t)id * 8ULL;
+  const uint8_t* wp = (const uint8_t*)(uintptr_t)waddr + (size_t)lane * 8;
+  const uint8_t* sp = (const uint8_t*)(uintptr_t)saddr + (size_t)(lane >> 2);
+  const uint2 w8 = *reinterpret_cast<const uint2*>(wp);
+  const float sc = pv_eg_scale(*sp);
+  const uint32_t wx = w8.x, wy = w8.y;
+  __nv_bfloat16 o8[8];
+#pragma unroll
+  for (int q = 0; q < 8; ++q) {
+    const uint32_t word = q < 4 ? wx : wy;
+    const uint8_t b = (uint8_t)((word >> (8 * (q & 3))) & 0xFFu);
+    float v = __fmul_rn(pv_eg_fp8(b), sc);
+    if (v == 0.0f) v = 0.0f;
+    o8[q] = __float2bfloat16(v);
+  }
+  uint4* dst = reinterpret_cast<uint4*>(out + (int64_t)r * 256 + (size_t)lane * 8);
+  const uint32_t* src = reinterpret_cast<const uint32_t*>(o8);
+  *dst = make_uint4(src[0], src[1], src[2], src[3]);
+}
+
+__global__ __launch_bounds__(512) void pv_norm_v2(
+    const __nv_bfloat16* __restrict__ emb, const int64_t* __restrict__ ids, const float* __restrict__ g,
+    float eps, float factor, __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ zeros_R,
+    __nv_bfloat16* __restrict__ ax, __nv_bfloat16* __restrict__ aR, int N, int HC) {
+  __shared__ float shared[512];
+  __shared__ float smean;
+  const int tid = threadIdx.x, t = blockIdx.x;
+  const __nv_bfloat16* row = emb + ids[t] * (int64_t)N;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  const int nv = N / 4;
+  for (int v = tid; v < nv; v += 512) {
+    const __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(row + 4 * v);
+    const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(row + 4 * v + 2);
+    const float2 fa = __bfloat1622float2(a), fb = __bfloat1622float2(b);
+    acc[0] = __fadd_rn(acc[0], __fmul_rn(fa.x, fa.x));
+    acc[1] = __fadd_rn(acc[1], __fmul_rn(fa.y, fa.y));
+    acc[2] = __fadd_rn(acc[2], __fmul_rn(fb.x, fb.x));
+    acc[3] = __fadd_rn(acc[3], __fmul_rn(fb.y, fb.y));
+  }
+  for (int e = (N / 4) * 4 + tid; e < N; e += 512) {
+    const float f = __bfloat162float(row[e]);
+    acc[0] = __fadd_rn(acc[0], __fmul_rn(f, f));
+  }
+  float value = __fadd_rn(__fadd_rn(__fadd_rn(acc[0], acc[1]), acc[2]), acc[3]);
+  shared[tid] = value;
+  for (int off = 256; off >= 32; off >>= 1) {
+    __syncthreads();
+    if (tid < off) {
+      value = __fadd_rn(value, shared[tid + off]);
+      shared[tid] = value;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) value = __fadd_rn(value, __shfl_down_sync(0xffffffffu, value, off));
+  if (tid == 0) smean = __fmul_rn(value, factor);
+  __syncthreads();
+  const float r = rsqrtf(__fadd_rn(smean, eps));
+  const int64_t rb = (int64_t)t * HC * N;
+  const int64_t xb = (int64_t)t * N;
+  const int nch = N >> 3;
+  for (int c = tid; c < nch; c += 512) {
+    const int i = c * 8;
+    union { uint4 u; __nv_bfloat16 b[8]; } raw;
+    raw.u = *reinterpret_cast<const uint4*>(row + i);
+    const float4 g0 = *reinterpret_cast<const float4*>(g + i);
+    const float4 g1 = *reinterpret_cast<const float4*>(g + i + 4);
+    union { uint4 u; __nv_bfloat16 b[8]; } out;
+    out.b[0] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[0]), r), g0.x));
+    out.b[1] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[1]), r), g0.y));
+    out.b[2] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[2]), r), g0.z));
+    out.b[3] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[3]), r), g0.w));
+    out.b[4] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[4]), r), g1.x));
+    out.b[5] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[5]), r), g1.y));
+    out.b[6] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[6]), r), g1.z));
+    out.b[7] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[7]), r), g1.w));
+    *reinterpret_cast<uint4*>(x + xb + i) = out.u;
+    if (ax != nullptr) *reinterpret_cast<uint4*>(ax + xb + i) = out.u;
+    for (int h = 0; h < HC; ++h) {
+      const int64_t off = rb + (int64_t)h * N + i;
+      *reinterpret_cast<uint4*>(zeros_R + off) = raw.u;
+      if (aR != nullptr) *reinterpret_cast<uint4*>(aR + off) = raw.u;
+    }
+  }
+  for (int i = (N & ~7) + tid; i < N; i += 512) {
+    const float e = __bfloat162float(row[i]);
+    const __nv_bfloat16 xn = __float2bfloat16(__fmul_rn(__fmul_rn(e, r), g[i]));
+    x[xb + i] = xn;
+    if (ax != nullptr) ax[xb + i] = xn;
+    for (int h = 0; h < HC; ++h) {
+      zeros_R[rb + (int64_t)h * N + i] = row[i];
+      if (aR != nullptr) aR[rb + (int64_t)h * N + i] = row[i];
+    }
+  }
+}
+
 static int mk_tile_fused_init_one() {
   return (int)cudaFuncSetAttribute(mk_tile_fused, cudaFuncAttributeMaxDynamicSharedMemorySize, MKT_SMEM);
 }
@@ -853,6 +1025,34 @@ int pv_norm_launch(const void* emb, const void* ids, const void* g, float eps, i
   return (int)cudaGetLastError();
 }
 
+int pv_norm_v2_launch(const void* emb, const void* ids, const void* g, float eps, int64_t numel, void* x,
+                      void* zeros_R, void* ax, void* aR, int N, int HC, int count, const void* stream) {
+  pv_norm_v2<<<count, 512, 0, (cudaStream_t)stream>>>(
+      (const __nv_bfloat16*)emb, (const int64_t*)ids, (const float*)g, eps, (float)1 / (float)numel,
+      (__nv_bfloat16*)x, (__nv_bfloat16*)zeros_R, (__nv_bfloat16*)ax, (__nv_bfloat16*)aR, N, HC);
+  return (int)cudaGetLastError();
+}
+
+int pv_engram2_launch(const void* ids0, void* out0, const void* wb0, const void* sb0, const void* st0,
+                      int rows0, int P0,
+                      const void* ids1, void* out1, const void* wb1, const void* sb1, const void* st1,
+                      int rows1, int P1, const void* stream) {
+  const int total = rows0 + rows1;
+  pv_engram_gather2<<<(total + 1) / 2, 64, 0, (cudaStream_t)stream>>>(
+      (const int64_t*)ids0, (__nv_bfloat16*)out0, (const int64_t*)wb0, (const int64_t*)sb0, (const int64_t*)st0,
+      rows0, P0, (const int64_t*)ids1, (__nv_bfloat16*)out1, (const int64_t*)wb1, (const int64_t*)sb1,
+      (const int64_t*)st1, rows1, P1, total);
+  return (int)cudaGetLastError();
+}
+
+int pv_engram1_launch(const void* ids, void* out, const void* wb, const void* sb, const void* st,
+                      int rows, int P, const void* stream) {
+  pv_engram_gather1<<<(rows + 1) / 2, 64, 0, (cudaStream_t)stream>>>(
+      (const int64_t*)ids, (__nv_bfloat16*)out, (const int64_t*)wb, (const int64_t*)sb,
+      (const int64_t*)st, rows, P);
+  return (int)cudaGetLastError();
+}
+
 }
 """
 
@@ -900,6 +1100,12 @@ def build(verbose=False):
     lib.pv_rows_hash_launch.restype = i
     lib.pv_norm_launch.argtypes = [v, v, v, f, ctypes.c_int64] + [v] * 4 + [i] * 3 + [v]
     lib.pv_norm_launch.restype = i
+    lib.pv_norm_v2_launch.argtypes = [v, v, v, f, ctypes.c_int64] + [v] * 4 + [i] * 3 + [v]
+    lib.pv_norm_v2_launch.restype = i
+    lib.pv_engram2_launch.argtypes = [v] * 5 + [i] * 2 + [v] * 5 + [i] * 2 + [v]
+    lib.pv_engram2_launch.restype = i
+    lib.pv_engram1_launch.argtypes = [v] * 5 + [i] * 2 + [v]
+    lib.pv_engram1_launch.restype = i
     lib.mk_step_launch.argtypes = [v] * 8 + [i] * 4 + [v]
     lib.mk_step_launch.restype = i
     lib.mk_exact_launch.argtypes = [v] * 8 + [i] * 4 + [v]
@@ -940,9 +1146,13 @@ class PreVerifyFused:
         self.rest_fused = bool(rest_fused)
         self.fast = self.rest_fused and os.environ.get("DSV41_SPEC_PREVERIFY_FAST", "1") == "1"
         self.side1 = self.side2 = None
+        self.fast2 = self.fast and os.environ.get("DSV41_SPEC_PREVERIFY_FAST2", "1") == "1"
+        self.side3 = None
         if self.fast:
             self.side1 = torch.cuda.Stream(device=pre.dt.device)
             self.side2 = torch.cuda.Stream(device=pre.dt.device)
+            if self.fast2:
+                self.side3 = torch.cuda.Stream(device=pre.dt.device)
             print("[preverify-fused] fast rest schedule (DSV41_SPEC_PREVERIFY_FAST=1): tables and draft-id copy "
                   "on side streams, Engram lookups parallel with the norm", flush=True)
         self.lib = build()
@@ -1026,6 +1236,33 @@ class PreVerifyFused:
             if nm in p.attn0.w and p.attn0.w[nm].numel() == p.zeros_R.numel():
                 self.aR = p.attn0.w[nm]
         assert self.N % 4 == 0, "the norm kernel takes a row length divisible by four"
+        self.norm_v2 = False
+        if self.fast2 and self.N % 8 == 0:
+            ptrs = [self.emb.data_ptr(), self.g.data_ptr(), p.x.data_ptr(), p.zeros_R.data_ptr()]
+            if self.ax is not None:
+                ptrs.append(self.ax.data_ptr())
+            if self.aR is not None:
+                ptrs.append(self.aR.data_ptr())
+            self.norm_v2 = all(ptr % 16 == 0 for ptr in ptrs)
+        self.norm_launch = self.lib.pv_norm_v2_launch if self.norm_v2 else self.lib.pv_norm_launch
+        self.engram_fast = False
+        if self.fast2 and len(self.lookups) in (1, 2):
+            try:
+                from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
+                for i, shard, out in self.lookups:
+                    ids = self.hcols[i]
+                    assert shard.dim == 256 and not shard.mxfp4 and FP8_BLOCK_SIZE == 32
+                    assert ids.dtype == torch.int64 and ids.is_contiguous() and ids.shape[1] == self.cols
+                    assert out.is_contiguous() and out.dtype == torch.bfloat16 and out.data_ptr() % 16 == 0
+                    for t in (shard.w_bias, shard.s_bias, shard.starts):
+                        assert t.dtype == torch.int64 and t.is_contiguous()
+                self.engram_fast = True
+            except Exception:
+                self.engram_fast = False
+        if self.fast2:
+            print("[preverify-fused] fast2 (DSV41_SPEC_PREVERIFY_FAST2=1): draft-id copy on side3, norm v2 %s, "
+                  "fused engram %s" % ("on" if self.norm_v2 else "off", "on" if self.engram_fast else "off"),
+                  flush=True)
         self.launches = 0
 
     @staticmethod
@@ -1155,7 +1392,7 @@ class PreVerifyFused:
         for i, shard, out in self.lookups:
             engram_gather_peer(self.hcols[i], out, shard.w_bias, shard.s_bias, shard.starts, shard.dim,
                                FP8_BLOCK_SIZE, mxfp4=shard.mxfp4)
-        _check(lib.pv_norm_launch(
+        _check(self.norm_launch(
             self._p(self.emb), self._p(pre.prep.ids), self._p(self.g), self.eps, self.N, self._p(pre.prep.x),
             self._p(pre.prep.zeros_R), self._p(self.ax) if self.ax is not None else ctypes.c_void_p(0),
             self._p(self.aR) if self.aR is not None else ctypes.c_void_p(0), self.N, self.HC, self.count,
@@ -1174,27 +1411,52 @@ class PreVerifyFused:
         cur = torch.cuda.current_stream()
         stream = self._p(cur.cuda_stream)
         s1, s2 = self.side1, self.side2
-        used2 = False
+        s3 = self.side3 if self.fast2 else None
+        used2 = used3 = False
         if pre.pin_dt is not None:                     # dt is complete after the Markov chain on cur
-            s2.wait_stream(cur)
-            with torch.cuda.stream(s2):
+            side = s3 if s3 is not None else s2
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):
                 pre.pin_dt.copy_(pre.dt, non_blocking=True)
-            used2 = True
+            if side is s3:
+                used3 = True
+            else:
+                used2 = True
         h = pre.spec_eg.hasher
         _check(lib.pv_rows_hash_launch(
             self._p(pre.anchor), self._p(pre.dt), self._p(pre.prefix), self._p(pre.plen), self._p(h.token_map),
             self._p(h.multipliers), self._p(h.primes), self._p(h.offsets), self.pad_id, self.n, n_draft,
             self.count, pre.prep.ids.numel(), self.layers, self.heads, self._p(pre.prep.ids), self._p(self.hptr),
             min(1024, self.count * self.layers * self.cols), stream), "rows/hash")
-        for k, (i, shard, out) in enumerate(self.lookups):
-            side = s1 if (k & 1) == 0 else s2
-            side.wait_stream(cur)                      # hcols ready after rows/hash
-            with torch.cuda.stream(side):
-                engram_gather_peer(self.hcols[i], out, shard.w_bias, shard.s_bias, shard.starts, shard.dim,
-                                   FP8_BLOCK_SIZE, mxfp4=shard.mxfp4)
-            if side is s2:
-                used2 = True
-        _check(lib.pv_norm_launch(
+        if self.engram_fast:
+            s1.wait_stream(cur)
+            with torch.cuda.stream(s1):
+                st = self._p(torch.cuda.current_stream().cuda_stream)
+                if len(self.lookups) == 2:
+                    i0, shard0, out0 = self.lookups[0]
+                    i1, shard1, out1 = self.lookups[1]
+                    ids0, ids1 = self.hcols[i0], self.hcols[i1]
+                    _check(lib.pv_engram2_launch(
+                        self._p(ids0), self._p(out0), self._p(shard0.w_bias), self._p(shard0.s_bias),
+                        self._p(shard0.starts), int(ids0.numel()), int(shard0.starts.numel()),
+                        self._p(ids1), self._p(out1), self._p(shard1.w_bias), self._p(shard1.s_bias),
+                        self._p(shard1.starts), int(ids1.numel()), int(shard1.starts.numel()), st), "engram fused")
+                else:
+                    i0, shard0, out0 = self.lookups[0]
+                    ids0 = self.hcols[i0]
+                    _check(lib.pv_engram1_launch(
+                        self._p(ids0), self._p(out0), self._p(shard0.w_bias), self._p(shard0.s_bias),
+                        self._p(shard0.starts), int(ids0.numel()), int(shard0.starts.numel()), st), "engram fast")
+        else:
+            for k, (i, shard, out) in enumerate(self.lookups):
+                side = s1 if (k & 1) == 0 else s2
+                side.wait_stream(cur)                      # hcols ready after rows/hash
+                with torch.cuda.stream(side):
+                    engram_gather_peer(self.hcols[i], out, shard.w_bias, shard.s_bias, shard.starts, shard.dim,
+                                       FP8_BLOCK_SIZE, mxfp4=shard.mxfp4)
+                if side is s2:
+                    used2 = True
+        _check(self.norm_launch(
             self._p(self.emb), self._p(pre.prep.ids), self._p(self.g), self.eps, self.N, self._p(pre.prep.x),
             self._p(pre.prep.zeros_R), self._p(self.ax) if self.ax is not None else ctypes.c_void_p(0),
             self._p(self.aR) if self.aR is not None else ctypes.c_void_p(0), self.N, self.HC, self.count,
@@ -1202,6 +1464,8 @@ class PreVerifyFused:
         cur.wait_stream(s1)
         if used2:
             cur.wait_stream(s2)
+        if used3:
+            cur.wait_stream(s3)
 
     def launch(self):
         """Replaces PreVerify._launch inside the tail graph."""

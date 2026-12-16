@@ -28900,3 +28900,35 @@ after flipping the default selection (the same code path was gated).
 **Why it could be wrong.** One B-only run against the previous default's single run; the stamp explanation and the
 measured block/verify medians agree; 13.ar.489's earlier COARSE=4 regression was measured before late-claim and
 other MoE scheduling changes.
+
+### 13.ar.639 Pre-verify tail fast2 (DSV41_SPEC_PREVERIFY_FAST2), default on; B-only block median -16.5 us, tok/s 925.63
+
+**What was measured.** `preverify_fused.py`, three bit-exact changes on the pre-verify tail (after the last
+`mk_tile_fused`): (1) the draft-id copy `pin_dt -> device` moves from side2 to a new side3 so lookup1 no longer waits
+behind it behind lookup0 (fresh profile: lookup1 delayed ~11.3 us); (2) `pv_norm_v2` vectorised output stores in
+16-byte chunks with the identical reduction order (cold ref 14.85 -> 11.20 us); (3) fused two-lookup Engram gather on
+side1, bit-exact vs the Triton pair over random seeds and exhaustive 256 FP8 byte patterns x 11 scale exponents
+including NaN/-0/subnormal (cold pair 11.26 vs 13.25 us concurrent). Projected tail saving ~10-13 us/block.
+
+**Correctness (`DSV41_SPEC_PREVERIFY_FAST2=1`).** Selftest rc=0. Full gate rc=0: 560 IDs equal serial prefix,
+424/650, 130 blocks (`e2e40_fmlalink_uy0a0kfe.FadNAX`); legacy dumps 8425/8425 byte-identical vs both k347z2vi and
+h1r1ey5k references; strict80 80/80 all-rank blocks rc=0 (`e2e40_fmlalink_rd5ey1ex.WQp4ec`, 80-line audit). All 8
+ranks log fast2 active.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default 13.ar.637/638 (reference) | 925.48 | 4.5309 ms | 4.5774 ms | 3.8697 ms | 0.3629 ms |
+| plus DSV41_SPEC_PREVERIFY_FAST2 (this entry) | 925.63 | 4.5144 ms | 4.5730 ms | 3.8652 ms | 0.3588 ms |
+
+Run `runs/native_bonly_preverify_fast2_20261216T031908Z` (model `e2e40_fmlalink_mbgie6tu.KVFjIl`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). tok/s +0.15 (+0.02 percent), block median
+-16.5 us, p90 -4.4 us, verify median -4.5 us, draft median -4.1 us. Promoted per the owner rule that a small
+improvement counts; the block-median drop matches the projected 10-13 us tail saving. Default flipped in
+preverify_fused.py (DSV41_SPEC_PREVERIFY_FAST2 default 1, 0 disables).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** Headline tok/s moved only +0.02 percent while block median dropped 0.36 percent; a single
+B-only run against the previous default's single run; the fp8 pattern unit and equal dumps support bit-exactness.
