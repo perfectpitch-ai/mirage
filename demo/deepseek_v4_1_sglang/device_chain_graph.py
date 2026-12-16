@@ -183,10 +183,19 @@ class PreVerify:
 
 class PostVerify:
     def __init__(self, commit, drafts, writers, kv_buffers, w_proj, mn_w, eps, rows, width, qd6=None, sources=None,
-                 pinned=False):
+                 pinned=False, proj=None):
         dev = w_proj.device
         self.commit, self.drafts, self.writers, self.kv = commit, drafts, writers, kv_buffers
         self.w_proj, self.mn_w, self.eps, self.width = w_proj, mn_w, eps, width
+        # DSV41_STATIC_PROJ_FP8 (e2e_decode.py; default on since 13.ar.635): proj is a proj_fp8.ProjFp8 whose n >= 2 product is
+        # bit-identical to qd6[:n] @ w_proj.t(). n == 1 stays on cuBLAS. Fixed workspaces so the per-n graph
+        # capture records their addresses.
+        self.proj = proj
+        self.proj_part = self.proj_out = None
+        if proj is not None:
+            self.proj_part = torch.empty((max((proj.splits(n) for n in range(2, rows + 1)), default=0) * rows, w_proj.shape[0]),
+                                         dtype=torch.float32, device=dev)
+            self.proj_out = torch.empty((rows, w_proj.shape[0]), dtype=torch.float32, device=dev)
         self.qd6 = qd6 if qd6 is not None else torch.empty(rows, 3 * w_proj.shape[0], dtype=torch.float32, device=dev)
         self.sources = sources            # layer outputs 36..38, for the in-graph main_hidden
         # True: the verify graph's tail already filled qd6 (it is stale after a
@@ -258,7 +267,14 @@ class PostVerify:
     def _project_rows(self, n):
         """Accepted-row main_x: the cuBLAS large-K GEMM plus RMS in the eager path order."""
         dev = self.pos.device
-        mx = self.qd6[:n] @ self.w_proj.t()
+        if self.proj is not None and n >= 2:
+            # The fp8 split-K product in cuBLAS's accumulation order: the same fp32 bits as the GEMM above, which
+            # the fused epilogue below (pc_plan) or the eager RMS then consumes.
+            self.proj.run(self.qd6, n, self.proj_part, self.proj_out,
+                          torch.cuda.current_stream(dev).cuda_stream)
+            mx = self.proj_out[:n]
+        else:
+            mx = self.qd6[:n] @ self.w_proj.t()
         if self.pc_plan is not None:
             mean = mx.square().mean(-1, keepdim=True)
             self.pc_plan.launch(mx, mean, n)

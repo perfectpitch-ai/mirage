@@ -28791,3 +28791,43 @@ default selection (the same code path was gated).
 **Why it could be wrong.** One B-only run against the previous default's single run; the gain is small (+0.21
 percent) but block median/p90 and verify/draft medians all move down consistently; the candidate is a pure
 launch-count reduction with bit-identical outputs.
+
+### 13.ar.635 Bit-exact custom fp8 post-verify projection kernel (DSV41_STATIC_PROJ_FP8), default on; B-only 914.84 tok/s, block median -50 us
+
+**What was measured.** `device_chain_graph.py` `PostVerify._project_rows`: for n >= 2 the accepted rows' projection
+`qd6[:n] @ w_proj.t()` (n x 15360 x 5120, fp8 e4m3 weights with per-32x32 scales dequantized to bf16 in W_PROJ)
+ran on cuBLAS at ~145 us. New `proj_fp8.cu` + `proj_fp8.py` implement the same product in fp8 with cuBLAS's
+reproduced accumulation order: M=6 is gridZ=10 (10 chunks x 1536 sequential fmaf ascending from +0 then sequential
+fp32 partial add p0+...+p9); M=2..5 is gridZ=8 (8 chunks x 1920, same rule); 128 columns/CTA; split + sequential
+combine kernels; cached build keyed by source/flags/nvcc sha256. n == 1 keeps cuBLAS (its kernel's accumulation order
+matched none of 92 simple split/strided/tree hypotheses) and W_PROJ stays for it and the eager audit. The custom
+kernel runs before the fused pc_plan epilogue so the epilogue consumes identical fp32 bits. Cost: +80 MB memory and
+one nvcc at startup (~6.5 s).
+
+**Unit (`proj_fp8.py` in-tree).** Real checkpoint weight + real qd6 rows + 24 synthetic inputs, n=2..6, full [n,5120]
+tensors vs cuBLAS: `inputs 25 n=2..6 TOTAL_BAD 0`, rc=0 (lib
+`cache_proj/proj_fp8/proj_fp8_7ea0e07ba508da0c.so`). Isolated CUDA-event medians on real weights: cuBLAS
+n=2..6 144.5/144.7/146.4/146.7/144.0 us vs custom 47.1/51.4/59.6/67.8/59.0 us; n=1 cuBLAS 84.0 us kept.
+
+**Correctness (`DSV41_STATIC_PROJ_FP8=1`).** Full gate rc=0: 560 IDs equal serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_o9_hr8bk.sr1HVp`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks rc=0
+(`e2e40_fmlalink__wajktzb.zob9gT`). n=1 blocks (17 of 130) take the untouched cuBLAS path, covered by the dump
+compare.
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default 13.ar.634 (reference) | 909.91 | 4.6178 ms | 4.6737 ms | 3.8953 ms | 0.4645 ms |
+| plus DSV41_STATIC_PROJ_FP8 (this entry) | 914.84 | 4.5677 ms | 4.6310 ms | 3.8941 ms | 0.4129 ms |
+
+Run `runs/native_bonly_static_proj_fp8_20261216T000309Z` (model `e2e40_fmlalink_iglc7kvh.MmSWWN`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +4.93 tok/s (+0.54 percent), block median
+-50.1 us, p90 -42.7 us, verify median -1.2 us, draft median -51.6 us (the post-verify graph is inside the draft
+span accounting). The weighted isolated estimate was ~76 us; the measured block median gain is ~50 us (17/130 blocks
+are n=1 and unchanged, and part of the saving overlaps the reset side stream).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; n=1 still costs ~84 us on
+cuBLAS; the n=1 kernel's accumulation order was not reverse-engineered, so those 17 blocks are left as is.

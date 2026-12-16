@@ -1,0 +1,147 @@
+"""Bit-exact fp8 projection for the post-verify graph (accepted rows n >= 2).
+
+Replaces `qd6[:n] @ W_PROJ.t()` (cuBLAS, fp32 W read at ~2.5 TB/s) by a two-kernel split-K on the checkpoint's
+e4m3 weight and per-32x32 fp32 scales, with cuBLAS's accumulation order for this shape (see proj_fp8.cu), so the
+output is bit-identical. n == 1 stays on cuBLAS (its accumulation order is a different one).
+
+The module is built once from proj_fp8.cu with the same flags as the static layers (nvcc -O3 -std=c++17, sm_103a)
+and cached by the sha256 of the source + flags + nvcc version under MIRAGE_STATIC_BUILD_CACHE/proj_fp8.
+
+`python proj_fp8.py <checkpoint-dir>` is the unit test: real weight, real /tmp/probe_data.pt qd6 rows and 24
+synthetic inputs, full [n, R] outputs for n = 2..6 against cuBLAS (torch.equal).
+"""
+import ctypes
+import fcntl
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SRC = os.path.join(_HERE, "proj_fp8.cu")
+_FLAGS = ["-O3", "-std=c++17", "-gencode", "arch=compute_103a,code=sm_103a", "-shared", "-Xcompiler=-fPIC"]
+SHAPE = (5120, 15360)          # the shape whose cuBLAS accumulation order was measured and reproduced
+NT = 128                       # output columns per CTA (isolated timing: 64/128 best)
+_lib = None
+
+
+def _nvcc():
+    """nvcc on PATH as for the static layers; else the toolkit the tree is built with."""
+    return shutil.which("nvcc") or "/usr/local/cuda-13.5/bin/nvcc"
+
+
+def _so_path():
+    with open(_SRC, "rb") as f:
+        body = f.read()
+    try:
+        ver = subprocess.run([_nvcc(), "--version"], capture_output=True, text=True, timeout=60).stdout
+    except Exception:
+        ver = ""
+    h = hashlib.sha256(body + "|".join(_FLAGS).encode() + b"|" + ver.encode()).hexdigest()[:16]
+    cache = os.environ.get("MIRAGE_STATIC_BUILD_CACHE")
+    if cache:
+        os.makedirs(os.path.join(cache, "proj_fp8"), exist_ok=True)
+        return os.path.join(cache, "proj_fp8", "proj_fp8_%s.so" % h), True
+    return os.path.join(tempfile.gettempdir(), "proj_fp8_%d_%s.so" % (os.getpid(), h)), False
+
+
+def load():
+    """Build (once per source revision, under a lock shared by the ranks) and bind proj_launch."""
+    global _lib
+    if _lib is not None:
+        return _lib
+    path, shared = _so_path()
+    if shared:
+        lock = open(path + ".lock", "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            need = not os.path.exists(path)
+        except OSError:
+            need = True
+    else:
+        lock, need = None, True
+    if need:
+        tmp = path + ".%d.tmp" % os.getpid()
+        r = subprocess.run([_nvcc()] + _FLAGS + [_SRC, "-o", tmp], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError("proj_fp8 nvcc failed:\n%s%s" % (r.stdout[-2000:], r.stderr[-4000:]))
+        shutil.copyfile(tmp, path + ".tmp.%d" % os.getpid())
+        os.replace(path + ".tmp.%d" % os.getpid(), path)
+        os.remove(tmp)
+    if lock is not None:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+    lib = ctypes.CDLL(path)
+    lib.proj_launch.restype = ctypes.c_int
+    lib.proj_launch.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+    lib._path = path
+    _lib = lib
+    return lib
+
+
+class ProjFp8:
+    """The fp8 weight layouts plus the launch. w_u8: e4m3 weight viewed as uint8 [R, C] (any device);
+    scale: the [R//32, C//32] e8m0 block scales (any device)."""
+
+    def __init__(self, w_u8, scale, dev):
+        R, C = w_u8.shape
+        if (R, C) != SHAPE:
+            raise ValueError("proj_fp8: shape %s is not the measured %s" % ((R, C), SHAPE))
+        self.lib = load()
+        self.R, self.C = R, C
+        self.w16 = w_u8.detach().to("cpu", non_blocking=False).view(R, C // 16, 16).permute(1, 0, 2).contiguous() \
+            .view(-1).to(dev)                      # w16[(kt*R + j)*16 + k16] = W[j][16*kt + k16]
+        self.sp = scale.detach().float().contiguous().to(dev)   # sp[(j//32)*(C//32) + k//32]
+
+    @staticmethod
+    def splits(n):
+        return 10 if n == 6 else 8
+
+    def run(self, q, n, partial, out, stream):
+        """q [>=n][C] fp32 (row stride C, last dim contiguous), partial [>= S*n][R], out [>=n][R];
+        stream = torch.cuda.current_stream(dev).cuda_stream (the graph capture stream during capture)."""
+        if q.stride(-1) != 1 or q.stride(0) != self.C or partial.stride(-1) != 1 or out.stride(-1) != 1:
+            raise ValueError("proj_fp8: bad layout q %s partial %s out %s" %
+                             (q.stride(), partial.stride(), out.stride()))
+        rc = self.lib.proj_launch(q.data_ptr(), self.w16.data_ptr(), self.sp.data_ptr(), partial.data_ptr(),
+                                  out.data_ptr(), n, self.splits(n), self.R, self.C, NT, stream)
+        if rc != 0:
+            raise RuntimeError("proj_fp8 launch failed: %d" % rc)
+
+
+if __name__ == "__main__":
+    import torch
+    from safetensors import safe_open
+    ck = sys.argv[1] if len(sys.argv) > 1 else "/opt/dlami/nvme/saboxu/models/DeepSeek-V4.1-Flash-1017"
+    import json
+    idx = json.load(open(os.path.join(ck, "model.safetensors.index.json")))["weight_map"]
+    dev = torch.device("cuda:0")
+    with safe_open(os.path.join(ck, idx["mtp.0.main_proj.weight"]), "pt") as h:
+        w_u8 = h.get_slice("mtp.0.main_proj.weight")[:].view(torch.uint8)
+    with safe_open(os.path.join(ck, idx["mtp.0.main_proj.scale"]), "pt") as h:
+        sc = h.get_slice("mtp.0.main_proj.scale")[:].float()
+    R, C = w_u8.shape
+    W = (w_u8.view(torch.float8_e4m3fn).float().view(R // 32, 32, C // 32, 32) * sc[:, None, :, None]).reshape(R, C).to(dev)
+    P = ProjFp8(w_u8, sc, dev)
+    print("lib", P.lib._path, flush=True)
+    pd = torch.load("/tmp/probe_data.pt", weights_only=False)
+    real = pd["qd6"].to(dev)
+    std = real.std().item()
+    inputs = [real] + [(torch.randn((6, C), generator=torch.Generator().manual_seed(100 + i)).to(dev) * std *
+                        (0.1 if i % 4 == 0 else 3.0 if i % 4 == 1 else 1.0)) for i in range(24)]
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    bad = 0
+    for ii, x in enumerate(inputs):
+        for n in range(2, 7):
+            q = x[:n].contiguous()
+            out, part = torch.empty((n, R), device=dev), torch.empty((P.splits(n) * n, R), device=dev)
+            P.run(q, n, part, out, stream)
+            torch.cuda.synchronize()
+            if not torch.equal(out, q @ W.t()):
+                bad += int((out != q @ W.t()).sum().item())
+                print("MISMATCH input %d n=%d" % (ii, n), flush=True)
+    print("inputs %d n=2..6 TOTAL_BAD %d" % (len(inputs), bad), flush=True)
+    print("rc=0" if bad == 0 else "rc=1", flush=True)
+    sys.exit(0 if bad == 0 else 1)

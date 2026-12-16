@@ -1298,6 +1298,21 @@ for L in range(a.layers):
         _R, _C = _wp_u.shape
         W_PROJ = (_wp_u.view(_R // 32, 32, _C // 32, 32) * _sp[:, None, :, None]).reshape(_R, _C).to(dev)
         del _wp_u
+        # DSV41_STATIC_PROJ_FP8 (default on since 13.ar.635, 0 disables): the accepted rows' projection (n >= 2) on the checkpoint's
+        # e4m3 weight and per-32x32 scales with the cuBLAS accumulation order for this shape (proj_fp8.py/.cu), so
+        # the fp32 product is bit-identical to qd6[:n] @ W_PROJ.t() (checked on real weights, n = 2..6); n == 1
+        # stays on cuBLAS, and W_PROJ above stays for it and for the eager audit. The fp8 copy is 78.6 MB.
+        PROJ_FP8 = None
+        if os.environ.get("DSV41_STATIC_PROJ_FP8", "1") == "1" and (_R, _C) == (5120, 15360):
+            from proj_fp8 import ProjFp8
+            with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_proj.weight"]), "pt") as _h:
+                _w8 = _h.get_slice("mtp.0.main_proj.weight")[:].view(torch.uint8)
+            with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_proj.scale"]), "pt") as _h:
+                _s8 = _h.get_slice("mtp.0.main_proj.scale")[:].float()
+            PROJ_FP8 = ProjFp8(_w8, _s8, dev)
+            del _w8, _s8
+            if RANK == 0:
+                log("[draft] main_proj fp8 projection: %s" % os.path.basename(PROJ_FP8.lib._path))
         with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_norm.weight"]), "pt") as _h:
             MN_W = _h.get_slice("mtp.0.main_norm.weight")[:].float().to(dev)
 
@@ -5725,7 +5740,8 @@ if _GEN_N > 0:
             _pre = PreVerify(_spec_eg, EG_EMB, a.layers, globals()["_MW1"], globals()["_MW2"],
                              DRAFT_MOE[-1].w["logits"], T, prep, prep.pos)
             _post = PostVerify(_gpu_commit, _DRAFT_KV_TABLES, _DRAFT_KV_WRITERS, _kv, W_PROJ, MN_W, cfg["norm_eps"],
-                               T, _W_TAB, globals().get("_QD6_BUF"), _sources, pinned=_EAGER_GRAPHS_ON)
+                               T, _W_TAB, globals().get("_QD6_BUF"), _sources, pinned=_EAGER_GRAPHS_ON,
+                               proj=globals().get("PROJ_FP8"))
             _c = SimpleNamespace(pre=_pre, post=_post)
             globals()["_DEV_CHAIN_OBJ"] = _c
             log("[device-chain] ready: precompute=%s" % (_DEV_CHAIN_ON,))
