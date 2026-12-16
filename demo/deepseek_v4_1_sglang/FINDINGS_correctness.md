@@ -28932,3 +28932,44 @@ preverify_fused.py (DSV41_SPEC_PREVERIFY_FAST2 default 1, 0 disables).
 
 **Why it could be wrong.** Headline tok/s moved only +0.02 percent while block median dropped 0.36 percent; a single
 B-only run against the previous default's single run; the fp8 pattern unit and equal dumps support bit-exactness.
+
+### 13.ar.640 Post side-reset wait after the post graph + host trims (DSV41_POST_SIDE_LATE), default on; B-only 928.16 tok/s
+
+**What was measured.** `e2e_decode.py` only (single switch, default off first): (a) the reset side stream's event is
+split: `_RESET_SIDE_DRAFT_EVENT` is recorded after the draft reset fill + its ch1 rendezvous (before
+SRST_FILL_PLAN.launch()), and `_RESET_SIDE_EVENT` after the 38.2 us / 274.8 MB target reset fill; the main stream
+waits only the draft event before the post-verify graph and waits the full event right after the post graph replay
+(queued before _early_draft_launch), so the target fill overlaps the ~136 us post graph. The target fill writes only
+the target modules' internal reset entries (exchange/scratch buffers and counters from `s.resets`; given tensors are
+never in s.resets), disjoint from every post-graph operand (proj_split/combine, pc_epilogue, pv_tables, commit_dev,
+3 DraftKvWriter + window_cache writes). (b) Host trims in `_eager3_post_verify`, same values/order: numpy view of the
+pinned position/k pair (vs 2 torch `__setitem__`), cached main stream object + event handles for wait_event,
+once-only tables_shared loop, inline `graphs.get(n)` + pin writes + `graph.replay()` for an existing per-n graph
+(falling back to PostVerify.run for first-use capture), numpy `.tolist()` for the pinned argmax and draft-id reads.
+Motivation: in-situ host probe measured sync->replay 47.4 us median with wait->replay 29.9 us (4x the 7.4 us
+standalone replica: Python host steps run 2-4x slower in the 8-rank driver); the previous side reset ended at ~58-65
+us after verify end. Earlier 13.ar.625 overlapped the fill with the then-202 us post graph and was neutral (HBM
+contention); now the post projection is the custom fp8 kernel (78.6 MB vs 314.6 MB reads).
+
+**Correctness (`DSV41_POST_SIDE_LATE=1`).** Full gate rc=0: 560 IDs equal serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_fjgkxue_.0wpSti`); legacy dumps 8425/8425 byte-identical; strict80 80/80 all-rank blocks rc=0
+(`e2e40_fmlalink_itdly1o7.JNyiw8`).
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default 13.ar.639 (reference) | 925.63 | 4.5144 ms | 4.5730 ms | 3.8652 ms | 0.3588 ms |
+| plus DSV41_POST_SIDE_LATE (this entry) | 928.16 | 4.5151 ms | 4.5671 ms | 3.8615 ms | 0.3612 ms |
+
+Run `runs/native_bonly_post_side_late_20261216T042208Z` (model `e2e40_fmlalink_ldgdqdyn.5Hqp2y`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). tok/s +2.53 (+0.27 percent), block median
++0.7 us (flat), p90 -5.9 us, verify median -3.7 us, draft median +2.4 us; mean block 4.5698 -> 4.5548 ms (-15.0 us).
+Promoted per the owner rule that a small improvement counts; the headline tok/s moved +0.27 percent while the block
+median was flat (p90/verify/mean moved down).
+
+**Verdict: default on (`DSV41_POST_SIDE_LATE`, 0 disables).**
+
+**Why it could be wrong.** Block median is flat (+0.7 us) — the tok/s rise comes from the mean/p90 tail moving down;
+single B-only run against the previous default's single run; the overlapped target fill's DRAM contention was not
+separated from the host trim.

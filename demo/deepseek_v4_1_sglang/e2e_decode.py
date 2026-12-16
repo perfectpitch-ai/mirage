@@ -3318,6 +3318,12 @@ _SPEC_HEAD_IN_POSTVERIFY = os.environ.get("DSV41_SPEC_HEAD_IN_POSTVERIFY", "0") 
 # order is unchanged; only the host wait moves to draft_forward. Fills the GPU-idle gap between the draft
 # reset's rendezvous and the draft head (measured 26-400 us a block, the loop's Python under the reset).
 _SPEC_EARLY_DRAFT = os.environ.get("DSV41_SPEC_EAGER3_EARLY_DRAFT", "1") == "1"
+# DSV41_POST_SIDE_LATE (default on since 13.ar.640; 0 disables): the post-verify graph waits only the draft
+# reset fill + its rendezvous (RESET_SIDE_DRAFT_EVENT) and the 38 us / 274.8 MB target reset fill overlaps the
+# 136 us post graph (the next draft graph waits the full RESET_SIDE_EVENT); plus the same-order host trims in
+# _eager3_post_verify (numpy view of the pinned position/k pair, cached main stream and event handles, once-only
+# tables_shared loop, inline replay of an existing per-n graph, numpy reads of the two pinned int lists).
+_POST_SIDE_LATE = os.environ.get("DSV41_POST_SIDE_LATE", "1") == "1"
 
 # DSV41_SPEC_MARKOV_KERNEL (default "3" in this driver since 15 December 2026: B-only 796.09 against 783.09 tok/s,
 # the gain in the draft span; outputs bit-identical). "3": each Markov step's product over the head is the kernel
@@ -5178,12 +5184,16 @@ if _GEN_N > 0:
                 globals()["_RESET_SIDE_STREAM"] = _rside
                 globals()["_RESET_SIDE_EVENT"] = torch.cuda.Event()
                 globals()["_RESET_VERIFY_EVENT"] = torch.cuda.Event()
+                if _POST_SIDE_LATE:
+                    globals()["_RESET_SIDE_DRAFT_EVENT"] = torch.cuda.Event()
             _vev = globals()["_RESET_VERIFY_EVENT"]
             _vev.record(torch.cuda.current_stream(dev))
             _rside.wait_event(_vev)
             with torch.cuda.stream(_rside):
                 _dg.reset_fill()
                 _dg.reset_drain()
+                if _POST_SIDE_LATE:
+                    globals()["_RESET_SIDE_DRAFT_EVENT"].record(_rside)
                 globals()["_SRST_FILL_PLAN"].launch()
             globals()["_RESET_SIDE_EVENT"].record(_rside)
             globals()["_RESET_SIDE_PENDING"] = True
@@ -5267,15 +5277,50 @@ if _GEN_N > 0:
             _k = 0
             while _k < len(_draft) and _out[_k] == _draft[_k]:
                 _k += 1
-            _c = _get_device_chain(globals().get("_VERIFY_PREP_GRAPH"))
+            if _POST_SIDE_LATE:
+                _c = globals().get("_POST_SIDE_CHAIN")
+                if _c is None:
+                    _c = _get_device_chain(globals().get("_VERIFY_PREP_GRAPH"))
+                    globals()["_POST_SIDE_CHAIN"] = _c
+            else:
+                _c = _get_device_chain(globals().get("_VERIFY_PREP_GRAPH"))
             _c.post.precomputed = _precomputed
             if _HEAD_IN_POST["on"]:
                 _head_into_post_verify(_c, _P, _out, _k)
             _side_rst = bool(globals().get("_RESET_SIDE_PENDING"))
-            if _side_rst:
-                torch.cuda.current_stream(dev).wait_event(globals()["_RESET_SIDE_EVENT"])
-                globals()["_RESET_SIDE_PENDING"] = False
-            _c.post.run(_k + 1, _P, _k)
+            if _POST_SIDE_LATE and not _HEAD_IN_POST["on"]:
+                _post = _c.post
+                _pn = getattr(_post, "pin_np", None)
+                if _pn is None and _post.pin is not None:
+                    _pn = _post.pin.numpy()
+                    _post.pin_np = _pn
+                _cs = globals().get("_POST_SIDE_CS")
+                if _cs is None:
+                    _cs = torch.cuda.current_stream(dev)
+                    globals()["_POST_SIDE_CS"] = _cs
+                if _side_rst:
+                    _cs.wait_event(globals()["_RESET_SIDE_DRAFT_EVENT"])
+                    globals()["_RESET_SIDE_PENDING"] = False
+                _g = _post.graphs.get(_k + 1)
+                if _pn is not None and _g is not None:
+                    _pn[0] = _P
+                    _pn[1] = _k
+                    if not getattr(_post, "_ts_done", False):
+                        for _d in _post.drafts:
+                            _d.tables_shared = True
+                        _post._ts_done = True
+                    _g.replay()
+                else:
+                    _post.run(_k + 1, _P, _k)
+                    if _pn is not None:
+                        _post._ts_done = True
+                if _side_rst:
+                    _cs.wait_event(globals()["_RESET_SIDE_EVENT"])
+            else:
+                if _side_rst:
+                    torch.cuda.current_stream(dev).wait_event(globals()["_RESET_SIDE_EVENT"])
+                    globals()["_RESET_SIDE_PENDING"] = False
+                _c.post.run(_k + 1, _P, _k)
             if not _side_rst:
                 _draft_graph[0].reset_fill()
                 _draft_graph[0].reset_drain()
@@ -5352,6 +5397,12 @@ if _GEN_N > 0:
                     torch.cuda.current_stream(dev).synchronize()
                 else:
                     torch.cuda.synchronize(dev)
+                if _POST_SIDE_LATE:
+                    _a = globals().get("_EAGER_ARGMAX_NP")
+                    if _a is None:
+                        _a = _EAGER_ARGMAX[2].numpy()
+                        globals()["_EAGER_ARGMAX_NP"] = _a
+                    return _a.tolist()
                 return [int(v) for v in _EAGER_ARGMAX[2].tolist()]   # the graph's tail filled the pinned copy
             # (fix 13.ar.288) DO NOT set _GEN_PENDING: step() then runs positions.add_(1) (the gen loop's own
             # advance), and the rows would be verified at p+1 -- the measured symptom was the row 0 of a block
@@ -6334,9 +6385,16 @@ if _GEN_N > 0:
                 _out = _block_launch(None if _DEV_CHAIN else _bt, _P)
                 # Snapshot this block before early-draft can overwrite the shared
                 # pinned IDs with the next block. Acceptance and trace own this list.
-                _verified_draft = ((_DEV_CHAIN_OBJ.pre.pin_dt if _EAGER_GRAPHS_DRAFT
-                                    else _DEV_CHAIN_OBJ.pre.dt).tolist()
-                                   if _DEV_CHAIN else None)
+                if _POST_SIDE_LATE and _DEV_CHAIN and _EAGER_GRAPHS_DRAFT:
+                    _vd_np = globals().get("_PIN_DT_NP")
+                    if _vd_np is None:
+                        _vd_np = _DEV_CHAIN_OBJ.pre.pin_dt.numpy()
+                        globals()["_PIN_DT_NP"] = _vd_np
+                    _verified_draft = _vd_np.tolist()
+                else:
+                    _verified_draft = ((_DEV_CHAIN_OBJ.pre.pin_dt if _EAGER_GRAPHS_DRAFT
+                                        else _DEV_CHAIN_OBJ.pre.dt).tolist()
+                                       if _DEV_CHAIN else None)
                 _eager3_launched = False
                 if _EAGER3["on"] and not _EAGER3["audit"]:
                     # DSV41_SPEC_EAGER_GRAPHS=3: the post-verify graph, the draft reset and its rendezvous
