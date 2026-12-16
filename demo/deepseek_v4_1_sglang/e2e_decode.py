@@ -436,8 +436,8 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS or FUSE:   # (13.ar.109) the fused launch
     if not any(_t.startswith("-DSA_HEAD_TASK=") for _t in os.environ.get("DSV41_STATIC_FLAGS", "").split()):
         os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + f" -DSA_HEAD_TASK={_ht}").strip()
     _ht_small = str(int(_ht < 8))
-    # (13.ar.437/440) same tiles/order, coarser claims; override with DSV41_SWIGLU_COARSE
-    _swg = os.environ.get("DSV41_SWIGLU_COARSE", "8")
+    # (13.ar.437/440, default 5 since 13.ar.637) same tiles/order, coarser claims; override with DSV41_SWIGLU_COARSE
+    _swg = os.environ.get("DSV41_SWIGLU_COARSE", "5")
     if _swg != "0" and not any(_t.startswith("-DSTATIC_SWIGLU_") for _t in os.environ.get("DSV41_STATIC_FLAGS", "").split()):
         os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + f" -DSTATIC_SWIGLU_COARSE={_swg}").strip()
     os.environ.update({

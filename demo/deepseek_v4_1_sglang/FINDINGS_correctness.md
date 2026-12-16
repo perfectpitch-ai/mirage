@@ -28866,3 +28866,37 @@ gated).
 **Why it could be wrong.** One B-only run against the previous default's single run; the gain is small (+0.37
 percent), the block/p90 medians and the draft span move down consistently; the merge companion remains unqualified
 and disabled.
+
+### 13.ar.637 W2 claim granularity 5 (SWIGLU_COARSE default 8 -> 5), default on; B-only 925.48 tok/s, block median -30 us
+
+**What was measured.** `SWIGLU_COARSE` (W2 queue claim granularity: each entry carries N output tiles; tiles and
+per-slot order unchanged, bit-identical records) was 8 since 13.ar.437/440; 13.ar.489 had found 4 worse and 16 wrong
+before late-claim. Fresh stamps on a92df5d (layer 20, blocks 16/17/32/64 x 8 ranks) showed COARSE=8 gives few
+large 8-tile entries (e.g. 65 per rank-block at block 16) served one per CTA while ~46 late-starting CTAs get no
+W2 work; COARSE=5 doubles the entry count, engages nearly all 148 CTAs and removes the ~5 us expert tail.
+COARSE=5: expert node end 40.64 -> 35.47 (-5.17 us), MoE kernel span 48.50 -> 43.22 (-5.28 us), within-rank
+expert finish spread 20.02 -> 12.88 (-7.14), max expert task duration 38.34 -> 33.49 (-4.85); better in all 4
+blocks. COARSE=4 was weaker (-2.88 span), COARSE=2 similar (-5.41 span, slightly larger cross-rank send spread).
+
+**Correctness (`-DSTATIC_SWIGLU_COARSE=5`).** Full gate rc=0: 560 IDs equal serial prefix, 424/650, 130 blocks
+(`e2e40_fmlalink_3gtd7zwa.NQ2f8W`, spanbase fields equal); legacy dumps 8425/8425 byte-identical; strict80 80/80
+all-rank blocks rc=0 (`e2e40_fmlalink_lhfft896.l6kNDU`).
+
+**Timing (B-only, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| default 13.ar.636 (reference) | 918.19 | 4.5604 ms | 4.6210 ms | 3.8943 ms | 0.3646 ms |
+| SWIGLU_COARSE=5 (this entry) | 925.48 | 4.5309 ms | 4.5774 ms | 3.8697 ms | 0.3629 ms |
+
+Run `runs/native_bonly_swiglu_coarse5_20261216T022759Z` (model `e2e40_fmlalink_9mabnzrq.bvzc4l`), qualified
+(`source_stable=true`, `identities_stable=true`, no neighbour/NVML events). +7.29 tok/s (+0.79 percent), block median
+-29.5 us, p90 -43.6 us, verify median -24.7 us, draft median -1.7 us. Defaults changed: `run_e2e40.sh`
+`SWIGLU_COARSE=${SWIGLU_COARSE:-5}` and `e2e_decode.py` `DSV41_SWIGLU_COARSE` default 5. Default build not re-gated
+after flipping the default selection (the same code path was gated).
+
+**Verdict: default on.**
+
+**Why it could be wrong.** One B-only run against the previous default's single run; the stamp explanation and the
+measured block/verify medians agree; 13.ar.489's earlier COARSE=4 regression was measured before late-claim and
+other MoE scheduling changes.
