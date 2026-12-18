@@ -33,6 +33,11 @@ class KvWriterStage:
         w["window_loc"] = torch.zeros(rows, dtype=torch.int32, device=dev)
         if "window_rows" in stage.w:   # not read by the writers; PostVerify fills it on every object it is given
             w["window_rows"] = torch.zeros(rows, stage.w["window_rows"].shape[1], dtype=torch.int32, device=dev)
+        # DSV41_SPEC_DRAFT_SMALL_GRID device-chain fix: PostVerifyTables (target_commit_gpu._pv_tables_kernel) requires
+        # draft_rows [rows,5] and draft_history_len [rows] int32 on every object it is given and fills them (-1 / 0);
+        # the prefix-KV writers do not read them.
+        w["draft_rows"] = torch.zeros(rows, 5, dtype=torch.int32, device=dev)
+        w["draft_history_len"] = torch.zeros(rows, dtype=torch.int32, device=dev)
         self.w = w
         self.T = int(rows)
         # the stage plan with every per-row node grid (x = the stage T: act_quant (T, column slices), kv_post (T, 1, 1),

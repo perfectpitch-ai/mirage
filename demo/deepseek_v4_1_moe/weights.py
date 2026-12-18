@@ -112,11 +112,53 @@ def mega_w13_logical_rows(device="cpu") -> torch.Tensor:
     return interleaved // 2 + (1 - interleaved % 2) * 64
 
 
+def hop_wtrim_piece13(p: torch.Tensor) -> torch.Tensor:
+    """HOP_MOE_TRIM W13 piece layout: hop_wpack_piece order with the m tiles
+    permuted to [gate0, up0, gate1, up1, gate2, up2, gate3, up3] so the last
+    item's 64 valid rows (gate/up features 0..31 of the item) are its first
+    4 KB (TMA box of 64 rows instead of 128). Same bytes, bijection."""
+    lead = p.shape[:-2]
+    nd = len(lead)
+    q = p.reshape(*lead, 8, 2, 8, 4, 2, 4, 2)   # m, half_row, gid, kk, half_pair, tig, byte
+    q = q.permute(*range(nd), nd + 0, nd + 3, nd + 1, nd + 2, nd + 5, nd + 4, nd + 6)
+    q = q.index_select(nd, torch.tensor([0, 4, 1, 5, 2, 6, 3, 7], device=q.device))
+    return q.reshape(p.shape)
+
+
+def hop_wtrim_piece2(p: torch.Tensor) -> torch.Tensor:
+    """HOP_MOE_TRIM W2 piece layout: K32-chunk-major [kk][m][half_row][lane]
+    so the last K128 atom's one valid K32 chunk is its first 2 KB (TMA box of
+    32 rows). Same bytes, bijection."""
+    lead = p.shape[:-2]
+    nd = len(lead)
+    q = p.reshape(*lead, 8, 2, 8, 4, 2, 4, 2)   # m, half_row, gid, kk, half_pair, tig, byte
+    q = q.permute(*range(nd), nd + 3, nd + 0, nd + 1, nd + 2, nd + 5, nd + 4, nd + 6)
+    return q.reshape(p.shape)
+
+
+def hop_wpack_piece(p: torch.Tensor) -> torch.Tensor:
+    """Permute [..., 128 rows, 64 B] e2m1 pieces into the Hopper hop_mx_gemm
+    fragment order (HOP_MOE_WPACK): for each (m-tile, K 32 chunk, row half)
+    the 32 lanes' words are contiguous, one 32-bit word = 8 nibbles (low 16
+    bits: a[0]/a[1], high 16: a[2]/a[3]). A bijection of the bytes: same
+    8 KB/piece, same values, no arithmetic change."""
+    lead = p.shape[:-2]
+    nd = len(lead)
+    q = p.reshape(*lead, 8, 2, 8, 4, 2, 4, 2)   # m, half_row, gid, kk, half_pair, tig, byte
+    q = q.permute(*range(nd), nd + 0, nd + 3, nd + 1, nd + 2, nd + 5, nd + 4, nd + 6)
+    return q.reshape(*lead, 128, 64)             # m, kk, half_row, lane=(gid,tig), half_pair, byte
+
+
 def routed_tensors(read, layer: int, tp: int, ranks, device="cuda", experts: int = 384, dim: int = 5120,
-                   *, mega_w13_pack: bool = False, mega_w2_pack: bool = False, name_prefix: str = None) -> list:
+                   *, mega_w13_pack: bool = False, mega_w2_pack: bool = False, name_prefix: str = None,
+                   hop_wpack: bool = False, hop_trim: bool = False) -> list:
     """The routed experts of layer `layer` for each rank in `ranks` of MoE TP `tp` (the module comment): a dict per rank, on
     `device` (or on device[i] for rank i: a list). With `mega_w13_pack`, apply Mega's up/gate interleave and 32-row shuffle
     to W13 values and scales inside each Mirage piece. `mega_w2_pack` uses the FlashInfer W2 layout described above."""
+    if hop_trim:
+        hop_wpack = True   # trim builds share the fragment layout with compact piece prefixes
+    if hop_wpack and (mega_w13_pack or mega_w2_pack):
+        raise ValueError("hop_wpack is the Hopper fragment layout; it cannot be combined with Mega's pack layouts")
     I = INTER // tp
     IP = -(-I // 64) * 64                   # the W13 items' rows (TP8's 288 -> 320; local_inter)
     IRP, MT, KT = -(-I // 128) * 128, IP // 64, dim // 128
@@ -147,7 +189,9 @@ def routed_tensors(read, layer: int, tp: int, ranks, device="cuda", experts: int
             def item(a, b, n, fill):
                 ab = torch.cat([q64(a, fill).view(MT, 64, n), q64(b, fill).view(MT, 64, n)], 1)
                 return ab if row_map is None else ab.index_select(1, row_map)
-            o["w13"][e].view(MT, KT, 128, 64).copy_(item(w1, w3, dim // 2, 0).view(MT, 128, KT, 64).transpose(1, 2))
+            p13 = item(w1, w3, dim // 2, 0).view(MT, 128, KT, 64).transpose(1, 2)
+            o["w13"][e].view(MT, KT, 128, 64).copy_(
+                hop_wtrim_piece13(p13) if hop_trim else (hop_wpack_piece(p13) if hop_wpack else p13))
             o["w13_scales"][e].view(MT, KT, 512).copy_(
                 piece_chunks(item(s1, s3, dim // 32, 127).view(MT, 128, KT, 4).transpose(1, 2)))
             w2p = pad_rows(w2[:, I * r // 2:I * (r + 1) // 2], IRP // 2, 0, dim=1)
@@ -157,8 +201,9 @@ def routed_tensors(read, layer: int, tp: int, ranks, device="cuda", experts: int
                 s2p = s2p.reshape(KT, 128, IRP // 32).index_select(1, w2_row_map)
                 o["w2"][e].copy_(w2p.view(dim, IRP // 2))
             else:
+                p2 = w2p.reshape(KT, 128, IRP // 128, 64).transpose(1, 2)
                 o["w2"][e].view(KT, IRP // 128, 128, 64).copy_(
-                    w2p.reshape(KT, 128, IRP // 128, 64).transpose(1, 2))
+                    hop_wtrim_piece2(p2) if hop_trim else (hop_wpack_piece(p2) if hop_wpack else p2))
             o["w2_scales"][e].view(KT, IRP // 128, 512).copy_(
                 piece_chunks(s2p.reshape(KT, 128, IRP // 128, 4).transpose(1, 2)))
     return out

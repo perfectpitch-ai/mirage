@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cuda.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace static_mk {
@@ -156,6 +157,19 @@ __device__ __forceinline__ uint32_t idesc_mx(uint32_t base, uint32_t sf) {
 __device__ __forceinline__ uint32_t idesc_mx(uint32_t sf) {
   return idesc_mx(IDESC_MX, sf);
 }
+#if STATIC_HOPPER
+// ---- the Hopper backend: no tcgen05 / TMEM; the primitives below keep the
+// names the task files use where they have a Hopper meaning ----
+__device__ __forceinline__ void cp_sf(uint32_t, uint32_t) {}
+template <int ROWS = 128>
+__device__ __forceinline__ void mma_bf16(uint32_t, uint64_t, uint64_t, uint32_t) {}
+__device__ __forceinline__ void mma_mx(uint32_t, uint64_t, uint64_t, uint32_t,
+                                       uint32_t, uint32_t, uint32_t) {}
+__device__ __forceinline__ void mma_f8(uint32_t, uint64_t, uint64_t, uint32_t) {}
+__device__ __forceinline__ void tc_commit(uint32_t) {}
+__device__ __forceinline__ void fence_after() {}
+__device__ __forceinline__ void fence_before() {}
+#else
 __device__ __forceinline__ void
     cp_sf(uint32_t tcol,
           uint32_t smem) { // one 512-B scale chunk shared memory -> TMEM
@@ -226,6 +240,7 @@ __device__ __forceinline__ void fence_after() {
 __device__ __forceinline__ void fence_before() {
   asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
 }
+#endif
 // T fp32 columns of this thread's TMEM lane (the accumulator columns of one
 // (tick, issuer): runtime.cuh issue_job)
 template <int N>
@@ -692,6 +707,13 @@ __device__ __forceinline__ void cta_prologue(char *sm) {
 }
 // warp 1 allocates 512 TMEM columns; every thread reads the base after the
 // __syncthreads
+#if STATIC_HOPPER
+__device__ __forceinline__ uint32_t tmem_alloc_512() {
+  __syncthreads();
+  return 0;
+}
+__device__ __forceinline__ void tmem_dealloc_512(uint32_t) {}
+#else
 __device__ __forceinline__ uint32_t tmem_alloc_512() {
   if ((threadIdx.x >> 5) == 1) {
     asm volatile(
@@ -710,20 +732,478 @@ __device__ __forceinline__ void tmem_dealloc_512(uint32_t tb) {
         "r"(512));
   }
 }
+#endif
+
+#if STATIC_HOPPER
+// ---------------- Hopper MMA backend helpers ----------------
+// element (row, kbyte) of a 128-B-swizzled tile (rows of 128 B, the 16-B
+// chunk c at (c ^ (row & 7)) * 16): the shared-window address
+__device__ __forceinline__ uint32_t hop_swz_addr(uint32_t base, int row,
+                                                 int kbyte) {
+  return base + (uint32_t)row * 128u +
+         (((uint32_t)(kbyte >> 4) ^ (uint32_t)(row & 7)) << 4) +
+         (uint32_t)(kbyte & 15);
+}
+__device__ __forceinline__ uint32_t hop_ld_u32(uint32_t a) {
+  uint32_t v;
+  asm volatile("ld.shared.b32 %0, [%1];" : "=r"(v) : "r"(a));
+  return v;
+}
+__device__ __forceinline__ uint32_t hop_ld_u16(uint32_t a) {
+  uint16_t v;
+  asm volatile("ld.shared.u16 %0, [%1];" : "=h"(v) : "r"(a));
+  return v;
+}
+__device__ __forceinline__ uint32_t hop_ld_u8(uint32_t a) {
+  uint16_t v;
+  asm volatile("ld.shared.u8 %0, [%1];" : "=h"(v) : "r"(a));
+  return v & 0xFFu;
+}
+// e2m1 value of a nibble n (0..15) as bf16 bits: 0, +-0.5, +-1, +-1.5, +-2,
+// +-3, +-4, +-6
+__device__ __forceinline__ uint32_t hop_e2m1_nib_bf16(uint32_t n) {
+  uint32_t const m = n & 7u;
+  uint32_t const b = m == 0u    ? 0u
+                     : m == 1u  ? 0x3F00u
+                                : (((126u + (m >> 1)) << 7) | ((m & 1u) << 6));
+  return b | ((n & 8u) << 12);
+}
+// the same value x 2^-112 (the e2m1x8_bf16 convention: f16 bits >> 3)
+__device__ __forceinline__ uint32_t hop_e2m1_nib_bf16_112(uint32_t n) {
+  uint32_t const m = n & 7u;
+  uint32_t const b = m == 0u    ? 0u
+                     : m == 1u  ? 0x0700u
+                                : (((14u + (m >> 1)) << 7) | ((m & 1u) << 6));
+  return b | ((n & 8u) << 12);
+}
+// (HOP_E2M1_PRMT) one packed byte (low nibble first) -> 2 bf16 values (low half = low nibble).
+// Exact bit-for-bit alternative to the two per-nibble select chains: the eight
+// magnitude outputs come from two 8-byte PRMT tables (high and low byte of the
+// bf16), a third PRMT interleaves them into the bf16x2 word, and the nibbles'
+// sign bits are moved into the bf16 sign bits with two shifts.  Verified over
+// all 256 byte values against hop_e2m1_nib_bf16 / _112 (0 mismatches).
+#ifndef HOP_E2M1_PRMT
+#define HOP_E2M1_PRMT 1
+#endif
+__device__ __forceinline__ uint32_t hop_e2m1_byte_bf16x2(uint32_t byte) {
+#if HOP_E2M1_PRMT
+  uint32_t const sel = byte & 0x77u; // clear the sign bits: PRMT uses bit 3 as sign-extend
+  uint32_t hi, lo, out;
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(0x3F3F3F00u), "r"(0x40404040u), "r"(sel));
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(0xC0800000u), "r"(0xC0804000u), "r"(sel));
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(lo), "r"(hi), "r"(0x5140u));
+  return out | ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24);
+#else
+  return hop_e2m1_nib_bf16(byte & 15u) |
+         (hop_e2m1_nib_bf16((byte >> 4) & 15u) << 16);
+#endif
+}
+__device__ __forceinline__ uint32_t hop_e2m1_byte_bf16x2_112(uint32_t byte) {
+#if HOP_E2M1_PRMT
+  uint32_t const sel = byte & 0x77u;
+  uint32_t hi, lo, out;
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(0x07070700u), "r"(0x08080808u), "r"(sel));
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(0xC0800000u), "r"(0xC0804000u), "r"(sel));
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(lo), "r"(hi), "r"(0x5140u));
+  return out | ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24);
+#else
+  return hop_e2m1_nib_bf16_112(byte & 15u) |
+         (hop_e2m1_nib_bf16_112((byte >> 4) & 15u) << 16);
+#endif
+}
+__device__ __forceinline__ uint32_t hop_bf16x2_mul(uint32_t a, uint32_t b) {
+  uint32_t r;
+  asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
+  return r;
+}
+// two bf16 copies of 2^(sbyte - 127) (e8m0; sbyte in 1..254)
+__device__ __forceinline__ uint32_t hop_e8m0_bf16x2(uint32_t sbyte) {
+  uint32_t const v = (sbyte << 7) & 0x7F80u;
+  return v | (v << 16);
+}
+// e2m1 quantize one float (round to nearest even, satfinite to +-6) -> nibble
+__device__ __forceinline__ uint32_t hop_e2m1_quant(float x) {
+  uint32_t const sgn = (__float_as_uint(x) >> 28) & 8u;
+  float const a = fabsf(x);
+  uint32_t m;
+  if (a <= 0.25f) {
+    m = 0;
+  } else if (a < 0.75f) {
+    m = 1;
+  } else if (a <= 1.25f) {
+    m = 2;
+  } else if (a < 1.75f) {
+    m = 3;
+  } else if (a <= 2.5f) {
+    m = 4;
+  } else if (a < 3.5f) {
+    m = 5;
+  } else if (a <= 5.0f) {
+    m = 6;
+  } else {
+    m = 7;
+  }
+  return sgn | m;
+}
+// one packed byte: the two floats -> low nibble (lo) / high nibble (hi)
+__device__ __forceinline__ uint32_t hop_e2m1x2(float lo, float hi) {
+  return hop_e2m1_quant(lo) | (hop_e2m1_quant(hi) << 4);
+}
+// e4m3 pair (two bytes, low byte first) x scale (fp32, a power of 2) -> bf16x2
+__device__ __forceinline__ uint32_t hop_e4m3x2_bf16x2_scaled(uint32_t two,
+                                                             float scale) {
+  uint32_t h;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"((uint16_t)(two & 0xFFFFu)));
+  float2 const f =
+      __half22float2(*reinterpret_cast<__half2 const *>(&h));
+  __nv_bfloat162 const b = __floats2bfloat162_rn(f.x * scale, f.y * scale);
+  return *reinterpret_cast<uint32_t const *>(&b);
+}
+__device__ __forceinline__ void hop_mma_bf16(float (&c)[4],
+                                             uint32_t const (&a)[4], uint32_t b0,
+                                             uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, "
+      "{%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// one 32-bit word of four e4m3 bytes -> its two f16x2 halves (the low 16 and
+// high 16 bits of the word): the same conversion ptxas emits for
+// mma.sync.m16n8k32.e4m3 (F2FP.F16.E4M3.UNPACK_B, high half via .H1). The
+// mov.b32 {lo, hi} unpack selects the high .b16 without a shift (as
+// indexer_score.cuh is5_term2).
+struct HopF16x4 {
+  uint32_t lo, hi;
+};
+__device__ __forceinline__ HopF16x4 hop_cvt_f16x4_e4m3(uint32_t w) {
+  uint32_t lo, hi;
+  asm("{\n.reg .b16 bl, bh;\nmov.b32 {bl, bh}, %2;\n"
+      "cvt.rn.f16x2.e4m3x2 %0, bl;\ncvt.rn.f16x2.e4m3x2 %1, bh;\n}"
+      : "=r"(lo), "=r"(hi)
+      : "r"(w));
+  return {lo, hi};
+}
+// the B fragment's two f16x2 pairs per K 32 chunk (converted once, shared
+// over the M tiles of one call)
+struct HopF16B {
+  uint32_t lo0, lo1, hi0, hi1;
+};
+__device__ __forceinline__ HopF16B hop_cvt_b_e4m3(uint32_t b0, uint32_t b1) {
+  HopF16x4 const h0 = hop_cvt_f16x4_e4m3(b0), h1 = hop_cvt_f16x4_e4m3(b1);
+  return {h0.lo, h1.lo, h0.hi, h1.hi};
+}
+// fresh C = 0 result, explicit f16 mma.m16n8k16 pair: ptxas lowers
+// mma.sync.m16n8k32.e4m3 to these same two HMMA.16816.F32 (the low halves of
+// the four e4m3 A words and two B words, then the high halves) plus one FADD
+// (D = tmp + 0) per output. The native f16 pair is bit-identical and drops
+// those 4 FADD per K 32 MMA.
+__device__ __forceinline__ void hop_mma_e4m3_f16b(float (&c)[4],
+                                                  uint32_t const (&a)[4],
+                                                  HopF16B const &b) {
+  uint32_t al[4], ah[4];
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    HopF16x4 const h = hop_cvt_f16x4_e4m3(a[i]);
+    al[i] = h.lo;
+    ah[i] = h.hi;
+  }
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, "
+      "{%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+      : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3])
+      : "r"(al[0]), "r"(al[1]), "r"(al[2]), "r"(al[3]), "r"(b.lo0),
+        "r"(b.lo1), "f"(0.f));
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, "
+      "{%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(ah[0]), "r"(ah[1]), "r"(ah[2]), "r"(ah[3]), "r"(b.hi0),
+        "r"(b.hi1));
+}
+// same, converting B inline (callers that share B over M pre-convert it)
+__device__ __forceinline__ void hop_mma_e4m3(float (&c)[4],
+                                             uint32_t const (&a)[4], uint32_t b0,
+                                             uint32_t b1) {
+  hop_mma_e4m3_f16b(c, a, hop_cvt_b_e4m3(b0, b1));
+}
+// the issuer's accumulator fragment (MT m16 tiles of TW = 8 columns) -> the
+// scratch slot (iss, tick a): [128][TW] fp32
+template <int MT>
+__device__ __forceinline__ void hop_store_acc(uint32_t base, int iss, int a,
+                                              float const (&acc)[MT][4],
+                                              int row0 = 0) {
+  int const lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+  uint32_t const off0 =
+      base + ((uint32_t)HOP_ACC_OFF +
+              (uint32_t)((iss * ACC_STAGES + a) * 128 * TW * 4));
+#pragma unroll
+  for (int m = 0; m < MT; m++) {
+    int const r = row0 + m * 16 + gid;
+    uint32_t const p0 = off0 + (uint32_t)(r * TW + 2 * tig) * 4u;
+    uint32_t const p1 = off0 + (uint32_t)((r + 8) * TW + 2 * tig) * 4u;
+    asm volatile("st.shared.v2.f32 [%0], {%1, %2};" ::"r"(p0), "f"(acc[m][0]),
+                 "f"(acc[m][1])
+                 : "memory");
+    asm volatile("st.shared.v2.f32 [%0], {%1, %2};" ::"r"(p1), "f"(acc[m][2]),
+                 "f"(acc[m][3])
+                 : "memory");
+  }
+}
+// 4 packed e2m1 nibbles (one 16-bit word, element 0 in the low nibble) -> 4 e4m3 bytes: e2m1's 8
+// magnitudes are exact e4m3 values 0, 0.5, 1, 1.5, 2, 3, 4, 6 = e4m3 0x00, 0x30, 0x38, 0x3C, 0x40,
+// 0x44, 0x48, 0x4C; a two-register PRMT looks up the 8 magnitudes by 4 selector nibbles, the sign
+// bits move to bit 7 of each byte (the "keep the narrow format on the tensor core" port of the
+// activation-decomposition idea: the weight is converted to e4m3 instead of bf16, the e4m3 activation
+// stays as it is, and the block scales multiply the fp32 partial sums per K 32)
+__device__ __forceinline__ uint32_t hop_e2m1x4_e4m3x4(uint32_t x16) {
+  uint32_t const sel = x16 & 0x7777u;
+  uint32_t mag, sg;
+  asm("prmt.b32 %0, %1, %2, %3;"
+      : "=r"(mag)
+      : "r"(0x3C383000u), "r"(0x4C484440u), "r"(sel));
+  // sign mask in two instructions: prmt with a table of 0x80 bytes returns
+  // 0x80 for a positive nibble (selector bit 3 clear: selects the byte) and
+  // 0xFF for a negative one (bit 3 set: sign-extends the selected byte, whose
+  // bit 7 is 1), so (sg << 1) & 0x80 leaves bit 7 set only for a negative.
+  // (the selector uses the low 16 bits of x16; higher bits are ignored)
+  asm("prmt.b32 %0, %1, %2, %3;"
+      : "=r"(sg)
+      : "r"(0x80808080u), "r"(0x80808080u), "r"(x16));
+  return mag | ((sg << 1) & 0x80808080u);
+}
+// block-32 MXFP4 x MXFP8 group: A = 128 rows x 128 e2m1 (packed 64 B a row,
+// SWIZZLE_NONE), scale chunk sfa (byte 16 (r % 32) + 4 (r / 32) + j); B = TW
+// (8) rows x 128 e4m3 (128-B swizzled), scale chunk sfb (byte 16 t + j). A's
+// nibbles become e4m3 bytes (exact) and the native e4m3 m16n8k32 MMA runs
+// unscaled per K 32 chunk; the e8m0 scale product (a power of two: exact)
+// multiplies the fp32 chunk sum before it accumulates.
+// HOP_MOE_WPACK: the routed-expert MXFP4 pieces are stored in the Hopper
+// hop_mx_gemm fragment order (weights.py hop_wpack_piece): for each
+// (m-tile, K 32 chunk, row half) the 32 lanes read one contiguous 32-bit word
+// holding the lane's 8 nibbles for one row half (low 16 bits -> a[0]/a[2] or
+// a[1]/a[3], high 16 the other K 16 half).
+// Two conflict-free 32-bit shared loads a row instead of four 16-bit loads that
+// hit the same banks four ways.
+#ifndef HOP_MOE_WPACK
+#define HOP_MOE_WPACK 0
+#endif
+// (DSV41_HOP_MOE_TRIM) zero-padding trim with the compact weight layout
+// (weights.py hop_wtrim_piece13 / hop_wtrim_piece2): W13 pieces are m-order
+// [gate0,up0,gate1,up1,...] so the last item's 64 valid rows are its first
+// 4 KB; W2 pieces are K32-chunk-major so the last atom's valid chunk is its
+// first 2 KB. Requires HOP_MOE_WPACK. 0 (default): off.
+#ifndef HOP_MOE_TRIM
+#define HOP_MOE_TRIM 0
+#endif
+#if HOP_MOE_TRIM && !HOP_MOE_WPACK
+#error "HOP_MOE_TRIM requires HOP_MOE_WPACK=1"
+#endif
+template <int MT>
+__device__ __forceinline__ void hop_mx_gemm(float (&acc)[MT][4], uint32_t waddr,
+                                            uint32_t sfa_chunk, uint32_t baddr,
+                                            uint32_t sfb_chunk) {
+  int const lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+  uint32_t sa_word[2 * MT];
+#pragma unroll
+  for (int m = 0; m < MT; m++) {
+    int const r0 = m * 16 + gid, r1 = r0 + 8;
+    sa_word[2 * m] = hop_ld_u32(sfa_chunk + 16u * (r0 & 31) + 4u * (r0 >> 5));
+    sa_word[2 * m + 1] =
+        hop_ld_u32(sfa_chunk + 16u * (r1 & 31) + 4u * (r1 >> 5));
+  }
+  // the thread's output columns (tokens) 2 tig, 2 tig + 1: their 4 scale bytes
+  uint32_t const sb0w = hop_ld_u32(sfb_chunk + 16u * (2 * tig));
+  uint32_t const sb1w = hop_ld_u32(sfb_chunk + 16u * (2 * tig + 1));
+#pragma unroll
+  for (int kk = 0; kk < 4; kk++) { // K 32 chunks
+    int const j = kk;
+    int const kb = kk * 32;
+    uint32_t const b0 = hop_ld_u32(hop_swz_addr(baddr, gid, kb + 4 * tig));
+    uint32_t const b1 = hop_ld_u32(hop_swz_addr(baddr, gid, kb + 16 + 4 * tig));
+    HopF16B const bf = hop_cvt_b_e4m3(b0, b1);
+    float const sb0 = __uint_as_float(((sb0w >> (8 * j)) & 255u) << 23);
+    float const sb1 = __uint_as_float(((sb1w >> (8 * j)) & 255u) << 23);
+#if HOP_MOE_WPACK
+    uint32_t const wb = waddr + (uint32_t)lane * 4u + (uint32_t)(kk * 256);
+#else
+    uint32_t const wbase = waddr + (uint32_t)(kb / 2 + 2 * tig);
+#endif
+#pragma unroll
+    for (int m = 0; m < MT; m++) {
+      int const r0 = m * 16 + gid, r1 = r0 + 8;
+      uint32_t const sa0 = (sa_word[2 * m] >> (8 * j)) & 255u;
+      uint32_t const sa1 = (sa_word[2 * m + 1] >> (8 * j)) & 255u;
+      float const sa0f = __uint_as_float(sa0 << 23);
+      float const sa1f = __uint_as_float(sa1 << 23);
+#if HOP_MOE_WPACK
+      uint32_t const raw0 = hop_ld_u32(wb + (uint32_t)(m * 1024));
+      uint32_t const raw1 = hop_ld_u32(wb + (uint32_t)(m * 1024 + 128));
+      uint32_t const a[4] = {hop_e2m1x4_e4m3x4(raw0),
+                             hop_e2m1x4_e4m3x4(raw1),
+                             hop_e2m1x4_e4m3x4(raw0 >> 16),
+                             hop_e2m1x4_e4m3x4(raw1 >> 16)};
+#else
+      uint32_t const a[4] = {
+          hop_e2m1x4_e4m3x4(hop_ld_u16(wbase + (uint32_t)r0 * 64u)),
+          hop_e2m1x4_e4m3x4(hop_ld_u16(wbase + (uint32_t)r1 * 64u)),
+          hop_e2m1x4_e4m3x4(hop_ld_u16(wbase + 8u + (uint32_t)r0 * 64u)),
+          hop_e2m1x4_e4m3x4(hop_ld_u16(wbase + 8u + (uint32_t)r1 * 64u))};
+#endif
+      float tmp[4];
+      hop_mma_e4m3_f16b(tmp, a, bf);
+      // C layout: tmp0 (r0, c0), tmp1 (r0, c1), tmp2 (r1, c0), tmp3 (r1, c1)
+      acc[m][0] = fmaf(tmp[0], sa0f * sb0, acc[m][0]);
+      acc[m][1] = fmaf(tmp[1], sa0f * sb1, acc[m][1]);
+      acc[m][2] = fmaf(tmp[2], sa1f * sb0, acc[m][2]);
+      acc[m][3] = fmaf(tmp[3], sa1f * sb1, acc[m][3]);
+    }
+  }
+}
+
+// (DSV41_SWIGLU_I_TRUE) the same arithmetic as hop_mx_gemm on the kept m16
+// row tiles (M_MASK bit m) and K32 chunks (KK_END) only. The padded W13 rows /
+// W2 K chunks carry zero weights and e8m0 scale 2^0, so their fp32 contribution
+// is exact zero and every kept product/accumulation is unchanged (bit-identical;
+// the skipped acc tiles stay the zero they were initialised with). Mirrors the
+// HOP_MOE_WPACK layout switch.
+template <int MT, int KK_END = 4, uint32_t M_MASK = 0xFFFFFFFFu>
+__device__ __forceinline__ void hop_mx_gemm_trim(float (&acc)[MT][4],
+                                                 uint32_t waddr, uint32_t sfa_chunk,
+                                                 uint32_t baddr, uint32_t sfb_chunk) {
+  int const lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+  uint32_t sa_word[2 * MT];
+#pragma unroll
+  for (int m = 0; m < MT; m++) {
+    int const r0 = m * 16 + gid, r1 = r0 + 8;
+    sa_word[2 * m] = hop_ld_u32(sfa_chunk + 16u * (r0 & 31) + 4u * (r0 >> 5));
+    sa_word[2 * m + 1] =
+        hop_ld_u32(sfa_chunk + 16u * (r1 & 31) + 4u * (r1 >> 5));
+  }
+  uint32_t const sb0w = hop_ld_u32(sfb_chunk + 16u * (2 * tig));
+  uint32_t const sb1w = hop_ld_u32(sfb_chunk + 16u * (2 * tig + 1));
+#pragma unroll
+  for (int kk = 0; kk < KK_END; kk++) { // K 32 chunks
+    int const j = kk;
+    int const kb = kk * 32;
+    uint32_t const b0 = hop_ld_u32(hop_swz_addr(baddr, gid, kb + 4 * tig));
+    uint32_t const b1 = hop_ld_u32(hop_swz_addr(baddr, gid, kb + 16 + 4 * tig));
+    float const sb0 = __uint_as_float(((sb0w >> (8 * j)) & 255u) << 23);
+    float const sb1 = __uint_as_float(((sb1w >> (8 * j)) & 255u) << 23);
+#if HOP_MOE_WPACK
+    uint32_t const wb = waddr + (uint32_t)lane * 4u + (uint32_t)(kk * 256);
+#else
+    uint32_t const wbase = waddr + (uint32_t)(kb / 2 + 2 * tig);
+#endif
+#pragma unroll
+    for (int m = 0; m < MT; m++) {
+      if (!((M_MASK >> m) & 1u)) continue;
+      int const r0 = m * 16 + gid, r1 = r0 + 8;
+      uint32_t const sa0 = (sa_word[2 * m] >> (8 * j)) & 255u;
+      uint32_t const sa1 = (sa_word[2 * m + 1] >> (8 * j)) & 255u;
+      float const sa0f = __uint_as_float(sa0 << 23);
+      float const sa1f = __uint_as_float(sa1 << 23);
+#if HOP_MOE_WPACK
+      uint32_t const raw0 = hop_ld_u32(wb + (uint32_t)(m * 1024));
+      uint32_t const raw1 = hop_ld_u32(wb + (uint32_t)(m * 1024 + 128));
+      uint32_t const a[4] = {hop_e2m1x4_e4m3x4(raw0),
+                             hop_e2m1x4_e4m3x4(raw1),
+                             hop_e2m1x4_e4m3x4(raw0 >> 16),
+                             hop_e2m1x4_e4m3x4(raw1 >> 16)};
+#else
+      uint32_t const a[4] = {
+          hop_e2m1x4_e4m3x4(hop_ld_u16(wbase + (uint32_t)r0 * 64u)),
+          hop_e2m1x4_e4m3x4(hop_ld_u16(wbase + (uint32_t)r1 * 64u)),
+          hop_e2m1x4_e4m3x4(hop_ld_u16(wbase + 8u + (uint32_t)r0 * 64u)),
+          hop_e2m1x4_e4m3x4(hop_ld_u16(wbase + 8u + (uint32_t)r1 * 64u))};
+#endif
+      float tmp[4];
+      hop_mma_e4m3(tmp, a, b0, b1);
+      // C layout: tmp0 (r0, c0), tmp1 (r0, c1), tmp2 (r1, c0), tmp3 (r1, c1)
+      acc[m][0] = fmaf(tmp[0], sa0f * sb0, acc[m][0]);
+      acc[m][1] = fmaf(tmp[1], sa0f * sb1, acc[m][1]);
+      acc[m][2] = fmaf(tmp[2], sa1f * sb0, acc[m][2]);
+      acc[m][3] = fmaf(tmp[3], sa1f * sb1, acc[m][3]);
+    }
+  }
+}
+
+#if HOP_MOE_TRIM
+// Compact trim layouts (weights.py hop_wtrim_piece13 / hop_wtrim_piece2):
+// LAYOUT 0 (W13): piece bytes [m=8][kk=4][half_row=2][lane=32][half_pair=2][byte=2]
+//   with m order [gate0,up0,gate1,up1,gate2,up2,gate3,up3]; waddr includes the
+//   M-half base (mh * 1024) and the per-atom piece stride; kk stride 256,
+//   m stride 2048 (m*2048 + mh*1024 = (2m + mh) * 1024).
+// LAYOUT 1 (W2): piece bytes [kk=4][m=8][half_row=2][lane=32][half_pair=2][byte=2];
+//   waddr includes mh * 1024; kk stride 2048, m stride 256.
+// Same MMA / fmaf order and same scale addresses as hop_mx_gemm_trim.
+template <int MT, int KK_END, uint32_t M_MASK, int LAYOUT>
+__device__ __forceinline__ void hop_mx_gemm_v2(float (&acc)[MT][4], uint32_t waddr,
+                                               uint32_t sfa_chunk, uint32_t baddr,
+                                               uint32_t sfb_chunk) {
+  constexpr int KSTRIDE = LAYOUT == 0 ? 256 : 2048;
+  constexpr int MSTRIDE = LAYOUT == 0 ? 2048 : 256;
+  int const lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+  uint32_t sa_word[2 * MT];
+#pragma unroll
+  for (int m = 0; m < MT; m++) {
+    int const r0 = m * 16 + gid, r1 = r0 + 8;
+    sa_word[2 * m] = hop_ld_u32(sfa_chunk + 16u * (r0 & 31) + 4u * (r0 >> 5));
+    sa_word[2 * m + 1] =
+        hop_ld_u32(sfa_chunk + 16u * (r1 & 31) + 4u * (r1 >> 5));
+  }
+  uint32_t const sb0w = hop_ld_u32(sfb_chunk + 16u * (2 * tig));
+  uint32_t const sb1w = hop_ld_u32(sfb_chunk + 16u * (2 * tig + 1));
+#pragma unroll
+  for (int kk = 0; kk < KK_END; kk++) { // K 32 chunks
+    int const j = kk;
+    int const kb = kk * 32;
+    uint32_t const b0 = hop_ld_u32(hop_swz_addr(baddr, gid, kb + 4 * tig));
+    uint32_t const b1 = hop_ld_u32(hop_swz_addr(baddr, gid, kb + 16 + 4 * tig));
+    float const sb0 = __uint_as_float(((sb0w >> (8 * j)) & 255u) << 23);
+    float const sb1 = __uint_as_float(((sb1w >> (8 * j)) & 255u) << 23);
+    uint32_t const wb = waddr + (uint32_t)lane * 4u + (uint32_t)(kk * KSTRIDE);
+#pragma unroll
+    for (int m = 0; m < MT; m++) {
+      if (!((M_MASK >> m) & 1u)) continue;
+      int const r0 = m * 16 + gid, r1 = r0 + 8;
+      uint32_t const sa0 = (sa_word[2 * m] >> (8 * j)) & 255u;
+      uint32_t const sa1 = (sa_word[2 * m + 1] >> (8 * j)) & 255u;
+      float const sa0f = __uint_as_float(sa0 << 23);
+      float const sa1f = __uint_as_float(sa1 << 23);
+      uint32_t const raw0 = hop_ld_u32(wb + (uint32_t)(m * MSTRIDE));
+      uint32_t const raw1 = hop_ld_u32(wb + (uint32_t)(m * MSTRIDE + 128));
+      uint32_t const a[4] = {hop_e2m1x4_e4m3x4(raw0),
+                             hop_e2m1x4_e4m3x4(raw1),
+                             hop_e2m1x4_e4m3x4(raw0 >> 16),
+                             hop_e2m1x4_e4m3x4(raw1 >> 16)};
+      float tmp[4];
+      hop_mma_e4m3(tmp, a, b0, b1);
+      acc[m][0] = fmaf(tmp[0], sa0f * sb0, acc[m][0]);
+      acc[m][1] = fmaf(tmp[1], sa0f * sb1, acc[m][1]);
+      acc[m][2] = fmaf(tmp[2], sa1f * sb0, acc[m][2]);
+      acc[m][3] = fmaf(tmp[3], sa1f * sb1, acc[m][3]);
+    }
+  }
+}
+#endif
+#endif // STATIC_HOPPER
 // fresh ring (and accumulator) barriers between parts whose stage counts differ
 // (the phase switch, shared down, a polled gemm_tile); the caller resets its
 // stage counters
-__device__ __forceinline__ void ring_reinit(bool acc_too, int full_arrivals = 1) {
+__device__ __forceinline__ void ring_reinit(bool acc_too, int full_arrivals = 1,
+                                            int empty_arrivals = 2,
+                                            int acc_full_arrivals = 2) {
   for (int st = 0; st < SMAX; st++) {
     mbar_inval(rt.full0 + 8 * st);
     mbar_init(rt.full0 + 8 * st, full_arrivals);
     mbar_inval(rt.empty0 + 8 * st);
-    mbar_init(rt.empty0 + 8 * st, 2);
+    mbar_init(rt.empty0 + 8 * st, empty_arrivals);
   }
   if (acc_too) {
     for (int s_ = 0; s_ < 4; s_++) {
       mbar_inval(rt.acc_full0 + 8 * s_);
-      mbar_init(rt.acc_full0 + 8 * s_, 2);
+      mbar_init(rt.acc_full0 + 8 * s_, acc_full_arrivals);
       mbar_inval(rt.acc_empty0 + 8 * s_);
       mbar_init(rt.acc_empty0 + 8 * s_, 128);
     }
@@ -858,6 +1338,10 @@ struct TileJob {
   CUtensorMap const *sfmap; // kind 1: the weight scales, one chunk per box
   int tile0, chunk0; // kind 1: index of the first weight piece / scale chunk
   int natoms;        // kind 1: weight pieces of the job
+  int trim_last = 0; // (DSV41_SWIGLU_I_TRUE) W13 item whose padded rows are skipped
+#if HOP_MOE_TRIM
+  CUtensorMap const *wtrim = nullptr, *wtrim2 = nullptr; // trimmed W13 maps (4 KB pieces)
+#endif
   CUtensorMap const *wmap2;  // kind 1: the weight, two pieces per box
   CUtensorMap const *sfmap2; // kind 1: the scales, two chunks per box
 };
@@ -915,15 +1399,30 @@ __device__ __forceinline__ void load_job(TileJob const &j,
     } else {
       int const na = (j.natoms - 2 * s < 2) ? j.natoms - 2 * s
                                             : 2; // weight pieces in this stage
-      mbar_expect(full, na * (PIECE_BYTES + (WSF ? SF_CHUNK : 0) + TW * 128));
+#if HOP_MOE_TRIM
+      bool const wtrim = j.trim_last && j.wtrim != nullptr;
+      int const pbytes = wtrim ? 4096 : PIECE_BYTES;
+      CUtensorMap const *const wmI =
+          wtrim ? j.wtrim : (na == 2 ? j.wmap2 : j.wmap);
+      CUtensorMap const *const wm2 =
+          wtrim ? j.wtrim2 : j.wmap2;
+#else
+      int const pbytes = PIECE_BYTES;
+      CUtensorMap const *const wmI = na == 2 ? j.wmap2 : j.wmap;
+#endif
+      mbar_expect(full, na * (pbytes + (WSF ? SF_CHUNK : 0) + TW * 128));
       uint32_t const sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK;
       if (na == 2) {
+#if HOP_MOE_TRIM
+        tma3(wm2, full, dst, 0, 0, j.tile0 + 2 * s, EVICT_FIRST);
+#else
         tma3(j.wmap2, full, dst, 0, 0, j.tile0 + 2 * s, EVICT_FIRST);
+#endif
         if constexpr (WSF) {
           tma3(j.sfmap2, full, sf_dst, 0, 0, j.chunk0 + 2 * s, EVICT_FIRST);
         }
       } else {
-        tma3(j.wmap, full, dst, 0, 0, j.tile0 + 2 * s, EVICT_FIRST);
+        tma3(wmI, full, dst, 0, 0, j.tile0 + 2 * s, EVICT_FIRST);
         if constexpr (WSF) {
           tma3(j.sfmap, full, sf_dst, 0, 0, j.chunk0 + 2 * s, EVICT_FIRST);
         }
@@ -1039,6 +1538,56 @@ __device__ __forceinline__ void issue_job(TileJob const &j,
                                           int iss,
                                           int &g,
                                           int a STAGE_STAMP_PARAM) {
+#if STATIC_HOPPER
+  // whole warp (all 32 lanes call it): mma.sync bf16, 128-B swizzled tiles
+  constexpr int MT = ROWS / 16;
+  int const lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+  float acc[MT][4] = {};
+  for (int s = 0; s < j.nst; s++, g++) {
+    bool const mine = (s & 1) == iss;
+    int const st = g % SMAX;
+    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    STAGE_STAMP(s == 0)
+    if (!mine) {
+      __syncwarp();
+      if (lane == 0) {
+        mbar_arrive(rt.empty0 + 8 * st);
+      }
+      continue;
+    }
+    uint32_t const wst = base + st * FSTAGE, ast = base + st * FSTAGE + W_STAGE;
+    for (int at = 0; at < 2; at++) { // two K 64 halves (ROWS x 128 B weight,
+                                     // TW x 128 B activation)
+      uint32_t const wp = wst + at * ROWS * 128, ap = ast + at * (TW * 128);
+      for (int k = 0; k < 4; k++) { // 4 k16 steps
+        int const kb = k * 16;      // bf16 column offset in the row
+        uint32_t const b[2] = {
+            hop_ld_u32(hop_swz_addr(ap, gid, (kb + 2 * tig) * 2)),
+            hop_ld_u32(hop_swz_addr(ap, gid, (kb + 8 + 2 * tig) * 2))};
+#pragma unroll
+        for (int m = 0; m < MT; m++) {
+          int const r0 = m * 16 + gid, r1 = r0 + 8;
+          uint32_t const a[4] = {
+              hop_ld_u32(hop_swz_addr(wp, r0, (kb + 2 * tig) * 2)),
+              hop_ld_u32(hop_swz_addr(wp, r1, (kb + 2 * tig) * 2)),
+              hop_ld_u32(hop_swz_addr(wp, r0, (kb + 8 + 2 * tig) * 2)),
+              hop_ld_u32(hop_swz_addr(wp, r1, (kb + 8 + 2 * tig) * 2))};
+          hop_mma_bf16(acc[m], a, b[0], b[1]);
+        }
+      }
+    }
+    __syncwarp();
+    if (lane == 0) {
+      mbar_arrive(rt.empty0 + 8 * st); // `empty` count 2: this issuer's MMAs
+                                       // done + the other issuer's arrive
+    }
+  }
+  hop_store_acc<MT>(base, iss, a, acc);
+  __syncwarp();
+  if (lane == 0) {
+    mbar_arrive(rt.acc_full0 + 8 * a); // `acc_full` count 2
+  }
+#else
   uint32_t const acc = tb + TW * a + ACC_STAGES * TW * iss;
   bool first = true;
   for (int s = 0; s < j.nst; s++, g++) {
@@ -1072,6 +1621,7 @@ __device__ __forceinline__ void issue_job(TileJob const &j,
   }
   tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: every job gives both
                                    // issuers at least one stage / piece
+#endif
 }
 
 // the TMEM column of issue_job_warp's first weight-scale slot: 232, between the
@@ -1085,6 +1635,7 @@ constexpr int TM_W13_SF = T == 64 ? 256 : 232;
 // TMEM, columns 232 + 4 (2 st + at) (free columns; moe_experts.cuh), so a scale
 // copy never overwrites the slot the previous piece's MMAs read; z_q's scales
 // from sfb_base
+template <bool TRIM = false, uint32_t TRIM_M_MASK = 0xFFFFFFFFu>
 __device__ __forceinline__ void
     issue_job_warp(TileJob const &j,
                    uint32_t base,
@@ -1092,7 +1643,76 @@ __device__ __forceinline__ void
                    int iss,
                    int &g,
                    int a,
+                   int mh,
                    uint32_t sfb_base STAGE_STAMP_PARAM) {
+#if STATIC_HOPPER
+  // kind 1 (MXFP4 weight piece x e4m3 z_q, block 32): whole warp, one M half
+  // of the 128 output rows (mh 0: rows 0..63, 1: rows 64..127). The z_q
+  // scale chunks sit at HOP_ZQ_OFF (phase_switch's TMA / front-hoist).
+  int const lane = threadIdx.x & 31;
+  float acc[4][4] = {};
+  for (int s = 0; s < j.nst; s++, g++) {
+    bool const mine = (s & 1) == iss;
+    int const st = g % SMAX;
+    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    STAGE_STAMP(s == 0)
+    if (!mine) {
+      __syncwarp();
+      if (lane == 0) {
+        mbar_arrive(rt.empty0 + 8 * st);
+      }
+      continue;
+    }
+    int const na = (j.natoms - 2 * s < 2) ? j.natoms - 2 * s : 2;
+    for (int at = 0; at < na; at++) {
+      int const atom = 2 * s + at;
+      uint32_t const baddr =
+          base + st * FSTAGE + W_STAGE + (uint32_t)at * (TW * 128);
+      uint32_t const sfa =
+          base + OFF_WSF + (st * 2 + at) * SF_CHUNK + (uint32_t)(mh * 8);
+      uint32_t const sfb = base + HOP_ZQ_OFF + (j.k0 + atom) * SF_CHUNK;
+#if HOP_MOE_TRIM
+      // compact layout: W13 m-order [gate0,up0,gate1,up1,...]; the M half is
+      // mh*1024 and each m tile is 2048 B; the trimmed last item's piece is
+      // 4096 B (4 valid m tiles) instead of 8192 B.
+      uint32_t const waddr = base + st * FSTAGE +
+                             (uint32_t)(j.trim_last ? at * 4096u : at * 8192u) +
+                             (uint32_t)(mh * 1024);
+      if constexpr (TRIM) {
+        if (j.trim_last) {
+          hop_mx_gemm_v2<4, 4, (uint32_t)TRIM_M_MASK, 0>(acc, waddr, sfa, baddr, sfb);
+        } else {
+          hop_mx_gemm_v2<4, 4, 0xFu, 0>(acc, waddr, sfa, baddr, sfb);
+        }
+      } else {
+        hop_mx_gemm_v2<4, 4, 0xFu, 0>(acc, waddr, sfa, baddr, sfb);
+      }
+#else
+      uint32_t const waddr = base + st * FSTAGE + (uint32_t)at * 8192u +
+                             (uint32_t)(mh * 4096); // packed MXFP4 piece, M half
+      if constexpr (TRIM) {
+        if (j.trim_last) {
+          hop_mx_gemm_trim<4, 4, TRIM_M_MASK>(acc, waddr, sfa, baddr, sfb);
+        } else {
+          hop_mx_gemm<4>(acc, waddr, sfa, baddr, sfb);
+        }
+      } else {
+        hop_mx_gemm<4>(acc, waddr, sfa, baddr, sfb);
+      }
+#endif
+    }
+    __syncwarp();
+    if (lane == 0) {
+      mbar_arrive(rt.empty0 + 8 * st);
+    }
+  }
+  hop_store_acc<4>(base, iss, a, acc, mh * 64);
+  __syncwarp();
+  if (lane == 0) {
+    mbar_arrive(rt.acc_full0 + 8 * a);
+  }
+#else
+  (void)mh;
   uint32_t const acc = tb + TW * a + ACC_STAGES * TW * iss;
   bool first = true;
   for (int s = 0; s < j.nst; s++, g++) {
@@ -1140,6 +1760,7 @@ __device__ __forceinline__ void
     tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: every job gives both
                                      // issuers at least one stage / piece
   }
+#endif
 }
 
 // epilogue (warps 2..5, 128 threads): wait for accumulator stage a, add the two
@@ -1151,6 +1772,29 @@ __device__ __forceinline__ void
 // 0..15 and lanes 16..31 have no row
 template <int ROWS = 128>
 __device__ int drain_acc(uint32_t tb, int a, int parity, float *v) {
+#if STATIC_HOPPER
+  int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31, lgrp = warp & 3;
+  int const row =
+      (ROWS == 128) ? lgrp * 32 + lane : (lane < 16 ? lgrp * 16 + lane : -1);
+  mbar_wait(rt.acc_full0 + 8 * a, parity);
+  if (row >= 0) {
+    float const *const s0 = reinterpret_cast<float const *>(
+        rt.smp + HOP_ACC_OFF + ((0 * ACC_STAGES + a) * 128) * TW * 4);
+    float const *const s1 = reinterpret_cast<float const *>(
+        rt.smp + HOP_ACC_OFF + ((1 * ACC_STAGES + a) * 128) * TW * 4);
+#pragma unroll
+    for (int t = 0; t < TW; t++) {
+      v[t] = s0[row * TW + t] + s1[row * TW + t];
+    }
+  } else {
+#pragma unroll
+    for (int t = 0; t < TW; t++) {
+      v[t] = 0.f;
+    }
+  }
+  mbar_arrive(rt.acc_empty0 + 8 * a); // 128 arrivals
+  return row;
+#else
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31, lgrp = warp & 3;
   int const row =
       (ROWS == 128) ? lgrp * 32 + lane : (lane < 16 ? lgrp * 16 + lane : -1);
@@ -1170,6 +1814,30 @@ __device__ int drain_acc(uint32_t tb, int a, int parity, float *v) {
   fence_before();
   mbar_arrive(rt.acc_empty0 + 8 * a); // 128 arrivals
   return row;
+#endif
 }
+
+#if STATIC_HOPPER
+// swiglu's Hopper epilogue runs on two warps (64 threads, statically
+// partitioned M): each thread drains two rows, etid and etid + 64. acc_empty's
+// init count stays 128, so every thread arrives twice.
+__device__ __forceinline__ void hop_wait_acc_full(int a, int parity) {
+  mbar_wait(rt.acc_full0 + 8 * a, parity);
+}
+__device__ __forceinline__ void hop_read_acc_row(int a, int row, float (&v)[TW]) {
+  float const *const s0 = reinterpret_cast<float const *>(
+      rt.smp + HOP_ACC_OFF + ((0 * ACC_STAGES + a) * 128) * TW * 4);
+  float const *const s1 = reinterpret_cast<float const *>(
+      rt.smp + HOP_ACC_OFF + ((1 * ACC_STAGES + a) * 128) * TW * 4);
+#pragma unroll
+  for (int t = 0; t < TW; t++) {
+    v[t] = s0[row * TW + t] + s1[row * TW + t];
+  }
+}
+__device__ __forceinline__ void hop_arrive_acc_empty2(int a) {
+  mbar_arrive(rt.acc_empty0 + 8 * a);
+  mbar_arrive(rt.acc_empty0 + 8 * a);
+}
+#endif
 
 } // namespace static_mk

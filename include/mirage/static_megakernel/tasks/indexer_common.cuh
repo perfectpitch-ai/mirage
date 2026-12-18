@@ -37,6 +37,16 @@ __device__ __forceinline__ uint32_t fp4_quant4(float const *x,
                                                int e,
                                                float *deq) {
   float const inv = pow2f(-e), s = pow2f(e);
+#if STATIC_HOPPER
+  uint32_t const b0 = hop_e2m1x2(x[0] * inv, x[1] * inv);
+  uint32_t const b1 = hop_e2m1x2(x[2] * inv, x[3] * inv);
+  uint16_t const r = (uint16_t)(b0 | (b1 << 8));
+  deq[0] = __uint_as_float(hop_e2m1_nib_bf16(b0 & 15u) << 16) * s;
+  deq[1] = __uint_as_float(hop_e2m1_nib_bf16((b0 >> 4) & 15u) << 16) * s;
+  deq[2] = __uint_as_float(hop_e2m1_nib_bf16(b1 & 15u) << 16) * s;
+  deq[3] = __uint_as_float(hop_e2m1_nib_bf16((b1 >> 4) & 15u) << 16) * s;
+  return r;
+#else
   uint32_t h0, h1;
   uint16_t r;
   asm("{\n.reg .b8 b0, b1;\n"
@@ -54,11 +64,31 @@ __device__ __forceinline__ uint32_t fp4_quant4(float const *x,
   deq[2] = f1.x * s;
   deq[3] = f1.y * s;
   return r;
+#endif
 }
+
+// (HOP_E2M1_PRMT) one byte of e2m1 x2 times its e8m0 scale byte -> bf16 x2.
+// Both operands are exact bf16 values and the scale is a power of two, so the
+// bf16x2 multiply rounds to the same bits as the float multiply + bf16 cast
+// for every finite e2m1 value and all 254 e8m0 scale bytes (checked 0 diffs);
+// it avoids the f16/float round trips in fp4_bf16x2. Falls back to the float
+// path when HOP_E2M1_PRMT is not defined or 0.
+#if HOP_E2M1_PRMT
+__device__ __forceinline__ uint32_t fp4_bf16x2_bits(uint32_t byte, uint32_t sbyte) {
+  return hop_bf16x2_mul(hop_e2m1_byte_bf16x2(byte), hop_e8m0_bf16x2(sbyte));
+}
+#endif
 
 // one byte of e2m1 x2 (low nibble first) times s (a power of 2) -> bf16 x2
 // (exact: at most 2 significant bits)
 __device__ __forceinline__ uint32_t fp4_bf16x2(uint32_t byte, float s) {
+#if STATIC_HOPPER
+  uint32_t const b2 = hop_e2m1_byte_bf16x2(byte);
+  float2 const f = {__uint_as_float((b2 & 0xFFFFu) << 16),
+                    __uint_as_float(b2 & 0xFFFF0000u)};
+  __nv_bfloat162 const v = __floats2bfloat162_rn(f.x * s, f.y * s);
+  return *reinterpret_cast<uint32_t const *>(&v);
+#else
   uint32_t h;
   asm("{\n.reg .b8 b;\ncvt.u8.u32 b, %1;\ncvt.rn.f16x2.e2m1x2 %0, b;\n}"
       : "=r"(h)
@@ -66,6 +96,7 @@ __device__ __forceinline__ uint32_t fp4_bf16x2(uint32_t byte, float s) {
   float2 const f = __half22float2(*reinterpret_cast<__half2 const *>(&h));
   __nv_bfloat162 const v = __floats2bfloat162_rn(f.x * s, f.y * s);
   return *reinterpret_cast<uint32_t const *>(&v);
+#endif
 }
 
 } // namespace static_mk

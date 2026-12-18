@@ -19,6 +19,14 @@
     "config.cuh: the generated layer defines STATIC_TOKENS, STATIC_GPUS, STATIC_SMS"
 #endif
 
+// STATIC_HOPPER: the Hopper (sm_90a) MMA backend (no tcgen05/TMEM, no FP4 TMA
+// or cvt instructions): mma.sync in the issuer warps, the accumulators in a
+// shared-memory scratch area after the ring (runtime.cuh). 0 = the Blackwell
+// tcgen05 kernel.
+#ifndef STATIC_HOPPER
+#define STATIC_HOPPER 0
+#endif
+
 namespace static_mk {
 
 // ---- kernel-wide sizes (the generated layer's) ----
@@ -90,6 +98,25 @@ constexpr int RING_BYTES = OFF_WSF + SMAX * 2 * SF_CHUNK;
 __host__ __device__ constexpr int smem_launch_bytes(int need) {
   return ((need + 1023) / 1024) * 1024 + 1024;
 }
+
+#if STATIC_HOPPER
+// the Hopper backend's accumulator scratch (runtime.cuh): 2 issuers x
+// ACC_STAGES ticks x 128 rows x TW fp32, at a fixed offset shared by every
+// ring task type: after the largest ring region (swiglu's: ring + its two
+// scale-chunk arrays + the W13 acc_s tile). gemm_tile / gemm_fp8 / swiglu
+// all place their dynamic shared memory at least HOP_ACC_END.
+constexpr int HOP_ACC_OFF = RING_BYTES + SMAX * 2 * SF_CHUNK + 128 * TW * 4;
+constexpr int HOP_ACC_BYTES = 2 * ACC_STAGES * 128 * TW * 4;
+constexpr int HOP_ACC_END = HOP_ACC_OFF + HOP_ACC_BYTES;
+// swiglu's x_q scale chunks (SWIGLU_FRONT_HOIST / phase_switch): staged here
+// instead of the ring's slot 0 (OFF_ZQ_SF == OFF_W == 0), KT_LAT * SF_CHUNK
+constexpr int HOP_ZQ_OFF = HOP_ACC_END;
+static_assert(T >= 1 && T <= 8 && TW == 8,
+              "STATIC_HOPPER: the Hopper MMA backend is written for T <= 8 (TW = 8)");
+static_assert(HOP_ACC_END <= 227 * 1024 - 1024,
+              "STATIC_HOPPER: the ring and the accumulator scratch in shared "
+              "memory (pick a smaller STATIC_RING_STAGES_T16)");
+#endif
 
 // ---- MMA instruction descriptors ----
 // kind::f16: bf16 x bf16 -> fp32, M = m, N = TW

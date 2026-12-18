@@ -79,6 +79,10 @@ _readers = {}
 # DSV41_STATIC_TIMING=1 (measurement, 2026-11-17): the timing build (every task stamps its start and end; dsv41_static_prof
 # then samples per node). Not a serving number: the stamps cost a little in every task.
 TIMING = os.environ.get("DSV41_STATIC_TIMING", "0") != "0"
+# DSV41_DRAFT_TIMING=1: build only the draft stages (name_prefix mtp.*) with the timing hooks (Harness.task_times),
+# leaving the target layers on the normal build/cache. For per-node draft attribution (e2e_decode draft_stamps dump).
+def _timing_profile(name_prefix):
+    return TIMING or (os.environ.get("DSV41_DRAFT_TIMING", "0") == "1" and str(name_prefix or "").startswith("mtp."))
 I1C_VARIANTS = tuple(os.environ.get("DSV41_I1C_VARIANTS", "full_r2,full_r1,reindex").split(","))   # (DSV41_I1C)
 # (11-20, default off) DSV41_SHARE_MODULES=1: same-kind layers share one kernel module. Each layer is otherwise a module of its
 # own (compile_static loads its own copy of the .so even from the build cache), so in situ every kernel's code comes from HBM.
@@ -296,11 +300,17 @@ def _routed_weights(read, layer, tp, rank, dev, name_prefix=None, experts=384, b
         # Both EP groups store all experts, with identical TP4 shard layouts.
         # The selected experts are dealt between groups in the CUDA task.
         tp, rank = 4, rank % 4
+    _li = moe_weights.local_inter(tp)
+    _trim_row_pad = _li[0] < _li[1]   # TP8 (288 < 320): the last W13 item is padded
+    _htrim = _trim_row_pad and os.environ.get("DSV41_HOP_MOE_TRIM", "0") == "1"
+    _ctrim = os.environ.get("DSV41_STATIC_MOE_TRIM", "0") == "1"
     return moe_weights.routed_tensors(
         read, layer, tp, [rank], dev,
         mega_w13_pack=moe_weights.mega_w13_pack_enabled(flags),
         mega_w2_pack=moe_weights.mega_w2_pack_enabled(flags),
         name_prefix=name_prefix, experts=experts,
+        hop_wpack=os.environ.get("DSV41_HOP_WPACK", "0") == "1" or _htrim or _ctrim,
+        hop_trim=_htrim,
     )[0]
 
 
@@ -333,8 +343,12 @@ def mhc_tensors(read, layer: int, kind: str, gamma_name: str, dev, stats: bool =
         p = (name_prefix + ".") if name_prefix else f"layers.{layer}."
         fn, base, scale = (read(p + f"hc_{kind}_{n}").float() for n in ("fn", "base", "scale"))
         hi = fn.bfloat16()
+        # DSV41_HC_FN64=1: the gemm_tile's 64-row box (MMA M = 64): only rows 0..47 (hi 24, lo 24) are read.
+        # Saves 16 of the 80 zero rows per sublayer (5.24 -> 2.62 MB) and halves the hc_mix task's weight bytes.
+        fn_rows = 64 if os.environ.get("DSV41_HC_FN64", "0") == "1" else 128
+        assert 2 * fn.shape[0] <= fn_rows, f"hc fn {tuple(fn.shape)} does not fit {fn_rows} rows"
         fn_w = torch.cat([hi, (fn - hi.float()).bfloat16(),
-                          torch.zeros(128 - 2 * fn.shape[0], fn.shape[1], dtype=torch.bfloat16)]).to(dev).contiguous()
+                          torch.zeros(fn_rows - 2 * fn.shape[0], fn.shape[1], dtype=torch.bfloat16)]).to(dev).contiguous()
         small = torch.cat([base, scale]).to(dev).contiguous()
     w = dict(streams=z(T, HC * HID), streams_out=z(T, HC * HID), hc_fn_w=fn_w, hc_small=small,
              h_pre=z(T, HC, dt=torch.float32), x_out=z(T, HID))
@@ -504,12 +518,33 @@ def _xq_prepare(w: dict, kind: str, xq_next: bool, name_prefix, dev):
     """Before a kernel's build. xq_next: its post writes the next kernel's x, and that kernel (if it is built to take
     x_q from the post) gets x_q from here too -> w["xq_out"]. Returns the layer whose x_out this kernel reads as x when
     that layer's post writes x_q as well (then w["xq_ghost"]: this kernel's act_quant of x has no task), else None."""
-    if not QIC or name_prefix is not None:
+    if not QIC:
+        return None
+    _is_draft = str(name_prefix or "").startswith("mtp.")
+    if _is_draft:
+        # (DSV41_DRAFT_QIC=1) the DSpark draft chain's posts offer x_q too: attn N -> moe N -> attn N+1 (the stages are
+        # built in that order). Gated so a draft build order/flag change is a separate experiment from the target QIC.
+        if os.environ.get("DSV41_DRAFT_QIC", "0") != "1":
+            return None
+    elif name_prefix is not None:
         return None
     xq_from = _XQ_PENDING.pop() if _XQ_PENDING else None
-    if xq_from is not None and (xq_from[1] == kind or "xq_out" not in xq_from[0].w):
-        _XQ_PENDING.append(xq_from)   # not this kernel's producer (a chain built in another order): the act_quant stays
-        xq_from = None
+    if xq_from is not None:
+        _ok = False
+        if xq_from[1] != kind and "xq_out" in xq_from[0].w \
+                and bool(getattr(xq_from[0], "draft", False)) == _is_draft:
+            if not _is_draft:
+                _ok = True
+            else:
+                try:
+                    _cs = int(str(name_prefix).split(".")[1])
+                except (IndexError, ValueError):
+                    _cs = -99
+                _ps = int(getattr(xq_from[0], "draft_stage", -99))
+                _ok = (kind == "moe" and _cs == _ps) or (kind == "attn" and _cs == _ps + 1)
+        if not _ok:
+            _XQ_PENDING.append(xq_from)   # not this kernel's producer (a chain built in another order): the act_quant stays
+            xq_from = None
     if xq_next:
         w["xq_out"] = torch.zeros(_xq_bytes(), dtype=torch.uint8, device=dev)   # re-bound to the next kernel's x_q by _xq_link
     if xq_from is not None:
@@ -758,6 +793,11 @@ class StaticAttn(MhcMixin):
         cfg = cfg_override or sources.cfg
         self.T = T
         self.layer, self.pdl, self.steps, self.filled, self.pool, self.binds = layer, pdl, 0, 0, False, {}
+        self.draft = bool(name_prefix and name_prefix.startswith("mtp."))
+        try:
+            self.draft_stage = int(str(name_prefix).split(".")[1]) if self.draft else -1
+        except (IndexError, ValueError):
+            self.draft_stage = -1
         self.variant = attn_weights.variant_of(cfg, layer)
         self.draft_full_context = bool(name_prefix and name_prefix.startswith("mtp.") and
                                        os.environ.get("DSV41_DRAFT_FULL_CONTEXT", "0") == "1")
@@ -877,7 +917,8 @@ class StaticAttn(MhcMixin):
         try:
             xk = dict(x_flag=True, x_flag_prefill=XFLAG_PREFILL) if XFLAG_ATTN else {}   # (stage B: the attention reads)
             self.sk, self.bufs, self.info, self.shared = _build_shared(attn_demo.build, [w], self.variant, ratio, csrc, 64 // tp,
-                                                                       out, extra_flags=flags, device=dev.index, profile=TIMING,
+                                                                       out, extra_flags=flags, device=dev.index,
+                                                                       profile=_timing_profile(name_prefix),
                                                                        **rk, **xk)
         finally:
             if sa_dry is None:
@@ -1165,6 +1206,11 @@ class StaticMoE(MhcMixin):
         DSV41_STATIC_T): the same layer of another T (StaticMoE of T = 8): its weight tensors (the expert bank too), not read
         again."""
         self.layer, self.pdl, self.steps, self.binds, self.T = layer, pdl, 0, {}, T
+        self.draft = bool(name_prefix and name_prefix.startswith("mtp."))
+        try:
+            self.draft_stage = int(str(name_prefix).split(".")[1]) if self.draft else -1
+        except (IndexError, ValueError):
+            self.draft_stage = -1
         import time as _t
         _T0 = _t.perf_counter()
         read = reader(ckpt)
@@ -1205,7 +1251,11 @@ class StaticMoE(MhcMixin):
         if head:   # (11-20, DSV41_HEAD=2) the LM head in this kernel (moe_demo.head_nodes), after the post's next input
             head_demo = _head_demo()
             assert mhc and norm_next, "the head in the MoE kernel: mHC's post computes its input (norm.weight)"
-            hw = head_demo.head_tensors(read, tp, rank, dev, sw)
+            # DSV41_DRAFT_HEAD_FP8=1: the draft stages' (mtp.*) LM head in mxfp8 (head_w_q + act_quant + gemm_fp8_tile);
+            # the target head (name_prefix None) keeps the module's DSV41_HEAD_FP8 (0 = bf16, bit-exact).
+            _dfp8 = (os.environ.get("DSV41_DRAFT_HEAD_FP8", "0") == "1"
+                     if (name_prefix or "").startswith("mtp.") else None)
+            hw = head_demo.head_tensors(read, tp, rank, dev, sw, fp8=_dfp8)
             w.update({k: hw[k] for k in ("head_w", "logits", "head_ids", "head_w_q", "head_w_scales") if k in hw})
         if step_gen is not None:   # (FINDINGS 12.59.6) the Engram kv's generation for the gate in this kernel
             w["step_gen"] = step_gen
@@ -1252,6 +1302,32 @@ class StaticMoE(MhcMixin):
         # MMAs, tiles and arithmetic are unchanged: bit-identical.
         if os.environ.get("DSV41_STATIC_EXPERT_L2_PREFETCH", "0") != "0":
             flags.append("-DSWIGLU_W_L2_PREFETCH=1")
+        # (Hopper MXFP4 fragment layout) DSV41_HOP_WPACK=1: weights.py packs the routed-expert
+        # pieces in hop_mx_gemm's lane-fragment order and the Hopper issuer reads them with two
+        # conflict-free 32-bit loads a row (runtime.cuh HOP_MOE_WPACK). Bit-identical values and
+        # arithmetic; same 8 KB pieces.
+        if os.environ.get("DSV41_HOP_WPACK", "0") == "1":
+            flags.append("-DHOP_MOE_WPACK=1")
+        # (DSV41_STATIC_MOE_TRIM=1) zero-padding trim of the routed experts: the
+        # true local intermediate (TP8: 288) against IP=320 / IRP=384; the W13
+        # last item's zero rows and the W2 last atom's 3/4 zero K32 chunks are
+        # skipped in the issuers (runtime.cuh hop_mx_gemm_trim,
+        # tasks/swiglu_moe_experts.cuh DSV41_SWIGLU_I_TRUE). Compute-only:
+        # weights layout and TMA boxes unchanged. Bit-identical.
+        _htrim = (os.environ.get("DSV41_HOP_MOE_TRIM", "0") == "1"
+                  and moe_weights.local_inter(tp)[0] < moe_weights.local_inter(tp)[1])
+        if os.environ.get("DSV41_STATIC_MOE_TRIM", "0") == "1" or _htrim:
+            if "-DHOP_MOE_WPACK=1" not in flags:
+                flags.append("-DHOP_MOE_WPACK=1")
+            flags.append(f"-DDSV41_SWIGLU_I_TRUE={moe_weights.local_inter(tp)[0]}")
+        # (DSV41_HOP_MOE_TRIM=1) the same zero-pad trim with compact weight
+        # layouts (weights.py hop_wtrim_piece13/2), shorter TMA boxes for the
+        # last W13 item (4 KB/piece) and W2 atom (2 KB/piece), and the
+        # hop_mx_gemm_v2 reader: 14.4% fewer routed HBM bytes and 15.6% fewer
+        # MMA instructions per layer. Bit-identical. Implies HOP_MOE_WPACK.
+        if _htrim:
+            if "-DHOP_MOE_TRIM=1" not in flags:
+                flags.append("-DHOP_MOE_TRIM=1")
         # (second-stage scales once) DSV41_STATIC_EXPERT_W2_SCALE_ONCE=0 turns it off; on by default in this driver since
         # 14 December 2026 (B-only 783.09 against 779.81 tok/s, outputs bit-identical). The expert node's second-stage
         # issuers copy an entry's input scales to tensor memory once per entry instead of once per stage, and take their
@@ -1310,7 +1386,8 @@ class StaticMoE(MhcMixin):
         # head layer's: the LM head reads x, never x_q)
         _xq_from = _xq_prepare(w, "moe", xq_next=bool(mhc and norm_next and not head), name_prefix=name_prefix, dev=dev)
         self.sk, self.bufs, self.info, self.shared = _build_shared(moe_demo.build, [w], out, extra_flags=flags, device=dev.index,
-                                                                   profile=TIMING, x_flag=XFLAG, x_flag_prefill=XFLAG_PREFILL,
+                                                                   profile=_timing_profile(name_prefix),
+                                                                   x_flag=XFLAG, x_flag_prefill=XFLAG_PREFILL,
                                                                    **rk)   # (bufs: as StaticAttn)
         _xq_link(self, "moe", _xq_from, w)
         if _moe_mb_old is None:

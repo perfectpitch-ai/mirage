@@ -141,12 +141,18 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
     uint32_t q[2] = {0u, 0u};
 #pragma unroll
     for (int k = 0; k < 8; k++) { // byte k: columns 2 k (low nibble), 2 k + 1
+#if STATIC_HOPPER
+      uint32_t const b = hop_e2m1x2(__fdiv_rn(x[2 * k], s),
+                                    __fdiv_rn(x[2 * k + 1], s));
+      q[k / 4] |= b << (8 * (k & 3));
+#else
       uint16_t b;
       asm("{\n.reg .b8 b;\ncvt.rn.satfinite.e2m1x2.f32 b, %1, %2;\n"
           "cvt.u16.u8 %0, b;\n}"
           : "=h"(b)
           : "f"(__fdiv_rn(x[2 * k + 1], s)), "f"(__fdiv_rn(x[2 * k], s)));
       q[k / 4] |= (uint32_t)(b & 0xFFu) << (8 * (k & 3));
+#endif
     }
     unsigned char *row = cache + (size_t)physical * (D / 2 + D / 16);
     *reinterpret_cast<uint2 *>(row + 8 * l) = make_uint2(q[0], q[1]);

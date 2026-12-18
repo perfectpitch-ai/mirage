@@ -400,7 +400,8 @@ class StaticMegakernel(PersistentKernel):
         polled (0 / 1)[, L of skip_seq]]; map_slots = [weight map slot, activation map slot (-1: polled)]; buf_slots = [seq_lens of
         skip_seq] or none."""
         assert input.num_dims == 2 and weight.num_dims == 2 and weight.dim(1) == input.dim(1)
-        assert output.num_dims == 2 and output.dim(1) == weight.dim(0) and weight.dim(0) % 128 == 0 and weight.dim(1) % 128 == 0
+        assert (output.num_dims == 2 and output.dim(1) == weight.dim(0) and
+                (weight.dim(0) % 128 == 0 or weight.dim(0) == 64) and weight.dim(1) % 128 == 0)
         mode, N, K, T, GPUS = COMBINE[combine], weight.dim(0), weight.dim(1), self._tokens(input.dim(0)), self.num_gpus
         assert inverse_rope is None or (output_mxfp8 and input_polled and K == 4096)
         assert not output_mxfp8 or (((T == 1 or (os.environ.get("DSV41_MXA_TANY", "0") == "1" and T <= (32 if T <= 16 else 64)))
@@ -446,11 +447,15 @@ class StaticMegakernel(PersistentKernel):
             dsm_input = p is not None and p.name == "sparse_attn" and p.params[8:9] == [6]
             if staged_rotated and not (dsm_input and p.info["buf"] >= 0 and p.info["counter"] >= 0):
                 raise ValueError("staged rotated wo_a requires a mode-6 attention producer")
-            w_map = self._gemm_map(weight, (128, 64))
+            # N = 64 (hc_fn_w under DSV41_HC_FN64): one 64-row tile (M = 64); two 64-row map slots keep
+            # run_gemm_tile's ROWS==64 map selection (WMAP + 1) valid without a kernel change.
+            w_map = self._gemm_map(weight, (128, 64) if N % 128 == 0 else (64, 64))
             a_map = (self._map("bf16", ("b", p.info["buf"], 0), (T, K, max(T, 8))) if dsm_input
                      else self._gemm_map(input, (max(T, 8),)))
             params, map_slots = [mode, K, N, 0], [w_map, a_map]
             changeable = {"store": {}, "store_bf16": {0: (64, 1, 2)}}.get(combine, {0: (64, 1, 2), 1: (128, 2, None)})
+            if N % 128 != 0:
+                changeable = {1: (128, 2, None)}   # a 64-row weight cannot be split further along x
         buf_slots = []
         mx_cluster = staged_rotated or (output_mxfp8 and os.environ.get("DSV41_WOA_CLUSTER", "0") == "1")
         cluster_params = None
@@ -482,7 +487,7 @@ class StaticMegakernel(PersistentKernel):
             pos, freqs = inverse_rope
             self._dtypes("gemm_tile_layer", positions=(pos, int32), freqs=(freqs, float32))
             buf_slots += [self._tensor_slot(pos), self._tensor_slot(freqs)]
-        self._add_node("gemm_tile", (N // 128, parts, 1), block_dim, [input, weight, output],
+        self._add_node("gemm_tile", (N // 128 if N % 128 == 0 else 1, parts, 1), block_dim, [input, weight, output],
                        [(-1, 1, -1), (0, 1, -1), (1, -1, -1)], params,
                        # K: at least 2 tiles of 128 per task (the two MMA issuers take the stages in turn, runtime.cuh issue_job;
                        # with one stage issuer 1 has no MMA and its stale accumulator would be added)
@@ -1857,6 +1862,16 @@ class StaticMegakernel(PersistentKernel):
                  self._map("sf", ("b", xq.info["buf"], T * L), (KT_L, KT_L)),
                  self._map("act8kt", ("b", hq, 0), (IRP, hq_rows, 2)), self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 1)),
                  self._map("act8", ("b", hq, 0), (IRP, hq_rows)), self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 2))]
+        if getattr(self, "hop_trim", False):   # (DSV41_HOP_MOE_TRIM) compact trim maps
+            i_true = int(self.hop_i_true)
+            m_rem = i_true - (I // 64 - 1) * 64        # valid feature rows in the last W13 item
+            k_rem = i_true - (KT2 - 1) * 128           # valid K columns in the last W2 atom
+            assert 0 < m_rem <= 64 and m_rem % 16 == 0 and 0 < k_rem <= 128 and k_rem % 32 == 0
+            n13 = w13.dim(0) * w13.dim(1) * w13.dim(2) // 8192
+            n2 = w2.dim(0) * w2.dim(1) * w2.dim(2) // 8192
+            maps += [self._map("wblkt", ("t", w13), (n13, 1, 32 * (m_rem // 16))),
+                     self._map("wblkt", ("t", w13), (n13, 2, 32 * (m_rem // 16))),
+                     self._map("wblkt", ("t", w2), (n2, 1, (k_rem // 32) * 32))]
         tensors = [x_q, pairs, w13, w2, output]
         # (DSV41_MOE_SLOT) the node's own launch: grid = the plan's entry upper bound, min(E, T K) experts x (MT13 + OT2)
         # entries -- a bound from the routing's shape, as Mega's max_ctas is, not from the SM count. Without the flag the
@@ -2748,7 +2763,7 @@ class StaticMegakernel(PersistentKernel):
         computed here. The buffer slots are then exactly the graph's."""
         T = w["streams"].shape[0]
         self.max_bufs = 64   # (until the slots are known, below)
-        mix = self.new_tensor(dims=(T, 128), dtype=float32, name="hc_mix")
+        mix = self.new_tensor(dims=(T, w["hc_fn_w"].shape[0]), dtype=float32, name="hc_mix")
         self.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)     # the mixes, fn as bf16 rows hi | lo
         coef = self.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
         self.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
@@ -2767,7 +2782,7 @@ class StaticMegakernel(PersistentKernel):
         the streams with hc_fn_w) -> hc_coef -> the graph tensors h_pre, h_post, h_comb."""
         T = w["streams"].shape[0]
         self.max_bufs = 64   # (until the slots are known, below)
-        mix = self.new_tensor(dims=(T, 128), dtype=float32, name="hc_mix")
+        mix = self.new_tensor(dims=(T, w["hc_fn_w"].shape[0]), dtype=float32, name="hc_mix")
         self.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)
         coef = self.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
         self.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef,

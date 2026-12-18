@@ -19,6 +19,14 @@ class DraftKvWriter:
         self.binds = {}
         self.rows = self.T
         sms = torch.cuda.get_device_properties(device).multi_processor_count
+        # DSV41_DRAFT_KV_WRITER_SMS (default 0 = the whole GPU): build the 26-task writer
+        # module for a bounded SM count. With 26, each writer launches 26 CTAs instead of
+        # 132 (106 empty lists in the full build) and three writers on three streams fit on
+        # 78 of 132 SMs concurrently (180 KiB smem/CTA allows one CTA per SM). Same kernels,
+        # same tasks, same values; only the grid / SM placement changes.
+        _wsms = int(os.environ.get("DSV41_DRAFT_KV_WRITER_SMS", "0") or 0)
+        if _wsms > 0:
+            sms = min(sms, _wsms)
         mpk = StaticMegakernel(num_gpus=1, num_sms=sms)
         attached = {}
         def attach(name):

@@ -29,6 +29,17 @@ class DraftStageGraph:
             from target_commit_gpu import ResetFillPlan
             self._reset_plan=ResetFillPlan(blob,device)
         self.reset_rendezvous=torch.zeros(1,dtype=torch.int32,device=device)
+        # host-path flags cached once (they are fixed configuration, read per block otherwise)
+        self._dh_side_env=(os.environ.get("DSV41_DRAFT_HEAD_SIDE_COPY","1")=="1"
+                           and os.environ.get("DSV41_DRAFT_HEAD_FUSED","1")=="1")
+        self._ev_on=os.environ.get("DSV41_VERIFY_GPU_EVENTS","0")=="1"
+        self._dev_reset=os.environ.get("DSV41_DRAFT_DEVICE_RESET","0")=="1"
+        self._p2p_on=os.environ.get("DSV41_P2P_BARRIER","1")=="1"
+        # DSV41_HEAD_SIDE_STREAM=1: replay the draft head graph on its own stream so it overlaps the
+        # post-verify graph (proj/writers); the main stream waits its event before the tail graph.
+        self._head_side=os.environ.get("DSV41_HEAD_SIDE_STREAM","0")=="1"
+        self.head_stream=torch.cuda.Stream(device=device) if self._head_side else None
+        self._head_ev=torch.cuda.Event() if self._head_side else None
         torch.cuda.synchronize(device)
 
     def reset(self):
@@ -46,10 +57,10 @@ class DraftStageGraph:
         """Every rank's reset fill has landed before any rank continues on its stream."""
         # Conservative first experiment. Device collective can replace this pair
         # only after independent long gate proves exactness.
-        if os.environ.get("DSV41_DRAFT_DEVICE_RESET", "0") == "1":
+        if self._dev_reset:
             # Reset fill completes before this rank contributes. Completion of
             # the allreduce onthecurrentstreammeansallranksresetbeforereplay.
-            if os.environ.get("DSV41_P2P_BARRIER", "1") == "1" and dist.is_initialized():
+            if self._p2p_on and dist.is_initialized():
                 from target_commit_gpu import get_p2p_barrier
                 get_p2p_barrier(dist.group.WORLD, self.device).barrier(1)
             elif dist.is_initialized():
@@ -82,9 +93,7 @@ class DraftStageGraph:
         # NOT put in front of the stages inside their graph: measured, the draft logits are then all NaN
         # although every input the head writes is bit-equal to the host path's (DSV41_SPEC_EAGER_GRAPHS).
         _hobj = getattr(head, "__self__", None) if head is not None else None
-        _dh_side = (os.environ.get("DSV41_DRAFT_HEAD_SIDE_COPY", "1") == "1"
-                    and os.environ.get("DSV41_DRAFT_HEAD_FUSED", "1") == "1"
-                    and _hobj is not None and hasattr(_hobj, "side_copy"))
+        _dh_side = self._dh_side_env and _hobj is not None and hasattr(_hobj, "side_copy")
         if not prepared:
             self.x.copy_(x);self.R.view_as(R).copy_(R)
         if head is not None:
@@ -97,8 +106,18 @@ class DraftStageGraph:
                 torch.cuda.synchronize(self.device)
             if _dh_side:
                 _sev = _hobj.side_copy()
-                torch.cuda.current_stream(self.device).wait_event(_sev)
-            self.head_graph.replay()
+                if self._head_side:
+                    hs = self.head_stream
+                    hs.wait_event(_sev)
+                    with torch.cuda.stream(hs):
+                        self.head_graph.replay()
+                    self._head_ev.record(hs)
+                    torch.cuda.current_stream(self.device).wait_event(self._head_ev)
+                else:
+                    torch.cuda.current_stream(self.device).wait_event(_sev)
+                    self.head_graph.replay()
+            else:
+                self.head_graph.replay()
             head=None
         _first=(tail is None and self.graph is None) or (tail is not None and getattr(self,"tail_graph",None) is None)
         if (not self.graph_reset or _first) and not reset_queued:
@@ -115,7 +134,7 @@ class DraftStageGraph:
                 self._launch()
             torch.cuda.synchronize(self.device)
             self.reset()
-        _ev = os.environ.get("DSV41_VERIFY_GPU_EVENTS", "0") == "1"
+        _ev = self._ev_on
         if _ev and not hasattr(self, "_ev"):
             import time
             self._ev = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True),
@@ -189,6 +208,10 @@ class DraftHead:
         self.pk, self.atts, self.pre, self.prep = prep_kernel, list(atts), pre, pre.prep
         self.T, self.W = int(T), int(w_tab)
         self.pin = torch.zeros(4, dtype=torch.int64, pin_memory=True)
+        self._pin_np = self.pin.numpy()
+        self._fast_pin = os.environ.get("DSV41_FAST_PIN_WRITES", "1") == "1"
+        self._fused = os.environ.get("DSV41_DRAFT_HEAD_FUSED", "1") == "1"
+        self._side_copy_on = os.environ.get("DSV41_DRAFT_HEAD_SIDE_COPY", "1") == "1"
         self.stage = torch.zeros_like(self.pin, device=dev)
         self.pos = torch.zeros(self.T, dtype=torch.int32, device=dev)
         self.one_T = torch.arange(1, self.T + 1, dtype=torch.int64, device=dev)
@@ -199,10 +222,17 @@ class DraftHead:
 
     def set_host(self, P, anchor, hash_prefix, history_len):
         """Host only. The previous draft graph has completed (its replay is followed by a synchronize)."""
-        self.pin[0] = int(P)
-        self.pin[1] = int(anchor)
-        self.pin[2] = len(hash_prefix)
-        self.pin[3] = int(history_len)
+        if self._fast_pin:
+            pn = self._pin_np
+            pn[0] = int(P)
+            pn[1] = int(anchor)
+            pn[2] = len(hash_prefix)
+            pn[3] = int(history_len)
+        else:
+            self.pin[0] = int(P)
+            self.pin[1] = int(anchor)
+            self.pin[2] = len(hash_prefix)
+            self.pin[3] = int(history_len)
         self.pre.set_inputs_host(anchor, hash_prefix)
 
     def side_copy(self):
@@ -221,13 +251,13 @@ class DraftHead:
         return self._side_ev
 
     def launch(self):
-        if os.environ.get("DSV41_DRAFT_HEAD_FUSED", "1") == "1":
+        if self._fused:
             if getattr(self, "_dh_plan", None) is None:
                 from target_commit_gpu import DraftHeadTables
                 self._dh_plan = DraftHeadTables(self.stage, self.pos, self.atts, self.pk.ids,
                                                 self.prep.pos, self.pre.anchor, self.pre.plen,
                                                 self.T, self.W, self.NOISE)
-            _side_copy = os.environ.get("DSV41_DRAFT_HEAD_SIDE_COPY", "1") == "1"
+            _side_copy = self._side_copy_on
             if not _side_copy:
                 self.stage.copy_(self.pin, non_blocking=True)
             self._dh_plan.launch()

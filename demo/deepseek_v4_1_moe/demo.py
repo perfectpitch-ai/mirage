@@ -143,7 +143,7 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
             mpk.sum_store_layer(input=sd_part, routed=routed, output=None, partial=partial_dt)
             mb = getattr(mpk, "max_bufs", 24)
             mpk.max_bufs = 64
-            mix = mpk.new_tensor(dims=(T, 128), dtype=float32, name="hc_mix")
+            mix = mpk.new_tensor(dims=(T, w["hc_fn_w"].shape[0]), dtype=float32, name="hc_mix")
             mpk.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)
             coef = mpk.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
             mpk.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
@@ -419,6 +419,13 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
     if ready:
         mpk.moe_ready_send = True
         mpk.max_bufs = 64  # head/Engram graphs may already fill the default 24 slots
+    if any(f == "-DHOP_MOE_TRIM=1" or f == "-DDSV41_HOP_MOE_TRIM=1" for f in (extra_flags or [])):
+        _itr = next((int(f.split("=", 1)[1]) for f in reversed(extra_flags or [])
+                     if f.startswith("-DDSV41_SWIGLU_I_TRUE=")), 0)
+        if _itr <= 0:
+            raise ValueError("DSV41_HOP_MOE_TRIM requires -DDSV41_SWIGLU_I_TRUE=<true I>")
+        mpk.hop_trim, mpk.hop_i_true = True, _itr
+        mpk.max_maps = max(getattr(mpk, "max_maps", 32), 40)   # +3 trim maps; head/draft layers were at 31-32
     split = os.environ.get("DSV41_MEGA_HOP_B_SPLIT", "0") == "1"
     projection_slots = os.environ.get("DSV41_MEGA_PROJECTION_SLOTS", "0") == "1"
     if split and (not projection_slots or gpus != 8 or T != 1 or profile
@@ -537,7 +544,8 @@ def partial_reference(bufs: dict, w: dict, I: int, *, mega_w2_pack: bool = False
     IRP, KT2, OT2, KO = -(-I // 128) * 128, -(-I // 128), HID // 128, w["sd_weight"].shape[1]
     dev = w["x"].device
     ids, wts = pairs_of(bufs)
-    hq_all, hsf_all = bufs[HQ].view(T * K * T, IRP), bufs[HQ_SF].view(T * K, KT2, 32, 16)
+    _TW = 8 if T < 8 else T   # the h_q buffer stores TW rows a slot (T = 6: 8)
+    hq_all, hsf_all = bufs[HQ].view(T * K * _TW, IRP), bufs[HQ_SF].view(T * K, KT2, 32, 16)
     ref = torch.zeros(T, HID, dtype=torch.float64, device=dev)
     for si, e in enumerate(torch.unique(ids).tolist()):   # build_table's slots: the experts used, in ascending id
         packed_w2 = w["w2"][e]
@@ -550,7 +558,7 @@ def partial_reference(bufs: dict, w: dict, I: int, *, mega_w2_pack: bool = False
             W2 = W2.index_select(1, mega_w2_logical_rows(W2.device).argsort())
         W2 = W2.reshape(HID, IRP)
         for t, k in (ids == e).nonzero().tolist():
-            q, sc = hq_all[si * T + t], hsf_all[si, :, t % 32, 4 * (t // 32):4 * (t // 32) + 4].reshape(-1)
+            q, sc = hq_all[si * _TW + t], hsf_all[si, :, t % 32, 4 * (t // 32):4 * (t // 32) + 4].reshape(-1)
             v = W2 @ (q.view(torch.float8_e4m3fn).double() * torch.exp2(sc.double() - 127).repeat_interleave(32))
             if mega_finalize:
                 v = v.float().bfloat16().double()

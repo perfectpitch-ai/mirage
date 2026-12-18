@@ -166,6 +166,29 @@ static void map_wblk(CUtensorMap *m,
                      uint64_t ntiles,
                      uint32_t bt = 1,
                      bool fp8 = false) {
+#if STATIC_HOPPER
+  if (!fp8) {
+    // MXFP4 [piece][128 rows][64 packed bytes]: Hopper has no 4-bit TMA type
+    // (16U4_ALIGN16B): a plain UINT8 box of 64 bytes a row, no swizzle; a piece
+    // is 8192 B in shared memory (runtime.cuh hop_mx_gemm reads the nibbles)
+    cuuint64_t gd[3] = {64, 128, ntiles};
+    cuuint64_t gs[2] = {64, 8192};
+    cuuint32_t bd[3] = {64, 128, bt}, es[3] = {1, 1, 1};
+    MKS_CU(cuTensorMapEncodeTiled(m,
+                                  CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                  3,
+                                  base,
+                                  gd,
+                                  gs,
+                                  bd,
+                                  es,
+                                  CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                  CU_TENSOR_MAP_SWIZZLE_NONE,
+                                  CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                  CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+    return;
+  }
+#endif
   cuuint64_t gd[3] = {128, 128, ntiles};
   cuuint64_t gs[2] = {fp8 ? 128u : 64u, fp8 ? 16384u : 8192u};
   cuuint32_t bd[3] = {128, 128, bt}, es[3] = {1, 1, 1};
@@ -180,6 +203,26 @@ static void map_wblk(CUtensorMap *m,
                                 es,
                                 CU_TENSOR_MAP_INTERLEAVE_NONE,
                                 CU_TENSOR_MAP_SWIZZLE_128B,
+                                CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
+// HOP_MOE_TRIM: the same packed pieces, a shorter box (box_rows rows of 64 B)
+// that reads only the compact valid prefix of a trimmed piece.
+static void map_wblk_t(CUtensorMap *m, void *base, uint64_t ntiles, uint32_t bt,
+                       uint32_t box_rows) {
+  cuuint64_t gd[3] = {64, 128, ntiles};
+  cuuint64_t gs[2] = {64, 8192};
+  cuuint32_t bd[3] = {64, box_rows, bt}, es[3] = {1, 1, 1};
+  MKS_CU(cuTensorMapEncodeTiled(m,
+                                CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                3,
+                                base,
+                                gd,
+                                gs,
+                                bd,
+                                es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_NONE,
                                 CU_TENSOR_MAP_L2_PROMOTION_NONE,
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
@@ -573,6 +616,8 @@ static void build_map(Maps &maps,
     map_bf16(&maps.m[i], p, u(2), (uint32_t)u(4), u(3));
   } else if (kind == "wblk" && m.size() == 4) {
     map_wblk(&maps.m[i], p, u(2), (uint32_t)u(3));
+  } else if (kind == "wblkt" && m.size() == 5) {
+    map_wblk_t(&maps.m[i], p, u(2), (uint32_t)u(3), (uint32_t)u(4));
   } else if (kind == "wblk8" && m.size() == 4) {
     map_wblk(&maps.m[i], p, u(2), (uint32_t)u(3), true);
   } else if (kind == "mega_w2" && m.size() == 6) {

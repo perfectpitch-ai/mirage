@@ -1678,6 +1678,7 @@ def compile_command(cu_path: str, so_path: str, extra_flags: Optional[List[str]]
     _, include_path, _ = get_key_paths()
     major, minor = torch.cuda.get_device_capability(0)
     arch = f"{major}{minor}a" if major >= 9 else f"{major}{minor}"
+    hopper_flags = ["-DSTATIC_HOPPER=1"] if major == 9 else []
     scheme = sysconfig.get_default_scheme() if hasattr(sysconfig, "get_default_scheme") else sysconfig._get_default_scheme()
     if scheme == "posix_local":
         scheme = "posix_prefix"
@@ -1696,7 +1697,7 @@ def compile_command(cu_path: str, so_path: str, extra_flags: Optional[List[str]]
              f"arch=compute_{arch},code=sm_{arch}",
              f"-I{include_path}", f"-I{python_include}",
              "-shared", "-Xcompiler=-fPIC", "-lcuda", cu_path, "-o", so_path]
-            + flags)
+            + flags + hopper_flags)
     # (13.ar.480) the compile-time contract lives in `flags`, which nothing recorded: a
     # regenerated layer.cu could not be recompiled elsewhere (sizes, arch suffix, serving
     # mode, sparse_attn grid each surfaced only as the next static_assert). Write it out.

@@ -663,6 +663,11 @@ log(f"{a.layers} layers: " + " ".join(f"{L}:{variants[L]}" for L in range(a.laye
 # sampled, which is not the prompt's last one -- see full_decode.decode_token) ---------------------------------
 tok = AutoTokenizer.from_pretrained(a.checkpoint, trust_remote_code=True)
 ids = tok.encode(row["prompt"], add_special_tokens=False)
+# (H100 port, debug) DSV41_E2E_IDS_PAD_TO=<n>: left-pad the tokenized ids with pad ids (2) to a length, for
+# fixtures whose original prompt text is not on this machine (only ids[-k:] and len(ids) are used)
+_idspad = int(os.environ.get("DSV41_E2E_IDS_PAD_TO", "0") or 0)
+if _idspad and len(ids) < _idspad:
+    ids = [2] * (_idspad - len(ids)) + list(ids)
 idx = json.load(open(os.path.join(a.checkpoint, "model.safetensors.index.json")))["weight_map"]
 log(f"tokenized {len(ids)} ids (the row's own count {row['prompt_tokens']})")
 
@@ -1001,6 +1006,15 @@ with safe_open(os.path.join(a.checkpoint, idx[nm0]), "pt") as h:
 v = emb.float()
 X0 = (v * torch.rsqrt(v.square().mean() + cfg["norm_eps"]) * g0.float()).bfloat16()   # [HID], the first x
 S0 = emb.repeat(HC)                                                                     # [HC*HID]
+# (H100 port, debug) DSV41_E2E_DEBUG_X0_R=<raw f32 [HC][HID] file>: replace the layer-0 input with a dumped
+# reference residual (the SGLang layer dump's L00_in) to compare against references made from another snapshot
+_dbg_x0r = os.environ.get("DSV41_E2E_DEBUG_X0_R")
+if _dbg_x0r:
+    _rr = torch.from_numpy(_np.fromfile(_dbg_x0r, dtype=np.float32)).reshape(-1, HID).to(torch.bfloat16)
+    _vb = _rr[0].float()
+    X0 = (_vb * torch.rsqrt(_vb.square().mean() + cfg["norm_eps"]) * g0.float()).bfloat16()
+    S0 = _rr.reshape(-1).contiguous()
+    log("[debug-x0] layer-0 input replaced from %s" % _dbg_x0r)
 log(f"decode token {dec_tok}{' (golden ids[0])' if dec_tok != ids[-1] else ''}; "
     f"x0 norm {X0.float().norm():.3f} (normed), stream0 norm {emb.float().norm():.3f}")
 
@@ -1135,6 +1149,7 @@ for L in range(a.layers):
         _dsources = Lm.Sources(_dcfg)
         _dpool = Lm.ExchangePool(GROUP, dev, 8, slot_bytes=int(os.environ.get("DSV41_E2E_POOL_SLOT", "0")) or (9 << 20))   # (13.ar.293) the draft stages' own exchange regions; a fixed 4 MB slot (the head's logits exchange)
         DRAFT = []
+        DRAFT_MOE = []
         if RANK == 0:
             log("[draft-dbg] cfg cr=%s kvsrc=%s idxsrc=%s csrc=%s keys=%d" %
                 (_dcfg["compress_ratios"][:4], _dcfg.get("kv_source_layers"), _dcfg.get("index_source_layers"),
@@ -1204,8 +1219,8 @@ for L in range(a.layers):
                     float(_d.w["q_norm_weight"].float().abs().mean()), float(_d.w["kv_norm_weight"].float().abs().mean()),
                     [round(float(x), 3) for x in _d.w["attn_sink"].float().flatten()[:4]]))
             DRAFT.append(_d)
-        DRAFT_MOE = []
-        for _st in range(3):
+            # (DSV41_DRAFT_QIC) built right after its attention stage: the quant-in-combine offers pair attn N's post with
+            # moe N, and moe N's post with attn N+1 (build order is what _XQ_PENDING matches the stages on).
             _head_d = _st == 2
             _t_d = time.perf_counter()
             _dm = _DL.StaticMoE(_st, a.checkpoint, RANK, WORLD, dev, _dout, bool(a.pdl), _dpool,
@@ -1455,11 +1470,21 @@ for L in range(a.layers):
             from draft_kv_writer import DraftKvWriter
             # DSV41_SPEC_DRAFT_SMALL_GRID: the writers stay six-row (a block commits up to six accepted rows in one
             # launch): they are built from six-row stand-ins over the five-row stages (the same weights and window cache)
-            if globals().get("DRAFT_SMALL_GRID"):
+            _decouple_wt = (globals().get("DRAFT_SMALL_GRID")
+                            or os.environ.get("DSV41_DECOUPLE_WRITER_TABLES", "0") == "1"
+                            or os.environ.get("DSV41_HEAD_SIDE_STREAM", "0") == "1")
+            if _decouple_wt:
                 from draft_small_grid import KvWriterStage
                 _DRAFT_KV_TABLES = [KvWriterStage(_d, T) for _d in DRAFT]
+                # DraftHead owns the real stage tables now; the stages must not rebuild their
+                # per-row tables inside run() (StaticAttn.run checks tables_shared). The non-graphed
+                # path sets and fills the same tables explicitly each block.
+                for _d in DRAFT:
+                    _d.tables_shared = True
                 if RANK == 0:
-                    log("[draft-small-grid] the %d prefix-KV writers are built from six-row stand-ins (T=%d) over the five-row stages"
+                    log(("[draft-small-grid] the %d prefix-KV writers are built from six-row stand-ins (T=%d) over the five-row stages"
+                         if globals().get("DRAFT_SMALL_GRID") else
+                         "[draft-kv-writer] tables decoupled: the %d writers use six-row stand-ins (T=%d); DraftHead owns the stage tables")
                         % (len(_DRAFT_KV_TABLES), _DRAFT_KV_TABLES[0].T))
             for _st, _d in enumerate(_DRAFT_KV_TABLES):
                 _DRAFT_KV_WRITERS.append(DraftKvWriter(_d, os.path.join(a.out,"draft_kv_writer","rank%d" % RANK,"stage%d" % _st), dev))
@@ -1577,9 +1602,6 @@ for L in range(a.layers):
             _draft_forward on that path still builds the embedding, the stream broadcast and the input norm
             on the host; nothing reads them there (the prep kernel writes the graph's x and R), so they are
             not built here."""
-            _hist_positions = [p for p, _ in _DHIST if p <= int(_P)]
-            _keep = _hist_positions[-_W_TAB:]
-            assert _keep == list(range(int(_P) - len(_keep) + 1, int(_P) + 1))
             _atts, _moes = DRAFT, DRAFT_MOE
             if _draft_graph[0] is None:
                 from draft_stage_graph import DraftStageGraph
@@ -1597,14 +1619,39 @@ for L in range(a.layers):
                 from draft_stage_graph import DraftHead
                 _hk = DraftHead(_pk, _atts, _atts[0].T, _W_TAB, _get_device_chain(globals()["_VERIFY_PREP_GRAPH"]).pre, dev)
                 globals()["__DRAFT_HEAD"] = _hk
+                if os.environ.get("DSV41_PRECAPTURE_POSTVERIFY", "0") == "1" and not globals().get("_PRECAPTURED_ONCE"):
+                    globals()["_PRECAPTURED_ONCE"] = True
+                    _precapture_post_verify(_get_device_chain(globals()["_VERIFY_PREP_GRAPH"]).post, int(_P))
             # the host half: one pinned row and the pinned hash prefix; the graph does the rest
             if _EARLY_DRAFT["armed"]:
                 # DSV41_SPEC_EAGER3_EARLY_DRAFT: the previous block's post-verify queued head+tail already
                 _EARLY_DRAFT["armed"] = False
                 _dg = _draft_graph[0]
-                _dg.wait_draft()
+                _skip_wait = (_SPEC_SKIP_DRAFT_WAIT and _EARLY_DRAFT.get("unwaited", False)
+                              and _EAGER3["on"] and not _EAGER3["audit"] and not _HEAD_IN_POST["on"]
+                              and _DEV_CHAIN_ON and _SPEC_EARLY_DRAFT
+                              and not _GEN_PENDING[0] and not _POS_ADV
+                              and (TABLES is None or _gpu_verify_tables is not None)
+                              and bool(globals().get("_EAGER3_RESET_DONE"))
+                              and getattr(_dg, "tail_graph", None) is not None)
+                _t_pt = _pt_t0()
+                if _skip_wait:
+                    # leave the queued tail unwaited: _block_launch's early branch queues the verify replay
+                    # behind the after-tail barriers and its stream synchronize drains tail + verify in one wait
+                    if not _POST_TIMING["skip_logged"]:
+                        _POST_TIMING["skip_logged"] = True
+                        if RANK == 0:
+                            log("[skip-draft-wait] on: verify replay is queued under the draft tail; the host wait "
+                                "moves into the verify-branch stream synchronize")
+                else:
+                    _dg.wait_draft()
+                _pt_add("wait_drain", _t_pt)
+                _EARLY_DRAFT["unwaited"] = False
                 _EARLY_DRAFT["done"] = True
                 return _dg.moes[-1].w["logits"]
+            _hist_positions = [p for p, _ in _DHIST if p <= int(_P)]
+            _keep = _hist_positions[-_W_TAB:]
+            assert _keep == list(range(int(_P) - len(_keep) + 1, int(_P) + 1))
             if _HEAD_IN_POST["on"] and _HEAD_IN_POST["armed"]:
                 # DSV41_SPEC_HEAD_IN_POSTVERIFY: the previous block's post-verify graph ended with the head's work,
                 # from the same four numbers (_eager3_post_verify); the tail graph replays alone
@@ -3128,10 +3175,244 @@ def _pdl_edges(g, *, cross_layer_edges=0, verify_argmax=False) -> None:
         log("[pdl] failed (%r)" % (e,))
 
 
+
 def _p2p_barrier():
     """DSV41_P2P_BARRIER (default on since 13.ar.618; 0 restores dist.all_reduce): the process's symmetric-memory barrier handle (created once, outside capture)."""
     from target_commit_gpu import get_p2p_barrier
     return get_p2p_barrier(GROUP, dev)
+
+
+# ----------------------------------------------------------------------------
+# Reset-fill byte reduction and overlap (opt-in; all default 0, so the default path is byte-identical):
+#   DSV41_RESET_ACTIVE_SET=1  the target modules' exchange region has EXCHANGE_SETS=3 generations
+#       (core.cuh: egen = gen % 3, gen from g.gen_sm + 1 in the STATIC_NO_START_BARRIER build); only the set the
+#       next verify replay reads/writes needs the 0xFF sentinel reset. 81 exchange buffers x 3 sets = 122.65 MB
+#       of the 269.97 MB target blob; resetting one of the three sets per block writes 40.88 MB instead
+#       (saves 81.77 MB, ~36 us at the measured 2.27 TB/s fill floor).  The three plan choices are built once from
+#       the per-module reset_export(1) blobs (host.cuh build_bufs pushes the exchange generations last, in
+#       buffer-slot order, three entries per buffer: p + set * EXCHANGE_SET); the side reset fill picks
+#       plan[_RESET_ACTIVE["next_set"]], which tracks the per-module launch number read once from g.gen_sm
+#       (sk.read_gen()) and advanced once per verify graph replay.  All target modules must be at the same
+#       gen (validated at the first verify replay); audits, extra replays, HEAD_IN_POST and non-side paths
+#       keep the full plan.
+#   DSV41_RESET_TRIM=1        sparse_attn's scratch sparse_attn_part is allocated T * tiles * splits * D * 4 =
+#       1,966,080 B per compressed layer (static_megakernel.py sparse_attn_layer), but with SA_TAIL_COMPACT_ON
+#       (default, sparse_attn.cuh sa_tail_split / sa_tail_split_cold) the split tail stores/polls only the
+#       live HL rows: T * G * NS * HL * D * 4 = 6 * 2 * 5 * 4 * 512 * 4 = 491,520 B contiguous at the start of
+#       the buffer (PART_ROWS = HL = 4; G = H / HL; NS = 5).  The remaining 1,474,560 B per layer (38 layers =
+#       56.03 MB) are never read or written; trimming the reset entry length keeps every live byte identical.
+#   DSV41_RESET_WAIT_LATE=1   the target reset fill writes only target-module out/scratch/exchange entries (given
+#       tensors, window/cache state, Engram KV, draft modules and pre-verify tensors are disjoint); the draft
+#       head/tail do not consume any of them, so the main stream waits the full side-reset event after the tail
+#       (before ch2, so ch2/ch3 still order every rank's fill before any rank's next verify) instead of after
+#       the post graph.  The main stream still waits the draft reset + ch1 event (RESET_SIDE_DRAFT_EVENT)
+#       before the head/tail; only the target fill may overlap the post graph, head and draft tail.
+_RESET_ACTIVE_FLAG = os.environ.get("DSV41_RESET_ACTIVE_SET", "0") == "1"
+_RESET_TRIM_FLAG = os.environ.get("DSV41_RESET_TRIM", "0") == "1"
+_RESET_ACTIVE_CHECK = os.environ.get("DSV41_RESET_ACTIVE_CHECK", "0") == "1"
+_RESET_WAIT_LATE = os.environ.get("DSV41_RESET_WAIT_LATE", "0") == "1"
+_RESET_ACTIVE = {"enabled": False, "init": False, "next_set": 0, "checked": 0, "disabled": ""}
+_RESET_ENTRY_STRUCT = None
+_RESET_EXCHANGE_BYTES = (491520, 1560576)        # y_sent, head_sent (T = 6 target build)
+_RESET_EXCHANGE_SET_BYTES = (495616, 2056192)    # STATIC_EXCHANGE_SET: y_sent only / y_sent + head_sent
+
+
+def _reset_entry_struct():
+    global _RESET_ENTRY_STRUCT
+    if _RESET_ENTRY_STRUCT is None:
+        import struct as _struct
+        _RESET_ENTRY_STRUCT = _struct.Struct("@PQI4x")
+    return _RESET_ENTRY_STRUCT
+
+
+def _reset_record_blob(records):
+    _rec = _reset_entry_struct()
+    return b"".join(_rec.pack(p, n, w) for p, n, w in records)
+
+
+def _reset_parse_module(blob, trim):
+    """Split one module's reset_export blob into (non_exchange_records, exchange_sets[3], nex, n_trimmed).
+    host.cuh build_bufs pushes the exchange generations in one contiguous run, EXCHANGE_SETS=3 consecutive
+    entries per exchange buffer (set 0, 1, 2); build_shell_buffers appends the counter entry after them.
+    Returns None when the record layout is not the expected one (caller falls back to the full reset)."""
+    _rec = _reset_entry_struct()
+    if len(blob) % _rec.size:
+        return None
+    rs = list(_rec.iter_unpack(blob))
+
+    def _is_ex_triple(a, b, c):
+        return (a[1] == b[1] == c[1] and a[2] == b[2] == c[2] == 0xffffffff
+                and a[1] in _RESET_EXCHANGE_BYTES
+                and a[0] < b[0] < c[0]
+                and (b[0] - a[0]) == (c[0] - b[0])
+                and (b[0] - a[0]) in _RESET_EXCHANGE_SET_BYTES)
+
+    hits = [i for i in range(0, len(rs) - 2) if _is_ex_triple(rs[i], rs[i + 1], rs[i + 2])]
+    if hits:
+        base = hits[0]
+        if any(i < base or (i - base) % 3 for i in hits):
+            return None
+        nex = 0
+        while (base + 3 * nex + 2 < len(rs)
+               and _is_ex_triple(rs[base + 3 * nex], rs[base + 3 * nex + 1], rs[base + 3 * nex + 2])):
+            nex += 1
+        if hits != [base + 3 * j for j in range(nex)]:
+            return None
+    else:
+        base, nex = len(rs), 0
+    non_ex = list(rs[:base]) + list(rs[base + 3 * nex:])
+    ex_sets = [[], [], []]
+    for j in range(nex):
+        tri = rs[base + 3 * j: base + 3 * j + 3]
+        for s in range(3):
+            ex_sets[s].append(tri[s])
+    ntrim = 0
+    if trim:
+        out = []
+        for (p, nb, w) in non_ex:
+            if nb == 1966080 and w == 0xffffffff:   # sparse_attn_part (unique size in the target blob)
+                if T != 6:
+                    return None
+                out.append((p, 491520, w))
+                ntrim += 1
+            else:
+                out.append((p, nb, w))
+        non_ex = out
+    return non_ex, ex_sets, nex, ntrim
+
+
+def _reset_prepare_plans(mod_blobs, device):
+    """Build _SRST_FILL_PLAN (full, optionally trimmed) and, for DSV41_RESET_ACTIVE_SET, the three
+    exchange-set plans, once at start-up.  A parse failure or an unexpected layout disables only the
+    opt-in reduction and leaves the full reset in place."""
+    from target_commit_gpu import ResetFillPlan
+    parsed = []
+    ntrim = 0
+    for blob in mod_blobs:
+        pr = _reset_parse_module(blob, _RESET_TRIM_FLAG)
+        if pr is None:
+            parsed = None
+            break
+        parsed.append(pr)
+        ntrim += pr[3]
+    if parsed is None:
+        _RESET_ACTIVE["disabled"] = "reset blob parse failed"
+        globals()["_SRST_FILL_PLAN"] = ResetFillPlan(b"".join(mod_blobs), device)
+        globals()["_SRST_FILL_PLANS"] = None
+        if RANK == 0:
+            log("[reset-trim/active] disabled: unexpected reset blob layout; the full reset list is kept")
+        return
+    full_recs = []
+    for pr in parsed:
+        non_ex, ex_sets, nex, _ = pr
+        full_recs.extend(non_ex)
+        for j in range(nex):
+            for s in range(3):
+                full_recs.append(ex_sets[s][j])
+    full_blob = _reset_record_blob(full_recs)
+    globals()["_SRST_FILL_PLAN"] = ResetFillPlan(full_blob, device)
+    if RANK == 0 and _RESET_TRIM_FLAG:
+        log("[reset-trim] sparse_attn_part: %d entries trimmed 1966080 -> 491520 B (%.2f MB -> %.2f MB)"
+            % (ntrim, ntrim * 1966080 / 1e6, ntrim * 491520 / 1e6))
+    globals()["_SRST_FILL_PLANS"] = None
+    if not _RESET_ACTIVE_FLAG:
+        return
+    _bad = ""
+    if not parsed:
+        _bad = "no modules"
+    elif any(pr[2] < 1 for pr in parsed):
+        _bad = "a module has no exchange generation triple"
+    else:
+        _all_ex = [rec for pr in parsed for s in range(3) for rec in pr[1][s]]
+        if len({(p, n, w) for p, n, w in _all_ex}) != len(_all_ex):
+            _bad = "duplicate exchange reset entries (shared module?)"
+    if _bad:
+        _RESET_ACTIVE["disabled"] = _bad
+        if RANK == 0:
+            log("[reset-active] disabled: %s; the full reset list is kept" % _bad)
+        return
+    plans = []
+    set_bytes = []
+    for s in range(3):
+        recs = []
+        for pr in parsed:
+            recs.extend(pr[0])
+            recs.extend(pr[1][s])
+        set_bytes.append(sum(n for pr in parsed for _, n, _ in pr[1][s]))
+        plans.append(ResetFillPlan(_reset_record_blob(recs), device))
+    globals()["_SRST_FILL_PLANS"] = plans
+    if RANK == 0:
+        ne_bytes = sum(n for pr in parsed for _, n, _ in pr[0])
+        log("[reset-active] built 3 exchange-set plans: %.2f MB non-exchange + %.2f MB exchange per set "
+            "(full %.2f MB, chunks %s)" % (ne_bytes / 1e6, set_bytes[0] / 1e6,
+                                          (ne_bytes + sum(set_bytes)) / 1e6, [p.n_chunks for p in plans]))
+
+
+def _reset_active_begin_verify():
+    """DSV41_RESET_ACTIVE_SET: read the 80 modules' launch numbers once before the first verify replay;
+    every module must be at the same gen (each verify replay launches all of them once).  Sets
+    next_set = (gen + 1) % 3, the exchange generation the next launch will use (core.cuh egen = (gen_sm + 1)
+    % EXCHANGE_SETS in the STATIC_NO_START_BARRIER build)."""
+    if not _RESET_ACTIVE_FLAG or _RESET_ACTIVE["init"]:
+        return
+    _RESET_ACTIVE["init"] = True
+    if not (_EAGER3["on"] and not _EAGER3["audit"] and _reset_side_enabled() and _POST_SIDE_LATE):
+        _RESET_ACTIVE["disabled"] = "requires the steady POST_SIDE_LATE + side-reset path"
+    elif not globals().get("_SRST_FILL_PLANS"):
+        _RESET_ACTIVE["disabled"] = "active plans not built"
+    else:
+        mods = globals().get("_STEP_RESET_MODS") or []
+        try:
+            torch.cuda.synchronize(dev)
+            gens = [int(m.sk.read_gen()) for m in mods]
+        except Exception as e:
+            gens = None
+            _RESET_ACTIVE["disabled"] = "read_gen failed: %r" % (e,)
+        if gens is not None:
+            if len(set(gens)) != 1:
+                _RESET_ACTIVE["disabled"] = "per-module gen mismatch: %s" % (sorted(set(gens))[:8],)
+            else:
+                _RESET_ACTIVE["next_set"] = (gens[0] + 1) % 3
+                _RESET_ACTIVE["enabled"] = True
+                if RANK == 0:
+                    log("[reset-active] on: %d modules at gen %d; next verify uses exchange set %d "
+                        "(plan chunks %s)" % (len(mods), gens[0], _RESET_ACTIVE["next_set"],
+                                             [p.n_chunks for p in globals()["_SRST_FILL_PLANS"]]))
+    if not _RESET_ACTIVE["enabled"] and RANK == 0 and _RESET_ACTIVE["disabled"]:
+        log("[reset-active] disabled: %s; the full reset list is kept" % _RESET_ACTIVE["disabled"])
+
+
+def _reset_active_advance():
+    if _RESET_ACTIVE["enabled"]:
+        _RESET_ACTIVE["next_set"] = (_RESET_ACTIVE["next_set"] + 1) % 3
+
+
+def _reset_active_check():
+    if not (_RESET_ACTIVE["enabled"] and _RESET_ACTIVE_CHECK):
+        return
+    mods = globals().get("_STEP_RESET_MODS") or []
+    gens = [int(m.sk.read_gen()) for m in mods]
+    exp = (_RESET_ACTIVE["next_set"] - 1) % 3
+    if len(set(gens)) != 1 or any(g % 3 != exp for g in gens):
+        raise RuntimeError("[reset-active] check: gen values %s, expected one value with parity %d (next_set %d)"
+                           % (sorted(set(gens))[:8], exp, _RESET_ACTIVE["next_set"]))
+    _RESET_ACTIVE["checked"] += 1
+    if RANK == 0 and (_RESET_ACTIVE["checked"] <= 2 or _RESET_ACTIVE["checked"] % 20 == 0):
+        log("[reset-active] check block %d: gen %d parity %d next_set %d"
+            % (_RESET_ACTIVE["checked"], gens[0], gens[0] % 3, _RESET_ACTIVE["next_set"]))
+
+
+def _srst_launch():
+    """Launch the target reset fill: the active exchange-set plan on the steady side path when
+    DSV41_RESET_ACTIVE_SET is enabled, else the full plan."""
+    plans = globals().get("_SRST_FILL_PLANS")
+    if _RESET_ACTIVE["enabled"] and plans:
+        plan = plans[_RESET_ACTIVE["next_set"] % 3]
+    else:
+        plan = globals().get("_SRST_FILL_PLAN")
+    if plan is None:
+        raise RuntimeError("_srst_launch: no reset fill plan")
+    plan.launch()
 
 
 def _reset_step_modules(rendezvous=True, target_fill=True):
@@ -3161,7 +3442,8 @@ def _reset_step_modules(rendezvous=True, target_fill=True):
             # (rebuild 2026-12-10, 13.ar.251) ONE LAUNCH A STEP: every module s entries collected once, the blob
             # handed to the first module, whose fill kernel the step fires. 80 launches -> 1.
             if globals().get("_SRST_OWNER") is None:
-                _blob = b"".join(_la.sk.reset_export(1) for _la in _mods)
+                _mod_blobs = [_la.sk.reset_export(1) for _la in _mods]
+                _blob = b"".join(_mod_blobs)
                 if _MOE_READY_SEND:
                     # Native ResetEntry is {void*, uint64, uint32} + ABI padding.
                     # Check the actual exported address, length and zero fill;
@@ -3182,8 +3464,11 @@ def _reset_step_modules(rendezvous=True, target_fill=True):
                 _owner = _mods[0]
                 _owner.sk.reset_share(_blob)
                 if os.environ.get("DSV41_FAST_RESET_FILL", "1") == "1":
-                    from target_commit_gpu import ResetFillPlan
-                    globals()["_SRST_FILL_PLAN"] = ResetFillPlan(_blob, dev)
+                    if _RESET_TRIM_FLAG or _RESET_ACTIVE_FLAG:
+                        _reset_prepare_plans(_mod_blobs, dev)
+                    else:
+                        from target_commit_gpu import ResetFillPlan
+                        globals()["_SRST_FILL_PLAN"] = ResetFillPlan(_blob, dev)
                 torch.cuda.synchronize(dev)
                 globals()["_SRST_OWNER"] = _owner
                 if RANK == 0:
@@ -3318,12 +3603,68 @@ _SPEC_HEAD_IN_POSTVERIFY = os.environ.get("DSV41_SPEC_HEAD_IN_POSTVERIFY", "0") 
 # order is unchanged; only the host wait moves to draft_forward. Fills the GPU-idle gap between the draft
 # reset's rendezvous and the draft head (measured 26-400 us a block, the loop's Python under the reset).
 _SPEC_EARLY_DRAFT = os.environ.get("DSV41_SPEC_EAGER3_EARLY_DRAFT", "1") == "1"
+# DSV41_SPEC_SKIP_DRAFT_WAIT=1 (default 0): on the device-chain + EAGER3 path, _draft_forward_graphed does
+# not drain the already-queued draft tail (DraftStageGraph.run was queued with wait=False by _early_draft_launch);
+# the host proceeds to _block_launch, queues the verify graph replay behind the tail's after-tail barriers
+# (ch2 -> STEP_GEN add -> reset graph -> ch3) and blocks in the early branch's stream synchronize, which drains
+# tail + barriers + verify in one wait. The GPU stream order of every op is unchanged; only the host wait moves.
+# Guards: steady-state replays only (the early launch was queued with wait=False and tail_graph exists), no audits,
+# no HEAD_IN_POST, and the _block_launch early-branch predicate must hold; all other paths call wait_draft().
+_SPEC_SKIP_DRAFT_WAIT = os.environ.get("DSV41_SPEC_SKIP_DRAFT_WAIT", "0") == "1"
+# DSV41_POST_TIMING=1 (default off): rank 0 logs per-block host perf_counter deltas (microseconds) of the
+# draft/verify/post host path as "[post-timing] block N ..." lines and a final median/mean summary. It adds no
+# synchronizations and nothing when disabled.
+_POST_TIMING = {"on": os.environ.get("DSV41_POST_TIMING", "0") == "1", "cur": {}, "rows": [], "block": -1,
+                "skip_logged": False, "summarized": False}
+_PT_KEYS = ("wait_drain", "pre_replay", "replay_call", "sync_wait", "post_launch", "early_draft")
+def _pt_t0():
+    return time.perf_counter() if _POST_TIMING["on"] else None
+def _pt_add(name, t0):
+    if t0 is not None:
+        _POST_TIMING["cur"][name] = _POST_TIMING["cur"].get(name, 0.0) + (time.perf_counter() - t0)
+def _pt_flush():
+    if not _POST_TIMING["on"] or RANK != 0 or not _POST_TIMING["cur"]:
+        return
+    _r = _POST_TIMING["cur"]
+    _POST_TIMING["rows"].append((_POST_TIMING["block"], dict(_r)))
+    log("[post-timing] block %d " % _POST_TIMING["block"] + " ".join(
+        "%s %.1f" % (k, 1e6 * _r.get(k, 0.0)) for k in _PT_KEYS))
+    _POST_TIMING["cur"] = {}
+def _pt_summary():
+    if not _POST_TIMING["on"] or RANK != 0 or _POST_TIMING["summarized"] or not _POST_TIMING["rows"]:
+        return
+    _POST_TIMING["summarized"] = True
+    import statistics
+    for k in _PT_KEYS:
+        _v = sorted(r.get(k, 0.0) for _b, r in _POST_TIMING["rows"])
+        log("[post-timing] summary %-13s n=%d median %.1f us mean %.1f us min %.1f max %.1f" % (
+            k, len(_v), 1e6 * statistics.median(_v), 1e6 * sum(_v) / len(_v), 1e6 * _v[0], 1e6 * _v[-1]))
 # DSV41_POST_SIDE_LATE (default on since 13.ar.640; 0 disables): the post-verify graph waits only the draft
 # reset fill + its rendezvous (RESET_SIDE_DRAFT_EVENT) and the 38 us / 274.8 MB target reset fill overlaps the
 # 136 us post graph (the next draft graph waits the full RESET_SIDE_EVENT); plus the same-order host trims in
 # _eager3_post_verify (numpy view of the pinned position/k pair, cached main stream and event handles, once-only
 # tables_shared loop, inline replay of an existing per-n graph, numpy reads of the two pinned int lists).
 _POST_SIDE_LATE = os.environ.get("DSV41_POST_SIDE_LATE", "1") == "1"
+# DSV41_POST_SIDE_LATE_WAIT_MERGE (default 0): on the POST_SIDE_LATE path, skip the pre-post-graph
+# wait_event(RESET_SIDE_DRAFT_EVENT) and keep only the post-graph wait_event(RESET_SIDE_EVENT).
+# The side stream is FIFO: RESET_SIDE_EVENT is recorded after the target fill, which is queued after
+# the draft fill + ch1 rendezvous, so the post-graph wait still orders all draft and target resets
+# done before head/tail. Post-graph operands are disjoint from both modules' s.resets (given tensors
+# are never in s.resets). Off by default so the default path is unchanged.
+_POST_SIDE_WAIT_MERGE = os.environ.get("DSV41_POST_SIDE_LATE_WAIT_MERGE", "0") == "1"
+# DSV41_AFTER_TAIL_GRAPH=1: capture ch2 barrier -> STEP_GEN bump -> Engram KV 0xFF fill -> ch3
+# barrier as one graph (replayed in place of the per-block launches in _eager3_target_reset).
+# With DSV41_RESET_WAIT_LATE the target-fill event is waited on the main stream just before the
+# replay (the fill ran under post/head/tail), so ch2/ch3 still order it across ranks.
+_AFTER_TAIL_GRAPH = os.environ.get("DSV41_AFTER_TAIL_GRAPH", "0") == "1"
+# DSV41_FAST_HIST=1 (default on): early-draft history length from the consecutive _DHIST bounds
+# instead of building a 256-element list per block.
+_FAST_HIST = os.environ.get("DSV41_FAST_HIST", "1") == "1"
+# DSV41_RESET_WAIT_LATE (default 0; only with _POST_SIDE_LATE): the target reset fill is not consumed by the draft
+# head/tail or pre-verify; wait its event before ch2 in _eager3_target_reset instead of after the post graph, and
+# wait only the draft reset + ch1 event (RESET_SIDE_DRAFT_EVENT) before head/tail.  ch2/ch3 still order every
+# rank's target fill before any rank's next verify.
+_RESET_WAIT_LATE_ON = _RESET_WAIT_LATE and _POST_SIDE_LATE
 
 # DSV41_SPEC_MARKOV_KERNEL (default "3" in this driver since 15 December 2026: B-only 796.09 against 783.09 tok/s,
 # the gain in the draft span; outputs bit-identical). "3": each Markov step's product over the head is the kernel
@@ -3333,10 +3674,14 @@ _POST_SIDE_LATE = os.environ.get("DSV41_POST_SIDE_LATE", "1") == "1"
 # DSV41_SPEC_PREVERIFY_FUSED; only for the graph path with the draft head graph; ignored elsewhere.
 _SPEC_MARKOV_KERNEL = os.environ.get("DSV41_SPEC_MARKOV_KERNEL", "3")   # "1", "3": exact order; "2": the faster order
 assert _SPEC_MARKOV_KERNEL in ("0", "1", "2", "3"), "DSV41_SPEC_MARKOV_KERNEL: 0, 1, 2 or 3"
+# DSV41_SPEC_MARKOV_BF16 (default "0" for bring-up; with DSV41_SPEC_MARKOV_KERNEL=3, TILE=1, FUSED=1): mk_tile_fused_bf16,
+# the same arithmetic on the checkpoint's bf16 markov head (66.2 MB read a step instead of 132.4 MB; bit-identical).
+# DSV41_SPEC_MARKOV_PINGPONG (default "0"): reverse the slab order on alternate steps (L2 reuse); DSV41_SPEC_MARKOV_SLOG
+# (default "1"): 0 skips the slog write; DSV41_SPEC_MARKOV_BLOCKS overrides the grid.
 _HEAD_IN_POST = {"on": False, "armed": False, "wrapped": False}
 # DSV41_SPEC_EAGER3_EARLY_DRAFT: shared state (module scope) between the spec loop's post-verify hook and
 # _draft_forward_graphed (different nested scopes).
-_EARLY_DRAFT = {"armed": False, "done": False}
+_EARLY_DRAFT = {"armed": False, "done": False, "unwaited": False}
 
 
 def _reset_side_enabled():
@@ -5194,7 +5539,7 @@ if _GEN_N > 0:
                 _dg.reset_drain()
                 if _POST_SIDE_LATE:
                     globals()["_RESET_SIDE_DRAFT_EVENT"].record(_rside)
-                globals()["_SRST_FILL_PLAN"].launch()
+                _srst_launch()
             globals()["_RESET_SIDE_EVENT"].record(_rside)
             globals()["_RESET_SIDE_PENDING"] = True
             if not globals().get("_RESET_SIDE_LOGGED"):
@@ -5216,13 +5561,44 @@ if _GEN_N > 0:
             the fill is one captured replay of the same launches."""
             if globals().get("_EAGER3_GEN_DONE"):
                 return                                   # already on the stream for this step
+            _side_rst = bool(globals().get("_RESET_SIDE_ACTIVE"))
+            if (_AFTER_TAIL_GRAPH and _side_rst and STEP_GEN_OFF is None
+                    and os.environ.get("DSV41_P2P_BARRIER", "1") == "1"):
+                # one graph: ch2 barrier -> STEP_GEN add -> Engram KV 0xFF fill -> ch3 barrier.
+                # With RESET_WAIT_LATE the target fill event is waited on the main stream just before
+                # this graph replay (the fill ran under post/head/tail), so ch3 orders it across ranks.
+                if _RESET_WAIT_LATE_ON:
+                    _ev = globals().get("_RESET_SIDE_EVENT")
+                    if _ev is not None:
+                        torch.cuda.current_stream(dev).wait_event(_ev)
+                _g = globals().get("_EAGER3_AFTER_TAIL_GRAPH")
+                if _g is None:
+                    torch.cuda.synchronize(dev)
+                    _g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(_g):
+                        _eager3_draft_rendezvous()
+                        if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
+                            STEP_GEN.add_(1)
+                        _EAGER3["reset_fn"](rendezvous=False, target_fill=False)
+                        _eager3_step_rendezvous()
+                    globals()["_EAGER3_AFTER_TAIL_GRAPH"] = _g
+                    if RANK == 0:
+                        log("[after-tail-graph] ch2 -> STEP_GEN add -> Engram KV fill -> ch3 captured as one graph")
+                _g.replay()
+                globals()["_EAGER3_GEN_DONE"] = True
+                globals()["_EAGER3_RESET_DONE"] = True
+                globals()["_EAGER3_DRAFT_RDV_DONE"] = True
+                return
+            if _RESET_WAIT_LATE_ON and globals().get("_RESET_SIDE_ACTIVE"):
+                _ev = globals().get("_RESET_SIDE_EVENT")
+                if _ev is not None:
+                    torch.cuda.current_stream(dev).wait_event(_ev)
             _eager3_draft_rendezvous()                   # every rank's draft graph and tail are complete
             if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
                 STEP_GEN.add_(1)
             if STEP_GEN_OFF is not None:
                 STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
             globals()["_EAGER3_GEN_DONE"] = True
-            _side_rst = bool(globals().get("_RESET_SIDE_ACTIVE"))
             _gkey = "_EAGER3_RESET_GRAPH_SIDE" if _side_rst else "_EAGER3_RESET_GRAPH"
             _g = globals().get(_gkey)
             if _g is None:
@@ -5254,15 +5630,20 @@ if _GEN_N > 0:
             if _HEAD_IN_POST["on"]:
                 return False   # the head is already the end of the post-verify graph
             _Pn = int(_P) + int(_k)
-            _hist = [p for p, _ in _DHIST if p < _P] + list(range(_P, _Pn + 1))
-            _keep = _hist[-_W_TAB:]
-            _hk.set_host(_Pn, int(_out[_k]), _hash_prefix_list(list(_emitted) + [int(v) for v in _out[:_k + 1]]),
-                         len(_keep))
-            _hk.last_host = (_Pn, int(_out[_k]), len(_keep))
+            if (_FAST_HIST and _DHIST and _DHIST[-1][0] < _P
+                    and _DHIST[-1][0] - _DHIST[0][0] + 1 == len(_DHIST)):
+                _hlen = min(_W_TAB, _Pn - _DHIST[0][0] + 1)
+            else:
+                _hist = [p for p, _ in _DHIST if p < _P] + list(range(_P, _Pn + 1))
+                _hlen = len(_hist[-_W_TAB:])
+            _hk.set_host(_Pn, int(_out[_k]), _hash_prefix_next(_out, _k), _hlen)
+            _hk.last_host = (_Pn, int(_out[_k]), _hlen)
             _tail = _device_chain_prepare(_Pn + 1)
+            _EARLY_DRAFT["unwaited"] = False
             _dg.run(None, None, prepared=True, tail=_tail, head=_hk.launch,
                     after_tail=_eager3_target_reset, reset_queued=_eager3_draft_reset_queued(), wait=False)
             _EARLY_DRAFT["armed"] = True
+            _EARLY_DRAFT["unwaited"] = True      # wait=False above: drained by wait_draft() or DSV41_SPEC_SKIP_DRAFT_WAIT
             return True
 
         def _eager3_post_verify(_P, _out, _draft, _precomputed):
@@ -5274,6 +5655,7 @@ if _GEN_N > 0:
             before any rank queues its fill (the draft graph of the same block has crossed ranks with every
             rank since), so the rendezvous can sit here, right after the verify graph. The loop's bookkeeping
             then runs under these. Returns k."""
+            _t_post = _pt_t0()
             _k = 0
             while _k < len(_draft) and _out[_k] == _draft[_k]:
                 _k += 1
@@ -5299,7 +5681,8 @@ if _GEN_N > 0:
                     _cs = torch.cuda.current_stream(dev)
                     globals()["_POST_SIDE_CS"] = _cs
                 if _side_rst:
-                    _cs.wait_event(globals()["_RESET_SIDE_DRAFT_EVENT"])
+                    if not (_POST_SIDE_WAIT_MERGE or _RESET_WAIT_LATE_ON):
+                        _cs.wait_event(globals()["_RESET_SIDE_DRAFT_EVENT"])
                     globals()["_RESET_SIDE_PENDING"] = False
                 _g = _post.graphs.get(_k + 1)
                 if _pn is not None and _g is not None:
@@ -5315,7 +5698,10 @@ if _GEN_N > 0:
                     if _pn is not None:
                         _post._ts_done = True
                 if _side_rst:
-                    _cs.wait_event(globals()["_RESET_SIDE_EVENT"])
+                    if _RESET_WAIT_LATE_ON and not _HEAD_IN_POST["on"]:
+                        _cs.wait_event(globals()["_RESET_SIDE_DRAFT_EVENT"])
+                    else:
+                        _cs.wait_event(globals()["_RESET_SIDE_EVENT"])
             else:
                 if _side_rst:
                     torch.cuda.current_stream(dev).wait_event(globals()["_RESET_SIDE_EVENT"])
@@ -5326,8 +5712,12 @@ if _GEN_N > 0:
                 _draft_graph[0].reset_drain()
             globals()["_RESET_SIDE_ACTIVE"] = _side_rst
             globals()["_EAGER3_DRAFT_RESET_DONE"] = True   # the draft graph's run() does not repeat it
+            _pt_add("post_launch", _t_post)
             if _SPEC_EARLY_DRAFT and _EAGER3["on"] and not _EAGER3["audit"]:
-                if not _early_draft_launch(_P, _out, _k):
+                _t_ed = _pt_t0()
+                _early_ok = _early_draft_launch(_P, _out, _k)
+                _pt_add("early_draft", _t_ed)
+                if not _early_ok:
                     globals()["_RESET_SIDE_PENDING"] = False
                     if _side_rst:
                         raise RuntimeError("DSV41_RESET_SIDE_EARLY: side reset queued without early draft launch")
@@ -5345,12 +5735,16 @@ if _GEN_N > 0:
             _hk = globals().get("__DRAFT_HEAD")
             assert _hk is not None, "the draft head exists: the first block's draft forward ran before its verify"
             _Pn = _P + _k
-            _hist = [p for p, _ in _DHIST if p < _P] + list(range(_P, _Pn + 1))
-            _keep = _hist[-_W_TAB:]
-            assert _keep == list(range(_Pn - len(_keep) + 1, _Pn + 1)), (_P, _k, _keep[:1], _keep[-1:])
-            _hk.set_host(_Pn, int(_out[_k]), _hash_prefix_list(list(_emitted) + [int(v) for v in _out[:_k + 1]]),
-                         len(_keep))
-            _hk.last_host = (int(_Pn), int(_out[_k]), len(_keep))
+            if (_FAST_HIST and _DHIST and _DHIST[-1][0] < _P
+                    and _DHIST[-1][0] - _DHIST[0][0] + 1 == len(_DHIST)):
+                _hlen = min(_W_TAB, _Pn - _DHIST[0][0] + 1)
+            else:
+                _hist = [p for p, _ in _DHIST if p < _P] + list(range(_P, _Pn + 1))
+                _keep = _hist[-_W_TAB:]
+                _hlen = len(_keep)
+                assert _keep == list(range(_Pn - _hlen + 1, _Pn + 1)), (_P, _k, _keep[:1], _keep[-1:])
+            _hk.set_host(_Pn, int(_out[_k]), _hash_prefix_next(_out, _k), _hlen)
+            _hk.last_host = (int(_Pn), int(_out[_k]), _hlen)
             _HEAD_IN_POST["armed"] = True
             if not _HEAD_IN_POST["wrapped"]:
                 from draft_head_postverify import wrap_post_verify
@@ -5373,9 +5767,10 @@ if _GEN_N > 0:
             _eager3_take("_EAGER3_RESET_DONE")
             _STEP_NO[0] += 1
             Lm.set_launch_stream()
-            _fe0, _fe1 = torch.cuda.Event(True), torch.cuda.Event(True)
+            _reset_active_begin_verify()
             for _g in _G:
                 _g.replay()
+            _reset_active_advance()
 
         def _block_launch(_toks, _P):
             """One launch verifying _toks (rows 0.._NB-1) at positions _P..: returns the rows' argmax."""
@@ -5388,15 +5783,22 @@ if _GEN_N > 0:
                 # DSV41_SPEC_EAGER_GRAPHS=3: nothing to prepare (the merged draft graph did it), and the bump,
                 # the step reset with its rendezvous and the barrier are on the stream ahead (the loop put them
                 # there); a drain here would only wait for the reset fill
+                _pt_add("pre_replay", _pre_t)
                 globals()["_SPEC_GPU_TABLES_ACTIVE"] = _gpu_verify_tables is not None
+                _t_rp = _pt_t0()
                 try:
                     _eager3_verify_replay()
                 finally:
                     globals()["_SPEC_GPU_TABLES_ACTIVE"] = False
-                if _reset_side_begin():
+                _pt_add("replay_call", _t_rp)
+                _side_ok = _reset_side_begin()
+                _t_sy = _pt_t0()
+                if _side_ok:
                     torch.cuda.current_stream(dev).synchronize()
                 else:
                     torch.cuda.synchronize(dev)
+                _pt_add("sync_wait", _t_sy)
+                _reset_active_check()
                 if _POST_SIDE_LATE:
                     _a = globals().get("_EAGER_ARGMAX_NP")
                     if _a is None:
@@ -5669,9 +6071,12 @@ if _GEN_N > 0:
                 _spec_eg = (SpecEngramInputs if _engram_impl == "scalar" else BatchedSpecEngramInputs)(a.checkpoint, tok, dev)
             _gpu_eg_audit = _engram_impl == "gpu_sharded" and os.environ.get("DSV41_SPEC_ENGRAM_GPU_AUDIT", "0") == "1"
             _spec_eg_oracle = SpecEngramInputs(a.checkpoint, tok, "cpu") if (_engram_impl == "audit" or _gpu_eg_audit) else None
-            _eg_gate = _spec_eg.assert_fixture(ids, dec_tok, {
-                host: os.path.join(PRE, "layers", "step1", "L%02d_eg_emb.f32" % layer)
-                for host, layer in EG_HOST.items() if layer < a.layers})
+            if os.environ.get("DSV41_SPEC_ENGRAM_SKIP_FIXTURE", "0") == "1":
+                _eg_gate = "skipped (DSV41_SPEC_ENGRAM_SKIP_FIXTURE=1)"
+            else:
+                _eg_gate = _spec_eg.assert_fixture(ids, dec_tok, {
+                    host: os.path.join(PRE, "layers", "step1", "L%02d_eg_emb.f32" % layer)
+                    for host, layer in EG_HOST.items() if layer < a.layers})
             if RANK == 0:
                 log("[spec-engram] initial fixture bit-equal: %s" % _eg_gate)
         _reference_path = os.environ.get("DSV41_E2E_SPEC_REFERENCE")
@@ -5742,13 +6147,18 @@ if _GEN_N > 0:
                     "DSV41_DRAFT_GRAPH), which this configuration does not run"
                     % (int(_SPEC_PREVERIFY_FUSED), int(_SPEC_MARKOV_KERNEL)))
 
+        _HP_CACHE = {"n": None, "on": None}
+
         def _hash_prefix_list(_emitted_of=None):
             """The n-1 tokens before the verify rows: the same suffix as the tail
             path of _spec_engram_candidates. _emitted_of: the emitted list to read
             (DSV41_SPEC_HEAD_IN_POSTVERIFY: the list as it will be after this block)."""
             assert _spec_eg is not None and _spec_eg_oracle is None
-            assert os.environ.get("DSV41_SPEC_ENGRAM_TAIL", "1") == "1"
-            _tail_n = _spec_eg.layout.max_ngram_size - 1
+            if _HP_CACHE["n"] is None:
+                _HP_CACHE["on"] = os.environ.get("DSV41_SPEC_ENGRAM_TAIL", "1") == "1"
+                _HP_CACHE["n"] = _spec_eg.layout.max_ngram_size - 1
+            assert _HP_CACHE["on"]
+            _tail_n = _HP_CACHE["n"]
             _k, _prefix = _tail_n, []
             _em = _emitted if _emitted_of is None else _emitted_of
             if _k and len(_em) > 1:
@@ -5761,6 +6171,16 @@ if _GEN_N > 0:
             if _k:
                 _prefix = list(ids[-_k:]) + _prefix
             return _prefix
+
+        def _hash_prefix_next(_out, _k):
+            """_hash_prefix_list of (emitted + out[:_k+1]) without copying the whole emitted list:
+            only the last tail_n+1 emitted tokens and the block's out[:k+1] can enter the suffix."""
+            _tn = _HP_CACHE["n"]
+            if _tn is None:
+                _hash_prefix_list()
+                _tn = _HP_CACHE["n"]
+            _suf = list(_emitted[-(_tn + 1):]) + [int(v) for v in _out[:_k + 1]]
+            return _hash_prefix_list(_suf)
 
         def _get_device_chain(prep):
             _c = globals().get("_DEV_CHAIN_OBJ")
@@ -5788,8 +6208,18 @@ if _GEN_N > 0:
             _kv = PrefixKvGraph(_DRAFT_KV_WRITERS,
                                 torch.empty(T, HID, dtype=torch.bfloat16, device=dev),
                                 torch.empty(T, dtype=torch.int32, device=dev), dev)
+            # DSV41_SPEC_MARKOV_BF16: the checkpoint's bf16 markov weights (the fp32 globals above are exact widenings,
+            # so this cast reproduces the checkpoint values) for preverify_fused's bit-exact bf16 kernel; the fp32
+            # globals stay for the fallback, audit (line ~5446) and draft_small_grid paths.
+            _mw1_bf, _mw2_bf = globals().get("_MW1_BF"), globals().get("_MW2_BF")
+            if _mw1_bf is None and os.environ.get("DSV41_SPEC_MARKOV_BF16", "0") == "1":
+                _mw1_bf = globals()["_MW1"].to(torch.bfloat16).contiguous()
+                _mw2_bf = globals()["_MW2"].to(torch.bfloat16).contiguous()
+                globals()["_MW1_BF"], globals()["_MW2_BF"] = _mw1_bf, _mw2_bf
             _pre = PreVerify(_spec_eg, EG_EMB, a.layers, globals()["_MW1"], globals()["_MW2"],
-                             DRAFT_MOE[-1].w["logits"], T, prep, prep.pos)
+                             DRAFT_MOE[-1].w["logits"], T, prep, prep.pos,
+                             mw1_bf=_mw1_bf if os.environ.get("DSV41_SPEC_MARKOV_BF16", "0") == "1" else None,
+                             mw2_bf=_mw2_bf if os.environ.get("DSV41_SPEC_MARKOV_BF16", "0") == "1" else None)
             _post = PostVerify(_gpu_commit, _DRAFT_KV_TABLES, _DRAFT_KV_WRITERS, _kv, W_PROJ, MN_W, cfg["norm_eps"],
                                T, _W_TAB, globals().get("_QD6_BUF"), _sources, pinned=_EAGER_GRAPHS_ON,
                                proj=globals().get("PROJ_FP8"))
@@ -5801,6 +6231,9 @@ if _GEN_N > 0:
         def _device_chain_prepare(_P):
             """Merged draft + pre-verify graph: inputs of the pre-verify work, set
             before the draft replay. Returns the work to capture after the draft."""
+            _fn = globals().get("__PV_FUSED_LAUNCH")
+            if _fn is not None:
+                return _fn
             _pg = globals().get("_VERIFY_PREP_GRAPH")
             if _pg is None:
                 from verify_prep_graph import VerifyPrepGraph
@@ -5832,7 +6265,91 @@ if _GEN_N > 0:
                        "on" if _f.rest_fused else "off (the default path's torch operations)",
                        ("1 rows/hash kernel, %d Engram lookups, 1 input-norm kernel, the tables and the draft-id copy"
                         % len(_f.lookups)) if _f.rest_fused else "the default path's torch operations"))
+            globals()["__PV_FUSED_LAUNCH"] = _f.launch
             return _f.launch
+
+        def _precapture_post_verify(post, P0):
+            """DSV41_PRECAPTURE_POSTVERIFY=1: capture every per-n post-verify graph (n=1..rows) once at
+            startup, with the same PostVerify.run path the lazy first-use capture takes. The eager
+            warm-up launches inside run() execute real work against live buffers, so every mutable
+            tensor written by PostVerify._launch(n) is snapshotted (dedup by data_ptr/dtype/shape) and
+            restored after capture; the graphs themselves are unaffected. This also loads the cuBLAS
+            M=1 path and compiles every Triton specialization (pc_epilogue N=1..rows, tables, commit,
+            proj_split M=1..rows, writers), removing the first-use hitches on n=1 and n=5 blocks.
+            DSV41_PRECAPTURE_AUDIT=1 verifies each restored tensor bit-for-bit against its snapshot."""
+            import time as _pct
+            if _HEAD_IN_POST["on"]:
+                if RANK == 0:
+                    log("[precapture] skipped: DSV41_SPEC_HEAD_IN_POSTVERIFY wraps PostVerify._launch with the head")
+                return
+            _t0 = _pct.perf_counter()
+            _audit = os.environ.get("DSV41_PRECAPTURE_AUDIT", "0") == "1"
+            _seen = set()
+            _snap = []
+            def _snap_t(_t, _name):
+                if not torch.is_tensor(_t) or _t.numel() == 0:
+                    return
+                _key = (_t.data_ptr(), _t.dtype, tuple(_t.shape))
+                if _key in _seen:
+                    return
+                _seen.add(_key)
+                _snap.append((_t, _t.detach().clone(), _name))
+            for _d in post.drafts:
+                for _k in ("window_cache", "positions", "window_loc", "window_rows",
+                           "draft_rows", "draft_history_len"):
+                    if _k in _d.w:
+                        _snap_t(_d.w[_k], "draft.%s" % _k)
+            for _t in getattr(post.commit, "windows", []):
+                _snap_t(_t, "commit.window")
+            for _t in getattr(post.commit, "states", []):
+                _snap_t(_t, "commit.state")
+            for _nm in ("mx", "xf", "pos", "pos_dev", "k_dev", "hist", "hcnt", "qd6",
+                        "proj_part", "proj_out"):
+                _t = getattr(post, _nm, None)
+                if torch.is_tensor(_t):
+                    _snap_t(_t, _nm)
+            for _nm in ("xf", "pos"):
+                _t = getattr(getattr(post, "kv", None), _nm, None)
+                if torch.is_tensor(_t):
+                    _snap_t(_t, "kv.%s" % _nm)
+            _ts_prev = [(d, bool(getattr(d, "tables_shared", False))) for d in post.drafts]
+            _prev_precomputed = bool(post.precomputed)
+            _pn_np = post.pin.numpy() if post.pin is not None else None
+            _prev_pin = _pn_np.copy() if _pn_np is not None else None
+            _captured = []
+            try:
+                post.precomputed = True
+                if torch.is_tensor(getattr(post, "qd6", None)):
+                    post.qd6.zero_()
+                for _n in range(1, int(post.mx.shape[0]) + 1):
+                    if post.graphs.get(_n) is not None:
+                        continue
+                    post.run(_n, int(P0), int(_n - 1))
+                    _captured.append(_n)
+                torch.cuda.synchronize(dev)
+            finally:
+                for _t, _old, _nm in _snap:
+                    _t.copy_(_old)
+                if post.pin is not None and _prev_pin is not None:
+                    _pn_np[:] = _prev_pin
+                post.precomputed = _prev_precomputed
+                for _d, _ts in _ts_prev:
+                    _d.tables_shared = _ts
+                torch.cuda.synchronize(dev)
+            if _audit:
+                _bad = []
+                for _t, _old, _nm in _snap:
+                    if _t.is_contiguous() and _old.is_contiguous():
+                        _eq = torch.equal(_t.view(torch.uint8), _old.view(torch.uint8))
+                    else:
+                        _eq = torch.equal(_t, _old)
+                    if not _eq:
+                        _bad.append("%s(ptr=%#x shape=%s)" % (_nm, _t.data_ptr(), tuple(_t.shape)))
+                if _bad:
+                    raise RuntimeError("DSV41_PRECAPTURE_AUDIT: restore mismatch: %s" % ", ".join(_bad[:8]))
+            if RANK == 0:
+                log("[precapture] post-verify graphs %s captured (restored %d tensors%s, %.1f ms)"
+                    % (_captured, len(_snap), ", audit ok" if _audit else "", (_pct.perf_counter() - _t0) * 1e3))
 
         def _dev_hist_mirror(_P, _n):
             """Host list of processed positions; the rows live in the graph's ring."""
@@ -6234,6 +6751,9 @@ if _GEN_N > 0:
 
         try:
             for _s in range(_SPEC_N):
+                if _POST_TIMING["on"]:
+                    _POST_TIMING["block"] = _s
+                    _POST_TIMING["cur"] = {}
                 if _decode_prof is not None:
                     _decode_prof.begin_block(_s)
                 _stall_begin(_s)
@@ -6441,6 +6961,24 @@ if _GEN_N > 0:
                             for _name in ("streams_out", "streams_eg", "x_out"):
                                 if _name in _lay.w:
                                     _batch_layers.append((_li, _kind, _name, _lay.w[_name][: _NB].clone()))
+                    _adu = os.environ.get("DSV41_AUDIT_DUMP_DIR")
+                    if _adu and RANK == 0:
+                        os.makedirs(_adu, exist_ok=True)
+                        _snap = {}
+                        for _nm, _vv in (attn[0].bufs[0] or {}).items():
+                            if torch.is_tensor(_vv) and _vv.numel():
+                                _snap["a0buf_" + _nm] = _vv.detach().cpu().clone()
+                        for _nm in ("streams_out", "x_out", "streams", "R", "x", "window_cache", "window_loc", "window_rows", "positions", "o_q"):
+                            _vv = attn[0].w.get(_nm)
+                            if torch.is_tensor(_vv):
+                                if _nm == "window_cache":
+                                    _vvv = _vv
+                                elif _nm in ("window_loc", "window_rows", "positions"):
+                                    _vvv = _vv
+                                else:
+                                    _vvv = _vv[0] if _vv.dim() >= 1 else _vv
+                                _snap["a0w_" + _nm] = _vvv.detach().cpu().clone()
+                        torch.save(_snap, os.path.join(_adu, "batch_r0.pt"))
                     if _branch_mode == -3:
                         # Preserve the actual post-verify trajectory before diagnostic
                         # commit/serial replay. Restore it before normal acceptance.
@@ -6495,6 +7033,21 @@ if _GEN_N > 0:
                     for _row, _candidate in enumerate(_bt):
                         globals()["_BRANCH_CAPTURE_INPUTS"] = {}
                         _serial_pred = _seq_step(int(_candidate))
+                        if os.environ.get("DSV41_AUDIT_DUMP_DIR") and RANK == 0 and _row < 2:
+                            os.makedirs(os.environ["DSV41_AUDIT_DUMP_DIR"], exist_ok=True)
+                            _snap = {}
+                            for _nm, _vv in (attn[0].bufs[0] or {}).items():
+                                if torch.is_tensor(_vv) and _vv.numel():
+                                    _snap["a0buf_" + _nm] = _vv.detach().cpu().clone()
+                            for _nm in ("streams_out", "x_out", "streams", "R", "x", "window_cache", "window_loc", "window_rows", "positions", "o_q"):
+                                _vv = attn[0].w.get(_nm)
+                                if torch.is_tensor(_vv):
+                                    if _nm == "window_cache" or _nm in ("window_loc", "window_rows", "positions"):
+                                        _vvv = _vv
+                                    else:
+                                        _vvv = _vv[0] if _vv.dim() >= 1 else _vv
+                                    _snap["a0w_" + _nm] = _vvv.detach().cpu().clone()
+                            torch.save(_snap, os.path.join(os.environ["DSV41_AUDIT_DUMP_DIR"], "serial_r%d.pt" % _row))
                         _serial_bound_inputs = globals()["_BRANCH_CAPTURE_INPUTS"]
                         _bound_report = []
                         for _li in sorted(_batch_bound_inputs):
@@ -6708,10 +7261,14 @@ if _GEN_N > 0:
                             f"verify_row={_bad_row}, actual={_actual_prefix[_mismatch:_mismatch+1]}, "
                             f"expected={_expected_prefix[_mismatch:_mismatch+1]}, topk={_bad_topk}")
                 _p0 = _P + _k                                     # the last consumed position
+                _pt_flush()
                 _stall_end(_s)
                 if _decode_prof is not None:
                     _decode_prof.end_block(_k + 1)
         finally:
+            if _POST_TIMING["on"] and _POST_TIMING["cur"]:
+                _pt_flush()
+            _pt_summary()
             if _decode_prof is not None:
                 _decode_prof.finish(completed=False)
             if _stall_on:

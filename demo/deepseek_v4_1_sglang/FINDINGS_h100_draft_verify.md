@@ -1,0 +1,187 @@
+# DeepSeek-V4.1-Flash 40-layer speculative-decode megakernel on 8×H100 — Findings (successes and failures)
+
+Environment: 8× NVIDIA H100 (sm_90a, 132 SM, 96 GB, L2 60 MiB, measured streaming HBM ~2.2–2.3 TB/s), TP8,
+branch `ds41_mega_h100`, Hopper backend `-DSTATIC_HOPPER=1` (no tcgen05/TMEM/FP4; mma.sync bf16/e4m3 emulated on sm90a).
+Workload: 40-layer target verify (T=6) + DSpark 3-stage draft + Markov head, SPEC block=5; 48-block A/B runs
+(SPEC=48 WARM=4, 24-block host profile window) are the standard perf unit; correctness gates: per-block
+`spec_blocks.json` bit-identity vs baseline, 80-block non-audit token-sequence identity vs strict80_v2 golden list,
+and strict80 `VERIFY_BRANCH_AUDIT=-3` (80 blocks × 6 serial-replay rows: logits_bit_equal, no layer forks,
+commit_vs_serial bit_equal, all 8 ranks True).
+
+## 0. Milestones (steady host block wall / 24-block tok/s)
+
+| config | steady wall | tok/s | cumulative vs baseline | correctness |
+|---|---:|---:|---:|---|
+| baseline (full gate, no draft-opts) | 13.23 ms | 325.2 | — | baseline |
+| opt4 (draft opts + reset/skip-wait/precapture) | 12.91 ms | 340.8 | +5% | 48/48 spec_blocks identical |
+| opt5 (+ hop_moe_wpack) | 10.87 ms | 404.0 | +24% | 48/48 identical |
+| opt6b (+ 4-issuer MoE) | 8.62 ms | 508.8 | +56.5% | 48/48 identical; strict80 80 blocks/480 rows bad 0 |
+
+opt6b nsys (device0): verify span 7.78–7.90 ms = attention ~4.16 ms + MoE ~3.75 ms (was 12.0 ms = 4.1 + 7.9);
+draft stages critical ~520 us (was 772 us); markov 152 us; pv_tail_fused 16 us; after-tail ~28 us; gap to verify 2–4 us.
+
+## 1. Successes (landed & validated)
+
+S1. MXFP4 routed-expert path: e2m1→e4m3 via `prmt.b32` LUT (14 e2m1 values exact in e4m3) + e4m3 MMA + fp32 scale FMA
+(earlier session): MoE layer demo 4978.7→568.4 us (8.8×), 40-layer eager 30.19→7.77 ms (3.9×), relRMS 5.2e-8,
+bit-identical sum_store. Hopper replacement for tcgen05/FP4.
+
+S2. Markov bf16 exact-order kernel + L2 ping-pong (`preverify_fused.py mk_tile_fused_bf16`; flags
+`DSV41_SPEC_MARKOV_BF16=1 DSV41_SPEC_MARKOV_PINGPONG=1`): checkpoint markov_head is bf16 ([129280,256], 66.19 MB)
+but driver cast to fp32 (132.4 MB/step). Widening bf16→fp32 is exact → same fmaf chains/tree/argmax/ticket ⇒
+bit-identical slog/mv/dt. One thread/row, 8 accumulators, 16B bf16 loads, 528B padded smem rows, two 128-row slabs,
+`rev=j&1` slab ping-pong for 60 MiB L2. Microbench: fp32 354→bf16 213→bf16+pp 168 us (non-graph). In e2e nsys:
+327→160 us (44+29×4). 48/48 spec_blocks identical.
+
+S3. `proj_fp8` unroll-4 software pipelining + warp-specialized producer/consumer variant (`DSV41_PROJ_FP8_WS=1`):
+preserves cuBLAS split-K fmaf order bit-identically (verified new==old bitwise all n=2..6). Isolated n=2 76.1→53.5 us
+(unroll) / 48.4 (WS), n=4 82.7→78.0 / 68.0, n=6 80.4→74.1 (old loop best for n=6).
+
+S4. Precapture PostVerify graphs n=1..6 (`DSV41_PRECAPTURE_POSTVERIFY=1`): snapshots/restores 73 mutable tensors with
+audit (`DSV41_PRECAPTURE_AUDIT=1` ok), removes first-use graph-capture hitches (+3.95 ms block8, +2.76 ms block9).
+
+S5. Skip-`wait_draft` (`DSV41_SPEC_SKIP_DRAFT_WAIT=1`): queue verify replay under the draft tail; nsys tail→verify gap
+108→3.6 us; post-timing wait_drain 0.3 us, replay_call 20 us. Guarded to steady-state device-chain EAGER3 path.
+
+S6. Reset byte reduction + overlap: trim sparse_attn_part 1,966,080→491,520 B (38 entries, 74.7→18.7 MB) and
+active-exchange-set rotation (3 gens, reset only next set; 122.7→40.9 MB exchange; per-module gen parity validated
+`DSV41_RESET_ACTIVE_CHECK=1` across 80 blocks). Total plan 270→132.3 MB; fill 118→59.6 us. `DSV41_RESET_WAIT_LATE=1`
+waits target fill before ch2 after tail, hiding fill under post/head/tail (never stalls). 48/48 identical; 80-block
+long run emitted 354 tokens exactly equal to golden list.
+
+S7. `DSV41_SPEC_TAIL_FUSED=1` `pv_tail_fused` (rows/hash + 2 Engram lookups + embed broadcast + norm in one launch):
+~16 us vs ~23 us; bit-exact. post-residual spread patch (grid 318) applied (still ~16 us).
+
+S8. `DSV41_SPEC_DRAFT_SMALL_GRID=1`: draft stages built from five-row module copy (T=5), drops row-5 tasks; needs
+`draft_small_grid.KvWriterStage` 2-line fix adding `draft_rows` [rows,5] and `draft_history_len` [rows] (PostVerifyTables
+validates them). Bit-exact.
+
+S9. `sparse_attn.cuh` DRAFT_TAIL=5 specialization (QK warps 1..7 skipped, fill 32 rows, PV k≥1 skipped), fused oa_q for
+draft_full_context, `DSV41_HEAD_SEND=132` (no 2nd send wave on 132 SMs): bit-exact.
+
+S10. Draft-only FP8 LM head `DSV41_DRAFT_HEAD_FP8=1` (only mtp.* moe2 rebuilt; target L39 stays bf16): 48/48 blocks
+draft tokens, target_predict, accepted counts (175), 228 emitted identical to baseline; wall 12.91→12.87 ms (-30 us).
+
+S11. Draft KV writers: 26-SM modules (`DSV41_DRAFT_KV_WRITER_SMS=26`) on 3 parallel streams
+(`DSV41_PV_WRITERS_PARALLEL=1`) — sequential 3×18 us → concurrent 19.9/29.3/28.4 us. Post tables side stream and
+head side stream (`DSV41_POST_TABLES_SIDE=1 DSV41_HEAD_SIDE_STREAM=1`): verified hidden/correctly synced.
+
+S12. **hop_moe_wpack** (`verify-roofline`, `DSV41_HOP_WPACK=1`): PRMT sign-extend trick cuts e2m1→e4m3 from ~14 to 5
+instructions (verified all 65536 inputs); `weights.py hop_wpack_piece` permutes routed 8 KB pieces to hop_mx_gemm fragment
+order (byte bijection) so lanes read two conflict-free 32-bit smem words; `runtime.cuh hop_mx_gemm` HOP_MOE_WPACK path.
+Issue ~75→~55 instr/MMA; SASS confirms LDS.U16 gone. opt5: steady 10.87 ms / 404.0 tok/s; 48/48 identical.
+
+S13. **4-issuer MoE** (`verify-moe`): 4 issuer warps = 2 stage-parity × 2 M-halves (warps 1,4 parity0 m-halves 0/1;
+warps 6,3 parity1), `hop_mx_gemm<4>` + `hop_store_acc(..., row0=mh*64)`, 2-warp (64-thread) epilogue preserving
+warp-lane amax groups; ring counts via `ring_reinit(true,1,4,4)` with acc_empty/qempty0 kept 128 via double arrival;
+fixed legacy caller `tasks/moe_experts.cuh:695` missing `mh` argument (pass 0; path unused on Hopper config).
+opt6b: steady 8.62 ms / 508.8 tok/s (+26% over opt5), 48/48 spec_blocks identical, strict80 80 blocks/480 rows bad 0,
+all ranks ok True, emitted 138 tokens (audit-mode acceptance lower) prefix of golden 354.
+
+S14. Post-residual merge & low-occupancy reset fill (`DSV41_RESET_FILL_GRID=264` under WAIT_LATE): fill 59.6 us and
+frees SMs; AFTER_TAIL_GRAPH (`DSV41_AFTER_TAIL_GRAPH=1`) captured ch2→STEP_GEN→Engram fill→ch3 (works with WAIT_LATE);
+sparse_attn draft kvwait deferral patch; fast pin writes/host trims.
+
+## 2. Failures / negative results (do NOT re-enable; documented reasons)
+
+F1. **Vocab-sharded Markov** (8 ranks × 16160 rows bf16 + per-step cross-rank argmax via symmetric-memory peer spin /
+Mode B barrier): 8-GPU standalone test bit-equal to full-head kernel on all cases, BUT 5-step chain 324 us (A) / 450 us
+(B) vs full-head bf16 165 us — release/acquire sys-scope cross-GPU sync costs ~40 us/step on H100. Rejected.
+(Microbench harness tie check compared kernel vs torch.argmax on synthetic -mv input and printed mismatch; both fp32 &
+bf16 kernels agreed bitwise 55581 — test expectation issue, not kernel bug.)
+
+F2. **Persistent reset fill grid=528 + WAIT_MERGE** (round-1 combo): fill 118→173.5 us (1.56 TB/s), proj_split contended
+96→214 us, post region +60 us worse. Reverted. Note: later with WAIT_LATE hiding fill, grid=264 gives 59.6 us
+(plan is half size thanks trim+active-set) and is fine.
+
+F3. `DSV41_POST_SIDE_LATE_WAIT_MERGE=1` (pre-post wait removal): negative together with F2; kept default off.
+
+F4. **QIC** `DSV41_STATIC_QUANT_IN_COMBINE=1 + DSV41_DRAFT_QIC=1`: bit-exact (48/48 identical) but steady wall
+12.87→13.05 ms (+0.18 ms slower): moving act_quant into posts lengthens the per-layer post critical chain more than
+removing head nodes saves. Keep off. (Several agents' estimates of QIC −0.2..−0.75 ms were not borne out on H100.)
+
+F5. **EXPERT_L2_PREFETCH / IT_REG / SWIGLU_COARSE=4**: opt7b combo 8.62→9.01 ms slower (48/48 identical); opt7c
+EXPERT_L2_PREFETCH=1 alone launch 8.63→9.12 ms slower. Rejected on H100.
+
+F6. `DSV41_SHARE_MODULES=1 DSV41_SHARE_KINDS=attn`: runtime error — StaticAttn L1 cannot rebind graph tensors
+`['wo_a_scales']` (out-buffer slot map limitation, host.cuh:999-1049). Fix sketch in `agents/verify-data-layout.md`.
+
+F7. **Native Hopper wgmma FP8 path**: verdict NO-GO/low priority. SASS confirms gemm_fp8_tile Hopper atom = 1050 instr/32
+emulated e4m3 MMAs (64 HMMA.16816.F32 + 272 F2FP + 4 FADD artifact/MMA). wgmma m64nNk32 would cut issue but M=6 rows
+(T=6) and HBM/TMA/epilogue floors cap savings ~0.1–0.3 ms/block for big rewrite + layout/strict risk. Routed MXFP4
+wgmma needs smem e2m1→e4m3 expansion + SMAX 4→3 → likely negative.
+
+F8. **MoE helper-warp in-smem e4m3 pre-expansion (P1)**: rejected — expert node after 4-issuer/WPACK is HBM-bound
+(issue floor ~39 us < HBM 44.3 us); expansion 1408 warp-instr/stage on SMSPs shared with issuers; worst-SMSP 1780→1748
+instr. 4-issuer >4 needs 320/384 threads megakernel-wide change, ≤5 us/layer. Target global fp16/bf16 weight pre-dequant
+(+0.92–1.23 GB/rank) rejected: doubles HBM bytes, break-even M/I unlikely. Routed MXFP4 direct e2m1→fp16 rejected
+(≥5.5 vs 1.75 instr/value, 4× smem). Target NKV=1 for T=6 rejected (commit layout/numerics).
+
+F9. **ncu kernel replay on full e2e** (attempt 1): `--set full`/replay-mode kernel → "Backing up device memory...
+UnknownError" (large static megakernel + CUDA graphs; ncu 2025.2.1). Retried with single-pass targeted metrics
+(`ncu_opt6b2`, in progress). nsys works; note `--cuda-graph-trace=node` inflates `cudaGraphLaunch` (~+0.3 ms/block):
+prefer host wall / non-node trace for absolute timing.
+
+F10. **strict80 audit-mode acceptance artifact**: with `VERIFY_BRANCH_AUDIT=-3` + SMALL_GRID=1, audit blocks emit
+fewer tokens (129–138 over 80 blocks vs 354 golden) because audit disables the steady eager draft-graph path while
+small-grid T=5 stages are built; all 480 rows are still batch-vs-serial bit-equal and emitted tokens are an exact
+prefix of the golden 354 list. Non-audit 80-block run emits exactly 354 tokens.
+
+F11. **T=8 / 7-draft block** (block-arch brainstorm): potential +2–11% tok/s if k=7 acceptance holds, but verify MoE
+unique experts grow u 34.6→45.5 (+31%) → +0.4–2.2 ms; 2–5 day change across draft_rows width/TAIL/verify/reset; deferred.
+
+## 3. Pending / in-flight round (agents delivered, not yet merged/tested)
+
+Ready-to-merge engine patches (staging merge9b, apply cleanly together on opt6b remote):
+- verify-moe-p1 `02_hop_moe_pad_trim_compute` + `03_hop_moe_trim_hbm`: W13 item 4 m-tiles {0,1,4,5}; W2 tail atom first
+  2 KB kk=0; compact HBM layout cuts 409,600 B/expert (14.7% routed bytes); expected −0.16..−0.24 ms/block.
+- verify-data-layout `hc_fn_w64`: 128→64 rows hc_fn_w (halves 5.24→2.62 MB/module, 209 MB/block), bit-exact, −0.08..−0.20 ms.
+- v-kv-layout 01/02/03: exact 3-PRMT e2m1→bf16, index_k 80B padded smem stride, sparse_attn per-task waits; −0.05..−0.13 ms.
+- v-attn-gemm 01+02: explicit f16x2 cvt+m16n8k16 pair removes FADD artifact; gemm_fp8_tile 4-issuer (MT=4, ring counts
+  unchanged via bar.sync 2/3,64); bit-exact; expected −0.30..−0.52 ms/block.
+- draft-attn-deep: GRID_OVERRIDE wo_a_part=16,2, gemm_tile_draft_l2_prefetch, wob_epi_publish_t5, draft sparse pad rows,
+  WKV_PARTS=5 etc (−10..−20 us draft).
+- v-moe-chain: nbar_l2_prefetch (core.cuh NBAR branch), shared_fold_t6 (delete hs_q), hc64_slim, READY_SEND env (−0.6..−1.2 ms stacked estimate).
+- v-precision: indexer_fp4_bf16_fast (bit-exact, −0.05..−0.07 ms) — overlaps v-kv-layout 01/02.
+- handoff-draft-verify: AFTER_TAIL_IN_TAIL, pv_tail_fused2, MARKOV_BF16_ILP (−18..−50 us).
+- handoff-verify-draft: proj WS NT64/per-n switch, head-copy-in-graph, RESET_EXCHANGE_EARLY.
+- c-dependency-map: post stream reorder (proj first, pin/tables/commit side), drop ch2 by moving Engram fills/STEP_GEN
+  to reset side after ch1, verify-tail parallel qd6/argmax; 70–100 us total.
+- c-engram-overlap: engram reset early + single in-graph barrier (after-tail 26→6 us).
+- c-spec-proj / c-device-loop: speculative fixed-M=6 proj dual-schedule, device-side k/accept kernel, conditional graph
+  node dispatch, queue-ahead host loop (real ~20–50 us avg; nsys numbers include launch artifacts).
+- v-layer-fusion: FUSE=1 Hopper Python patches (est 0.15–0.35 ms) — needs A/B.
+- c-synthesis: cross-agent resolution roadmap (in progress).
+
+Test protocol for each batch: deploy to remote (backup current files), fresh `MIRAGE_STATIC_BUILD_CACHE` for header
+changes (cache key hashes layer.cu+flags, NOT headers), run 48-block A/B with same opt6b env; require 48/48
+`spec_blocks.json` bit-identity + 228 emitted tokens identical; then 80-block non-audit vs golden 354 list; then
+strict80 `VERIFY_BRANCH_AUDIT=-3`; keep failures in this file.
+
+## 2026-12-18 round 3: opt8b (merge9b engine batch) + deadlock postmortem
+- Deployed patches: verify-moe-p1 02+03 (MoE zero-pad trim compute+HBM), verify-data-layout hc_fn_w64,
+  v-kv-layout 01/02/03, v-attn-gemm 01 (explicit f16x2 pair mma) + 02 (gemm_fp8 4-issuer).
+- DEADLOCK (opt8): first eager step hung all 8 GPUs at 100%. Root cause (confirmed by 3 independent agents):
+  v-attn-gemm patch 02 made warps 1,4 share L.gi0 and warps 6,3 share L.gi1 as issuer ring-stage counters, but
+  gemm_tile.cuh only advanced warp1/gi0 and warp6/gi1; warps 3/4 stayed stale after any gemm_tile task on the
+  same SM (attn0: 32 SMs run gemm_fp8#7->#58->gemm_tile#43(nst5)->gemm_fp8#37; warps 1/6 g=18 vs warps 4/3 g=13)
+  -> different ring slot/phase waits -> mbar_wait/bar.sync deadlock. Fix: in gemm_tile epilogue branch under
+  STATIC_HOPPER add `gi0 += j.nst; gi1 += j.nst;`; also moved Hopper gemm_fp8 named barriers to dedicated ids
+  7/8/9 (avoid bar1,64 vs gemm_tile bar1,128 and swiglu bar3,64 collisions). Smoke passed.
+- Also fixed before full run (found by kv-layout audit): indexer_score.cuh IS_KPAD cp.async dst missing
+  `pg_i * IS_KPG` page offset (page 1+ overwrote page 0; wrong indexer scores); sparse_attn SA_WAIT_NEEDED
+  restored all-T cc_cnt wait for NC>0 && CCNODE (peer-stale compressed-row race).
+- opt8b result (48-block, fresh cache r8, trim+hc64+pack+4issuer all on): steady host wall **7.45 ms**,
+  **577.3 tok/s** (24-block window; 104 tokens), vs opt6b 8.62 ms/508.8 (+13.5%; vs baseline 325.2 +77.5%).
+  Emitted 226 tokens are an exact prefix of golden 354-token sequence. NOTE: draft proposals drift slightly
+  (accepted 173 vs 175; block3 draft token 4 differs: 61 vs 5598) -> spec_blocks.json no longer bit-identical
+  to baseline; target emitted trajectory remains golden. Likely source: gemm_fp8 f16 pair MMA accumulation order or
+  hc/trim; to be isolated. strict80 audit on opt8b launched.
+- smoke8e/8b/8c/8d notes: LAYERS=1 must unset SMALL_GRID (e2e small-grid log indexes moe[0] and fails with 1 layer);
+  reverting runtime.cuh alone breaks swiglu trim compile; env=0 trim/hc64 proven inert by audit agents.
+- ncu: available (2025.2.1) and permissions OK, but multi-rank kernel replay deadlocks on cross-rank collectives
+  (rank0 stopped while peers spin); use single-process synthetic microbench or application replay.
+- NVSHMEM: 3.8.0 installed (/usr/include/nvshmem_12, libs /usr/lib/x86_64-linux-gnu/nvshmem/12). Audit verdict:
+  low ceiling (~0.08-0.15 ms/block, almost all from sharded Markov if cross-rank argmax sync <6 us/step); not worth
+  putting into the 80-layer static megakernel (-rdc=true + noinline bloat to 255 regs); only standalone
+  preverify_fused-kernel POC (Path B). Microbench code ready at agents/nvshmem-bench/code.

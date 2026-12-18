@@ -54,7 +54,7 @@ namespace static_mk {
 #endif
 #endif
 
-template <int KS, int HC, int H, int NMIX, int ITERS>
+template <int KS, int HC, int H, int NMIX, int ITERS, int MIXN>
 __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
                                              __nv_bfloat16 const *res,
                                              float const *hc_small,
@@ -147,7 +147,7 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
   {
     int const pp = threadIdx.x / Q, q = threadIdx.x % Q;
     if (pp < KS && 4 * q < NMIX) {
-      float const *const row = mix + ((size_t)pp * T + t) * 128;
+      float const *const row = mix + ((size_t)pp * T + t) * MIXN;
       float const *const m0 = row + 4 * q, *const m1 = row + NMIX + 4 * q;
       float4 v0 = ldf4_poll(m0), v1 = ldf4_poll(m1);
       while (!validf4(v0)) {
@@ -173,7 +173,7 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
   {
     int const pp2 = threadIdx.x / Q, q2 = threadIdx.x % Q;
     if (pp2 < KS) {
-      float const *const r2 = mix + ((size_t)pp2 * T + t) * 128 + 4 * q2;
+      float const *const r2 = mix + ((size_t)pp2 * T + t) * MIXN + 4 * q2;
       float4 v = ldf4_poll(r2);
       while (!validf4(v)) {
         v = ldf4_poll(r2);
@@ -258,7 +258,8 @@ __device__ __forceinline__ void run_hc_coef(
                                             StaticTask const &tk) {
   constexpr int HC = 4, K = MIX::v[1], NMIXA = HC * HC + 2 * HC;
   // The input is a gemm_tile node's K parts in slots, laid out [split][T][N] (the epilogue's stride is N, the
-  // weight's row count). This reader covers columns [0, 2 * NMIX) of a row: mix + (split * T + t) * 128 + [0, 2*NMIX).
+  // weight's row count: 128, or 64 with DSV41_HC_FN64). This reader covers columns [0, 2 * NMIX) of a row:
+  // mix + (split * T + t) * N + [0, 2*NMIX).
   // A row split (x) is therefore free as long as one task still writes all of those columns -- ROWS = N / x >= 2 *
   // NMIX -- because that task writes its own rows whole, so the 0xFF poll of the 16 B blocks it re-arms still says
   // "the producer is past this". x == 1 is the special case ROWS == N; x = 2 (ROWS 64, twice the CTAs) is a
@@ -274,7 +275,7 @@ __device__ __forceinline__ void run_hc_coef(
     h_post = buf_at<float>(g, slot_at<BUF_SLOTS, 3>());
     h_comb = buf_at<float>(g, slot_at<BUF_SLOTS, 4>());
   }
-  hc_coef_task<MIX::y, HC, K / HC, HC * HC + 2 * HC, PARAMS::v[3]>(
+  hc_coef_task<MIX::y, HC, K / HC, HC * HC + 2 * HC, PARAMS::v[3], MIX::v[2]>(
       buf_at<float const>(g, MIX::buf),
       buf_at<__nv_bfloat16 const>(g, slot_at<BUF_SLOTS, 2>()),
       buf_at<float const>(g, slot_at<BUF_SLOTS, 0>()),

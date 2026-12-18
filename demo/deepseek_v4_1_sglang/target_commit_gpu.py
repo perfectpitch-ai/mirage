@@ -2,6 +2,7 @@
 Pointer tables own references to all tensors. Compressed/index caches are already
 position-addressed and are intentionally not modified here. No math rounding.
 """
+import os
 import struct
 
 import torch
@@ -134,6 +135,25 @@ def _reset_fill_chunks64(PTRS, NB, WORDS, BLOCK: tl.constexpr):
     tl.store(ptr + offs, w64, mask=offs < (n // 8))
 
 
+@triton.jit
+def _reset_fill_chunks64_p(PTRS, NB, WORDS, NCHUNKS: tl.constexpr, NPROGS: tl.constexpr,
+                           BLOCK: tl.constexpr):
+    """DSV41_RESET_FILL_GRID: the same chunk fill with a bounded persistent grid.
+    Each program walks chunks pid, pid+NPROGS, ...; the same (ptr, bytes, word)
+    bytes are written, only the work distribution changes. A small grid leaves
+    SM warp slots free so proj_split can co-reside with the target reset fill."""
+    pid = tl.program_id(0)
+    offs = tl.arange(0, BLOCK)
+    c = pid
+    while c < NCHUNKS:
+        ptr = tl.load(PTRS + c).to(tl.pointer_type(tl.uint64))
+        n = tl.load(NB + c)
+        w = tl.load(WORDS + c).to(tl.uint64)
+        w64 = w | (w << 32)
+        tl.store(ptr + offs, w64, mask=offs < (n // 8))
+        c += NPROGS
+
+
 class ResetFillPlan:
     """Chunked descriptor plan for a reset-export blob (ResetEntry x n, 24-byte records)."""
     CHUNK_BYTES = 16384
@@ -164,6 +184,23 @@ class ResetFillPlan:
         self.chunk_bytes = chunk
         self.block = chunk // 8
         self.num_warps = self.NUM_WARPS
+        # DSV41_RESET_FILL_GRID (default 0 = the current one-program-per-chunk launch):
+        # a bounded persistent grid over the same descriptors; 132/264/528/1056/2112
+        # are the candidate grids (H100: 132 SMs). Optional WARPS/BLOCK tuning applies
+        # only when the persistent grid is selected, so the default launch is unchanged.
+        self.grid = int(os.environ.get("DSV41_RESET_FILL_GRID", "0") or 0)
+        if self.grid < 0:
+            raise ValueError("DSV41_RESET_FILL_GRID must be >= 0")
+        if self.grid > 0:
+            self.num_warps = int(os.environ.get("DSV41_RESET_FILL_WARPS", str(self.num_warps)) or self.num_warps)
+            self.block = int(os.environ.get("DSV41_RESET_FILL_BLOCK", str(self.block)) or self.block)
+            if self.num_warps not in (1, 2, 4, 8):
+                raise ValueError("DSV41_RESET_FILL_WARPS: unsupported num_warps %d" % self.num_warps)
+            if self.block <= 0 or (self.block & (self.block - 1)) != 0:
+                raise ValueError("DSV41_RESET_FILL_BLOCK must be a positive power of two")
+            if self.block < chunk // 8:
+                raise ValueError("DSV41_RESET_FILL_BLOCK %d is below chunk/8 = %d (one tile per chunk)"
+                                 % (self.block, chunk // 8))
         if self.n_chunks:
             self.ptrs = torch.tensor(ptrs, dtype=torch.int64, device=device)
             self.nbs = torch.tensor(nbs, dtype=torch.int32, device=device)
@@ -173,8 +210,13 @@ class ResetFillPlan:
 
     def launch(self):
         if self.n_chunks:
-            _reset_fill_chunks64[(self.n_chunks,)](
-                self.ptrs, self.nbs, self.words, BLOCK=self.block, num_warps=self.num_warps)
+            if self.grid > 0:
+                _reset_fill_chunks64_p[(self.grid,)](
+                    self.ptrs, self.nbs, self.words, NCHUNKS=self.n_chunks, NPROGS=self.grid,
+                    BLOCK=self.block, num_warps=self.num_warps)
+            else:
+                _reset_fill_chunks64[(self.n_chunks,)](
+                    self.ptrs, self.nbs, self.words, BLOCK=self.block, num_warps=self.num_warps)
 
 
 # ----------------------------------------------------------------------------

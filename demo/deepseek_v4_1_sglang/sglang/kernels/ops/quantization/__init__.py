@@ -1,0 +1,1 @@
+FP8_BLOCK_SIZE = 32

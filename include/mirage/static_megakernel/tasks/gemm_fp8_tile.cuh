@@ -107,6 +107,11 @@ __device__ __forceinline__ void
 #endif
 #if FP8_ACT_LD32
 __device__ __forceinline__ void ldf8_poll32(float const *p, float4 &a, float4 &b) {
+#if STATIC_HOPPER
+  // sm_90 has no 256-bit wide load: two 16-B relaxed loads, the same bytes
+  a = ldf4_poll(p);
+  b = ldf4_poll(p + 4);
+#else
   unsigned long long r0, r1, r2, r3;
   asm volatile("ld.relaxed.gpu.global.v4.u64 {%0,%1,%2,%3}, [%4];"
                : "=l"(r0), "=l"(r1), "=l"(r2), "=l"(r3)
@@ -115,6 +120,7 @@ __device__ __forceinline__ void ldf8_poll32(float const *p, float4 &a, float4 &b
                   __uint_as_float((uint32_t)r1), __uint_as_float((uint32_t)(r1 >> 32)));
   b = make_float4(__uint_as_float((uint32_t)r2), __uint_as_float((uint32_t)(r2 >> 32)),
                   __uint_as_float((uint32_t)r3), __uint_as_float((uint32_t)(r3 >> 32)));
+#endif
 }
 #endif
 #ifndef FP8_FUSED_ACT_ALL_LOADS // fused input quant (T > 1): every unit's K-part lines requested together
@@ -309,12 +315,113 @@ __device__ __forceinline__ void
 // stage a; both issuers wait on EVERY stage in order (the parity rule,
 // runtime.cuh). Per K tile: both scale chunks -> TMEM, then 4 MMAs of K 32
 // (scale id k). timing build: *stamp = when the job's first stage has landed
+#if STATIC_HOPPER
+// the two issuer warps of one stage parity (the M halves) meet here after
+// every stage so one of them does the ring's single `empty` arrival; the
+// ring's empty / acc_full counts stay 2 (other ring tasks share the barriers).
+__device__ __forceinline__ void hop_fp8_pair_sync(int iss) {
+  if (iss == 0) {
+    asm volatile("bar.sync 7, 64;" ::: "memory");
+  } else {
+    asm volatile("bar.sync 8, 64;" ::: "memory");
+  }
+}
+#endif
 __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
                                              uint32_t base,
                                              uint32_t tb,
                                              int iss,
                                              int g,
-                                             int a STAGE_STAMP_PARAM WS_PARAM) {
+                                             int a,
+                                             int mh STAGE_STAMP_PARAM WS_PARAM) {
+#if STATIC_HOPPER
+  // whole warp: mma.sync e4m3 m16n8k32 per K 32 chunk with the block scales
+  // applied in fp32 (the e8m0 scales are powers of 2: exact, and they commute
+  // with the fp32 sum up to overflow). One M half (mh) of the 128 output
+  // rows: rows mh 64 .. +63 (weight tile byte offset 64 * 128 = 8192; scale
+  // rows r / 32 shifted by +2 -> +8 bytes). Four issuer warps (2 stage
+  // parities x 2 M halves) run on the four SMSPs; the arithmetic of every row
+  // (its K-chunk order, fmaf scales, two-parity accumulator sum) is unchanged.
+  int const lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+  float acc[4][4] = {};
+  for (int s = 0; s < j.nst; s++, g++) {
+    int const st = g % SMAX;
+    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    STAGE_STAMP(FP8_STAMP == 1 ? s == 0 : s == j.nst - 1)
+    if ((s & 1) != iss) { // seen: the loader re-arms the slot only after both
+                          // issuer pairs passed it
+      __syncwarp();
+      hop_fp8_pair_sync(iss);
+      if (mh == 0 && lane == 0) {
+        mbar_arrive(rt.empty0 + 8 * st);
+      }
+      continue;
+    }
+    for (int at = 0; at < 2; at++) {
+      int const c = 2 * st + at;
+      uint32_t const waddr =
+          base + st * FSTAGE + at * 16384u + (uint32_t)(mh * 8192);
+      uint32_t const baddr = base + st * FSTAGE + W_STAGE + at * (TW * 128u);
+      uint32_t const sfa =
+          base + OFF_WSF + c * SF_CHUNK + (uint32_t)(mh * 8);
+      uint32_t const sfb = base + OFF_XSF + c * SF_CHUNK;
+      // the thread's two output columns (tokens) 2 tig, 2 tig + 1: their 4
+      // scale bytes (K 32 groups 0..3) at byte 16 col + j
+      uint32_t const sb0w = hop_ld_u32(sfb + 16u * (2 * tig));
+      uint32_t const sb1w = hop_ld_u32(sfb + 16u * (2 * tig + 1));
+      // the thread's weight rows per m tile: r0 = m 16 + gid, r1 = r0 + 8, and
+      // their 4 scale bytes (byte 16 (r % 32) + 4 (r / 32) + j)
+      uint32_t saw0[4], saw1[4];
+#pragma unroll
+      for (int m = 0; m < 4; m++) {
+        int const r0 = m * 16 + gid, r1 = r0 + 8;
+        saw0[m] = hop_ld_u32(sfa + 16u * (r0 & 31) + 4u * (r0 >> 5));
+        saw1[m] = hop_ld_u32(sfa + 16u * (r1 & 31) + 4u * (r1 >> 5));
+      }
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        int const kb = k * 32;
+        float const sb0 = __uint_as_float(((sb0w >> (8 * k)) & 255u) << 23);
+        float const sb1 = __uint_as_float(((sb1w >> (8 * k)) & 255u) << 23);
+        uint32_t const b0 =
+            hop_ld_u32(hop_swz_addr(baddr, gid, kb + 4 * tig));
+        uint32_t const b1 =
+            hop_ld_u32(hop_swz_addr(baddr, gid, kb + 16 + 4 * tig));
+        HopF16B const bf = hop_cvt_b_e4m3(b0, b1);
+#pragma unroll
+        for (int m = 0; m < 4; m++) {
+          int const r0 = m * 16 + gid, r1 = r0 + 8;
+          float const sa0 = __uint_as_float(((saw0[m] >> (8 * k)) & 255u) << 23);
+          float const sa1 = __uint_as_float(((saw1[m] >> (8 * k)) & 255u) << 23);
+          uint32_t const a[4] = {
+              hop_ld_u32(hop_swz_addr(waddr, r0, kb + 4 * tig)),
+              hop_ld_u32(hop_swz_addr(waddr, r1, kb + 4 * tig)),
+              hop_ld_u32(hop_swz_addr(waddr, r0, kb + 16 + 4 * tig)),
+              hop_ld_u32(hop_swz_addr(waddr, r1, kb + 16 + 4 * tig))};
+          float tmp[4];
+          hop_mma_e4m3_f16b(tmp, a, bf);
+          acc[m][0] = fmaf(tmp[0], sa0 * sb0, acc[m][0]);
+          acc[m][1] = fmaf(tmp[1], sa0 * sb1, acc[m][1]);
+          acc[m][2] = fmaf(tmp[2], sa1 * sb0, acc[m][2]);
+          acc[m][3] = fmaf(tmp[3], sa1 * sb1, acc[m][3]);
+        }
+      }
+    }
+    __syncwarp();
+    hop_fp8_pair_sync(iss);
+    if (mh == 0 && lane == 0) {
+      mbar_arrive(rt.empty0 + 8 * st); // `empty` count 2: one per issuer pair
+    }
+  }
+  hop_store_acc<4>(base, iss, a, acc, mh * 64);
+  __syncwarp();
+  hop_fp8_pair_sync(iss);
+  if (mh == 0 && lane == 0) {
+    mbar_arrive(rt.acc_full0 + 8 * a); // `acc_full` count 2: one per issuer pair
+  }
+  return g;
+#else
+  (void)mh;
   uint32_t const acc =
       tb + TW * a + ACC_STAGES * TW * iss; // (TW = 8: 8 a + 32 iss)
   bool first = true;
@@ -374,6 +481,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
   tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: both issuers own a
                                    // stage (nst >= 2)
   return g;
+#endif
 }
 
 // The whole CTA runs one tile, as gemm_tile_task (all 256 threads enter; roles
@@ -491,7 +599,153 @@ __device__ __noinline__ int
           j, base, rg, act_cnt, act_target, wait0 STAGE_STAMP_ARG(stamp)
               WS_ARG(stamp ? stamp + 2 : nullptr));
     }
-  } else if (warp == 1 || warp == 6) {
+  }
+#if STATIC_HOPPER
+  else if (warp == 1 || warp == 3 || warp == 4 || warp == 6) {
+    // four issuer warps on the four SMSPs: stage parity (iss) x M half (mh):
+    // warp 1: iss 0 mh 0 (SMSP 1), warp 4: iss 0 mh 1 (SMSP 0),
+    // warp 6: iss 1 mh 0 (SMSP 2), warp 3: iss 1 mh 1 (SMSP 3).
+    int const iss = (warp == 1 || warp == 4) ? 0 : 1;
+    int const mh = (warp == 1 || warp == 6) ? 0 : 1;
+    if (wt >= ACC_STAGES) {
+      if (lane == 0) {
+        mbar_wait(rt.acc_empty0 + 8 * a,
+                  ((ACC_STAGES == 4 ? (wt >> 2) : acc_round(wt)) - 1) &
+                      1); // the stage's previous tile is drained
+      }
+      __syncwarp();
+    }
+    rg = issue_fp8_job(j,
+                       base,
+                       tb,
+                       iss,
+                       rg,
+                       a,
+                       mh STAGE_STAMP_ARG((warp == 1 && stamp)
+                                              ? stamp + (FP8_STAMP <= 2 ? 1 : 0)
+                                              : nullptr)
+                           WS_ARG(warp == 1 && stamp ? stamp + 2 : nullptr));
+  } else if (warp == 2 || warp == 5) {
+#if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT
+    static_assert(!PRODUCER_QUANT,
+                  "gemm_fp8_tile: the Hopper 4-issuer path is not wired for WOA_PRODUCER_QUANT");
+#endif
+#if FP8_PREFETCH_LATE == 2
+    // (FP8_PREFETCH_LATE=2) the later stages' L2 prefetches run on the two
+    // epilogue warps (2, 5), not the loader warp 0: the same weight/scale
+    // boxes and cache hint as the loader's early loop.
+    if (lane == 0) {
+      int const npre_ = j.nst < SMAX ? j.nst : SMAX;
+      for (int s = npre_ + (warp == 2 ? 0 : 1); s < j.nst; s += 2) {
+        int const kt = j.kt0 + 2 * s;
+        tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);
+        tma3_l2(j.wsf, 0, 0, j.rb * j.ktall + kt, EVICT_LAST);
+      }
+#ifdef WS_ON
+      WS_AT(13, warp == 2) // wait-split: the epilogue warps' later-stage L2 prefetches issued
+#endif
+    }
+#endif
+    // two epilogue warps (64 threads), two rows a thread: etid and etid + 64
+    // (each pass covers 32 consecutive rows a warp, so pub_group16's 8-lane
+    // packets are unchanged)
+    int const etid = (warp == 2 ? 0 : 32) + lane;
+    int const row0 = j.rb * 128;
+    hop_wait_acc_full(a, par);
+#ifdef STATIC_TIMING_BUILD
+    if (FP8_STAMP == 3 && threadIdx.x == 64 && stamp) {
+      stamp[1] = gtime();
+    }
+#endif
+#ifdef WS_ON
+    WS_AT(7, threadIdx.x == 64) // wait-split: thread 64's accumulator drained
+#endif
+    bool const pub = parts_n && split + 1 == parts_n;
+    if (pub) {
+      // Each epilogue warp acquires completion before loading the earlier K parts.
+      if (lane == 0) {
+        cnt_wait(cnt + j.rb, parts_n - 1);
+      }
+      __syncwarp();
+    }
+#pragma unroll 1
+    for (int rr = 0; rr < 2; rr++) {
+      int const row = etid + rr * 64;
+      float v[TW];
+      hop_read_acc_row(a, row, v);
+#ifdef DSV41_SA_QPOLL_DEBUG
+      if (mode == COMBINE_SLOTS && row0 == 0 && threadIdx.x == 64 && rr == 0) {
+        printf("[g13] sm %d store row %d t0..7: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+               (int)blockIdx.x, row, (uint32_t)__float_as_uint(v[0]), (uint32_t)__float_as_uint(v[1]),
+               (uint32_t)__float_as_uint(v[2]), (uint32_t)__float_as_uint(v[3]),
+               (uint32_t)__float_as_uint(v[4]), (uint32_t)__float_as_uint(v[5]),
+               (uint32_t)__float_as_uint(v[6]), (uint32_t)__float_as_uint(v[7]));
+      }
+#endif
+      switch (mode) {
+        case COMBINE_SLOTS:
+          // (13.ar.602) every split stores its part (the full [K parts][T][N]
+          // slots, as the sum_store build's buffer): the last split publishes as
+          // well, so the buffer keeps the legacy wo_b_part bits for the dumps.
+          tile_epilogue<COMBINE_SLOTS>(out, N, row0, split, row, v);
+          break;
+        case COMBINE_ADD:
+          tile_epilogue<COMBINE_ADD>(out, N, row0, split, row, v);
+          break;
+        default:
+          tile_epilogue<COMBINE_STORE>(out, N, row0, split, row, v);
+          break;
+      }
+#ifdef WS_ON
+      WS_AT(8, threadIdx.x == 64) // wait-split: thread 64's output row stored
+#endif
+      if (pub) {
+        // (12.62.112, hop) the node's LAST K part: poll the other parts of its
+        // own column, add them in part order (sum_store's bits), bf16, and
+        // multicast into every GPU's exchange slot.
+        for (int t = 0; t < T; t++) {
+          size_t const col = (size_t)t * N + row0 + row;
+          auto const *scratch = static_cast<float const *>(parts);
+          float s = scratch[col];
+#pragma unroll 1
+          for (int p = 1; p < parts_n - 1; p++) {
+            s += scratch[(size_t)p * T * N + col];
+          }
+          s += v[t];
+#ifdef STATIC_HOP_DIAG
+          if (g.rank == 0 && j.rb == 0 && row < 8) {
+            printf("[hop-pub] col=%d sum=%08x last=%08x off=%llu\n", row,
+                   __float_as_uint(s), __float_as_uint(v[t]), (unsigned long long)puboff);
+          }
+#endif
+          pub_group16(g, puboff + (size_t)g.rank * (size_t)T * N * 2 + col * 2,
+                      __float2bfloat16(s));
+        }
+      }
+    }
+    hop_arrive_acc_empty2(a);
+#ifdef WS_ON
+    WS_AT(9, threadIdx.x == 64) // wait-split: the other K parts of this row block counted
+#endif
+    asm volatile(
+        "bar.sync 9, 64;" ::
+            : "memory"); // the 64 epilogue threads: their stores are done
+#ifdef WS_ON
+    WS_AT(10, threadIdx.x == 64) // wait-split: every epilogue thread's stores done
+#endif
+    if (threadIdx.x == 64) {
+      if (parts_n && split + 1 != parts_n) {
+        cnt_add(cnt + j.rb, 1);
+      } else if (mode != COMBINE_SLOTS) {
+        cnt_add(cnt + (mode == COMBINE_ADD ? j.rb : 0), 1);
+      }
+#ifdef WS_ON
+      WS_AT(11, true) // wait-split: this task's count issued
+#endif
+    }
+  }
+#else
+  else if (warp == 1 || warp == 6) {
     if (lane == 0) {
       if (wt >= ACC_STAGES) {
         mbar_wait(rt.acc_empty0 + 8 * a,
@@ -504,7 +758,8 @@ __device__ __noinline__ int
                         tb,
                         warp == 1 ? 0 : 1,
                         rg,
-                        a STAGE_STAMP_ARG((warp == 1 && stamp)
+                        a,
+                        0 STAGE_STAMP_ARG((warp == 1 && stamp)
                                               ? stamp + (FP8_STAMP <= 2 ? 1 : 0)
                                               : nullptr) WS_ARG(warp == 1 && stamp ? stamp + 2 : nullptr));
     }
@@ -625,6 +880,7 @@ __device__ __noinline__ int
     }
 #endif
   }
+#endif
   return rg;
 }
 
@@ -1490,9 +1746,15 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                       j,
                       L.base,
                       L.tb,
+#if STATIC_HOPPER
+                      warp == 0   ? L.gl
+                      : (warp == 1 || warp == 4) ? L.gi0
+                                                  : L.gi1,
+#else
                       warp == 0   ? L.gl
                       : warp == 1 ? L.gi0
                                   : L.gi1,
+#endif
                       L.wt,
                       mode,
                       out,
@@ -1511,10 +1773,17 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                       PUBOFF STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2));
     if (warp == 0) { // the warps' ring counters (lane 0 runs the loops)
       L.gl = rg;
+#if STATIC_HOPPER
+    } else if (warp == 1 || warp == 4) {
+      L.gi0 = rg;
+    } else if (warp == 3 || warp == 6) {
+      L.gi1 = rg;
+#else
     } else if (warp == 1) {
       L.gi0 = rg;
     } else if (warp == 6) {
       L.gi1 = rg;
+#endif
     }
 #ifdef DSV41_SA_QPOLL_DEBUG
     if constexpr (SELF::buf == 5) {   // wq_b's q parts: the node sparse_attn polls for
@@ -1646,7 +1915,11 @@ template <class SELF,
           class MAP_SLOTS,
           class... IN>
 constexpr int smem_gemm_fp8_tile() {
+#if STATIC_HOPPER
+  return HOP_ACC_END;
+#else
   return FP8_SMEM;
+#endif
 }
 
 } // namespace static_mk

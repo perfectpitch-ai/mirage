@@ -297,6 +297,25 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
       }
     }
   } else if (warp == 1 || warp == 6) {
+#if STATIC_HOPPER
+    int &gi = (warp == 1) ? gi0 : gi1;
+    if (wt >= ACC_STAGES) {
+      if (lane == 0) {
+        mbar_wait(rt.acc_empty0 + 8 * a,
+                  (acc_round(wt) - 1) &
+                      1); // the stage's previous tile is drained
+      }
+      __syncwarp();
+    }
+    issue_job<ROWS>(j,
+                    base,
+                    tb,
+                    warp == 1 ? 0 : 1,
+                    gi,
+                    a STAGE_STAMP_ARG((warp == 1 && stamp)
+                                          ? stamp + 1
+                                          : nullptr)); // stamp[1] landed
+#else
     if (lane == 0) {
       int &gi = (warp == 1) ? gi0 : gi1;
       if (wt >= ACC_STAGES) {
@@ -313,7 +332,14 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
                                             ? stamp + 1
                                             : nullptr)); // stamp[1] landed
     }
+#endif
   } else if (warp >= 2 && warp <= 5) {
+#if STATIC_HOPPER
+    // gemm_fp8_task's 4-issuer roles use warps 3 and 4 as issuers; in gemm_tile they are epilogue,
+    // so keep their cached ring stage counters in step with warps 1/6 (issue_job advanced gi0/gi1).
+    gi0 += j.nst;
+    gi1 += j.nst;
+#endif
     float v[TW];
     int const row = drain_acc<ROWS>(tb, a, par, v);
 #ifdef WS_ON
@@ -669,7 +695,11 @@ template <class SELF,
           class MAP_SLOTS,
           class... IN>
 constexpr int smem_gemm_tile() {
+#if STATIC_HOPPER
+  return HOP_ACC_END;
+#else
   return RING_BYTES;
+#endif
 }
 
 } // namespace static_mk

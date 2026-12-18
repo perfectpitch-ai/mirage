@@ -160,6 +160,15 @@ constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
 #ifndef SA_PROLOGUE_FAST
 #define SA_PROLOGUE_FAST 0
 #endif
+#ifndef SA_WAIT_NEEDED
+// (SA_WAIT_NEEDED, verify shared-ring waits) a window task (win) reads only the
+// staged rows W..W+t that kv_post of tokens 0..t writes; a compressed-pair task
+// (!win) reads no window_cache row (its ckv_post/cc_cnt wait already happens
+// per token in the pass loop, before load_ids, when CCNODE).  The old
+// shared-ring wait polled all T kv and cc counters in every task, serializing
+// token 0/1 tasks behind tokens they never read.
+#define SA_WAIT_NEEDED 1
+#endif
 #ifndef SA_WINDOW_EARLY
 // (native_window_early) default off: SA_WINDOW_EARLY=1 issues a window task's older rounds (every round but the last:
 // K at list positions 0 .. 95, the cache rows of the positions 32 .. 127 before the token's) at the task's start, before
@@ -980,6 +989,14 @@ __device__ __forceinline__ void sa_stage_rows(unsigned char const *ccache,
 // pick them), then each half's bits >> 3 (f16's 5 exponent bits into bf16's
 // 8: the value x 2^(15 - 127); 0 stays 0)
 __device__ __forceinline__ void sa_e2m1x8_bf16(uint32_t d, uint32_t (&o)[4]) {
+#if STATIC_HOPPER
+  // the same bits as cvt.rn.f16x2.e2m1x2 + (f16 >> 3 to bf16): the 16 e2m1
+  // values x 2^-112 as bf16 (runtime.cuh hop_e2m1_nib_bf16_112)
+#pragma unroll
+  for (int k = 0; k < 4; k++) {
+    o[k] = hop_e2m1_byte_bf16x2_112((d >> (8 * k)) & 0xFFu);
+  }
+#else
   uint32_t h[4];
   asm("{\n.reg .b8 b0, b1, b2, b3;\nmov.b32 {b0, b1, b2, b3}, %4;\n"
       "cvt.rn.f16x2.e2m1x2 %0, b0;\ncvt.rn.f16x2.e2m1x2 %1, b1;\n"
@@ -990,6 +1007,7 @@ __device__ __forceinline__ void sa_e2m1x8_bf16(uint32_t d, uint32_t (&o)[4]) {
   for (int k = 0; k < 4; k++) {
     o[k] = ((h[k] >> 3) & 0x0FFF0FFFu) | (h[k] & 0x80008000u);
   }
+#endif
 }
 // the staged pair's rows -> bf16 K rows in ks: warp w rows 16 w .. + 15, 4 at
 // a time (their loads first: 2 warps a scheduler leave the loads' latency
@@ -1690,8 +1708,13 @@ __device__ __forceinline__ void sa_draft_tail_rows(
     unsigned char const *cache, int const *rows, char *sm) {
   int const w = threadIdx.x >> 5, l = threadIdx.x & 31;
   auto *ks = reinterpret_cast<__nv_bfloat16 *>(sm + SA_OFF_K);
+  // (DRAFT_TAIL specialization) QK warp 0's 4 n8 tiles read key rows 0..31 (warps 1..7 are skipped below);
+  // PV only runs k=0 (keys 0..15). Together with the 5 real rows fill rows 5..31 with zeros, and stop at 32:
+  // rows 32..127 are never read for the draft tail. Same bytes for the real rows and the rows 0..31 zero fill as
+  // the 128-row fill did; the skip is bit-identical (masked keys are -inf, P is +0.0).
+  constexpr int nrow = 32;
 #pragma unroll 1
-  for (int li = w; li < 128; li += 8) {
+  for (int li = w; li < nrow; li += 8) {
     int const id = li < TAIL ? rows[li] : -1;
     auto *dst = ks + li * SA_QLD + 16 * l;
     if (id >= 0) {
@@ -2252,6 +2275,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   }
   auto sa_kv_wait = [&] {
 #ifdef SA_SHARED_RING
+  // (draft, DRAFT_TAIL > 0) the draft's window rows wr[0..W-1] are history rows of earlier launches (the shared ring);
+  // this launch's kv_post tasks write the tail rows W..W+4 only (draft_rows), read by pair 1. So the draft skips this
+  // wait before the window rounds and takes it right before sa_draft_tail_rows: the window loads and the q poll overlap
+  // the kv_post tasks. Same bytes, same order of every real load (bit-identical).
+  if constexpr (DRAFT_TAIL == 0) {
   // (fix 2026-12-10, 13.ar.278) A VERIFY'S STAGED ROWS MAKE wr[1..] THIS LAUNCH'S TOO. The loop below loads
   // wr[1 .. W-2] as "earlier launches' rows" -- correct for a decode step, whose only same-launch row is wr[0]
   // -- and the kv wait lives further down, right before wr[0]'s own load. A verify block stages several rows in
@@ -2259,23 +2287,46 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // kv_post (measured: with both rows' KV bytes verified correct, row 1 exact and row 2 off by 0.398 relRMS in
   // L0's attention). Wait for every row's kv_post HERE, before any window row is loaded.
 #if SA_PROLOGUE_FAST
-  // (SA_PROLOGUE_FAST) the T token counters polled in parallel: lane _tt < T waits for token _tt's; the same
+  // (SA_PROLOGUE_FAST) the token counters polled in parallel: lane _tt waits for token _tt's; the same
   // counter, target and acquire load per word; the block barrier below orders the data as before
   static_assert(T <= 32, "SA_PROLOGUE_FAST: one lane a token");
-  if (tid < T) {
-    cnt_wait(kv_cnt + tid, 1);
+#if SA_WAIT_NEEDED
+  // (SA_WAIT_NEEDED) this task's own rows only.  The verify's window_rows row t
+  // is [W+t, W+t-1, .., W] (staged rows, tokens 0..t) followed by the ring
+  // rows of earlier launches; compressed pairs read compress_cache only (their
+  // token-t cc_cnt wait is in the pass loop, before load_ids).  V4 tiles keep
+  // the conservative full wait (their reader path is different).
+  if constexpr (!V4_TILE) {
+    int const need_tok = win ? (t + 1) : 0;
+    if (tid < need_tok) {
+      cnt_wait(kv_cnt + tid, 1);
+    }
     if constexpr (NC > 0 && CCNODE) {
-      cnt_wait(cc_cnt + tid, 1);
+      // compressed rows of earlier tokens can appear in token t's list: keep the all-T cc wait
+      if (tid < T) cnt_wait(cc_cnt + tid, 1);
     }
 #ifdef WS_ON
-    WS_PAT(stamp ? stamp + 2 : nullptr, 22, tid == 0); // (prologue probe) kv counters all seen
+    WS_PAT(stamp ? stamp + 2 : nullptr, 22, tid == 0); // (prologue probe) this task's counters seen
 #endif
+  } else
+#endif
+  {
+    if (tid < T) {
+      cnt_wait(kv_cnt + tid, 1);
+      if constexpr (NC > 0 && CCNODE) {
+        cnt_wait(cc_cnt + tid, 1);
+      }
+#ifdef WS_ON
+      WS_PAT(stamp ? stamp + 2 : nullptr, 22, tid == 0); // (prologue probe) kv counters all seen
+#endif
+    }
   }
 #else
   if (tid == 0) {
-    for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);
+    int const need_tok = (SA_WAIT_NEEDED && !V4_TILE) ? (win ? (t + 1) : 0) : T;
+    for (int _tt = 0; _tt < need_tok; ++_tt) cnt_wait(kv_cnt + _tt, 1);
     if constexpr (NC > 0 && CCNODE) {
-      // same defect on the compressed side: row t reads compressed rows peers ckv_post wrote this launch
+      // compressed rows of earlier tokens can appear in token t's list: keep the all-T cc wait
       for (int _tt = 0; _tt < T; ++_tt) cnt_wait(cc_cnt + _tt, 1);
     }
 #ifdef WS_ON
@@ -2285,6 +2336,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #endif
   __syncthreads();
 #endif
+  }
   };
 #pragma unroll 1
   for (int h = key0 / 32; !V4_TILE && win &&
@@ -2515,13 +2567,18 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #if DSV41_SA_NEWROW_EARLY
         // (DSV41_SA_NEWROW_EARLY) a warm task's newest row was loaded after the kv wait that precedes it (the rounds' one,
         // or its own when no ring is shared): the wait below would only re-read the counters, one acquire a round trip
-        bool const sa_rewait = !warm || DRAFT_TAIL > 0 || V4_TILE;
+        // draft: the window's newest row wr[0] is a history row too (the tail wait covers the draft rows below)
+        bool const sa_rewait = (!warm || V4_TILE) && DRAFT_TAIL == 0;
 #else
         constexpr bool sa_rewait = true;
 #endif
         if (newest && sa_rewait) {
 #ifdef SA_SHARED_RING
+#if SA_WAIT_NEEDED && SA_PROLOGUE_FAST
+          for (int _tt = 0; _tt <= t && _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);  // row t's staged rows
+#else
           for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);  // every row of the verify
+#endif
 #else
           cnt_wait(kv_cnt + t, 1); // kv_post wrote row p % W
 #endif
@@ -2634,7 +2691,8 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
             mbar_wait(su32(sm + SA_OFF_B) + 8 * (KW * w / 64), (pr - 1) & 1);
           }
         }
-        if (sw && owns && (pr > 0 || KW * w + KW - 1 >= lo)) {
+        bool const tail_skip = DRAFT_TAIL > 0 && pr > 0 && KW * w >= DRAFT_TAIL;
+        if (sw && owns && (pr > 0 || KW * w + KW - 1 >= lo) && !tail_skip) {
           uint32_t const qa = su32(qs) + ((l & 15) * SA_QLD + (l >> 4) * 8) * 2;
           uint32_t const kb =
               su32(ks) + ((KW * w + (l >> 4) * 8 + (l & 7)) * SA_QLD +
@@ -2958,7 +3016,8 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           for (int kk = 0; kk < 4; kk++) {
             int const k = 4 * blk + kk;
             if ((WINDOW64 && blk != s) || (COMPRESSED64 && !win && blk != 0) ||
-                (pr == 0 && 16 * k + 15 < lo)) {
+                (pr == 0 && 16 * k + 15 < lo) ||
+                (DRAFT_TAIL > 0 && pr > 0 && 16 * k >= DRAFT_TAIL)) {
               continue;
             }
             uint32_t a[4];
@@ -3013,7 +3072,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       }
       if (pr + 1 < npair) {    // the next pair's K: after every warp's P V
         if constexpr (DRAFT_TAIL > 0) {
-          __syncthreads(); // all pair-0 PV readers have finished with history K
+#ifdef SA_SHARED_RING
+          // the draft tail rows W..W+4 are this launch's kv_post output: the deferred kv wait (see sa_kv_wait)
+          static_assert(T <= 32, "sparse_attn draft tail wait: one lane a token");
+          if (tid < T) {
+            cnt_wait(kv_cnt + tid, 1);
+          }
+#endif
+          __syncthreads(); // kv_post rows ready + all pair-0 PV readers have finished with history K
           sa_draft_tail_rows<DRAFT_TAIL>(cache, dr, sm);
           __syncthreads(); // padded tail K ready for the ordinary QK/softmax/PV
         } else if constexpr (BF16K) { // half 1 (the dry pass: ks keeps the window's)

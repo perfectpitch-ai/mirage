@@ -112,8 +112,11 @@ def build(verbose: bool = False):
     sig = os.path.join(d, "engram_pre_norm.sig")
     want = hashlib.sha256(_SRC.encode()).hexdigest()[:12]
     nvcc = shutil.which("nvcc") or "/usr/local/cuda-13.5/bin/nvcc"
+    import torch as _torch
+    _maj, _min = _torch.cuda.get_device_capability(0)
+    _arch = f"{_maj}{_min}a" if _maj >= 9 else f"{_maj}{_min}"
     if not (os.path.exists(so) and os.path.exists(sig) and open(sig).read().strip() == want):
-        cmd = [nvcc, "-O3", "-std=c++17", "-gencode", "arch=compute_103a,code=sm_103a", "-shared",
+        cmd = [nvcc, "-O3", "-std=c++17", "-gencode", f"arch=compute_{_arch},code=sm_{_arch}", "-shared",
                "-Xcompiler=-fPIC", "-lcuda", cu, "-o", so]
         if verbose:
             print(" ".join(cmd), flush=True)

@@ -133,9 +133,31 @@ __device__ __forceinline__ void is_tmem_wait16(float *v) {
 constexpr int IS_QLD = IX_HD + 8; // q's row stride in shared memory (bf16)
 constexpr int IS_OFF_Q = 0,       // q [32][IS_QLD] bf16
     IS_OFF_K = IS_OFF_Q + 32 * IS_QLD * 2; // the chunk's index K pages (raw)
+// (IS_KPAD, default on) the staged chunk's index K pages use a padded row
+// stride of 80 B in shared memory (16-B aligned for cp.async; 20 banks a row,
+// so the eight positions of an n8 tile hit eight distinct banks instead of
+// four rows of each parity sharing a bank), with the page's scale plane after
+// the padded data rows.  Same bytes and arithmetic; only the staging address
+// map changes. -DIS_KPAD=0 restores the packed IX_ROW stride.
+#ifndef IS_KPAD
+#define IS_KPAD 1
+#endif
+#if !defined(IS_TCGEN05) && IS_KPAD
+constexpr int IS_KROW = 80;
+constexpr int IS_KSC = IX_PAGE * (IX_ROW - IX_HD / 2);
+constexpr int IS_KPG = IX_PAGE * IS_KROW + IS_KSC;
+#else
+constexpr int IS_KROW = IX_HD / 2;
+constexpr int IS_KSC = IX_PAGE * (IX_ROW - IX_HD / 2);
+constexpr int IS_KPG = IX_PAGE * IX_ROW;
+#endif
 // then w [32] fp32
 __host__ __device__ constexpr int is_off_w(int ch) {
+#if !defined(IS_TCGEN05) && IS_KPAD
+  return IS_OFF_K + (ch / IX_PAGE) * IS_KPG;
+#else
   return IS_OFF_K + ch * IX_ROW;
+#endif
 }
 // a task's positions: 256 x the fewest halves that make NCH tasks of CAP
 __host__ __device__ constexpr int is_ch(int cap, int nch) {
@@ -212,6 +234,22 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
       uint32_t const dst = su32(sm + IS_OFF_K);
       constexpr int PG16 = IX_PAGE * IX_ROW / 16; // a page's 16-B chunks
       int const *const pt = pages + (size_t)t * (CAP / IX_PAGE) + k0 / IX_PAGE;
+#if !defined(IS_TCGEN05) && IS_KPAD
+      constexpr int RCH = (IX_HD / 2) / 16; // 16-B chunks per data row (4)
+      for (int i = tid; i < nh * 2 * PG16; i += 256) {
+        int const pg_i = i / PG16, cc = i - pg_i * PG16;
+        unsigned char const *const page =
+            kc + (size_t)pt[pg_i] * IX_PAGE * IX_ROW;
+        int const dst_off =
+            cc < IX_PAGE * RCH
+                ? (cc / RCH) * IS_KROW + (cc % RCH) * 16
+                : IX_PAGE * IS_KROW + (cc - IX_PAGE * RCH) * 16;
+        asm volatile(
+            "cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst + (uint32_t)(pg_i * IS_KPG) + (uint32_t)dst_off),
+            "l"(page + 16 * cc)
+            : "memory");
+      }
+#else
       for (int i = tid; i < nh * 2 * PG16; i += 256) {
         unsigned char const *src =
             kc + (size_t)pt[i / PG16] * IX_PAGE * IX_ROW + (i % PG16) * 16;
@@ -220,6 +258,7 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
             "l"(src)
             : "memory");
       }
+#endif
       asm volatile("cp.async.commit_group;" ::: "memory");
     }
     if (tid < H) { // w: weights_proj's K parts (polled) -> bf16 -> x 2^-6
@@ -279,7 +318,11 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
       if (h > 0 && h >= nh) {
         break;
       }
+#if !defined(IS_TCGEN05) && IS_KPAD
+      unsigned char const *const kh = kr + (size_t)(2 * h) * IS_KPG;
+#else
       unsigned char const *const kh = kr + 256 * h * IX_ROW;
+#endif
       int const k1 = k0 + 256 * h;
       float acc[2][4][4] = {};
 #pragma unroll 2
@@ -290,12 +333,19 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
 #pragma unroll
         for (int nt = 0; nt < 4; nt++) {
           int const pp = 32 * w + 8 * nt + g8, o = pp % IX_PAGE;
-          unsigned char const *const pg = kh + (pp / IX_PAGE) * IX_PAGE * IX_ROW;
-          unsigned char const *row = pg + o * (HD / 2);
+          unsigned char const *const pg = kh + (pp / IX_PAGE) * IS_KPG;
+          unsigned char const *row = pg + o * IS_KROW;
+#if HOP_E2M1_PRMT
+          uint32_t const sbits =
+              (uint32_t)pg[IX_PAGE * IS_KROW + o * (HD / 32) + ks / 2];
+          uint32_t const b0 = fp4_bf16x2_bits(row[8 * ks + qd], sbits),
+                         b1 = fp4_bf16x2_bits(row[8 * ks + 4 + qd], sbits);
+#else
           float const s = __uint_as_float(
-              (uint32_t)pg[IX_PAGE * (HD / 2) + o * (HD / 32) + ks / 2] << 23);
+              (uint32_t)pg[IX_PAGE * IS_KROW + o * (HD / 32) + ks / 2] << 23);
           uint32_t const b0 = fp4_bf16x2(row[8 * ks + qd], s),
                          b1 = fp4_bf16x2(row[8 * ks + 4 + qd], s);
+#endif
           is_mma(acc[0][nt], a0, b0, b1);
           is_mma(acc[1][nt], a1, b0, b1);
         }

@@ -46,9 +46,10 @@ def _mxfp8(w: torch.Tensor):
     return codes.contiguous(), w8_scale_chunks(s8.contiguous())
 
 
-def head_tensors(read, tp: int, rank: int, dev, shared: dict = None) -> dict:
+def head_tensors(read, tp: int, rank: int, dev, shared: dict = None, fp8: bool = None) -> dict:
     """GPU rank's tensors: its vocab rows of head.weight (bf16, zero rows to whole 128-row blocks), x and the logits. shared
-    (11-21: a layer of another T): its head_w and logits' width instead of reading head.weight."""
+    (11-21: a layer of another T): its head_w and logits' width instead of reading head.weight. fp8 (DSV41_DRAFT_HEAD_FP8):
+    None = the module's HEAD_FP8 (DSV41_HEAD_FP8, target head); True/False = this call only (draft mtp.2 head)."""
     if shared is not None:
         hw, n = shared["head_w"], shared["logits"].shape[1]
     else:
@@ -60,7 +61,7 @@ def head_tensors(read, tp: int, rank: int, dev, shared: dict = None) -> dict:
         hw, n = hw.to(dev).contiguous(), tp * V
     w = {"head_w": hw, "x": torch.zeros(T, HID, dtype=torch.bfloat16, device=dev),
          "logits": torch.zeros(T, n, dtype=torch.float32, device=dev)}
-    if HEAD_FP8:
+    if HEAD_FP8 if fp8 is None else bool(fp8):
         w["head_w_q"], w["head_w_scales"] = _mxfp8(hw)
     if ARGMAX:
         w["head_ids"] = torch.zeros(T, dtype=torch.int32, device=dev)

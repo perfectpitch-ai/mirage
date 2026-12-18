@@ -699,6 +699,7 @@ __device__ __forceinline__ void run_expert_dynamic(G const &g,
             iss,
             gi,
             a,
+            0,
             tbu + 72 STAGE_STAMP_ARG((iss == 0 && qn == 0) ? stamp : nullptr));
         wtt0++;
       }

@@ -31,7 +31,7 @@ void from_json(json const &j, SearchContext &c) {
       }
     }
   }
-  from_json(j.at("level"), c.level);
+  c.level = static_cast<SearchLevel>(j.at("level").get<int>());
 }
 
 void to_json(json &j, SearchContext const &c) {
@@ -39,7 +39,7 @@ void to_json(json &j, SearchContext const &c) {
   if (c.tb_graph) {
     j["tb_graph"] = *c.tb_graph;
   }
-  j["level"] = c.level;
+  j["level"] = static_cast<int>(c.level);
 }
 
 SerializedSearchContext::SerializedSearchContext(SearchContext const &c) {

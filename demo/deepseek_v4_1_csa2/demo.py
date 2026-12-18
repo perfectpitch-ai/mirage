@@ -216,7 +216,7 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
     mpk.poll_ns = int(os.environ.get("DSV41_POLL_NS", "0"))   # the waits' sleep between polls, ns (0: spin)
     xb = int(mpk.num_gpus > 1)   # sum_store's exchange buffer
     if full or reindex:   # the indexer's tensors need more than config.cuh's default 24 slots (the layer defines STATIC_MAX_BUFS):
-        mpk.max_bufs = (36 if full else 30) + xb   # exactly the slots the graph uses (each one more costs every launch)
+        mpk.max_bufs = (48 if full else 40) + xb   # exactly the slots the graph uses (each one more costs every launch)
     elif compressed and xb:
         mpk.max_bufs = 25   # a Reuse layer: config.cuh's default 24 and sum_store's exchange buffer
     draft_full_context = "draft_rows" in w or "draft_history_len" in w
@@ -343,7 +343,7 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
             raise ValueError("DSV41_WO_B_LL/OQ: needs mHC streams path without h_comb stats-only mode")
         mb = getattr(mpk, "max_bufs", 24)
         mpk.max_bufs = 64
-        mix = mpk.new_tensor(dims=(T, 128), dtype=float32, name="hc_mix")
+        mix = mpk.new_tensor(dims=(T, w["hc_fn_w"].shape[0]), dtype=float32, name="hc_mix")
         mpk.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)
         coef = mpk.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
         mpk.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
@@ -362,7 +362,9 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         if warp_mxfp8:
             # Separate quant output plus two pointer-backed weight tensors.
             mpk.max_bufs = getattr(mpk, "max_bufs", MAX_BUFS) + 3
-        fused = not producer_quant and not wo_a_mx and not warp_mxfp8 and variant in OA_Q_FUSED_IN and G * OL // 4 // 256 <= ring_stages(T) // 2
+        fused = (not producer_quant and not wo_a_mx and not warp_mxfp8
+                 and (variant in OA_Q_FUSED_IN or draft_full_context)
+                 and G * OL // 4 // 256 <= ring_stages(T) // 2)
         if wo_a_mx or producer_quant:
             oa_q = wo_a_part
         elif fused:   # wo_b's tasks quantize wo_a's K parts themselves (gemm_fp8_tile.cuh fp8_fused_act): no oa_q hop
@@ -425,7 +427,7 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
                 # "only coefficients" branch and add the stats twice.)
                 mb = getattr(mpk, "max_bufs", 24)
                 mpk.max_bufs = 64
-                mix = mpk.new_tensor(dims=(T, 128), dtype=float32, name="hc_mix")
+                mix = mpk.new_tensor(dims=(T, w["hc_fn_w"].shape[0]), dtype=float32, name="hc_mix")
                 mpk.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)
                 coef = mpk.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
                 mpk.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
