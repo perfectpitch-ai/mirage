@@ -185,3 +185,19 @@ strict80 `VERIFY_BRANCH_AUDIT=-3`; keep failures in this file.
   low ceiling (~0.08-0.15 ms/block, almost all from sharded Markov if cross-rank argmax sync <6 us/step); not worth
   putting into the 80-layer static megakernel (-rdc=true + noinline bloat to 255 regs); only standalone
   preverify_fused-kernel POC (Path B). Microbench code ready at agents/nvshmem-bench/code.
+
+## 2026-12-18 round 4: strict80 audit regression isolated -> DSV41_HC_FN64=1 is the culprit; final good config
+- strict80 `VERIFY_BRANCH_AUDIT=-3` (80 blocks x 6 serial-replay rows) on opt8b failed block0 rows 3-5 at
+  L13/L14 (batch-vs-serial divergence, row/timing dependent). Controlled isolation matrix (all SPEC=80 WARM=4
+  CHECK=1, same opt8b env): auditAw (all kv macros off) PASS; auditBw (SA_WAIT_NEEDED=0) PASS; auditNoTH
+  (HOP_MOE_TRIM=0 HC_FN64=0 SA=0) PASS 80/80; auditTrim (HOP_MOE_TRIM=1 HC_FN64=0 SA=0) PASS 80/80; auditHC0
+  (HOP_MOE_TRIM=1 HC_FN64=0, default SA_WAIT_NEEDED=1, cache r15) PASS 80/80 blocks, all 8 ranks bit-exact,
+  0 first_forks, commit_vs_serial bit_equal, 138 emitted tokens (prefix of golden), launch 126.4 ms/block.
+- Conclusion: **DSV41_HC_FN64=1 (hc_fn_w64 64-row hc_fn_w patch) causes the audit divergence**. Exonerated:
+  HOP_MOE_TRIM=1 compact MoE weights, HOP_WPACK, 4-issuer gemm_fp8 (with gemm_tile gi0/gi1 fix + dedicated
+  barrier ids 7/8/9), kv-layout 01/02/03 (with pg_i*IS_KPG fix + cc wait restore), f16 pair MMA, IS_KPAD, PRMT.
+- `DSV41_HC_FN64` already defaults to 0; the opt8b run explicitly set =1. Good config = opt8b env with
+  `DSV41_HC_FN64=0` (or unset). Recorded as failure F12: hc_fn_w64 is statically layout-sound in review but
+  produces row/timing-dependent batch-vs-serial divergence in strict80 audit; disabled until root cause is found.
+- opt8b timing (7.45 ms / 577.3 tok/s) was measured with HC64=1 and is kept as reference only; opt8c (same env,
+  HC_FN64=0, cache r15) is the final-config 48-block perf run.
