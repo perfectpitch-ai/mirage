@@ -133,18 +133,43 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
     }
     amax = fmaxf(amax, 6.0f * 0x1p-9f);
     uint16_t sb2;
+#if STATIC_HOPPER
+    // (vopt-attn2) amax / 6 through Markstein's gq_div with r = RN(1/6): same
+    // correctly rounded quotient as __fdiv_rn for every finite amax >= 6 * 2^-9
+    // (checked over all bf16 amax and 1M random fp32 amax: 0 bit mismatches),
+    // without the FCHK branch / slow-path call.
+    float const sv = gq_div(amax, 6.0f, __uint_as_float(0x3E2AAAABu));
+#else
     float const sv = __fdiv_rn(amax, 6.0f);
+#endif
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(sb2) : "f"(sv));
     uint32_t sh;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(sh) : "h"(sb2));
     float const s = __half2float(__ushort_as_half((uint16_t)sh)); // e4m3, exact
     uint32_t q[2] = {0u, 0u};
 #if STATIC_HOPPER
-    float const r = __frcp_rn(s); // one reciprocal; gq_div is the correctly rounded x / s
+    // (vopt-attn2) threshold quant without a division/reciprocal: s is a positive
+    // e4m3 value (<=4-bit significand) and the e2m1 thresholds have <=3-bit
+    // significands, so s*threshold is exact in fp32; |x| is a bf16 value, so
+    // comparing |x| against s*threshold equals comparing RN(x/s) against the
+    // threshold (exhaustive check over all 65536 bf16 x 126 positive e4m3 scales:
+    // 0 mismatches, including inf/NaN).
+    float const t025 = __fmul_rn(s, 0.25f), t075 = __fmul_rn(s, 0.75f),
+                t125 = __fmul_rn(s, 1.25f), t175 = __fmul_rn(s, 1.75f),
+                t25 = __fmul_rn(s, 2.5f), t35 = __fmul_rn(s, 3.5f),
+                t50 = __fmul_rn(s, 5.0f);
+    auto qscaled = [&](float v) -> uint32_t {
+      uint32_t const uv = __float_as_uint(v), ab = uv & 0x7FFFFFFFu;
+      float const a = __uint_as_float(ab);
+      uint32_t const m = (uint32_t)(a > t025) + (uint32_t)(a >= t075) +
+                         (uint32_t)(a > t125) + (uint32_t)(a >= t175) +
+                         (uint32_t)(a > t25) + (uint32_t)(a >= t35) +
+                         (uint32_t)(a > t50);
+      return ((uv >> 28) & 8u) | (ab > 0x7F800000u ? 7u : m);
+    };
 #pragma unroll
     for (int k = 0; k < 8; k++) { // byte k: columns 2 k (low nibble), 2 k + 1
-      uint32_t const b = hop_e2m1_quant_div(x[2 * k], s, r) |
-                         (hop_e2m1_quant_div(x[2 * k + 1], s, r) << 4);
+      uint32_t const b = qscaled(x[2 * k]) | (qscaled(x[2 * k + 1]) << 4);
       q[k / 4] |= b << (8 * (k & 3));
     }
 #else

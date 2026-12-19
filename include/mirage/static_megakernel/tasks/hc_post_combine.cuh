@@ -405,18 +405,30 @@ __device__ HC_TASK_INLINE void
       }
     }
     float ea[HC][8];
+    // widen each residual word once (hc_bf16x2_to_f2: exact bit widening); process
+    // the two columns of a bf16x2 pair together, same multiply/add order per column.
 #pragma unroll
-    for (int j = 0; j < HC; j++) {
+    for (int q = 0; q < 4; q++) {
+      float rv[HC][2];
 #pragma unroll
-      for (int k = 0; k < 8; k++) {
-        float a = __fmul_rn(comb[0][j], __bfloat162float(
-                                     reinterpret_cast<__nv_bfloat16 const *>(&ru[0])[k]));
+      for (int i = 0; i < HC; i++) {
+        uint32_t const wv = q == 0 ? ru[i].x : q == 1 ? ru[i].y
+                           : q == 2 ? ru[i].z : ru[i].w;
+        float2 const f = hc_bf16x2_to_f2(wv);
+        rv[i][0] = f.x;
+        rv[i][1] = f.y;
+      }
+#pragma unroll
+      for (int j = 0; j < HC; j++) {
+        float a0 = __fmul_rn(comb[0][j], rv[0][0]);
+        float a1 = __fmul_rn(comb[0][j], rv[0][1]);
 #pragma unroll
         for (int i = 1; i < HC; i++) {
-          a = __fadd_rn(a, __fmul_rn(comb[i][j], __bfloat162float(
-                                         reinterpret_cast<__nv_bfloat16 const *>(&ru[i])[k])));
+          a0 = __fadd_rn(a0, __fmul_rn(comb[i][j], rv[i][0]));
+          a1 = __fadd_rn(a1, __fmul_rn(comb[i][j], rv[i][1]));
         }
-        ea[j][k] = a;
+        ea[j][2 * q] = a0;
+        ea[j][2 * q + 1] = a1;
       }
     }
 #endif
@@ -474,8 +486,10 @@ __device__ HC_TASK_INLINE void
     __syncwarp(); // (the stamping thread is back with its warp)
 #endif
 #pragma unroll
-    for (int k = 0; k < 8; k++) { // the 8 columns
-      s[k] = __bfloat162float(__float2bfloat16(s[k])); // the all-reduced bf16
+    for (int k2 = 0; k2 < 4; k2++) { // the 8 columns, packed pairs
+      float2 const f = hc_bf16x2_to_f2(hc_f2_to_bf16x2(s[2 * k2], s[2 * k2 + 1]));
+      s[2 * k2] = f.x; // the all-reduced bf16
+      s[2 * k2 + 1] = f.y;
     }
     if (v == HCP_V && !real) {
       HCP_MARK(20 + 2 * (pass + HCP_EXTRA_DRY))
@@ -555,30 +569,41 @@ __device__ HC_TASK_INLINE void
 #endif
 #pragma unroll
     for (int j = 0; j < HC; j++) {
-      uint4 ou;
-      __nv_bfloat16 *ob = reinterpret_cast<__nv_bfloat16 *>(&ou);
+      uint32_t ow[4];
+#if !HCP_EPI_EARLY
+      auto rik = [&](int i, int k) {
+        return __bfloat162float(
+            reinterpret_cast<__nv_bfloat16 const *>(&ru[i])[k]);
+      };
+#endif
 #pragma unroll
-      for (int k = 0; k < 8; k++) {
-        auto rik = [&](int i) {
-          return __bfloat162float(
-              reinterpret_cast<__nv_bfloat16 const *>(&ru[i])[k]);
-        };
+      for (int k2 = 0; k2 < 4; k2++) { // two columns a packed bf16x2 pair
+        int const k0 = 2 * k2, k1 = k0 + 1;
 #if HCP_EPI_EARLY
-        float const a = ea[j][k]; // formed before the wait: the same operations, the same order
+        float const v0 = __fadd_rn(__fmul_rn(post[j], s[k0]), ea[j][k0]);
+        float const v1 = __fadd_rn(__fmul_rn(post[j], s[k1]), ea[j][k1]);
 #else
-        float a = __fmul_rn(comb[0][j], rik(0));
+        float a0 = __fmul_rn(comb[0][j], rik(0, k0));
+        float a1 = __fmul_rn(comb[0][j], rik(0, k1));
 #pragma unroll
         for (int i = 1; i < HC; i++) {
-          a = __fadd_rn(a, __fmul_rn(comb[i][j], rik(i)));
+          a0 = __fadd_rn(a0, __fmul_rn(comb[i][j], rik(i, k0)));
+          a1 = __fadd_rn(a1, __fmul_rn(comb[i][j], rik(i, k1)));
         }
+        float const v0 = __fadd_rn(__fmul_rn(post[j], s[k0]), a0);
+        float const v1 = __fadd_rn(__fmul_rn(post[j], s[k1]), a1);
 #endif
-        ob[k] = __float2bfloat16(__fadd_rn(__fmul_rn(post[j], s[k]), a));
+        uint32_t const hw = hc_f2_to_bf16x2(v0, v1);
+        ow[k2] = hw;
         if constexpr (NORM) {
-          y[k] += pre[j] * __bfloat162float(ob[k]);
+          float2 const f = hc_bf16x2_to_f2(hw);
+          y[k0] += pre[j] * f.x;
+          y[k1] += pre[j] * f.y;
         }
       }
       if (real) {
-        *reinterpret_cast<uint4 *>(rout + ((size_t)t * HC + j) * H + c) = ou;
+        *reinterpret_cast<uint4 *>(rout + ((size_t)t * HC + j) * H + c) =
+            make_uint4(ow[0], ow[1], ow[2], ow[3]);
       }
       if (v == HCP_V && real) {
         HCP_MARK(10 + j) // timing build: the thread's stream j stored
@@ -595,10 +620,16 @@ __device__ HC_TASK_INLINE void
 #pragma unroll
       for (int k = 0; k < 8; k++) { // the squares of the fp32 sum
         ss += y[k] * y[k];
+      }
+#pragma unroll
+      for (int k2 = 0; k2 < 4; k2++) { // the bf16 roundings, packed pairs
+        uint32_t const hw = hc_f2_to_bf16x2(y[2 * k2], y[2 * k2 + 1]);
 #ifdef I1_BF16
-        reinterpret_cast<__nv_bfloat16 *>(&ybp)[k] = __float2bfloat16(y[k]);
+        reinterpret_cast<uint32_t *>(&ybp)[k2] = hw;
 #else
-        yb[k] = __bfloat162float(__float2bfloat16(y[k]));
+        float2 const f = hc_bf16x2_to_f2(hw);
+        yb[2 * k2] = f.x;
+        yb[2 * k2 + 1] = f.y;
 #endif
       }
     }
@@ -787,19 +818,22 @@ __device__ HC_TASK_INLINE void
       uint4 const gm = __ldg(reinterpret_cast<uint4 const *>(
           gamma + c)); // (I1c: prefetched at the task's start)
 #endif
-      __nv_bfloat16 const *gb = reinterpret_cast<__nv_bfloat16 const *>(&gm);
-      uint4 ou;
-      __nv_bfloat16 *ob = reinterpret_cast<__nv_bfloat16 *>(&ou);
+      uint32_t const *gw = reinterpret_cast<uint32_t const *>(&gm);
+      uint32_t ow[4];
 #pragma unroll
-      for (int k = 0; k < 8; k++) { // SGLang's fused norm: one rounding
+      for (int k2 = 0; k2 < 4; k2++) { // SGLang's fused norm: one rounding, packed pairs
 #ifdef I1_BF16
-        float const ybk = __bfloat162float(
-            reinterpret_cast<__nv_bfloat16 const *>(&ybp)[k]);
-        ob[k] = __float2bfloat16(ybk * rn * __bfloat162float(gb[k]));
+        float2 const yf = hc_bf16x2_to_f2(
+            reinterpret_cast<uint32_t const *>(&ybp)[k2]);
+        float2 const gf = hc_bf16x2_to_f2(gw[k2]);
+        ow[k2] = hc_f2_to_bf16x2(yf.x * rn * gf.x, yf.y * rn * gf.y);
 #else
-        ob[k] = __float2bfloat16(yb[k] * rn * __bfloat162float(gb[k]));
+        float2 const gf = hc_bf16x2_to_f2(gw[k2]);
+        ow[k2] = hc_f2_to_bf16x2(yb[2 * k2] * rn * gf.x,
+                                 yb[2 * k2 + 1] * rn * gf.y);
 #endif
       }
+      uint4 const ou = make_uint4(ow[0], ow[1], ow[2], ow[3]);
       if (real) {
         *reinterpret_cast<uint4 *>(x + (size_t)t * H + c) = ou;
 #ifdef HCP_WRITE_XQ

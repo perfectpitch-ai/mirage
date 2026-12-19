@@ -105,10 +105,10 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
       for (int i = 0; i < NI; i++) v[i] = ld16_relaxed(rb + 16 * i);
 #pragma unroll
       for (int i = 0; i < NI; i++) {
-        float2 const f0 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&v[i].x)),
-                     f1 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&v[i].y)),
-                     f2 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&v[i].z)),
-                     f3 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&v[i].w));
+        float2 const f0 = hc_bf16x2_to_f2(v[i].x),
+                     f1 = hc_bf16x2_to_f2(v[i].y),
+                     f2 = hc_bf16x2_to_f2(v[i].z),
+                     f3 = hc_bf16x2_to_f2(v[i].w);
         s += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
              f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
       }
@@ -121,14 +121,10 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
 #pragma unroll 1
     for (int i = 0; i < (HC * H) / 256 / 8; i++) {
       uint4 const v = ld16_relaxed(rb + 16 * i);
-      float2 const f0 = __bfloat1622float2(
-                       *reinterpret_cast<__nv_bfloat162 const *>(&v.x)),
-                   f1 = __bfloat1622float2(
-                       *reinterpret_cast<__nv_bfloat162 const *>(&v.y)),
-                   f2 = __bfloat1622float2(
-                       *reinterpret_cast<__nv_bfloat162 const *>(&v.z)),
-                   f3 = __bfloat1622float2(
-                       *reinterpret_cast<__nv_bfloat162 const *>(&v.w));
+      float2 const f0 = hc_bf16x2_to_f2(v.x),
+                   f1 = hc_bf16x2_to_f2(v.y),
+                   f2 = hc_bf16x2_to_f2(v.z),
+                   f3 = hc_bf16x2_to_f2(v.w);
       s += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
            f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
     }

@@ -260,3 +260,29 @@ Metric switched to profile 24-block **mean** host_wall_ms (primary), with elapse
   - result: profile **mean 6.6933 ms (NEW BEST, -26.6 us vs opt38, -96.3 us vs opt26b)**; median 6.6926; elapsed/blk 6.7396; runlog mean 6.7145; bit-exact 48-block/dumps all pass. ~672 tok/s effective (E=4.646).
 - Failures recorded: `opt31 RESET_FILL_GRID=64` hang; `opt34c` draft micro bundle hang at precapture (integration bugs fixed for DTensor dtype assert and FusedDraftKvWriter x_q grid fallback; still hung, cause not isolated, bundle disabled); graph-pdl tail+verify merge only hooks/helper not wired; graph-headmerge NaN fixed with `DSV41_DRAFT_HEAD_MERGE=1` but merging head into tail is net +10 us (head 12 us hidden under post) so not enabled; fixed n=6 post graph not bit-exact.
 - 10-agent attention audit launched: moonshot memo says attention raw CUPTI sum 3.742 ms/block, incremental critical path 3.020 ms, real bytes ~1.51 GB/rank/block => true HBM floor 0.69 ms (5.4x gap); top moonshots WGMMA-prepacked projection core (-1.0..-1.4 ms raw), L2 prefetch + TP8 sharding replicated stages (-0.8..-1.3 ms raw), token-batched indexer/sparse + parallel topk (-0.3..-0.5 ms); honest <1ms is stretch, best-of-breed ~1.2-1.8 ms raw (~0.9-1.4 ms incremental).
+
+## 2026-12-19 round 7: opt41 — attention agent bit-exact bundle (BIG WIN: mean 6.4623 ms, 678.6 tok/s)
+
+opt41 = opt39c + bit-exact patches from the 10-agent attention audit (fresh cache r40, HT=4):
+- attn-sass `all-safe.patch` (gemm_fp8 prefetch loop roll, sparse dequant const hoist, indexer_topk select/fill/compact, indexer_score pageloop/prmt-hoist, compressor single-expf, ckv_post threshold quant, hc_post/coef/pre packed bf16)
+- attn-persist `01_sparse_target_pad_skip` + `02_deferred_pdl_wait_prefill` (`DSV41_DEFER_PDL_WAIT=1`) + `03_late_weight_l2_prefetch` (`DSV41_STATIC_PREFETCH_MB=12 DSV41_STATIC_PREFETCH_LATE=1`)
+- attn-sched `01_attn_grid_splits` with **bit-exact `CMP_SPLIT64=1` only** (numeric K-splits WO_A_PARTS/WKV_PARTS/WQ_A_PARTS NOT enabled)
+- attn-kv `04_indexer_score_stage_pipe` + `03_compress_prefetch_pass_skip`
+- rest = opt39c best env (Markov token cache, SLOG=0, writer fused, KV plane, WOA_16X2, HEFT, RESET_MERGE_FILL, TAIL_ENG_PACK=2).
+
+Results (48-block, profile 24-block):
+| metric | opt39c | opt41 | delta |
+|---|---:|---:|---:|
+| profile median | 6.6926 ms | **6.4540 ms** | **−238.6 µs** |
+| profile mean | 6.6933 ms | **6.4623 ms** | **−231.0 µs** |
+| elapsed/blocks | 6.7396 ms | **6.5085 ms** | −231.1 µs |
+| runlog mean | 6.7145 ms | **6.4878 ms** | −226.7 µs |
+| tokens/s (24blk) | 655.3 | **678.6** | +23.3 tok/s (+3.6%) |
+| min/max host_wall | 6.385/6.819 | 6.198/6.585 | — |
+
+Bit-exact gate: spec_blocks.json True, spec_output_ids.json True (228 emitted), 8425 dump md5 0 diff vs opt39c. **ACCEPTED — current best.**
+
+Negative results in round 7:
+- opt40c (attn-sparse full: HT=8 + DSV41_SA_NOSPLIT=1 + DSV41_SA_QCNT=1): **incorrect AND slow** — emitted 233 tokens vs 228, spec_output_ids/spec_blocks differ, diverged from golden mid-sequence, per-block 10.19 ms avg, 568 tok/s. Reverted. Integrations fixed along the way (patch had count_slots param placed in gemm_tile_layer and undefined output_mxfp8) but HT=8+NOSPLIT/QCNT has a real correctness/perf bug; only isolate single pieces at HT=4 in future.
+- attn-wgmma: no-go (SASS shows F2FP/scale issue-bound; WGMMA saving <=0.02-0.08 ms realistic; M=6/m16 tile already); attn-kv: KV traffic mostly hidden (ceiling 0.02-0.06 ms); attn-approx: golden354 fragile (4 ties <=0.125; ~0.02 logit noise ~2 flips); attn-sched: realistic scheduling stack -0.35..-0.65 ms, <1ms not reachable by scheduling; attn-moonshot/persist: <1ms needs all-layer persistent + further ~2x kernel latency cuts or lossy changes.
+- All 10 attention agent memos under local agents/attn-*.md; top remaining candidates: numeric K-splits WO_A_PARTS=4/WKV_PARTS=4/WQ_A_PARTS=5 (model -0.29 ms, golden/emitted-token gate), attn-proj M=64 gemm_fp8 tasks (-0.10-0.16 ms), indexer restricted topk (-32..60 µs exact), sparse NOSPLIT isolated at HT=4 after fix, deferred H1 xflag (-0.05-0.15 ms), attn-persist/L2 prefetch sweeps, persistent/WGMMA-long rewrites.

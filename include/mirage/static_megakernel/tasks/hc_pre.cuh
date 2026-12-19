@@ -32,6 +32,17 @@ __device__ __forceinline__ float4 f4_shfl_xor(float4 a, int o) {
                      __shfl_xor_sync(0xffffffffu, a.z, o),
                      __shfl_xor_sync(0xffffffffu, a.w, o));
 }
+// bf16x2 bits -> two fp32: exact widening (low half << 16, high half masked in
+// place), two instructions instead of the PRMT+shift sequence ptxas uses for
+// scalar __bfloat162float on sm90. Bit-identical for every bf16 bit pattern.
+__device__ __forceinline__ float2 hc_bf16x2_to_f2(uint32_t w) {
+  return make_float2(__uint_as_float(w << 16), __uint_as_float(w & 0xFFFF0000u));
+}
+// two fp32 -> bf16x2 bits: one packed RN conversion (low = a, high = b)
+__device__ __forceinline__ uint32_t hc_f2_to_bf16x2(float a, float b) {
+  __nv_bfloat162 const h = __floats2bfloat162_rn(a, b);
+  return *reinterpret_cast<uint32_t const *>(&h);
+}
 
 constexpr int HC_COEF = 32; // floats of a token's coefficients: pre [HC], then
                             // (z of) post [HC] and comb [HC][HC] (row i = from
@@ -273,11 +284,10 @@ __device__ __forceinline__ void hc_pre_task(float const *mix,
     float const pi = coef_s[i];
 #pragma unroll
     for (int k8 = 0; k8 < PER / 8; k8++) {
-      __nv_bfloat162 const *b =
-          reinterpret_cast<__nv_bfloat162 const *>(&r[i][k8]);
+      uint32_t const *b = reinterpret_cast<uint32_t const *>(&r[i][k8]);
 #pragma unroll
       for (int k = 0; k < 4; k++) {
-        float2 const f = __bfloat1622float2(b[k]);
+        float2 const f = hc_bf16x2_to_f2(b[k]);
         y[8 * k8 + 2 * k] += pi * f.x;
         y[8 * k8 + 2 * k + 1] += pi * f.y;
       }
@@ -287,7 +297,12 @@ __device__ __forceinline__ void hc_pre_task(float const *mix,
   for (int k = 0; k < PER; k++) { // SGLang's fused norm: the squares of the
                                   // fp32 sum
     ss += y[k] * y[k];
-    y[k] = __bfloat162float(__float2bfloat16(y[k]));
+  }
+#pragma unroll
+  for (int k2 = 0; k2 < PER / 2; k2++) { // the bf16 roundings, packed pairs
+    float2 const f = hc_bf16x2_to_f2(hc_f2_to_bf16x2(y[2 * k2], y[2 * k2 + 1]));
+    y[2 * k2] = f.x;
+    y[2 * k2 + 1] = f.y;
   }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) {
@@ -305,16 +320,14 @@ __device__ __forceinline__ void hc_pre_task(float const *mix,
   float const rn = rsqrtf(tot / (float)H + norm_eps);
 #pragma unroll
   for (int k8 = 0; k8 < PER / 8; k8++) {
-    __nv_bfloat162 const *g2 = reinterpret_cast<__nv_bfloat162 const *>(&gm[k8]);
+    uint32_t const *g2 = reinterpret_cast<uint32_t const *>(&gm[k8]);
     uint4 ou;
     uint32_t *ow = reinterpret_cast<uint32_t *>(&ou);
 #pragma unroll
     for (int k = 0; k < 4; k++) { // SGLang's fused norm: one rounding
-      float2 const gv = __bfloat1622float2(g2[k]);
-      __nv_bfloat162 const v = __floats2bfloat162_rn(
-          y[8 * k8 + 2 * k] * rn * gv.x,
-          y[8 * k8 + 2 * k + 1] * rn * gv.y);
-      ow[k] = *reinterpret_cast<uint32_t const *>(&v);
+      float2 const gv = hc_bf16x2_to_f2(g2[k]);
+      ow[k] = hc_f2_to_bf16x2(y[8 * k8 + 2 * k] * rn * gv.x,
+                              y[8 * k8 + 2 * k + 1] * rn * gv.y);
     }
     *reinterpret_cast<uint4 *>(x + (size_t)t * H + c0 + 8 * k8) = ou;
   }

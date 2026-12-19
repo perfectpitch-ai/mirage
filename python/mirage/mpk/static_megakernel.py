@@ -327,7 +327,8 @@ class StaticMegakernel(PersistentKernel):
         return end, hello, offsets, sizes
 
     def l2_prefetch_weights(self, budget_mb: float = 64.0,
-                            stop_at: tuple = ("kda_decode", "sparse_mla", "scaled_moe_experts")) -> int:
+                            stop_at: tuple = ("kda_decode", "sparse_mla", "scaled_moe_experts"),
+                            after: tuple = None) -> int:
         """STATIC_L2_PREFETCH (core.cuh kernel_begin): the layer's first GEMMs' weights (gemm_tile's weight, scaled_gemm_tile's
         weight and its scales, gemm_fp8_tile's weight and its scales; graph inputs) in graph order, those before the first node
         of a kind in stop_at (the
@@ -341,8 +342,13 @@ class StaticMegakernel(PersistentKernel):
         nodes = graph_nodes(self)
         size = {bfloat16: 2, float16: 2, float32: 4, int32: 4, int64: 8, uint8: 1}
         seen, total, self._prefetch = set(), 0, []
+        started = after is None
         for n in nodes:
-            if n.name in stop_at:
+            if not started:
+                if n.name in after:
+                    started = True
+                continue
+            if after is None and n.name in stop_at:
                 break
             ws = {"gemm_tile": n.inputs[1:2], "scaled_gemm_tile": n.inputs[1:3],
                   "gemm_fp8_tile": n.inputs[1:3]}.get(n.name, [])

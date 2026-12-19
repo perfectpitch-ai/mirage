@@ -686,6 +686,17 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
   // that set and has ended (one launch per step); the tasks read this launch's
   // set through the generated kernel's gp (the second G, a kernel parameter)
   reset_next_set(g, sm_id, gridDim.x);
+#if defined(STATIC_RESET_IN_KERNEL) && defined(STATIC_L2_PREFETCH)
+  // (v-layer-fusion nbar_pdl_l2_prefetch_core) NBAR + PDL: this CTA was launched early on an SM freed during
+  // the previous kernel's tail and blocks at griddepcontrol.wait below for that tail to drain. Spend that
+  // window on fire-and-forget L2 prefetches of this layer's weights (no arrive-wait, no claim counter).
+  if (threadIdx.x == 0) {
+    for (unsigned long long b = (unsigned long long)sm_id; b < g.pf.nb;
+         b += (unsigned long long)gridDim.x) {
+      pf_batch(g.pf, b);
+    }
+  }
+#endif
   if (threadIdx.x == 0) {
     g.stamps[sm_id * NSTAMP + STAMP_START] = t_start;
     *g.start_barrier = gtime();
@@ -877,12 +888,14 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
   }
   __syncthreads();
 #else
+#ifndef STATIC_DEFER_PDL_WAIT
   if (threadIdx.x == 0) {
     asm volatile("griddepcontrol.wait;" ::
                      : "memory"); // PDL: from here on the previous kernel's
                                   // output is read
   }
   __syncthreads();
+#endif
 #endif
 #endif
   L.gl = 0;
@@ -994,6 +1007,25 @@ __device__ __forceinline__ void x_flag_store(G const &g, int task) {
                  "r"(x_gen_s)
                  : "memory");
   }
+}
+#endif
+
+#ifdef STATIC_DEFER_PDL_WAIT
+// (attn-persist) deferred PDL wait: the CTA enters its first task before the
+// previous grid has drained. A task that is marked pre-wait safe (a GEMM whose
+// loader issues its weight TMA stages, and their L2 prefetches, before
+// griddepcontrol.wait) calls pdl_wait_task() on the loader thread after its
+// weight prefill and before any activation/counter read. Every other task is
+// preceded by pdl_wait_cta() (thread 0 waits, then a CTA barrier), exactly as
+// kernel_begin did. The weight loads overlap the previous kernel's tail.
+__device__ __forceinline__ void pdl_wait_task() {
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+}
+__device__ __forceinline__ void pdl_wait_cta() {
+  if (threadIdx.x == 0) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+  }
+  __syncthreads();
 }
 #endif
 

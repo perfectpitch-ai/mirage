@@ -275,7 +275,9 @@ def header_code(pk, nodes: Dict[str, dict], num_gpus: int, num_lists: int, profi
             "// the kernel-wide sizes (config.cuh): tokens per step and GPUs (the graph's: StaticMegakernel.tokens, num_gpus), SMs (the",
             "// schedules' task lists per GPU)",
             f"#define STATIC_TOKENS {pk.tokens}", f"#define STATIC_GPUS {num_gpus}", f"#define STATIC_SMS {num_lists}",
-            f"#define STATIC_MIN_BLOCKS {int(os.environ.get('DSV41_STATIC_MIN_BLOCKS', '1'))}", ""] + (
+            f"#define STATIC_MIN_BLOCKS {int(os.environ.get('DSV41_STATIC_MIN_BLOCKS', '1'))}"] + (
+            ["#define STATIC_DEFER_PDL_WAIT 1   // (attn-persist) defer griddepcontrol.wait behind weight prefill",
+             ""] if os.environ.get("DSV41_DEFER_PDL_WAIT", "") not in ("", "0") else [""]) + (
             # the polls' sleep between rounds (runtime.cuh poll_pause): a layer of few tasks and short chains waits 0 (spin);
             # StaticMegakernel.poll_ns (None: runtime.cuh's defaults). cnt_poll_ns / data_poll_ns override the two
             # macros separately (vopt-sched; default: both from poll_ns).
@@ -369,6 +371,30 @@ def smem_code(nodes: Dict[str, dict], name="STATIC_SMEM_BYTES", *, helper=True) 
                     f'static_assert({name} <= 227 * 1024, "the dynamic shared memory of one SM");', ""]
 
 
+def pdl_prewait_safe(node: dict) -> bool:
+    """(attn-persist, DSV41_DEFER_PDL_WAIT) a node whose task may enter before
+    griddepcontrol.wait: its loader issues the weight TMA stages / L2 prefetches
+    (static memory only) and then calls pdl_wait_task() before the first
+    activation, counter, or cross-kernel read. Only the standard non-fused
+    gemm_fp8_tile path (params {mode, K, N, G[, W]} with mode slots, or
+    {..., W, F=0}) and the non-polled gemm_tile path (params {mode, K, N, 0} with
+    a produced activation) are covered; everything else waits before the task."""
+    name = node["name"]
+    p = node.get("params") or []
+    ins = node.get("inputs") or []
+    if not ins or not isinstance(ins[0], dict):
+        return False   # graph-input activation: read the previous kernel
+    if name == "gemm_fp8_tile":
+        if p[:1] != [0]:
+            return False
+        if len(p) in (4, 5):
+            return True
+        return len(p) == 6 and p[5] == 0
+    if name == "gemm_tile":
+        return len(p) == 4 and p[0] == 0 and p[3] == 0
+    return False
+
+
 def case_code(idx: str, node: dict) -> str:
     """One node's case in the kernel loop. A node whose task type has a dry pass (its layer's `dry`): the task function gets
     `warm` last: false for the node's first task on this SM (its code is not in the instruction cache yet: the task first runs
@@ -445,10 +471,23 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_ke
                      f"__device__ __constant__ int {name}_lists[] = {{{', '.join(map(str, slot_lists))}}};")
     lines += [f"  bool warm_{idx} = {'true' if node['name'] in NO_DRY_TASKS else 'false'};   // a task of node {idx} ran on this SM: its code is in the instruction cache"
               for idx, node in sorted(nodes.items(), key=lambda kv: int(kv[0])) if node["dry"]]
+    defer_pdl = os.environ.get("DSV41_DEFER_PDL_WAIT", "") not in ("", "0")
+    if defer_pdl:
+        safe = [idx for idx, node in nodes.items() if pdl_prewait_safe(node)]
+        lines += ["  // (attn-persist) nodes whose task body calls pdl_wait_task() after its weight prefill",
+                  "  auto pdl_wait_needed = [](int node) {",
+                  "    switch (node) {"]
+        if safe:
+            lines += [f"      case {i}: return false;" for i in safe]
+        lines += ["      default: return true;", "    }", "  };"]
     lines += [
              "  for (int ti = 0; ti < static_mk::MAX_TASKS_PER_SM; ti++) {",
              "    StaticTask const tk = my[ti];",
              "    if (tk.node < 0) break;"]
+    if defer_pdl:
+        lines += ["#ifdef STATIC_DEFER_PDL_WAIT",
+                  "    if (pdl_wait_needed(tk.node)) static_mk::pdl_wait_cta();",
+                  "#endif"]
     if stage_filter is not None:
         op = ">=" if not resume else "<="
         lines.append(f"    if (tk.node {op} {stage_filter}) continue;")

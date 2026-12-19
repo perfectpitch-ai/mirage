@@ -1642,7 +1642,16 @@ __device__ __forceinline__ int issue_job(TileJob const &j,
 #if STATIC_HOPPER
   // whole warp (all 32 lanes call it): mma.sync bf16, 128-B swizzled tiles
   constexpr int MT = ROWS / 16;
-  int const lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+  int const lane = threadIdx.x & 31;
+  // (attn-sass) ldmatrix fragments: lanes 0-7/8-15/16-23/24-31 address the four
+  // 8x8 b16 matrices of an m16 x k16 tile: rows 0-7 / 8-15 x 16-B chunks
+  // (2k, 2k+1) of the 128-B swizzled row; B x2 uses lanes 0-15 (its lanes
+  // 16..31 addresses are ignored). Same words as the scalar hop_ld_u32 loads.
+  int const jA = (lane >> 3) & 3, r8 = lane & 7, jB = jA & 1;
+  uint32_t const aRow = (uint32_t)(((jA & 1) * 8 + r8) * 128);
+  uint32_t const aSwz = (uint32_t)((jA >> 1) ^ r8) << 4;
+  uint32_t const bRow = (uint32_t)r8 * 128;
+  uint32_t const bSwz = (uint32_t)(jB ^ r8) << 4;
   float acc[MT][4] = {};
   for (int s = 0; s < j.nst; s++, g++) {
     bool const mine = (s & 1) == iss;
@@ -1657,28 +1666,23 @@ __device__ __forceinline__ int issue_job(TileJob const &j,
       continue;
     }
     uint32_t const wst = base + st * FSTAGE, ast = base + st * FSTAGE + W_STAGE;
-    // vrf-bf16-post #1: roll the at/k loops so one 128x128 bf16 stage is a
-    // small loop (~34 LDS + 8 HMMA per k16) instead of a fully unrolled 272
-    // LDS + 64 HMMA basic block; the m loop stays unrolled (acc in registers).
-    // Same (s, at, k, m) loads and MMA order: bit-identical.
-#pragma unroll 1
+    // (attn-sass 01b) fully unroll at/k with the ldmatrix loads: one 128x128
+    // bf16 stage is ~72 LDSM + 64 HMMA + address (the m offsets are immediate);
+    // more ILP than the rolled form, code ~2.5 KB per gemm_tile node.
+#pragma unroll
     for (int at = 0; at < 2; at++) { // two K 64 halves (ROWS x 128 B weight,
                                      // TW x 128 B activation)
       uint32_t const wp = wst + at * ROWS * 128, ap = ast + at * (TW * 128);
-#pragma unroll 1
+#pragma unroll
       for (int k = 0; k < 4; k++) { // 4 k16 steps
-        int const kb = k * 16;      // bf16 column offset in the row
-        uint32_t const b[2] = {
-            hop_ld_u32(hop_swz_addr(ap, gid, (kb + 2 * tig) * 2)),
-            hop_ld_u32(hop_swz_addr(ap, gid, (kb + 8 + 2 * tig) * 2))};
+        // k-th 32-B pair of 16-B chunks in the 128-B row: (k << 5) bytes
+        uint32_t const kw = (uint32_t)(k << 5);
+        uint32_t b[2];
+        hop_ldsm_x2(ap + bRow + (bSwz ^ kw), b);
 #pragma unroll
         for (int m = 0; m < MT; m++) {
-          int const r0 = m * 16 + gid, r1 = r0 + 8;
-          uint32_t const a[4] = {
-              hop_ld_u32(hop_swz_addr(wp, r0, (kb + 2 * tig) * 2)),
-              hop_ld_u32(hop_swz_addr(wp, r1, (kb + 2 * tig) * 2)),
-              hop_ld_u32(hop_swz_addr(wp, r0, (kb + 8 + 2 * tig) * 2)),
-              hop_ld_u32(hop_swz_addr(wp, r1, (kb + 8 + 2 * tig) * 2))};
+          uint32_t a[4];
+          hop_ldsm_x4(wp + aRow + (uint32_t)(m * 16 * 128) + (aSwz ^ kw), a);
           hop_mma_bf16(acc[m], a, b[0], b[1]);
         }
       }

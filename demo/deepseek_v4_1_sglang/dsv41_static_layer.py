@@ -163,8 +163,17 @@ def _install_l2_prefetch(mb: float) -> None:
             # and leaves the 43 MB behind the core -- the part that is actually read slowly -- go straight to HBM.
             # The reason the original cut it there is that in-flight prefetch takes bandwidth from the previous
             # kernel's tail; at B=1 that tail is idle, which is what this trades on.
-            _stop = () if os.environ.get("DSV41_STATIC_PREFETCH_ALL") else ("sparse_attn", "swiglu_moe_experts")
-            n = self.l2_prefetch_weights(_PF["mb"], stop_at=_stop)
+            _late = os.environ.get("DSV41_STATIC_PREFETCH_LATE", "") not in ("", "0")
+            if _late:
+                # (attn-persist) prefetch the weights AFTER the core: wo_a/wo_b/hc_fn_w of an
+                # attention layer (or the shared/post GEMMs behind the experts), which the
+                # first SMs cannot prefill through their own loader. They land in L2 while
+                # the previous kernel's tail drains (NBAR + pdl prefetch) or while the core
+                # (sparse_attn / swiglu_moe_experts) runs.
+                n = self.l2_prefetch_weights(_PF["mb"], stop_at=(), after=("sparse_attn", "swiglu_moe_experts"))
+            else:
+                _stop = () if os.environ.get("DSV41_STATIC_PREFETCH_ALL") else ("sparse_attn", "swiglu_moe_experts")
+                n = self.l2_prefetch_weights(_PF["mb"], stop_at=_stop)
         except Exception:      # (a graph with neither core: nothing to stop at)
             n = 0
         _PF["bytes"] += n

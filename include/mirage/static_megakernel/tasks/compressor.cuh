@@ -105,7 +105,6 @@ __device__ __forceinline__ void compressor_task(float const *part,
       int const slot = p % R;
       // the framework's ring: row (request slot) R + p % R holds kv | score
       float *const st0 = state + (size_t)req[t] * R * 2 * D;
-      float kv_o[8], sc_o[8]; // the other slot (an earlier launch wrote it)
 #ifdef SA_SHARED_RING
       // (rebuild 2026-12-10, 13.ar.275) A VERIFY'S ROWS ARE CONSECUTIVE POSITIONS OF ONE REQUEST: the firing row's
       // pooling reads the slot the row BEFORE it wrote, in an earlier task of THIS launch. The ring KV only needed
@@ -125,24 +124,6 @@ __device__ __forceinline__ void compressor_task(float const *part,
       // token s copy. Without it (serving), from this row s own copy -- the ring semantics, unchanged: row 0 s
       // "previous" is copy 0, the committed ring, so the same-copy read is right for it too.
       float *const st_o = (prev != nullptr) ? state + (size_t)prev[t] * R * 2 * D : st0;
-      if (fires) {
-        float4 const *a =
-            reinterpret_cast<float4 const *>(st_o + (1 - slot) * 2 * D + c);
-        float4 const *b =
-            reinterpret_cast<float4 const *>(st_o + (1 - slot) * 2 * D + D + c);
-#pragma unroll
-        for (int h = 0; h < 2; h++) {
-          float4 const u = a[h], v = b[h];
-          kv_o[4 * h] = u.x;
-          kv_o[4 * h + 1] = u.y;
-          kv_o[4 * h + 2] = u.z;
-          kv_o[4 * h + 3] = u.w;
-          sc_o[4 * h] = v.x;
-          sc_o[4 * h + 1] = v.y;
-          sc_o[4 * h + 2] = v.z;
-          sc_o[4 * h + 3] = v.w;
-        }
-      }
       float4 *const ka = reinterpret_cast<float4 *>(st0 + slot * 2 * D + c);
       float4 *const sa = reinterpret_cast<float4 *>(st0 + slot * 2 * D + D + c);
       ka[0] = make_float4(kv[0], kv[1], kv[2], kv[3]);
@@ -150,14 +131,34 @@ __device__ __forceinline__ void compressor_task(float const *part,
       sa[0] = make_float4(sc[0], sc[1], sc[2], sc[3]);
       sa[1] = make_float4(sc[4], sc[5], sc[6], sc[7]);
       if (fires) { // slot 1 is this step's (p odd), slot 0 the step before's
+        float4 const *const a =
+            reinterpret_cast<float4 const *>(st_o + (1 - slot) * 2 * D + c);
+        float4 const *const b =
+            reinterpret_cast<float4 const *>(st_o + (1 - slot) * 2 * D + D + c);
 #pragma unroll
-        for (int k = 0; k < 8; k++) {
-          float const k0 = kv_o[k], k1 = kv[k], s0 = sc_o[k], s1 = sc[k];
-          float const m = fmaxf(s0, s1);
-          float const e0 = expf(__fsub_rn(s0, m)), e1 = expf(__fsub_rn(s1, m));
-          float const sum = __fadd_rn(e0, e1);
-          x[k] = bf16r(__fadd_rn(__fmul_rn(k0, __fdiv_rn(e0, sum)),
-                                 __fmul_rn(k1, __fdiv_rn(e1, sum))));
+        for (int h = 0; h < 2; h++) {
+          // (vopt-attn2) one half's previous-slot 8 floats at a time: their live
+          // range no longer crosses the state stores/softmax (was 8 STL.64 +
+          // 16 LDL spills); the reads are disjoint from the slot just stored.
+          float4 const u = a[h], v = b[h];
+          float const k0[4] = {u.x, u.y, u.z, u.w};
+          float const s0v[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            int const k = 4 * h + j;
+            float const k1 = kv[k], s0 = s0v[j], s1 = sc[k];
+            // (vopt-attn2) finite s0/s1: expf(s0-m) + expf(s1-m) has one
+            // argument +-0 (expf = 1) and the other -|s0-s1|, so one expf
+            // suffices; e0/e1 and the add order are identical bit for bit.
+            float const d = __fsub_rn(s0, s1);
+            float const elo = expf(-fabsf(d));
+            bool const ge = s0 >= s1;
+            float const e0 = ge ? 1.0f : elo;
+            float const e1 = ge ? elo : 1.0f;
+            float const sum = __fadd_rn(e0, e1);
+            x[k] = bf16r(__fadd_rn(__fmul_rn(k0[j], __fdiv_rn(e0, sum)),
+                                   __fmul_rn(k1, __fdiv_rn(e1, sum))));
+          }
         }
       }
     }

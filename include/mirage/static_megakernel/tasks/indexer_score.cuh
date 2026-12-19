@@ -160,9 +160,19 @@ constexpr int IS_KROW = IX_HD / 2;
 constexpr int IS_KSC = IX_PAGE * (IX_ROW - IX_HD / 2);
 constexpr int IS_KPG = IX_PAGE * IX_ROW;
 #endif
+// (IS_STAGE_PIPE, default on for the Hopper path) stage the index K pages one 256-position half
+// (2 pages) ahead into two ping-pong buffers at IS_OFF_K, instead of the whole chunk at once: the
+// cp.async transfer and its issue overlap the previous half's compute, and the K staging area
+// shrinks from ch/128 pages to 4 pages (w lives after the 4 pages). Same pages, bytes, arithmetic.
+// -DIS_STAGE_PIPE=0 restores the whole-chunk staging.
+#ifndef IS_STAGE_PIPE
+#define IS_STAGE_PIPE 1
+#endif
 // then w [32] fp32
 __host__ __device__ constexpr int is_off_w(int ch) {
-#if !defined(IS_TCGEN05) && IS_KPAD
+#if IS_STAGE_PIPE && !defined(IS_TCGEN05)
+  return IS_OFF_K + (ch / IX_PAGE < 4 ? 4 : ch / IX_PAGE) * IS_KPG;
+#elif !defined(IS_TCGEN05) && IS_KPAD
   return IS_OFF_K + (ch / IX_PAGE) * IS_KPG;
 #else
   return IS_OFF_K + ch * IX_ROW;
@@ -286,37 +296,95 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
         __syncthreads();
       }
     }
+#if !defined(IS_TCGEN05) && IS_STAGE_PIPE
+    // (IS_STAGE_PIPE) stage one half (2 pages = 256 positions) into the ping-pong buffer at
+    // kr + (hh & 1) * 2 * IS_KPG: per page the 512 data chunks are exactly two per thread and the
+    // 32 scale chunks are one per lane of warp 0, a flat loop with no per-chunk div/mod. Every
+    // thread commits one cp.async group per half.
+    uint32_t const stage_base = su32(sm + IS_OFF_K);
+    int const *const pt_base = pages + (size_t)t * (CAP / IX_PAGE) + k0 / IX_PAGE;
+    auto stage_half = [&](int const hh) {
+      uint32_t const b = stage_base + (uint32_t)(((hh & 1) * 2) * IS_KPG);
+      int const *const pth = pt_base + 2 * hh;
+#pragma unroll
+      for (int pg_i = 0; pg_i < 2; ++pg_i) {
+        unsigned char const *const page =
+            kc + (size_t)pth[pg_i] * IX_PAGE * IX_ROW;
+        uint32_t const db = b + (uint32_t)(pg_i * IS_KPG);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          int const cc = tid + 256 * k; // 0 .. 511 data chunks
+#if IS_KPAD
+          int const row = cc >> 2, c4 = cc & 3;
+          uint32_t const d = db + (uint32_t)(row * IS_KROW + c4 * 16);
+#else
+          uint32_t const d = db + (uint32_t)(16 * cc);
+#endif
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(d),
+                       "l"(page + 16 * cc)
+                       : "memory");
+        }
+        if (tid < 32) { // the page's 32 scale chunks (512 .. 543), warp 0
+          int const cc = 512 + tid;
+#if IS_KPAD
+          uint32_t const d = db + (uint32_t)(IX_PAGE * IS_KROW + tid * 16);
+#else
+          uint32_t const d = db + (uint32_t)(16 * cc);
+#endif
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(d),
+                       "l"(page + 16 * cc)
+                       : "memory");
+        }
+      }
+      asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    stage_half(0);
+#else
     {
       uint32_t const dst = su32(sm + IS_OFF_K);
-      constexpr int PG16 = IX_PAGE * IX_ROW / 16; // a page's 16-B chunks
+      constexpr int PG16 = IX_PAGE * IX_ROW / 16; // a page's 16-B chunks (544)
       int const *const pt = pages + (size_t)t * (CAP / IX_PAGE) + k0 / IX_PAGE;
+      // (vopt-attn2) one iteration per 128-position page: one pt[pg_i] load per
+      // page; each thread's chunk offsets and shared destinations are hoisted
+      // (chunks tid, tid + 256, and one rotating 16-B scale chunk
+      // 512 + (tid & 31) on pages pg_i % 8 == tid >> 5; the 32 extra chunks per
+      // page are spread over all 8 warps). Same bytes, destinations and commit group.
+      auto is_dst_off = [](int cc) -> uint32_t {
 #if !defined(IS_TCGEN05) && IS_KPAD
-      constexpr int RCH = (IX_HD / 2) / 16; // 16-B chunks per data row (4)
-      for (int i = tid; i < nh * 2 * PG16; i += 256) {
-        int const pg_i = i / PG16, cc = i - pg_i * PG16;
+        constexpr int RCH = (IX_HD / 2) / 16; // 16-B chunks per data row (4)
+        return cc < IX_PAGE * RCH
+                   ? (uint32_t)((cc / RCH) * IS_KROW + (cc % RCH) * 16)
+                   : (uint32_t)(IX_PAGE * IS_KROW + (cc - IX_PAGE * RCH) * 16);
+#else
+        return (uint32_t)(16 * cc);
+#endif
+      };
+      uint32_t const d0 = dst + is_dst_off(tid);
+      uint32_t const d1 = dst + is_dst_off(tid + 256);
+      int const cc2 = 512 + (tid & 31);
+      uint32_t const d2 = dst + is_dst_off(cc2);
+      int const er = tid >> 5;
+      int const npg = nh * 2;
+#pragma unroll 1
+      for (int pg_i = 0; pg_i < npg; ++pg_i) {
         unsigned char const *const page =
             kc + (size_t)pt[pg_i] * IX_PAGE * IX_ROW;
-        int const dst_off =
-            cc < IX_PAGE * RCH
-                ? (cc / RCH) * IS_KROW + (cc % RCH) * 16
-                : IX_PAGE * IS_KROW + (cc - IX_PAGE * RCH) * 16;
-        asm volatile(
-            "cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst + (uint32_t)(pg_i * IS_KPG) + (uint32_t)dst_off),
-            "l"(page + 16 * cc)
-            : "memory");
+        uint32_t const dp = (uint32_t)pg_i * (uint32_t)IS_KPG;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                     ::"r"(d0 + dp), "l"(page + 16 * tid)
+                     : "memory");
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                     ::"r"(d1 + dp), "l"(page + 16 * (tid + 256))
+                     : "memory");
+        if ((pg_i & 7) == er) {
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                       ::"r"(d2 + dp), "l"(page + 16 * cc2)
+                       : "memory");
+        }
       }
-#else
-      for (int i = tid; i < nh * 2 * PG16; i += 256) {
-        unsigned char const *src =
-            kc + (size_t)pt[i / PG16] * IX_PAGE * IX_ROW + (i % PG16) * 16;
-        asm volatile(
-            "cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst + 16 * i),
-            "l"(src)
-            : "memory");
-      }
-#endif
       asm volatile("cp.async.commit_group;" ::: "memory");
     }
+#endif
     if (tid < H) { // w: weights_proj's K parts (polled) -> bf16 -> x 2^-6
       float v[WP];
       bool ok[WP];
@@ -364,9 +432,15 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
         *reinterpret_cast<uint4 *>(qs + r * IS_QLD + c8) = v;
       }
     }
+#if !defined(IS_TCGEN05) && IS_STAGE_PIPE
+    // each half waits its own staging group at the top of the compute loop below; q and ws are
+    // published to every warp by that loop's __syncthreads before the first half reads them
+    IS_MARK(2)
+#else
     asm volatile("cp.async.wait_all;" ::: "memory");
     __syncthreads();
     IS_MARK(2)
+#endif
     uint32_t const qa =
         su32(qs) + ((l & 15) * IS_QLD + (l >> 4) * 8) * 2; // rows 0..15
 #if IS_EPI_BF16X2
@@ -374,6 +448,18 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
     uint32_t const pw0 = is_epi_wpack(ws[g8]), pw1 = is_epi_wpack(ws[g8 + 8]),
                    pw2 = is_epi_wpack(ws[16 + g8]), pw3 = is_epi_wpack(ws[24 + g8]);
 #endif
+#if !defined(IS_TCGEN05) && IS_STAGE_PIPE
+#pragma unroll 1
+    for (int h = 0; h < nh; h++) { // a half: 256 positions
+      if (h + 1 < nh) { // stage the next half into the other buffer before computing this one
+        stage_half(h + 1);
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
+      } else {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+      }
+      __syncthreads(); // this half's pages and q/ws visible; the other buffer is free
+      unsigned char const *const kh = kr + (size_t)(2 * (h & 1)) * IS_KPG;
+#else
 #pragma unroll 1
     for (int h = 0; h < CH / 256; h++) { // a half: 256 positions
       if (h > 0 && h >= nh) {
@@ -384,7 +470,16 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
 #else
       unsigned char const *const kh = kr + 256 * h * IX_ROW;
 #endif
+#endif
       int const k1 = k0 + 256 * h;
+#if HOP_E2M1_PRMT
+      // (vopt-attn2) PRMT table constants materialized in registers once per
+      // half instead of copied from UR per nt/ks (24 IMAD.U32 per 2 ks).
+      uint32_t c_hi, c_lo, c_sg;
+      asm volatile("mov.u32 %0, 0x3f3f3f00;" : "=r"(c_hi));
+      asm volatile("mov.u32 %0, 0xc0800000;" : "=r"(c_lo));
+      asm volatile("mov.u32 %0, 0x80808080;" : "=r"(c_sg));
+#endif
       float acc[2][4][4] = {};
 #pragma unroll 2
       for (int ks = 0; ks < HD / 16; ks++) {
@@ -406,9 +501,9 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
                              ((uint32_t)row[8 * ks + 4 + qd] << 8);
           uint32_t const sel = w & 0x7777u;
           uint32_t hiw, low, sg;
-          asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hiw) : "r"(0x3F3F3F00u), "r"(0x40404040u), "r"(sel));
-          asm("prmt.b32 %0, %1, %2, %3;" : "=r"(low) : "r"(0xC0800000u), "r"(0xC0804000u), "r"(sel));
-          asm("prmt.b32 %0, %1, %2, %3;" : "=r"(sg) : "r"(0x80808080u), "r"(0x80808080u), "r"(w));
+          asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hiw) : "r"(c_hi), "r"(0x40404040u), "r"(sel));
+          asm("prmt.b32 %0, %1, %2, %3;" : "=r"(low) : "r"(c_lo), "r"(0xC0804000u), "r"(sel));
+          asm("prmt.b32 %0, %1, %2, %3;" : "=r"(sg) : "r"(c_sg), "r"(c_sg), "r"(w));
           hiw |= (sg << 1) & 0x80808080u;
           uint32_t w0, w1;
           asm("prmt.b32 %0, %1, %2, %3;" : "=r"(w0) : "r"(low), "r"(hiw), "r"(0x5140u));
@@ -484,6 +579,9 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
           }
         }
       }
+#if !defined(IS_TCGEN05) && IS_STAGE_PIPE
+      __syncthreads(); // every warp done with this buffer before the next half stages into it
+#endif
     }
   }
   __syncthreads();

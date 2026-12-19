@@ -1076,7 +1076,19 @@ __device__ __forceinline__ void sa_stage_rows(unsigned char const *ccache,
 // x2 (exact): f16 x2 (the bytes as .b8 operands: no shifts and masks to
 // pick them), then each half's bits >> 3 (f16's 5 exponent bits into bf16's
 // 8: the value x 2^(15 - 127); 0 stays 0)
-__device__ __forceinline__ void sa_e2m1x8_bf16(uint32_t d, uint32_t (&o)[4]) {
+// (attn-sass) the three PRMT table operands ptxas cannot fold into the PRMT
+// immediate are materialized once per loop in GPRs (volatile mov) instead of
+// being copied from uniform registers with an IMAD.U32 before every use (48
+// copies per 4-row sa_dequant_rows iteration at opt33).
+__device__ __forceinline__ void sa_e2m1x8_consts(uint32_t &c_hi, uint32_t &c_lo,
+                                                 uint32_t &c_sg) {
+  asm volatile("mov.u32 %0, 0x07070700;" : "=r"(c_hi));
+  asm volatile("mov.u32 %0, 0xc0800000;" : "=r"(c_lo));
+  asm volatile("mov.u32 %0, 0x80808080;" : "=r"(c_sg));
+}
+__device__ __forceinline__ void sa_e2m1x8_bf16(uint32_t d, uint32_t (&o)[4],
+                                               uint32_t c_hi, uint32_t c_lo,
+                                               uint32_t c_sg) {
 #if STATIC_HOPPER
   // the same bits as cvt.rn.f16x2.e2m1x2 + (f16 >> 3 to bf16): the 16 e2m1
   // values x 2^-112 as bf16 (runtime.cuh hop_e2m1_nib_bf16_112). Vectorized:
@@ -1087,9 +1099,9 @@ __device__ __forceinline__ void sa_e2m1x8_bf16(uint32_t d, uint32_t (&o)[4]) {
     uint32_t const w = (d >> (16 * h)) & 0xFFFFu;
     uint32_t const sel = w & 0x7777u;
     uint32_t hi, lo, sg;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(0x07070700u), "r"(0x08080808u), "r"(sel));
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(0xC0800000u), "r"(0xC0804000u), "r"(sel));
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(sg) : "r"(0x80808080u), "r"(0x80808080u), "r"(w));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(c_hi), "r"(0x08080808u), "r"(sel));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(c_lo), "r"(0xC0804000u), "r"(sel));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(sg) : "r"(c_sg), "r"(c_sg), "r"(w));
     hi |= (sg << 1) & 0x80808080u;
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(o[2 * h]) : "r"(lo), "r"(hi), "r"(0x5140u));
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(o[2 * h + 1]) : "r"(lo), "r"(hi), "r"(0x7362u));
@@ -1121,6 +1133,8 @@ __device__ __forceinline__ void
   int const w = threadIdx.x >> 5, l = threadIdx.x & 31;
   unsigned char const *const xs =
       reinterpret_cast<unsigned char const *>(sm + SA_OFF_X);
+  uint32_t c_hi, c_lo, c_sg;
+  sa_e2m1x8_consts(c_hi, c_lo, c_sg);
 #pragma unroll 1
   for (int r0 = (KEYS / 8) * w; r0 < (KEYS / 8) * (w + 1); r0 += 4) {
     uint32_t d[4][2], sb[4];
@@ -1141,7 +1155,7 @@ __device__ __forceinline__ void
       uint32_t ov[2][4];
 #pragma unroll
       for (int c = 0; c < 2; c++) {
-        sa_e2m1x8_bf16(d[j][c], ov[c]);
+        sa_e2m1x8_bf16(d[j][c], ov[c], c_hi, c_lo, c_sg);
 #pragma unroll
         for (int k = 0; k < 4; k++) {
           __nv_bfloat162 const b2 = __hmul2(
@@ -1604,6 +1618,8 @@ __device__ __forceinline__ void sa_fp4_raw_pipe(
     // Every lane commits exactly one group, including lanes with fewer chunks.
     asm volatile("cp.async.commit_group;" ::: "memory");
   };
+  uint32_t c_hi, c_lo, c_sg;
+  sa_e2m1x8_consts(c_hi, c_lo, c_sg);
   issue(0);
 #pragma unroll 1
   for (int rd = 0; rd < 4; ++rd) {
@@ -1636,7 +1652,7 @@ __device__ __forceinline__ void sa_fp4_raw_pipe(
       uint32_t ov[2][4];
 #pragma unroll
       for (int c = 0; c < 2; c++) {
-        sa_e2m1x8_bf16(d[j][c], ov[c]);
+        sa_e2m1x8_bf16(d[j][c], ov[c], c_hi, c_lo, c_sg);
 #pragma unroll
         for (int k = 0; k < 4; k++) {
           __nv_bfloat162 const b2 = __hmul2(
@@ -2085,7 +2101,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // (CNODE) or the cache ckv_post's (CCNODE): after the inputs' wait of the
   // real pass. A split task: its pair's 128 (list positions i0 .. i0 + 127)
   int const i0 = SPLIT ? CK * (s - 1) : 0, i1 = SPLIT ? CK * s : NC;
-  auto load_ids = [&](bool relaxed) {
+  // pf: prefetch the selected cache rows into L2. True in the prologue (a Reuse layer: the rows are
+  // warmed while q is on its way; a window task's rounds hide it). False when the caller stages the
+  // pair immediately after (the full/reindex layers' pass loop): there the prefetch only duplicates
+  // the cp.async row loads and asks L2 for full 128-B lines over 32-B-aligned 288-B rows (+33%).
+  auto load_ids = [&](bool relaxed, bool pf = true) {
     for (int i = i0 + tid; i < i1; i += 256) {
       int const *a = cidx + (size_t)t * NC + i;
       int id;
@@ -2104,7 +2124,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                         id % SA_CPAGE
                   : -1;
       ids[i] = r;
-      if (!SA_NO_PF_CK && r >= 0) {
+      if (pf && !SA_NO_PF_CK && r >= 0) {
         auto const *row = V4 ? sa_v4_data(ccache, r) : ccache + (size_t)r * SA_CROW;
 #pragma unroll
         for (int k = 0; k < (V4 ? 5 : 3); k++) {
@@ -2688,7 +2708,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           }
           __syncthreads();
           SA_MARK(19)
-          load_ids(CNODE);
+          load_ids(CNODE, false);
         }
         __syncthreads(); // ids
 #if SA_FP4_RAW_PIPE
@@ -2745,7 +2765,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       if constexpr (NC > 0 && (CNODE || CCNODE) && !SPLIT) { // before the
                                                              // barrier ahead
                                                              // of pair 0
-        load_ids(CNODE);
+        load_ids(CNODE, false);
       }
       // K at list position W - 1: wr[0], this launch's row (warp 0;
       // relaxed loads: the row shares 128-B lines with rows read above, maybe
@@ -2939,9 +2959,10 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           }
 #pragma unroll
           for (int hh = 0; hh < 2; hh++) {
-            // (draft, HL < 16) rows past this task's heads are padding: their S is never read by a
-            // stored output (the softmax and the output epilogue below skip them too).
-            if constexpr (DRAFT_TAIL > 0 && HL < SA_HPT) {
+            // (HL < 16) rows past this task's heads are padding: their S is never read by a
+            // stored output (the softmax and the output epilogue below skip them too). Bit-exact:
+            // the padding rows of O are never stored, and QK/PV are row-independent.
+            if constexpr (HL < SA_HPT) {
               if (gr + 8 * hh >= HL) {
                 continue;
               }
@@ -2978,10 +2999,12 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       {
         int const r = tid >> 4, b = (tid >> 3) & 1, wh = (tid >> 2) & 1;
         int const base = 64 * b + 32 * wh + 2 * qd;
-        // (draft, HL < 16, no split) each warp holds the two padding rows of a 32-row group once
-        // 2*SA_HL <= SA_HPT: its softmax is discarded (the output epilogue stores r < HL only), so a
-        // padding warp skips the whole block. Warp-uniform for the supported HL = 2, 4, 8.
-        constexpr bool SA_SM_SKIP = DRAFT_TAIL > 0 && !SPLIT && HL < SA_HPT && (HL % 2) == 0;
+        // (HL < 16) each warp holds two adjacent rows (r = tid >> 4): with HL even every warp is
+        // either fully live (r + 1 < HL) or fully padding. Padding rows' softmax/P/pml/rs are read by
+        // no stored output (the split tail is SA_TAIL_COMPACT on HL rows; the epilogue stores r < HL
+        // only), so a padding warp skips the whole block (bit-exact; keeps its SMSP free for live
+        // warps 0..HL/2-1). Applies to SPLIT too (target verify runs HL = 4 with SPLIT).
+        constexpr bool SA_SM_SKIP = HL < SA_HPT && (HL % 2) == 0;
         if (!SA_SM_SKIP || r < HL) {
         // (DRAFT_TAIL pair1) only the 4 threads per head with b=0, wh=0 (base 0..6) hold live keys 0..7; the
         // other 12 hold -inf and contribute mx = -inf / s = +0 to the same warp shuffles. Their S/P loads and
@@ -3509,10 +3532,10 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #pragma unroll 1
       for (int it = 0; it < 4; it++) {
         int const gq = (tid >> 2) + 64 * it, r = gq >> 4, gi = gq & 15;
-        // (draft, HL < 16) r = (tid >> 6) + 4*it is constant per warp and rises with it: once it
-        // reaches the task's heads, every remaining iteration is a padding row whose store was
-        // already gated by r < HL inside quant8. Break saves 3/4 of the epilogue at 4 heads.
-        if constexpr (DRAFT_TAIL > 0 && HL < SA_HPT) {
+        // (HL < 16) r = (tid >> 6) + 4*it rises with it: once it reaches the task's heads, every
+        // remaining iteration is a padding row whose store was already gated by r < HL inside
+        // quant8. Break saves 3/4 of the epilogue at 4 heads (target and draft).
+        if constexpr (HL < SA_HPT) {
           if (r >= HL) {
             break;
           }

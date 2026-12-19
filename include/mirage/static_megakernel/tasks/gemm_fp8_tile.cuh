@@ -158,6 +158,7 @@ __device__ __forceinline__ void
   int const npre = j.nst < SMAX ? j.nst : SMAX;
   uint32_t const full0 = rt.full0, empty0 = rt.empty0;
 #if FP8_PREFETCH_LATE != 2
+#pragma unroll 1
 #if FP8_LOADER_ORDER // (13.ar.556) stage npre's prefetch follows the first weight stage, below
   for (int s = npre + (npre > 0 ? 1 : 0); s < j.nst; s++) {
 #else
@@ -262,6 +263,13 @@ __device__ __forceinline__ void
   }
 #ifdef WS_ON
   WS_AT(1, true) // wait-split: the pre-stages' weights are issued (the x_q wait begins)
+#endif
+#ifdef STATIC_DEFER_PDL_WAIT
+  // (attn-persist) the weight stages above are static: issue them while the
+  // previous grid is still draining, and wait only now, before wait0 / x_q /
+  // any counter or activation read. The remaining weight stages are L2-
+  // prefetched by the epilogue warps before they wait on acc_full.
+  pdl_wait_task();
 #endif
   if (act_cnt || XQ_PREV) {
     if constexpr (!STAGE_READY && MX_TILES == 0) {
@@ -643,6 +651,10 @@ __device__ __noinline__ int
     // boxes and cache hint as the loader's early loop.
     if (lane == 0) {
       int const npre_ = j.nst < SMAX ? j.nst : SMAX;
+      // (attn-sass) keep the L2-prefetch issue loop rolled: ptxas otherwise
+      // unrolls 16x (499 insns, 32 UTMAPF + ~400 PLOP3/R2UR uniformization
+      // ops drawn from the issuers' SMSPs, ~8 KB cold code per kernel)
+#pragma unroll 1
       for (int s = npre_ + (warp == 2 ? 0 : 1); s < j.nst; s += 2) {
         int const kt = j.kt0 + 2 * s;
         tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);
@@ -778,6 +790,7 @@ __device__ __noinline__ int
     // the same weight/scale boxes and cache hint as the loader's early loop, no change to loads/MMAs/values.
     if (lane == 0) {
       int const npre_ = j.nst < SMAX ? j.nst : SMAX;
+#pragma unroll 1
       for (int s = npre_ + (warp - 2); s < j.nst; s += 4) {
         int const kt = j.kt0 + 2 * s;
         tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);

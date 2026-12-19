@@ -720,16 +720,23 @@ def hand_grids(heads: int, cap: int, cmp_rows: int = 0) -> dict:
     # TP8, which is also the fused path's limit (RING_STAGES / 2 stages a task at T = 8)
     legacy_eight = os.environ.get("DSV41_WOA_INVERSE_ROPE", "0") == "1"
     wap = 8 if mega_dsm_enabled() or legacy_eight else min(4, max(2, heads * D // 2048))
+    # (attn-sched) WO_A_PARTS=4: 1024-column K parts (<= fused wo_b's 4-part limit): the 4 ring stages hold the whole
+    # 128 KB task weight, so all of it preloads before sparse_attn releases the task. Non-bit-exact (fp32 K-part sum order).
+    wap = int(os.environ.get("WO_A_PARTS", wap))
+    # WQ_A_PARTS=5: 1024-column K parts (q_norm accepts up to 10): 50 tasks, one exposed stage instead of two (model -45.6 us).
+    wqap = int(os.environ.get("WQ_A_PARTS", 4))
+    # CMP_SPLIT64=1: compressor gemm_tile on 64-row x tiles (grid x doubles; bit-exact: independent output rows, same K parts).
+    cmp_x = max(cmp_rows, 128) // (64 if os.environ.get("CMP_SPLIT64", "0") == "1" else 128)
     # WO_B_PARTS: force K-part count (B26: 1 = full K=1024/task on TP8, fewer critical-SM waves)
     wbp = int(os.environ["WO_B_PARTS"]) if os.environ.get("WO_B_PARTS") else min(4, max(2, G * OL // 512))
     from mirage.mpk.static_megakernel import _flag_int
     it_ctas = _flag_int("IT_CTAS", 1)
-    return {"x_q": (T, 2, 1), "wq_a_part": (QL // 128, 4, 1), "qr_q": (T, 1, 1), "wq_b_part": (heads * D // 128, 1, 1),
+    return {"x_q": (T, 2, 1), "wq_a_part": (QL // 128, wqap, 1), "qr_q": (T, 1, 1), "wq_b_part": (heads * D // 128, 1, 1),
             "wkv_part": (D // 128, wkvp, 1),
             "window_cache": (T, 1, 1), "o_q": (T, max(1, heads // 16), 1),
             "wo_a_part": (G * OL // 128, wap, 1),
             "oa_q": (T, max(1, G * OL // 2048), 1),
-            "wo_b_part": (HID // 128, wbp, 1), "y": (HID // 128, 1, 1), "y_sent": (HID // 128, 1, 1), "cmp_part": (max(cmp_rows, 128) // 128, 4, 1), "latent": (T, 1, 1),
+            "wo_b_part": (HID // 128, wbp, 1), "y": (HID // 128, 1, 1), "y_sent": (HID // 128, 1, 1), "cmp_part": (cmp_x, 4, 1), "latent": (T, 1, 1),
             "compress_cache": (T, 1, 1), "wk_part": (1, 1, 1), "index_k": (T, 1, 1), "iq_part": (4096 // 128, 1, 1),
             "q_idx": (T, 1, 1), "wp_part": (1, 4, 1), "compress_idx": (T, it_ctas, 1)}
 
