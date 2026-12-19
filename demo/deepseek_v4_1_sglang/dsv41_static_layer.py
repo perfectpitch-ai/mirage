@@ -1452,6 +1452,10 @@ class StaticMoE(MhcMixin):
             # path; explicit ready-send flags on their shapes are rejected.
             if T == 6 and int(w["gate_weight"].shape[0]) == 384:
                 flags.append("-DDSV41_MOE_READY_SEND=1")
+        # (moe-sched) fine W2 tail claims (tasks/swiglu_moe_experts.cuh SWIGLU_COARSE_TAIL_TILES): the last N
+        # W2 tiles are claimed one tile at a time; bit-identical, 0/absent = shipped coarse entries.
+        if os.environ.get("DSV41_SWIGLU_COARSE_TAIL_TILES", "0") not in ("", "0"):
+            flags.append(f"-DSWIGLU_COARSE_TAIL_TILES={int(os.environ['DSV41_SWIGLU_COARSE_TAIL_TILES'])}")
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the
         # kernel always runs its TP start barrier). The serving build resets only 3 buffers per launch and leaves the
         # 7 by_reader ones to their readers, so whatever the harness wrote into them is consumed once.

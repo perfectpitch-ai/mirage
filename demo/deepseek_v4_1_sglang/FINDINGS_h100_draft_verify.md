@@ -335,3 +335,17 @@ Negative results in round 7:
   - profile mean **6.0131 ms** vs opt55 6.1347 (**-121.6 us**), median 5.9931 vs 6.1361, elapsed/blk 6.0628 vs 6.1810, runlog mean 6.0167 (max 8.5) vs 6.150, tokens/s **728.5** vs 714.6 (+13.9).
   - bit-exact full gates: spec_blocks.json True, spec_output_ids.json True (228 emitted), 8425 dump md5 0 diff. **ACCEPTED — new best.** (One or both reverted patches are the draft-drift culprit; others validated bit-exact.)
 - Applied pending MoE patches not yet done: moe-post 01_acc8_swizzle, moe-gemm 01_w13_split32 (conflict with moe-sass01 epilogue rewrite), moe-route R2 topk pre-wait, moe-draft patches (need rebase), moe-layout scale LUT8 compression.
+### Round 10b: opt58–opt60 negative MoE follow-ups (all reverted; tree remains opt57 d559741)
+
+- opt58 (opt57 + moe-draft 01_draft_head_direct_bf16, 04_draft_shared_fold_t5, 05_draft_ready_send_t5; fixed direct bf16 slot_at static_assert/ternary instantiation behind `if constexpr (DIRECT)`, fresh cache r53): full gates passed (spec_blocks/output_ids True, 8425 dumps identical), but **slower**: profile mean 6.0429 / median 6.0456 ms (opt57 6.0131), repeat opt58b with cached build mean 6.0397 / median 6.0336 ms (725.6 tok/s). Bundle is net negative (~+27 us), likely direct-bf16 gemm_fp8 signature/codegen or draft path; reverted all three patches.
+- opt59 (opt57 tree + R2 topk pre-wait `DSV41_DEFER_PDL_WAIT_TOPK=1` + target `DSV41_STATIC_MOE_READY_SEND=1`; fresh cache r54): bit-exact full gates passed but **mean 6.6234 ms / 662.1 tok/s** (+610 us). Target MoE ready-send is strongly negative on H100.
+- opt59b isolation (R2 topk pre-wait only, ready-send off; fresh cache r55): bit-exact, mean **6.0408 ms** / 725.6 tok/s (+27.7 us vs opt57) → R2 also slightly negative; both R2 and target ready-send rejected/reverted.
+- opt60 (rebased moe-post 01_acc8_swizzle on opt57: `hop_store_acc8` for W13/W2/gemm_tile, `hop_read_acc_row`/`drain_acc` read swizzled layout via `hop_read_acc_row8`, fixed `drain_acc` float*→local wv[TW]; fresh cache r56): bit-exact full gates passed, but mean **6.0300 ms** / 727.0 tok/s, repeat opt60b cached mean **6.0373 ms** / 726.0 tok/s, both ~+17..24 us slower than opt57. Reverted.
+- Takeaway: remaining MoE micro-patches are exhausted or negative on H100; next focus on coarse/tail W2 sweep, new structural agent patches, and larger layout/fusion changes.
+
+### Round 10c: opt61/opt61b `SWIGLU_COARSE=2` small win; **opt62 coarse=2 + tail-tiles=132 NEW BEST 5.9416 ms / 737.5 tok/s**
+
+- opt61 (opt57 base, env-only `DSV41_SWIGLU_COARSE=2`, fresh cache r57): profile mean **5.9962 ms** / median 5.9825 / 730.7 tok/s; bit-exact spec_blocks/output_ids/8425 dumps all pass. Repeat opt61b cached: mean 6.0038 / median 6.0040 / 730.1 tok/s; combined ~6.000 ms vs opt57 6.0131 (small positive, within noise but consistent direction).
+- opt62 (opt57 + moe-sched `02_swiglu_w2_tail_tiles.patch` source + env `DSV41_SWIGLU_COARSE=2 DSV41_SWIGLU_COARSE_TAIL_TILES=132`, fresh cache r58): bit-exact gates pass; profile mean **5.9416 ms** (−54.6 us vs opt61, −71.5 us vs opt57), median **5.9393 ms**, 737.5 tok/s, per-block log 5.95 ms. Tail-tiles fine-claim tail (last 132 W2 output tiles claimed one tile each) stacks with coarse=2; strong win. **New best config.**
+- Source patch sched02 (env-gated default 0) committed/pushed; opt62 config adds env above.
+

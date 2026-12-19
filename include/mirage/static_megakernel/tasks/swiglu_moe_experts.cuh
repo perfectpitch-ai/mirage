@@ -59,6 +59,14 @@
 #define SWIGLU_SKIP_HI 0
 #endif
 
+#ifndef SWIGLU_COARSE_TAIL_TILES
+// (moe-sched) With STATIC_SWIGLU_COARSE > 2: the last min(SWIGLU_COARSE_TAIL_TILES, n2) W2 output tiles are
+// claimed one tile each instead of in CB-tile entries, so the last CTAs to claim finish on a 1-tile quantum
+// (the tile set, per-slot order and every CTA's work are unchanged: bit-identical). 0 = the shipped coarse
+// entries for every tile. Needs the STAGE2_TICKET path the target MoE builds use.
+#define SWIGLU_COARSE_TAIL_TILES 0
+#endif
+
 // (13.ar.186) the marks phase_switch hands back to the phase print. Defined here rather than beside the other
 // timing macros because the call site reads it, and a macro defined below its use is an error in this ebuild.
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
@@ -1183,8 +1191,14 @@ __device__ __forceinline__ void run_dynamic(G const &g,
   // 40 us, so one claim's barrier round trip is expensive. Same tiles, same
   // per-slot order -> bit-identical; only the queue's granularity changes.
   constexpr int CB = STATIC_SWIGLU_COARSE;
-  int const nfull = (n2 / CB) * CB, n2e = nfull / CB, off1 = nfull,
-            t1 = n2 - nfull;
+#if SWIGLU_COARSE_TAIL_TILES > 0
+  // (moe-sched) fine-claim tail: keep CB-tile entries for the bulk and 1-tile entries for the last tiles
+  int const ntail = n2 < SWIGLU_COARSE_TAIL_TILES ? n2 : SWIGLU_COARSE_TAIL_TILES;
+  int const nfull = ((n2 - ntail) / CB) * CB;
+#else
+  int const nfull = (n2 / CB) * CB;
+#endif
+  int const n2e = nfull / CB, off1 = nfull, t1 = n2 - nfull;
 #else
   int const n4 = ((n2 * 4 / 5) / OT2) * OT2,
             t1 = (n2 - n4 < NSM) ? n2 - n4 : NSM, off1 = n2 - t1,
