@@ -42,6 +42,16 @@ constexpr uint32_t FP8_STAGE_TX =
 constexpr uint32_t FP8_W_TX =
     2 * (16384 + SF_CHUNK); // a stage's weight bytes alone (x_q made in the
                             // task: fused act_quant, fp8_fused_act)
+// (attn-proj rows64) the same counts for a ROWS-row weight tile: the weight
+// box is {128 B, ROWS, 2 K tiles}; the scale and activation boxes do not change
+template <int ROWS_>
+__host__ __device__ constexpr uint32_t fp8_stage_tx() {
+  return 2 * ((uint32_t)ROWS_ * 128u + SF_CHUNK + TW * 128u + SF_CHUNK);
+}
+template <int ROWS_>
+__host__ __device__ constexpr uint32_t fp8_w_tx() {
+  return 2 * ((uint32_t)ROWS_ * 128u + SF_CHUNK);
+}
 constexpr int TM_WSF = TM_W13_SF, TM_XSF = TM_WSF + 4 * 2 * SMAX; // (T = 64: 256)
 static_assert(TM_XSF == TM_WSF + 4 * 2 * SMAX && TM_XSF + 4 * 2 * SMAX <= 512 &&
                   2 * ACC_STAGES * TW <= TM_WSF,
@@ -52,17 +62,18 @@ __device__ __forceinline__ uint32_t idesc_mx8(uint32_t sf) {
   return idesc_mx(IDESC_MX_E4M3, sf);
 } // scale id sf of 0..3 (the K 32 of the MMA's K 128 tile)
 
-// a job: weight rows [128 rb, + 128), K tiles [kt0, kt0 + 2 nst); each map's
-// box holds 2 K tiles (2 scale chunks)
+// a job: weight rows [row0, row0 + ROWS) (ROWS 128 or 64), K tiles [kt0, kt0
+// + 2 nst); each map's box holds 2 K tiles (2 scale chunks)
 struct Fp8Job {
-  CUtensorMap const *wmap; // the weight: box {128 B, 128 rows, 2 K tiles}
+  CUtensorMap const *wmap; // the weight: box {128 B, ROWS rows, 2 K tiles}
   CUtensorMap const *wsf;  // its scale chunks [N / 128][K / 128], box 2
   CUtensorMap const *amap; // x_q: box {128 B, TW rows, 2 K tiles}
   CUtensorMap const *asf;  // x_q's scale chunks [K / 128], box 2
-  // weight row block, first K tile, stages, K / 128 (the weight's scale chunks
-  // per row block), x_q's K tile of the weight's K tile 0 (the row block's
-  // group g: g K / 128; 0 ungrouped)
-  int rb, kt0, nst, ktall, akt;
+  // first weight/output row (multiple of 64), its 128-row scale-chunk block
+  // (row0 / 128), first K tile, stages, K / 128 (the weight's scale chunks per
+  // row block), x_q's K tile of the weight's K tile 0 (the row block's group
+  // g: g K / 128; 0 ungrouped)
+  int row0, rb128, kt0, nst, ktall, akt;
 };
 
 // the tensor map's box at (c0, c1, c2) into L2 only: no shared memory, no
@@ -144,7 +155,7 @@ __device__ __forceinline__ void ldf8_poll32(float const *p, float4 &a, float4 &b
 // hc_post_combine (this kernel's act_quant of x has no tasks): nothing to wait for here -- the CTA's
 // griddepcontrol.wait (kernel_begin) is past, so those stores are visible; the proxy fence stays. The
 // activation stages are issued as with a producer (the stage's full transaction count)
-template <bool STAGE_READY, int MX_TILES = 0, bool XQ_PREV = false>
+template <bool STAGE_READY, int MX_TILES = 0, bool XQ_PREV = false, int ROWS = 128>
 __device__ __forceinline__ void
     load_fp8_job(Fp8Job const &j,
                  uint32_t base,
@@ -165,8 +176,8 @@ __device__ __forceinline__ void
   for (int s = npre; s < j.nst; s++) {
 #endif
     int const kt = j.kt0 + 2 * s;
-    tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);
-    tma3_l2(j.wsf, 0, 0, j.rb * j.ktall + kt, EVICT_LAST);
+    tma3_l2(j.wmap, 0, j.row0, kt, EVICT_LAST);
+    tma3_l2(j.wsf, 0, 0, j.rb128 * j.ktall + kt, EVICT_LAST);
   }
 #ifdef WS_ON
   WS_AT(13, true) // wait-split: the later stages' L2 prefetches issued (the weights_after poll begins)
@@ -191,17 +202,17 @@ __device__ __forceinline__ void
   int const g0 = g;
   int st = g % SMAX;
   uint32_t ph = ((g / SMAX) - 1) & 1; // `empty` parity, advanced with g
-  uint32_t const tx = (act_cnt || XQ_PREV) ? FP8_STAGE_TX : FP8_W_TX;
+  uint32_t const tx = (act_cnt || XQ_PREV) ? fp8_stage_tx<ROWS>() : fp8_w_tx<ROWS>();
   auto weights = [&](int s, int st_) {
     uint32_t const full = full0 + 8 * st_;
     int const kt = j.kt0 + 2 * s;
-    tma3(j.wmap, full, base + st_ * FSTAGE, 0, j.rb * 128, kt, EVICT_FIRST);
+    tma3(j.wmap, full, base + st_ * FSTAGE, 0, j.row0, kt, EVICT_FIRST);
     tma3(j.wsf,
          full,
          base + OFF_WSF + st_ * 2 * SF_CHUNK,
          0,
          0,
-         j.rb * j.ktall + kt,
+         j.rb128 * j.ktall + kt,
          EVICT_FIRST);
   };
   auto activations = [&](int s, int st_) {
@@ -252,8 +263,8 @@ __device__ __forceinline__ void
 #if FP8_LOADER_ORDER && FP8_PREFETCH_LATE != 2
     if (s == 0 && npre > 0 && npre < j.nst) { // (13.ar.556) the first stage's load is out: now its successor's L2 prefetch
       int const kt = j.kt0 + 2 * npre;
-      tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);
-      tma3_l2(j.wsf, 0, 0, j.rb * j.ktall + kt, EVICT_LAST);
+      tma3_l2(j.wmap, 0, j.row0, kt, EVICT_LAST);
+      tma3_l2(j.wsf, 0, 0, j.rb128 * j.ktall + kt, EVICT_LAST);
     }
 #endif
     if (++st == SMAX) {
@@ -336,6 +347,7 @@ __device__ __forceinline__ void hop_fp8_pair_sync(int iss) {
   }
 }
 #endif
+template <int ROWS = 128>
 __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
                                              uint32_t base,
                                              uint32_t tb,
@@ -363,7 +375,8 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
   int const jB = jA & 1;
   uint32_t const bRow = (uint32_t)(r8 * 128);
   uint32_t const bSwz = (uint32_t)((jB ^ r8) << 4);
-  float acc[4][4] = {};
+  constexpr int MT = ROWS / 32;
+  float acc[MT][4] = {};
   for (int s = 0; s < j.nst; s++, g++) {
     int const st = g % SMAX;
     mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
@@ -379,11 +392,18 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
     }
     for (int at = 0; at < 2; at++) {
       int const c = 2 * st + at;
+      // (attn-proj rows64) a 64-row task is half of a 128-row scale-chunk
+      // block: sh picks the chunk half; mh splits the task's 64 rows into the
+      // two 32-row warp halves.  For ROWS=128 sh=0 and the expressions reduce
+      // to the original mh*8192 / mh*8.
+      int const sh = (ROWS == 64) ? ((j.row0 >> 6) & 1) : 0;
       uint32_t const waddr =
-          base + st * FSTAGE + at * 16384u + (uint32_t)(mh * 8192);
+          base + st * FSTAGE + at * (uint32_t)(ROWS * 128) +
+          (uint32_t)(mh * (ROWS / 2) * 128);
       uint32_t const baddr = base + st * FSTAGE + W_STAGE + at * (TW * 128u);
       uint32_t const sfa =
-          base + OFF_WSF + c * SF_CHUNK + (uint32_t)(mh * 8);
+          base + OFF_WSF + c * SF_CHUNK +
+          (uint32_t)(4 * (sh * (ROWS / 32) + mh * (ROWS / 64)));
       uint32_t const sfb = base + OFF_XSF + c * SF_CHUNK;
       // the thread's two output columns (tokens) 2 tig, 2 tig + 1: their 4
       // scale bytes (K 32 groups 0..3) at byte 16 col + j
@@ -391,9 +411,9 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
       uint32_t const sb1w = hop_ld_u32(sfb + 16u * (2 * tig + 1));
       // the thread's weight rows per m tile: r0 = m 16 + gid, r1 = r0 + 8, and
       // their 4 scale bytes (byte 16 (r % 32) + 4 (r / 32) + j)
-      uint32_t saw0[4], saw1[4];
+      uint32_t saw0[MT], saw1[MT];
 #pragma unroll
-      for (int m = 0; m < 4; m++) {
+      for (int m = 0; m < MT; m++) {
         int const r0 = m * 16 + gid, r1 = r0 + 8;
         saw0[m] = hop_ld_u32(sfa + 16u * (r0 & 31) + 4u * (r0 >> 5));
         saw1[m] = hop_ld_u32(sfa + 16u * (r1 & 31) + 4u * (r1 >> 5));
@@ -408,7 +428,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
         HopF16B const bf = hop_cvt_b_e4m3(b[0], b[1]);
         uint32_t const aAddr = waddr + aRow + (aSwz ^ kw);
 #pragma unroll
-        for (int m = 0; m < 4; m++) {
+        for (int m = 0; m < MT; m++) {
           float const sa0 = __uint_as_float(((saw0[m] >> (8 * k)) & 255u) << 23);
           float const sa1 = __uint_as_float(((saw1[m] >> (8 * k)) & 255u) << 23);
           uint32_t a[4];
@@ -428,7 +448,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
       mbar_arrive(empty0 + 8 * st); // `empty` count 2: one per issuer pair
     }
   }
-  hop_store_acc8<4>(base, iss, a, acc, mh * 64);
+  hop_store_acc8<MT>(base, iss, a, acc, mh * (ROWS / 2));
   __syncwarp();
   hop_fp8_pair_sync(iss);
   if (mh == 0 && lane == 0) {
@@ -585,6 +605,7 @@ template <bool STAGE_READY, int MX_TILES = 0, bool XQ_PREV = false
 #if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT
           , bool PRODUCER_QUANT = false
 #endif
+          , int ROWS = 128
           >
 __device__ __noinline__ int
     gemm_fp8_task(G const &g,
@@ -610,7 +631,7 @@ __device__ __noinline__ int
             par = (ACC_STAGES == 4 ? (wt >> 2) : acc_round(wt)) & 1;
   if (warp == 0) {
     if (lane == 0) {
-      load_fp8_job<STAGE_READY, MX_TILES, XQ_PREV>(
+      load_fp8_job<STAGE_READY, MX_TILES, XQ_PREV, ROWS>(
           j, base, rg, act_cnt, act_target, wait0 STAGE_STAMP_ARG(stamp)
               WS_ARG(stamp ? stamp + 2 : nullptr));
     }
@@ -630,7 +651,7 @@ __device__ __noinline__ int
       }
       __syncwarp();
     }
-    rg = issue_fp8_job(j,
+    rg = issue_fp8_job<ROWS>(j,
                        base,
                        tb,
                        iss,
@@ -657,8 +678,8 @@ __device__ __noinline__ int
 #pragma unroll 1
       for (int s = npre_ + (warp == 2 ? 0 : 1); s < j.nst; s += 2) {
         int const kt = j.kt0 + 2 * s;
-        tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);
-        tma3_l2(j.wsf, 0, 0, j.rb * j.ktall + kt, EVICT_LAST);
+        tma3_l2(j.wmap, 0, j.row0, kt, EVICT_LAST);
+        tma3_l2(j.wsf, 0, 0, j.rb128 * j.ktall + kt, EVICT_LAST);
       }
 #ifdef WS_ON
       WS_AT(13, warp == 2) // wait-split: the epilogue warps' later-stage L2 prefetches issued
@@ -669,7 +690,9 @@ __device__ __noinline__ int
     // (each pass covers 32 consecutive rows a warp, so pub_group16's 8-lane
     // packets are unchanged)
     int const etid = (warp == 2 ? 0 : 32) + lane;
-    int const row0 = j.rb * 128;
+    int const row0 = j.row0;
+    // (attn-proj rows64) 64-row tasks have one row a thread; 128-row tasks two
+    constexpr int EP_ROWS = ROWS / 64;
     hop_wait_acc_full(a, par);
 #ifdef STATIC_TIMING_BUILD
     if (FP8_STAMP == 3 && threadIdx.x == 64 && stamp) {
@@ -683,12 +706,12 @@ __device__ __noinline__ int
     if (pub) {
       // Each epilogue warp acquires completion before loading the earlier K parts.
       if (lane == 0) {
-        cnt_wait(cnt + j.rb, parts_n - 1);
+        cnt_wait(cnt + j.rb128, parts_n - 1);
       }
       __syncwarp();
     }
 #pragma unroll 1
-    for (int rr = 0; rr < 2; rr++) {
+    for (int rr = 0; rr < EP_ROWS; rr++) {
       int const row = etid + rr * 64;
       float v[TW];
       hop_read_acc_row8(base, a, row, v);
@@ -732,7 +755,7 @@ __device__ __noinline__ int
           }
           s += v[t];
 #ifdef STATIC_HOP_DIAG
-          if (g.rank == 0 && j.rb == 0 && row < 8) {
+          if (g.rank == 0 && j.row0 == 0 && row < 8) {
             printf("[hop-pub] col=%d sum=%08x last=%08x off=%llu\n", row,
                    __float_as_uint(s), __float_as_uint(v[t]), (unsigned long long)puboff);
           }
@@ -754,9 +777,9 @@ __device__ __noinline__ int
 #endif
     if (threadIdx.x == 64) {
       if (parts_n && split + 1 != parts_n) {
-        cnt_add(cnt + j.rb, 1);
+        cnt_add(cnt + j.rb128, 1);
       } else if (mode != COMBINE_SLOTS) {
-        cnt_add(cnt + (mode == COMBINE_ADD ? j.rb : 0), 1);
+        cnt_add(cnt + (mode == COMBINE_ADD ? j.rb128 : 0), 1);
       }
 #ifdef WS_ON
       WS_AT(11, true) // wait-split: this task's count issued
@@ -772,7 +795,7 @@ __device__ __noinline__ int
                       1); // the stage's previous tile is drained
       }
       rg =
-          issue_fp8_job(j,
+          issue_fp8_job<ROWS>(j,
                         base,
                         tb,
                         warp == 1 ? 0 : 1,
@@ -793,8 +816,8 @@ __device__ __noinline__ int
 #pragma unroll 1
       for (int s = npre_ + (warp - 2); s < j.nst; s += 4) {
         int const kt = j.kt0 + 2 * s;
-        tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);
-        tma3_l2(j.wsf, 0, 0, j.rb * j.ktall + kt, EVICT_LAST);
+        tma3_l2(j.wmap, 0, j.row0, kt, EVICT_LAST);
+        tma3_l2(j.wsf, 0, 0, j.rb128 * j.ktall + kt, EVICT_LAST);
       }
 #ifdef WS_ON
       WS_AT(13, warp == 2) // wait-split: the epilogue warps' later-stage L2 prefetches issued
@@ -811,7 +834,7 @@ __device__ __noinline__ int
 #ifdef WS_ON
     WS_AT(7, threadIdx.x == 64) // wait-split: thread 64's accumulator drained
 #endif
-    int const row0 = j.rb * 128;
+    int const row0 = j.row0;
 #ifdef DSV41_SA_QPOLL_DEBUG
     // The q parts: what this tile actually stores per token. 0xFFFFFFFF here is a NaN the consumer would
     // wait for for ever (its "written" test is bits != 0xFFFFFFFF).
@@ -826,7 +849,7 @@ __device__ __noinline__ int
 #if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT
     if constexpr (PRODUCER_QUANT) {
       woa_producer_quant(static_cast<float const *>(parts),
-                         static_cast<unsigned char *>(out), cnt, j.rb, split, row, v);
+                         static_cast<unsigned char *>(out), cnt, j.rb128, split, row, v);
     } else {
 #endif
     switch (mode) {
@@ -849,7 +872,7 @@ __device__ __noinline__ int
     if (parts_n && split + 1 == parts_n) {
       // Each epilogue warp acquires completion before loading the earlier K parts.
       if (lane == 0) {
-        cnt_wait(cnt + j.rb, parts_n - 1);
+        cnt_wait(cnt + j.rb128, parts_n - 1);
       }
       __syncwarp();
       // (12.62.112, hop) the node's LAST K part: poll the other parts of its
@@ -868,7 +891,7 @@ __device__ __noinline__ int
         }
         s += v[t];
 #ifdef STATIC_HOP_DIAG
-        if (g.rank == 0 && j.rb == 0 && row < 8) {
+        if (g.rank == 0 && j.row0 == 0 && row < 8) {
           printf("[hop-pub] col=%d sum=%08x last=%08x off=%llu\n", row,
                  __float_as_uint(s), __float_as_uint(v[t]), (unsigned long long)puboff);
         }
@@ -888,9 +911,9 @@ __device__ __noinline__ int
 #endif
     if (threadIdx.x == 64) {
       if (parts_n && split + 1 != parts_n) {
-        cnt_add(cnt + j.rb, 1);
+        cnt_add(cnt + j.rb128, 1);
       } else if (mode != COMBINE_SLOTS) {
-        cnt_add(cnt + (mode == COMBINE_ADD ? j.rb : 0), 1);
+        cnt_add(cnt + (mode == COMBINE_ADD ? j.rb128 : 0), 1);
       }
 #ifdef WS_ON
       WS_AT(11, true) // wait-split: this task's count issued
@@ -1258,7 +1281,10 @@ __device__ __forceinline__ Fp8Job fp8_job_of(Maps const &maps,
                                              StaticTask const &tk) {
   constexpr int K = PARAMS::v[1], N = PARAMS::v[2], GR = PARAMS::v[3],
                 FUSED = param_or0<PARAMS, 5>();
+  constexpr int ROWS = N / SELF::x; // 128, or 64 for a rows64 node
+  static_assert(ROWS == 128 || ROWS == 64, "gemm_fp8_tile: 128 or 64 rows per task");
   int const q0 = tk.y * (K / 256 / SELF::y), q1 = q0 + K / 256 / SELF::y;
+  int const row0 = tk.x * ROWS;
   CUtensorMap const *amap = nullptr, *asf = nullptr; // fused: x_q made in the
                                                      // task, no maps
   if constexpr (!FUSED) {
@@ -1269,11 +1295,12 @@ __device__ __forceinline__ Fp8Job fp8_job_of(Maps const &maps,
           &maps.m[slot_at<MAP_SLOTS, 1>()],
           amap,
           asf,
-          tk.x,
+          row0,
+          row0 / 128,
           2 * q0,
           q1 - q0,
           K / 128,
-          tk.x / (N / GR / 128) * (K / 128)};
+          row0 / (N / GR) * (K / 128)};
 }
 
 // Called by the 16 output lanes of each warp. Lanes 0 and 8 publish one
@@ -1674,11 +1701,20 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
         ACT::counter, ACT::x * ACT::y * ACT::z, SELF::counter, PUBOFF);
     return;
   } else {
+  // (attn-proj rows64) 64-row tasks: task row block N / SELF::x = 64.  Only
+  // the Hopper 4-issuer slots path is extended (attention wq_b/wkv/wo_a);
+  // the native wo_b / warp-MXFP8 branches above keep their own row mappings.
+  constexpr int ROWS = N / SELF::x;
+  static_assert(ROWS == 128 || ROWS == 64, "gemm_fp8_tile: 128 or 64 weight rows per task");
+  static_assert(ROWS == 128 || (STATIC_HOPPER && mode == COMBINE_SLOTS && !FUSED &&
+                                !WARP_MXFP8 && WARP_CLUSTER == 0),
+                "64-row gemm_fp8_tile: STATIC_HOPPER 4-issuer, slots mode, non-fused");
   constexpr int WMAP = slot_at<MAP_SLOTS, 0>(), WSF = slot_at<MAP_SLOTS, 1>();
   static_assert(K % (256 * SELF::y) == 0 && K / 256 / SELF::y >= 2,
                 "params = {mode, K, N}; each K part is whole stages of 2 K "
                 "tiles, at least 2 (both issuers need one)");
-  static_assert(N == 128 * SELF::x, "128 weight rows per task");
+  static_assert(N == 128 * SELF::x || N == 64 * SELF::x,
+                "128 or 64 weight rows per task");
   static_assert(GR >= 1 && N % (128 * GR) == 0,
                 "groups of whole 128-row blocks");
   static_assert(mode == COMBINE_SLOTS || mode == COMBINE_ADD ||
@@ -1691,7 +1727,7 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
   static_assert(WMAP >= 0 && WSF >= 0 && WMAP < MAX_MAPS && WSF < MAX_MAPS,
                 "map slots");
   if constexpr (FUSED) {
-    static_assert(GR == 1 && ACT::buf >= 0 && ACT::v[0] == COMBINE_SLOTS &&
+    static_assert(ROWS == 128 && GR == 1 && ACT::buf >= 0 && ACT::v[0] == COMBINE_SLOTS &&
                       (SHARED_FOLD || ACT::v[2] == K) && ACT::y >= 1 &&
                       ACT::y <= (SHARED_FOLD ? 10 : 4),
                   "fused act_quant: x from a gemm_fp8_tile node's K parts in "
@@ -1736,7 +1772,7 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
   // (sum_store's bits: the K parts added in part order -> bf16 -> 16-B
   // multicast per 8 columns), skipping the sum_store send node: the mailbox
   // fills at each tile epilogue instead of behind the node queue.
-  static_assert(PARTS < 0 || (GPUS == 8 && (T == 1 || T == 6) && mode == COMBINE_SLOTS &&
+  static_assert(PARTS < 0 || (ROWS == 128 && GPUS == 8 && (T == 1 || T == 6) && mode == COMBINE_SLOTS &&
                              SELF::y > 1 && exchange_bytes[SELF::buf] == (size_t)GPUS * T * N * 2),
                 "Hop A: B=1 TP8 split-K GEMM with a bf16 exchange buffer");
   constexpr size_t PUBOFF = PARTS >= 0 ? exchange_offset[SELF::buf] : 0;
@@ -1763,6 +1799,7 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
 #if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT
                        , PRODUCER_QUANT
 #endif
+                       , ROWS
                        >(g,
                       j,
                       L.base,

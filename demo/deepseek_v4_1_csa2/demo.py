@@ -230,6 +230,13 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         # Only draft graphs attach the two additional tables. Target ws need not contain them.
         mpk.max_bufs = getattr(mpk, "max_bufs", MAX_BUFS) + 2
     NQ, G = heads * D, heads // 8
+    # (attn-proj rows64) DSV41_FP8_ROWS64_NAMES: comma-separated output tensor
+    # names whose gemm_fp8_tile nodes use 64-row M tiles (bit-exact).  wq_b is
+    # restricted to reuse/swa layers: on full/reindex layers wq_b + iwq_b
+    # already fill the 72-SM non-sparse pool.
+    _r64_names = {s.strip() for s in os.environ.get("DSV41_FP8_ROWS64_NAMES", "").split(",") if s.strip()}
+    def _r64(name: str) -> bool:
+        return (not draft_full_context) and name in _r64_names
     t = {}
     def a(k):   # one tensor per name: writers and readers
         if k in t:
@@ -245,10 +252,12 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
     mpk.q_norm_layer(input=wq_a_part, gamma=a("q_norm_weight"), output=qr_q)                       # qr -> e4m3
     wq_b_part = nt((T, NQ), float32, "wq_b_part")                                                  # this GPU's heads
     mpk.gemm_fp8_tile_layer(input=qr_q, weight=a("wq_b_weight"), weight_scales=a("wq_b_scales"), output=wq_b_part,
-                            weights_after=x_q)       # its weight loads start after x_q's first task (the start's HBM)
+                            weights_after=x_q,       # its weight loads start after x_q's first task (the start's HBM)
+                            rows64=_r64("wq_b_part") and not (full or reindex))
     pos, freqs = a("positions"), a("freqs_cis")
     wkv_part = nt((T, D), float32, "wkv_part")
-    mpk.gemm_fp8_tile_layer(input=x_q, weight=a("wkv_weight"), weight_scales=a("wkv_scales"), output=wkv_part)
+    mpk.gemm_fp8_tile_layer(input=x_q, weight=a("wkv_weight"), weight_scales=a("wkv_scales"), output=wkv_part,
+                            rows64=_r64("wkv_part"))
     mpk.kv_post_layer(input=wkv_part, gamma=a("kv_norm_weight"), positions=pos, freqs=freqs, output=a("window_cache"),
                       window_loc=a("window_loc"))
     cx = {}
@@ -339,7 +348,9 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
                                 output_mxfp8=wo_a_mx, input_polled=rope_in_woa,
                                 inverse_rope=(pos, freqs) if rope_in_woa else None, staged_rotated=mega_dsm)
         else:
-            mpk.gemm_fp8_tile_layer(input=o_q, weight=a("wo_a_weight"), weight_scales=a("wo_a_scales"), output=wo_a_part, groups=G, producer_quant=producer_quant)
+            mpk.gemm_fp8_tile_layer(input=o_q, weight=a("wo_a_weight"), weight_scales=a("wo_a_scales"), output=wo_a_part, groups=G,
+                                    producer_quant=producer_quant,
+                                    rows64=_r64("wo_a_part") and not producer_quant and not wo_a_mx)
     if WO_B_LL or SA_FLASHMLA_OQ:
         if "streams" not in w or "h_comb" in w:
             raise ValueError("DSV41_WO_B_LL/OQ: needs mHC streams path without h_comb stats-only mode")
@@ -928,6 +939,13 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     if _itk is not None:
         grid["compress_idx"] = _itk.grid   # (T, IT_CTAS, 1)
     grid.update({names[n.graph_idx]: n.grid for n in nodes if n.name in ("hc_coef", "hc_post_combine")})
+    # (attn-proj rows64) a rows64 gemm_fp8_tile node's x grid is N/64 (fixed by
+    # its 64-row weight map); keep hand_grids' K-part count (y) and z.
+    for n in nodes:
+        if n.info.get("rows64"):
+            nm = names[n.graph_idx]
+            g0 = grid.get(nm, tuple(n.grid))
+            grid[nm] = (tuple(n.grid)[0], g0[1], g0[2])
     grid["hc_mix"] = (1, 32, 1)   # the mixes as a gemm_tile: K 20480 in 32 parts of 5 K tiles
     egn = ("eg_q", "eg_part", "eg_kv")   # (11-20, DSV41_ENGRAM=2) Engram's kv nodes (moe_demo.engram_kv_nodes)
     if "eg_part" in names.values():

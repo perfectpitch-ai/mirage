@@ -273,8 +273,8 @@ class StaticMegakernel(PersistentKernel):
         by its tensor; ("b", buffer slot, byte offset); ("x", exchange buffer slot, byte offset, set) in the exchange region's set.
         kind and dims as host.cuh reads them: bf16 (rows, K, box rows), wblk (MXFP4 pieces, box pieces), wblk8 (e4m3 pieces, box
         pieces), sf (chunks, box chunks), act8 (K bytes, rows), act8kt (K bytes, rows, K tiles; box 8 rows), w8kt (K bytes, rows,
-        K tiles[, valid rows, valid K tiles]; box 128 rows; the optional pair narrows the TMA global dims for OOB zero fill).
-        Returns the slot."""
+        K tiles[, valid rows, valid K tiles]; box 128 rows), w8kt64 (the same, box 64 rows); the optional pair narrows the TMA
+        global dims for OOB zero fill). Returns the slot."""
         key = (kind, (source[0], source[1].guid) + tuple(source[2:]) if source[0] == "t" else tuple(source), tuple(dims))
         for i, m in enumerate(self._maps):
             if m[3] == key:
@@ -806,6 +806,8 @@ class StaticMegakernel(PersistentKernel):
         producer_quant: bool = False,  # native wo_a: last split owns BF16 -> MXFP8
         weight_valid_rows: int = None,  # TMA weight map's global rows when fewer than N (stored rows at/after are zeros)
         weight_valid_k: int = None,     # TMA weight map's global K bytes when fewer than K (stored columns after are zeros)
+        rows64: bool = False,     # (attn-proj) 64-row M tiles: grid x = N / 64, a w8kt64 weight map, ROWS=N/SELF::x=64 in
+                                  # the Hopper 4-issuer kernel (attention wq_b/wkv/wo_a; bit-exact: same per-row arithmetic)
     ):
         """Task (x, y) = weight rows [128 x, 128 x + 128) times K part y: DeepSeek-V4.1's fp8_gemm (e4m3 x e4m3, a weight scale per
         32 x 32 block and an activation scale per token and 32 columns, applied by the MMA; fp32 accumulation). Default grid: K in
@@ -878,6 +880,13 @@ class StaticMegakernel(PersistentKernel):
             f"gemm_fp8_tile_layer: weight_valid_k {weight_valid_k} not a whole 128-byte tile count in 1 .. {K}"
         assert weight_scales.num_dims == 3 and (weight_scales.dim(0), weight_scales.dim(1), weight_scales.dim(2)) == \
             (N // 128, K // 128, SF_CHUNK)
+        if rows64:
+            # (attn-proj rows64) only the non-fused slots path is extended; the
+            # output layout [parts][T][N] is unchanged (64-row column halves)
+            if (fold or warp_mxfp8 or producer_quant or publish or fused or tap is not None or
+                    combine != "slots"):
+                raise ValueError("gemm_fp8_tile_layer: rows64 supports the non-fused slots path only "
+                                 "(no fold/warp_mxfp8/producer_quant/publish/fused/tap)")
         # the same output layout; the width: act_quant's and q_norm's params[0], sparse_attn's H D (tasks/gemm_fp8_tile.cuh);
         # fused: the GEMM's N
         width = {"act_quant": lambda: p.params[0], "q_norm": lambda: p.params[0],
@@ -922,12 +931,13 @@ class StaticMegakernel(PersistentKernel):
             # Graph dimensions stay logical; the device reads fragment-packed weight bytes.
             map_slots = []
         else:
+            wkind = "w8kt64" if rows64 else "w8kt"
             if weight_valid_rows is None and weight_valid_k is None:
-                wmap = self._map("w8kt", ("t", weight), (K, N, 2))
+                wmap = self._map(wkind, ("t", weight), (K, N, 2))
             else:   # TMA OOB zero fill of the stored zero padding (rows / K tiles)
                 vrows = N if weight_valid_rows is None else int(weight_valid_rows)
                 vkt = (K // 128) if weight_valid_k is None else int(weight_valid_k) // 128
-                wmap = self._map("w8kt", ("t", weight), (K, N, 2, vrows, vkt))
+                wmap = self._map(wkind, ("t", weight), (K, N, 2, vrows, vkt))
             map_slots = [wmap, self._map("sf", ("t", weight_scales), ((N // 128) * (K // 128), 2))]
             if not fused:
                 map_slots += [self._map("act8kt", ("t", input), (KA, T, 2)), self._map("sf", ("b", p.info["buf"], T * KA), (KA // 128, 2))]
@@ -965,10 +975,15 @@ class StaticMegakernel(PersistentKernel):
         if wob_cluster not in (0, 1, 2) or (wob_cluster == 2 and (N, K) != (5120, 1024)):
             raise ValueError(f"unsupported wo_b cluster mode {wob_cluster} for N={N}, K={K}")
         native_wob = wob_cluster == 2
-        grid = (N // 64, 4, 1) if native_wob else (N // 128, 1, 1)
+        grid = (N // 64, 4, 1) if native_wob else ((N // 64, 1, 1) if rows64 else (N // 128, 1, 1))
+        # (attn-proj rows64) weight_scales dim 0 is N/128 blocks: a 64-row grid x
+        # cuts it twice per block (the kernel derives row0/128 and the chunk
+        # half), so no grid axis cuts the scale tensor for box()/gpu_tasks; the
+        # kernel's sf tensor map still reads the full chunks.
+        scale_map = (-1, -1, -1) if rows64 else (-1 if native_wob else 0, -1, -1)
         self._add_node("gemm_fp8_tile", grid, block_dim, [input, weight, weight_scales, output],
                        [(-1, -1, -1) if whole else (-1, 1, -1), (0, 1, -1),
-                        (-1 if native_wob else 0, -1, -1), (1, -1, -1)], params,
+                        scale_map, (1, -1, -1)], params,
                        # Native wo_b has a fixed four-way split and packs scales in 128-row chunks.
                        changeable_grid_dims={1: (256, 2, RING_STAGES // 2 if fused else None)}
                        if combine != "store" and not native_wob and not fold else {},
@@ -985,6 +1000,9 @@ class StaticMegakernel(PersistentKernel):
                                   if publish else []) + weight_ptrs + pq_scratch,
                        cost_inputs=[0] if fused else [],   # fused: adds x's K parts
                        dry=fused)   # fused: `warm` lets a task copy the previous one's x_q
+        if rows64:
+            info = self._static_nodes[self.kn_graph.get_num_operators() - 1]
+            info["rows64"] = True
         if producer_quant:
             info = self._static_nodes[self.kn_graph.get_num_operators() - 1]
             info["producer_quant"] = True

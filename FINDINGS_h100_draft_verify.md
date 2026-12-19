@@ -293,3 +293,13 @@ Negative results in round 7:
 - opt44 `WO_A_PARTS=4` alone (env-only): profile median 6.3850 / mean 6.3799 ms, 738.7 tok/s (superficially fastest) BUT **incorrect**: emitted 240 tokens vs 228 (241 output_ids), diverged from golden. Confirms numeric K-part reorder invalid for target verify; rejected. Never compare tok/s of divergent runs.
 - opt40c addendum: emitted 233 tokens, median 7.7794 / mean 7.7963 ms, 568.3 tok/s (incorrect and slow).
 - Findings: micro/bit-exact accepted bundle is opt41 (6.4623 ms mean, 678.6 tok/s); all numeric-split rewrites (WO_A/WKV/WQ_A parts) and the experimental unroll were rejected.
+
+## 2026-12-19 round 8: opt45b–opt49b attention follow-ups (M64 rows64 net small win, ACTQ/QN + restricted topk negative)
+
+- opt45b restricted topk (`DSV41_IT_CAND=1`, after fixing node tensor/param wiring): bit-exact (spec_blocks/output_ids/8425 dumps) but **slower**: mean 6.4730 vs opt41 6.4623 (+10.7 us), median 6.4686 vs 6.4540, 677.4 tok/s. Reverted.
+- opt46/opt49 M64 rows64 patch integration failures fixed: (1) weight_scales input_map `(0,-1,-1)` -> `(-1,-1,-1)` for rows64; (2) scope `_r64()` to target layers (`not draft_full_context`) so draft/KV-writer grids stay unchanged.
+- **opt49b accepted**: opt41 + `DSV41_FP8_ROWS64_NAMES=wq_b_part,wkv_part,wo_a_part` (rows64 gemm_fp8_tile on target reuse/swa wq_b, wkv, wo_a; fresh cache r46): mean **6.4547 ms** vs opt41 6.4623 (-7.6 us), median 6.4478 vs 6.4540, elapsed/blk 6.5043 vs 6.5085, runlog mean 6.4563 vs 6.4878 (-31.5 us), 679.0 tok/s; bit-exact spec_blocks/output_ids/8425 dumps all pass. Small net win (all-three combo; individual arms untested).
+- opt47b (target ACTQ+QN fused, both env=1): correctness spec ids match (228) but dump files 7465 vs 8425 (missing 960); **mean 7.0396 ms (+577 us)**. Rejected/reverted.
+- opt48 (ACTQ-only): spec ids match but dump files 8105 vs 8425 (missing 320); **mean 6.6574 ms (+195 us)**. Rejected/reverted. Target fused ACTQ/QN approach abandoned.
+- opt42/opt44 numeric K-splits rejected (golden divergence), opt43 unroll regressed; see round 7 addendum.
+- All 10 attention agent memos complete; top remaining structural directions: TP8 sharding of replicated shared-latent attention branch (~37% duplicate tasks), H1 cross-layer PDL/xflag, persistent/overlapped megakernel, WGMMA-long.
