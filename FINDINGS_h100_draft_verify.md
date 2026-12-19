@@ -317,3 +317,6 @@ Negative results in round 7:
   - bit-exact: spec_blocks.json True, spec_output_ids.json True (228 emitted), 8425 dump md5 0 diff.
   - reset-active log: built 3 exchange-set plans 91.46 MB non-exchange + 44.03 MB exchange/set; 80 modules gen7.
 - MoE 10-agent audit: moe-arch completed (roofline correction: MoE CUPTI sum 4.58 ms includes ~1.24 ms PDL wait; true MoE busy after attn end median 80 us/layer, sum 3.36 ms/block; per-reuse-layer wire 96.7MB -> 44 us floor; front/tail serialization main gap; top prototypes N1 MoE fixed-weight L2 prefetch + drop dead hc_fn_w prefetch (-0.10..-0.25 ms), N2 spill-free FUSE (-0.10..-0.30), N3 front/tail fusion (-0.08..-0.20); realistic stack -0.25..-0.55 ms). Other 9 MoE agents still running.
+
+### Round 9 addendum: opt53 `DSV41_TP_SHARD=all` (extends hc_mix shard to full/reindex layers)
+- opt53 = opt52b with `DSV41_TP_SHARD=all` (all 40 target layers; HEFT=0 required): profile mean **6.2206 ms** vs opt52b 6.2311 (-10.5 us), median 6.2057 vs 6.2311, elapsed/blk 6.2673 vs 6.2810, 704.7 tok/s; bit-exact spec_blocks/output_ids/8425 dumps all pass. **New best.** (runlog mean still inflated by startup outliers max 63.8 ms; profile 24-block window 6.2206.)
