@@ -368,3 +368,6 @@ Negative results in round 7:
 
 - opt69 (`SWIGLU_COARSE=2` now actually applied via run-script env, verified compile log 15x `-DSTATIC_SWIGLU_COARSE=2` + 5x `SWIGLU_COARSE_TAIL_TILES=132`, fresh cache r64): bit-exact full gates pass, but mean 5.9589 / median 5.9639 / 735.6 tok/s vs opt62 (coarse=5 + tail=132) 5.9416 / 5.9393 / 737.5. Keep coarse=5 default + tail=132.
 
+
+- opt70 (`DSV41_MOE_MEGA_SHARED_FOLD=1` target T6 shared fold, fresh cache r65): emitted 228 tokens / spec same, but intermediate dump set differs (shared fold removes hs_q node) and perf mean 5.9680 / median 5.9442 / 734.4 tok/s, no gain vs opt62; keep MEGA_SHARED_FOLD=0.
+
