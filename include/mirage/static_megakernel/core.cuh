@@ -424,7 +424,7 @@ __device__ __forceinline__ void
           ready = valid16(u[r]);
         }
         if (ready) {
-          pend &= ~(1u << r);
+          pend ^= (1u << r); // the bit is set (guarded above): one XOR, no mask select
         }
       }
     }
@@ -442,10 +442,11 @@ __device__ __forceinline__ void
     uint32_t const wd[4] = {u[r].x, u[r].y, u[r].z, u[r].w};
 #pragma unroll
     for (int k = 0; k < 4; k++) {
-      float2 const f =
-          __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&wd[k]));
-      s[2 * k] += f.x;
-      s[2 * k + 1] += f.y;
+      // exact bf16x2 -> float2 widening by bit moves (same bits as
+      // __bfloat1622float2: low half << 16, high half masked in place; two
+      // instructions a pair instead of ptxas's PRMT + IMAD sequence)
+      s[2 * k] += __uint_as_float(wd[k] << 16);
+      s[2 * k + 1] += __uint_as_float(wd[k] & 0xFFFF0000u);
     }
   }
 }

@@ -112,13 +112,38 @@ __device__ __forceinline__ float
   for (int o = 1; o < HC; o <<= 1) {
     mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
   }
+  // (moe-sass) __fdividef's SASS inlines a denormal scaling guard (FSETP + two
+  // predicated FMULs) around MUFU.RCP for each division. Here every denominator
+  // is normal: the first row sum >= 1 (the max lane has c = 1) and every later
+  // sum has hc_eps (> 0, the model's 1e-6) added. Emit the same MUFU.RCP fast
+  // path directly; the initial row divide keeps the fused + hc_eps (FFMA).
   float c = expf(z - mx);
-  c = __fdividef(c, hc_row_sum<HC>(c)) + hc_eps;
-  c = __fdividef(c, hc_col_sum<HC>(c) + hc_eps);
+  {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(hc_row_sum<HC>(c)));
+    c = __fmaf_rn(r, c, hc_eps);
+  }
+  {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(hc_col_sum<HC>(c) + hc_eps));
+    c = __fmul_rn(r, c);
+  }
 #pragma unroll 1
   for (int it = 1; it < ITERS; it++) {
-    c = __fdividef(c, hc_row_sum<HC>(c) + hc_eps);
-    c = __fdividef(c, hc_col_sum<HC>(c) + hc_eps);
+    {
+      float r;
+      asm("rcp.approx.ftz.f32 %0, %1;"
+          : "=f"(r)
+          : "f"(hc_row_sum<HC>(c) + hc_eps));
+      c = __fmul_rn(r, c);
+    }
+    {
+      float r;
+      asm("rcp.approx.ftz.f32 %0, %1;"
+          : "=f"(r)
+          : "f"(hc_col_sum<HC>(c) + hc_eps));
+      c = __fmul_rn(r, c);
+    }
   }
   return lane < CB ? c
                    : (lane >= CB + HC && lane < CB + 2 * HC

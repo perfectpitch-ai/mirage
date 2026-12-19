@@ -164,7 +164,19 @@ def _install_l2_prefetch(mb: float) -> None:
             # The reason the original cut it there is that in-flight prefetch takes bandwidth from the previous
             # kernel's tail; at B=1 that tail is idle, which is what this trades on.
             _late = os.environ.get("DSV41_STATIC_PREFETCH_LATE", "") not in ("", "0")
-            if _late:
+            # (moe-sched) DSV41_MOE_PREFETCH_FRONT=1: for a MoE layer, prefetch the gemm_tile weights (router
+            # gate_weight first, then hc_mix's hc_fn_w -- trimmed to its valid rows by l2_prefetch_weights) in
+            # the PDL prologue window. The shared expert (sgu/sd gemm_fp8_tile) tasks already load all their
+            # weight stages into the ring before pdl_wait_task, so they are not listed here (no double read).
+            _moe_front = os.environ.get("DSV41_MOE_PREFETCH_FRONT", "0") == "1"
+            if _moe_front:
+                from mirage.mpk.compiler import graph_nodes as _gn
+                _is_moe = any(n.name == "swiglu_moe_experts" for n in _gn(self))
+            else:
+                _is_moe = False
+            if _is_moe:
+                n = self.l2_prefetch_weights(_PF["mb"], stop_at=(), kinds=("gemm_tile",))
+            elif _late:
                 # (attn-persist) prefetch the weights AFTER the core: wo_a/wo_b/hc_fn_w of an
                 # attention layer (or the shared/post GEMMs behind the experts), which the
                 # first SMs cannot prefill through their own loader. They land in L2 while
@@ -343,13 +355,15 @@ def _routed_weights(read, layer, tp, rank, dev, name_prefix=None, experts=384, b
     _trim_row_pad = _li[0] < _li[1]   # TP8 (288 < 320): the last W13 item is padded
     _htrim = _trim_row_pad and os.environ.get("DSV41_HOP_MOE_TRIM", "0") == "1"
     _ctrim = os.environ.get("DSV41_STATIC_MOE_TRIM", "0") == "1"
+    _w64 = os.environ.get("DSV41_HOP_MOE_WPACK64", "0") == "1"
     return moe_weights.routed_tensors(
         read, layer, tp, [rank], dev,
         mega_w13_pack=moe_weights.mega_w13_pack_enabled(flags),
         mega_w2_pack=moe_weights.mega_w2_pack_enabled(flags),
         name_prefix=name_prefix, experts=experts,
-        hop_wpack=os.environ.get("DSV41_HOP_WPACK", "0") == "1" or _htrim or _ctrim,
+        hop_wpack=os.environ.get("DSV41_HOP_WPACK", "0") == "1" or _htrim or _ctrim or _w64,
         hop_trim=_htrim,
+        hop_wpack64=_w64,
     )[0]
 
 
@@ -1398,6 +1412,14 @@ class StaticMoE(MhcMixin):
         # arithmetic; same 8 KB pieces.
         if os.environ.get("DSV41_HOP_WPACK", "0") == "1":
             flags.append("-DHOP_MOE_WPACK=1")
+        # (LDS.64 WPACK) DSV41_HOP_MOE_WPACK64=1: weights.py packs each lane's
+        # two row-half words adjacent (hop_wpack64_piece); hop_mx_gemm reads
+        # them with one ld.shared.v2.u32 instead of two LDS.32. Same bytes and
+        # arithmetic, bit-exact; requires HOP_MOE_WPACK.
+        if os.environ.get("DSV41_HOP_MOE_WPACK64", "0") == "1":
+            if "-DHOP_MOE_WPACK=1" not in flags:
+                flags.append("-DHOP_MOE_WPACK=1")
+            flags.append("-DHOP_MOE_WPACK64=1")
         # (DSV41_STATIC_MOE_TRIM=1) zero-padding trim of the routed experts: the
         # true local intermediate (TP8: 288) against IP=320 / IRP=384; the W13
         # last item's zero rows and the W2 last atom's 3/4 zero K32 chunks are

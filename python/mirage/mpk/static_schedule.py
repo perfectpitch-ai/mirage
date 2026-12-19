@@ -409,6 +409,50 @@ def pdl_prewait_safe(node: dict) -> bool:
     return False
 
 
+def _pdl_first_rank(node: dict) -> tuple:
+    """(moe-overlap, DSV41_PDL_ORDER) dispatch priority of a list whose first task is `node` when the kernel is
+    launched through PDL: the hardware dispatches the downstream CTAs in blockIdx order as the previous grid's SMs
+    free, so blockIdx 0 gets the longest prefill window. Keep the scheduler's order for every prefilling or critical
+    first task (its HEFT cost already ranks them), and move the weightless tasks that are NOT on the t=0 path -- the
+    second act_quant (hs_q, produced after the shared gate_up), q_norm (after wq_a), and the 1-row-block gemm_tile
+    hc_mix / weights_proj (after the previous sublayer's streams) -- to the end of the dispatch order: they are
+    resident anyway by the time their producers finish, and their slots go to weight-prefilling GEMMs."""
+    name = node["name"]
+    p = node.get("params") or []
+    grid = node.get("grid") or [1, 1, 1]
+    if name == "q_norm":
+        return (1, 0)
+    if name == "act_quant" and len(p) != 1:
+        return (1, 0)   # hs_q (the len-1 act_quant is x_q, on the t=0 path)
+    if name == "gemm_tile" and len(p) == 4 and p[0] == 0 and p[3] == 0 and grid[0] == 1 and p[1] == 20480:
+        return (1, 0)   # hc_mix (hc_fn_w K=20480); gate has grid[0] > 1, weights_proj K=5120
+    return (0, 0)
+
+
+def pdl_order_schedules(schedules: List[dict]) -> None:
+    """Permute each GPU's SM lists so the PDL dispatch order (blockIdx) matches the prefill priority: earliest SMs (the
+    first freed by the previous grid) run the tasks that can use the tail window to prefetch weights and that feed the
+    serial front. In-place; updates one_task_per_sm tasks' x to the list's new SM so the compiler's invariant (task x
+    runs on SM x) still holds. Deadlock-free by construction: every list keeps its exact task order and every task
+    stays in exactly one list; only the list index changes. Gated by DSV41_PDL_ORDER=1; call before header_code so the
+    reset_sms mask follows the permuted lists."""
+    ONE_TASK = {"swiglu_moe_experts", "scaled_moe_experts", "moe_experts"}
+    for schedule in schedules:
+        nodes, tasks, queues = schedule["nodes"], schedule["all_tasks"], schedule["worker_task_queues"]
+        nlist = len(queues)
+        order = sorted(range(nlist), key=lambda sm: (
+            _pdl_first_rank(nodes[str(tasks[queues[sm][0]]["node"])]) if queues[sm] else (9, 0), sm))
+        new_queues = [queues[sm] for sm in order]
+        for new_sm, sm in enumerate(order):
+            for ti in queues[sm]:
+                task = tasks[ti]
+                nd = nodes[str(task["node"])]
+                if (nd["name"] in ONE_TASK and tuple(nd.get("grid") or ()) == (nlist, 1, 1)
+                        and task["pos"][0] == sm):
+                    task["pos"][0] = new_sm
+        schedule["worker_task_queues"] = new_queues
+
+
 def case_code(idx: str, node: dict) -> str:
     """One node's case in the kernel loop. A node whose task type has a dry pass (its layer's `dry`): the task function gets
     `warm` last: false for the node's first task on this SM (its code is not in the instruction cache yet: the task first runs
@@ -839,6 +883,13 @@ def generate_code(pk, schedules: List[dict], profile: bool = False) -> str:
             raise ValueError(f"schedule of GPU {g}: nodes differ from GPU 0's (one kernel for every GPU)")
         if len(schedule["worker_task_queues"]) != len(schedules[0]["worker_task_queues"]):
             raise ValueError("every GPU needs the same number of task lists")
+    if os.environ.get("DSV41_PDL_ORDER", "") not in ("", "0"):
+        # (moe-overlap) PDL dispatch-order list permutation: plain, cluster-1 layer kernels only (not Mega slot /
+        # staged-MoE plans, whose code generators rely on the compiler's list ordering).
+        if (not getattr(pk, "moe_stage_slot", False)
+                and all(s.get("info", {}).get("cluster_size", 1) == 1 for s in schedules)
+                and mega_attention_node(nodes) is None):
+            pdl_order_schedules(schedules)
     lines = header_code(pk, nodes, len(schedules), len(schedules[0]["worker_task_queues"]), profile, schedules)
     mega = mega_attention_node(nodes)
     slots = mega_projection_slots(pk, schedules)

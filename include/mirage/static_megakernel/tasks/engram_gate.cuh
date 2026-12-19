@@ -170,8 +170,12 @@ __device__ EG_TASK_INLINE void
         uint4 const o = pack_bf16x8(make_float4(a[0], a[1], a[2], a[3]),
                                     make_float4(a[4], a[5], a[6], a[7]));
         if (real) {
-          *reinterpret_cast<uint4 *>(out + ((size_t)t * HC + i) * H +
-                                     8 * c8) = o;
+          // one 16-B store (the compiler split this into four STG.E here)
+          uint32_t const *ow = reinterpret_cast<uint32_t const *>(&o);
+          asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(
+                           out + ((size_t)t * HC + i) * H + 8 * c8),
+                       "r"(ow[0]), "r"(ow[1]), "r"(ow[2]), "r"(ow[3])
+                       : "memory");
           if constexpr (REARM) {
             rearm16(at(set, i * H + 8 * c8)); // key j: read (its one reader)
           }
@@ -206,10 +210,20 @@ __device__ EG_TASK_INLINE void
     if constexpr (NX) { // the next input (every HC task of token t stored R'')
       if (i == 0) {
         __shared__ float red_x[8];
+        // (NX) the first pass's bf16-rounded y of this token (V 8-column
+        // vectors, 10 KB at H = 5120): the second pass reads it back instead
+        // of re-reading the four R'' streams and recomputing the sum.
+        __shared__ uint4 eg_y[V];
         float p[HC];
+        if constexpr (HC == 4) {
+          float4 const pv =
+              *reinterpret_cast<float4 const *>(pre + (size_t)t * HC);
+          p[0] = pv.x; p[1] = pv.y; p[2] = pv.z; p[3] = pv.w;
+        } else {
 #pragma unroll
-        for (int k = 0; k < HC; k++) {
-          p[k] = pre[(size_t)t * HC + k];
+          for (int k = 0; k < HC; k++) {
+            p[k] = pre[(size_t)t * HC + k];
+          }
         }
         float ss = 0.f;
 #pragma unroll 1
@@ -232,10 +246,21 @@ __device__ EG_TASK_INLINE void
                 y[e] += p[k] * __bfloat162float(rb[e]);
               }
             }
+            __nv_bfloat16 b[8];
+            uint32_t w4[4];
 #pragma unroll
             for (int e = 0; e < 8; e++) {
-              __nv_bfloat16 const b = __float2bfloat16(y[e]);
-              float const r = __bfloat162float(b);
+              b[e] = __float2bfloat16(y[e]);
+            }
+#pragma unroll
+            for (int k2 = 0; k2 < 4; k2++) {
+              w4[k2] = (uint32_t)__bfloat16_as_ushort(b[2 * k2]) |
+                       ((uint32_t)__bfloat16_as_ushort(b[2 * k2 + 1]) << 16);
+            }
+            eg_y[c8] = make_uint4(w4[0], w4[1], w4[2], w4[3]);
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+              float const r = __bfloat162float(b[e]);
               ss += r * r;
             }
           }
@@ -258,21 +283,13 @@ __device__ EG_TASK_INLINE void
         for (int j = 0; j < NJ; j++) {
           int const c8 = v + 256 * j;
           if (c8 < V) {
+            uint4 const yw = eg_y[c8];
+            uint32_t const *yw32 = reinterpret_cast<uint32_t const *>(&yw);
             float y[8];
 #pragma unroll
-            for (int e = 0; e < 8; e++) {
-              y[e] = 0.f;
-            }
-#pragma unroll
-            for (int k = 0; k < HC; k++) {
-              uint4 const r = __ldcg(reinterpret_cast<uint4 const *>(
-                  out + ((size_t)t * HC + k) * H + 8 * c8));
-              __nv_bfloat16 const *rb =
-                  reinterpret_cast<__nv_bfloat16 const *>(&r);
-#pragma unroll
-              for (int e = 0; e < 8; e++) {
-                y[e] += p[k] * __bfloat162float(rb[e]);
-              }
+            for (int k2 = 0; k2 < 4; k2++) {
+              y[2 * k2] = __uint_as_float(yw32[k2] << 16);
+              y[2 * k2 + 1] = __uint_as_float(yw32[k2] & 0xFFFF0000u);
             }
             uint4 const gm = __ldg(reinterpret_cast<uint4 const *>(gam + 8 * c8));
             __nv_bfloat16 const *gb =
@@ -281,12 +298,14 @@ __device__ EG_TASK_INLINE void
             __nv_bfloat16 *ob = reinterpret_cast<__nv_bfloat16 *>(&ou);
 #pragma unroll
             for (int e = 0; e < 8; e++) {
-              __nv_bfloat16 const b = __float2bfloat16(y[e]);
-              ob[e] = __float2bfloat16(__bfloat162float(b) * rn *
-                                       __bfloat162float(gb[e]));
+              ob[e] = __float2bfloat16(y[e] * rn * __bfloat162float(gb[e]));
             }
             if (real) {
-              *reinterpret_cast<uint4 *>(xo + (size_t)t * H + 8 * c8) = ou;
+              uint32_t const *ow = reinterpret_cast<uint32_t const *>(&ou);
+              asm volatile("st.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(
+                               xo + (size_t)t * H + 8 * c8),
+                           "r"(ow[0]), "r"(ow[1]), "r"(ow[2]), "r"(ow[3])
+                           : "memory");
             }
           }
         }

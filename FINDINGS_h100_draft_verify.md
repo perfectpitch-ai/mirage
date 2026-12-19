@@ -327,3 +327,11 @@ Negative results in round 7:
 - opt55: opt53 + rebased struct-overlap `01_gemm_tile_pdl_prefill.patch` (env `DSV41_DEFER_PDL_GT_SAFE=1`, extends deferred PDL weight prefill to graph-input gemm_tile: MoE gate, full compressor, proj/hc_mix; splits prefill_weights -> pdl_wait_task -> prefill_acts + late L2 prefetch) + struct-fusion patch with only `DSV41_I1_SPILLS=1` (TASK_OUTLINE/GT_SHARED off), fresh cache r50:
   - profile mean **6.1347 ms** vs opt53 6.2206 (**-85.9 us**), median 6.1361 vs 6.2057, elapsed/blk 6.1810 vs 6.2673, runlog mean 6.150 (max 8.8, no cold-start outliers) vs 7.5041, tokens/s **714.6** vs 704.7 (+9.9 tok/s).
   - bit-exact: spec_blocks.json True, spec_output_ids.json True (228 emitted), 8425 dump md5 0 diff. **ACCEPTED — new best; push.**
+
+### Round 10 addendum: opt56 (wrong draft) -> opt57 (MoE patch bundle, NEW BEST 6.0131 ms mean / 728.5 tok/s, bit-exact)
+
+- opt56 applied MoE 10-agent bit-exact batch (moe-sass 01/02/03/04/05/06/07, moe-post 03, moe-gemm 02, moe-sched 01, moe-overlap 01/02; env WPACK64=1, MOE_PREFETCH_FRONT=1, PDL_ORDER=1) on opt55: superficially faster (profile mean 6.0416 ms, 753 tok/s) BUT **incorrect draft proposals**: emitted 210 vs 228 tokens, spec_blocks/output_ids differ; target dump 8425 identical (target math bit-exact); divergence starts block3 draft token5 (61->5598), so a draft/T=5 path patch caused it.
+- Isolation opt57: reverted two draft suspects `moe-sass 05_draft_topk_ne128.patch` and `moe-gemm 02_w2_adaptive_claim.patch`, kept all other batch patches + same env; fresh cache r52:
+  - profile mean **6.0131 ms** vs opt55 6.1347 (**-121.6 us**), median 5.9931 vs 6.1361, elapsed/blk 6.0628 vs 6.1810, runlog mean 6.0167 (max 8.5) vs 6.150, tokens/s **728.5** vs 714.6 (+13.9).
+  - bit-exact full gates: spec_blocks.json True, spec_output_ids.json True (228 emitted), 8425 dump md5 0 diff. **ACCEPTED — new best.** (One or both reverted patches are the draft-drift culprit; others validated bit-exact.)
+- Applied pending MoE patches not yet done: moe-post 01_acc8_swizzle, moe-gemm 01_w13_split32 (conflict with moe-sass01 epilogue rewrite), moe-route R2 topk pre-wait, moe-draft patches (need rebase), moe-layout scale LUT8 compression.

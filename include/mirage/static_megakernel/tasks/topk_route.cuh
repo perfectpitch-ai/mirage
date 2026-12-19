@@ -291,29 +291,44 @@ __device__ TR_TASK_INLINE void topk_route_task(float const *bias,
 #ifdef WS_ON
     WS_AT(1, threadIdx.x == 0) // wait-split: every router part landed, the scores and keys formed
 #endif
-    // stage 1: warp w ranks its PER_WARP keys among themselves; the K with rank
-    // < K go to cand_s[w * K + rank]
+    // stage 1: warp w extracts its top K of the PER_WARP keys by K warp-wide
+    // max reductions (keys are unique: score high 32 bits, ~expert id low 32
+    // bits, and nonzero, so a consumed key is masked to 0). Stores the K in
+    // descending key order exactly as the rank-counting form did.
     {
-      unsigned long long mine[4];
-      int rk[4];
+      constexpr int QN = (PER_WARP + 31) / 32;
+      unsigned long long mine[QN];
 #pragma unroll
-      for (int q = 0; q < 4; q++) {
+      for (int q = 0; q < QN; q++) {
         int const i = lane + 32 * q;
         mine[q] = (i < PER_WARP) ? key_s[warp * PER_WARP + i] : 0ull;
-        rk[q] = 0;
       }
-#pragma unroll 16
-      for (int j = 0; j < PER_WARP; j++) {
-        unsigned long long const o = key_s[warp * PER_WARP + j];
+#pragma unroll 1
+      for (int r = 0; r < K; r++) {
+        unsigned long long w = mine[0];
 #pragma unroll
-        for (int q = 0; q < 4; q++) {
-          rk[q] += (o > mine[q]);
+        for (int q = 1; q < QN; q++) {
+          w = (mine[q] > w) ? mine[q] : w;
         }
-      }
 #pragma unroll
-      for (int q = 0; q < 4; q++) {
-        if (lane + 32 * q < PER_WARP && rk[q] < K) {
-          cand_s[warp * K + rk[q]] = mine[q];
+        for (int d = 16; d > 0; d >>= 1) {
+          uint32_t const lo = __shfl_xor_sync(0xffffffffu, (uint32_t)w, d);
+          uint32_t const hi =
+              __shfl_xor_sync(0xffffffffu, (uint32_t)(w >> 32), d);
+          unsigned long long const o =
+              ((unsigned long long)hi << 32) | (unsigned long long)lo;
+          if (o > w) {
+            w = o;
+          }
+        }
+#pragma unroll
+        for (int q = 0; q < QN; q++) {
+          if (mine[q] == w) {
+            mine[q] = 0ull;
+          }
+        }
+        if (lane == 0) {
+          cand_s[warp * K + r] = w;
         }
       }
     }

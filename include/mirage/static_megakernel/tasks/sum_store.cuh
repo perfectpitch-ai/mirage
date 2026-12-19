@@ -32,6 +32,13 @@
 // written by one 4-B store, so a float4 counts once all 4 words are not
 // 0xFFFFFFFF) and, with REARM, re-armed here after use; no wait on the node's
 // counter. The same adds in the same order: the same y bits.
+// (moe-overlap) SUM_STORE_PREPOLL, default 0: in the served MoE shape (RK > 0, T <= 8, NC <= 128: one (token, 128-column
+// block) per warp/lane) poll the shared expert's K parts (the 0xFF slot) *before* the expert-node counter wait, overlap
+// that poll with the expert tail, and consume the loaded float4s in the same place/order after the rows arrive. Same
+// loads, same add order (routed rows k = 0 .. RK-1, then parts p = 0 .. P-1), same stores: bit-identical.
+#ifndef SUM_STORE_PREPOLL
+#define SUM_STORE_PREPOLL 0
+#endif
 #pragma once
 #include "../core.cuh"
 #include "moe_ready.cuh"
@@ -67,6 +74,41 @@ __device__ SU_TASK_INLINE void sum_store_task(G const &g,
 #pragma unroll 1
   for (int pass = warm ? 1 : 0; pass < 2; pass++) {
     bool const real = pass == 1;
+#if SUM_STORE_PREPOLL && !defined(MOE_ROWS_POLL)
+    float4 pre_v[P];
+    bool pre_ok[P];
+#pragma unroll
+    for (int p = 0; p < P; p++) pre_ok[p] = false;
+    if constexpr (RK > 0 && T <= 8 && NC <= 128) {
+      if (real) { // this thread's one (t, c) group: poll the shared part while the experts finish
+        int const tt = threadIdx.x >> 5, cc = x * NC + 4 * l;
+        if (tt < T && cc < (x + 1) * NC) {
+          bool allp;
+          int pre_spin = 0;
+          (void)pre_spin;
+          do {
+            allp = true;
+#pragma unroll
+            for (int p = 0; p < P; p++) {
+              if (!pre_ok[p]) pre_v[p] = ldf4_poll(part + ((size_t)p * T + tt) * N + cc);
+            }
+#pragma unroll
+            for (int p = 0; p < P; p++) {
+              if (!pre_ok[p]) pre_ok[p] = validf4(pre_v[p]);
+              allp = allp && pre_ok[p];
+            }
+            if (!allp) {
+#if STATIC_POLL_ADAPTIVE
+              poll_pause_adaptive(pre_spin);
+#else
+              poll_pause(STATIC_POLL_NS);
+#endif
+            }
+          } while (!allp);
+        }
+      }
+    }
+#endif
 #if !defined(MOE_ROWS_POLL) && !(defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND)
     if constexpr (RK > 0) {
       if (real) { // the routed rows: all the expert node's tasks (acquire)
@@ -112,7 +154,20 @@ __device__ SU_TASK_INLINE void sum_store_task(G const &g,
       bool ok[P];
 #pragma unroll
       for (int p = 0; p < P; p++) {
+#if SUM_STORE_PREPOLL && !defined(MOE_ROWS_POLL)
+        if constexpr (RK > 0 && T <= 8 && NC <= 128) {
+          if (real) {
+            v[p] = pre_v[p];
+            ok[p] = pre_ok[p];
+          } else {
+            ok[p] = false;
+          }
+        } else {
+          ok[p] = false;
+        }
+#else
         ok[p] = false;
+#endif
       }
 #ifdef MOE_ROWS_POLL
       constexpr int RQ = RK > 0 ? RK : 1; // (RK 0: unused)
@@ -122,6 +177,21 @@ __device__ SU_TASK_INLINE void sum_store_task(G const &g,
       for (int k = 0; k < RQ; k++) {
         rok[k] = RK == 0;
       }
+#elif !(defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND)
+      // (moe-sass 07) The routed rows are complete (the expert counter was
+      // waited above, or this is the dry pass). Load them alongside the shared
+      // part instead of after its poll: the two independent global round trips
+      // overlap, the same values and add order below.
+      constexpr int RQ = RK > 0 ? RK : 1;
+      float4 rv[RQ];
+      if constexpr (RK > 0) {
+#pragma unroll
+        for (int k = 0; k < RK; k++) {
+          rv[k] = *reinterpret_cast<float4 const *>(
+              rows + ((size_t)t * RK + k) * N + c);
+        }
+      }
+      asm volatile("" ::: "memory"); // keep the row loads ahead of the poll asm
 #endif
       bool all; // all P loads in flight at once
       int poll_spin = 0;
@@ -171,7 +241,7 @@ __device__ SU_TASK_INLINE void sum_store_task(G const &g,
 #endif
       float4 s;
       if constexpr (RK > 0) { // the routed rows first, then every K part
-#ifdef MOE_ROWS_POLL
+#if defined(MOE_ROWS_POLL) || !(defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND)
         s = rv[0];
 #pragma unroll
         for (int k = 1; k < RK; k++) {

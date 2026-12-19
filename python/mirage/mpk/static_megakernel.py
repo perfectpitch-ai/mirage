@@ -160,7 +160,7 @@ class StaticMegakernel(PersistentKernel):
                   concurrent_along_axis: int = None, cluster_pair_params: list = None, out_buffer=None, exchange: bool = False,
                   counters: int = 0, buf_slots: tuple = (), map_slots: tuple = (), dry: bool = False,
                   cost_inputs: tuple = (), cluster_rank_axes: tuple = (),
-                  parts_split_over_gpus: bool = False):
+                  parts_split_over_gpus: bool = False, prefetch_bytes: int = None):
         """Add one node, as MPK's layers do (customized + register_task), and keep for compiler.py what the graph does not hold:
           input_maps              input_maps[i] = which dimension of tensors[i] each grid axis cuts (MPK's input_map,
                                   TBGraph.new_input: (1, -1, -1) = grid x cuts dim 1); a task's slices follow from the input
@@ -199,7 +199,9 @@ class StaticMegakernel(PersistentKernel):
           map_slots               the map slots (Maps::m) the task function reads (StaticMapSlots), in that order: _map
           dry                     the task type has a dry pass (run_<name> takes `warm`; static_schedule.case_code)
           cost_inputs             the inputs whose producer's grid changes the task's time (topk_route: the router's K parts, which
-                                  it adds); their producers' grids are part of its cost key (search.cost_key), the others not"""
+                                  it adds); their producers' grids are part of its cost key (search.cost_key), the others not
+          prefetch_bytes          l2_prefetch_weights: the valid bytes of this node's weight tensor (first weight_valid_rows of a
+                                  row-major bf16 gemm_tile weight), when fewer than the tensor holds; the rest is never read"""
         from .static_schedule import THREADS
         if tuple(block_dim) != (THREADS, 1, 1):   # one kernel for every node: its CTAs have THREADS threads (the warp roles)
             raise ValueError(f"{name}: block_dim {tuple(block_dim)}; every task runs on the kernel's ({THREADS}, 1, 1) threads")
@@ -228,7 +230,7 @@ class StaticMegakernel(PersistentKernel):
             concurrent_along_axis=concurrent_along_axis, cluster_pair_params=cluster_pair_params,
             cluster_rank_axes=tuple(cluster_rank_axes),
             buf=buf, out_buffer=out_buffer, exchange=exchange, counter=counter, buf_slots=list(buf_slots), map_slots=list(map_slots),
-            dry=dry,
+            dry=dry, prefetch_bytes=prefetch_bytes,
             cost_inputs=list(cost_inputs))
 
     # ---- buffer slots (G::buf) and map slots (Maps::m) ----
@@ -333,7 +335,7 @@ class StaticMegakernel(PersistentKernel):
 
     def l2_prefetch_weights(self, budget_mb: float = 64.0,
                             stop_at: tuple = ("kda_decode", "sparse_mla", "scaled_moe_experts"),
-                            after: tuple = None) -> int:
+                            after: tuple = None, kinds: tuple = None) -> int:
         """STATIC_L2_PREFETCH (core.cuh kernel_begin): the layer's first GEMMs' weights (gemm_tile's weight, scaled_gemm_tile's
         weight and its scales, gemm_fp8_tile's weight and its scales; graph inputs) in graph order, those before the first node
         of a kind in stop_at (the
@@ -355,6 +357,8 @@ class StaticMegakernel(PersistentKernel):
                 continue
             if after is None and n.name in stop_at:
                 break
+            if kinds is not None and n.name not in kinds:
+                continue
             ws = {"gemm_tile": n.inputs[1:2], "scaled_gemm_tile": n.inputs[1:3],
                   "gemm_fp8_tile": n.inputs[1:3]}.get(n.name, [])
             for t in ws:
@@ -364,6 +368,9 @@ class StaticMegakernel(PersistentKernel):
                 b = size[t.dtype]
                 for d in range(t.num_dims):
                     b *= t.dim(d)
+                pb = n.info.get("prefetch_bytes") if t is ws[0] else None
+                if pb is not None:   # row-major weight: only its first valid rows are ever read
+                    b = min(b, int(pb))
                 if len(self._prefetch) == 8:   # core.cuh MAX_PF ranges
                     return total
                 left = int(budget_mb * 2 ** 20) - total
@@ -544,7 +551,9 @@ class StaticMegakernel(PersistentKernel):
                        changeable_grid_dims=changeable, rows_split_over_gpus=rows_split_over_gpus, out_buffer=out_buffer,
                        concurrent_along_axis=1 if mx_cluster else None, cluster_pair_params=cluster_params,
                        counters=counters, map_slots=map_slots, buf_slots=buf_slots,
-                       parts_split_over_gpus=parts_split_over_gpus)
+                       parts_split_over_gpus=parts_split_over_gpus,
+                       prefetch_bytes=(weight_valid_rows * K * 2
+                                       if weight_valid_rows is not None else None))
         idx = self.kn_graph.get_num_operators() - 1
         if parts_split_over_gpus:
             exslot = self._new_buf({

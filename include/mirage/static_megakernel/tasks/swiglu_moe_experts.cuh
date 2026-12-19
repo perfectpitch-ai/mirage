@@ -445,12 +445,14 @@ struct Smem {
   // ring's slot 0: the loaders refill it while the issuer reads them)
   static constexpr int OFF_ZQ_SF = HOP_ZQ_OFF;
   static constexpr int OFF_HSF = RING_BYTES, OFF_ACC = OFF_HSF + SMAX * 2 * SF_CHUNK;
+  static constexpr int ACC_LD = HOP_ACC_SSTRIDE; // acc_s row stride (fp32)
   static constexpr int BYTES = HOP_ZQ_OFF + RES::KT_LAT * SF_CHUNK;
 #else
   static constexpr int OFF_ZQ_SF = OFF_W,          // x_q's scale chunks, staged
                                                     // once at the phase switch
       OFF_HSF = RING_BYTES,                        // SMAX x 2 h_q scale chunks
       OFF_ACC = OFF_HSF + SMAX * 2 * SF_CHUNK;     // a W13 item's accumulator
+  static constexpr int ACC_LD = TW;
   static constexpr int BYTES = OFF_ACC + 128 * TW * 4;
   static_assert(RES::KT_LAT * SF_CHUNK <= OFF_WSF,
                 "the x_q scale chunks in the ring area");
@@ -871,11 +873,15 @@ __device__ __forceinline__ int drain_ordered(uint32_t tb, int a,
   int const group = (threadIdx.x >> 5) & 3;
   int const lane = threadIdx.x & 31, row = group * 32 + lane;
   mbar_wait(rt.acc_full0 + 8 * a, parity);
-  float const *const s0 = reinterpret_cast<float const *>(
-      rt.smp + HOP_ACC_OFF + ((0 * ACC_STAGES + a) * 128) * TW * 4);
+  uint32_t const s0 =
+      rt.smp32 +
+      (uint32_t)(HOP_ACC_OFF +
+                 ((0 * ACC_STAGES + a) * 128 + row) * HOP_ACC_STRIDE * 4);
 #pragma unroll
-  for (int t = 0; t < TW; t++) {
-    v[t] = s0[row * TW + t];
+  for (int t = 0; t < TW; t += 2) {
+    float2 const x = hop_ld_f2(s0 + 4u * t);
+    v[t] = x.x;
+    v[t + 1] = x.y;
   }
   mbar_arrive(rt.acc_empty0 + 8 * a);
   return row;
@@ -1785,10 +1791,12 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #pragma unroll 1
         for (int rr = 0; rr < 2; rr++) {
           int const r = etid + rr * 64;
-          hop_read_acc_row(a, r, v);
-          for (int t = 0; t < TW; t++) { // TW columns; past T the MMA's pad, zero
-            acc_s[r * TW + t] = t < T ? v[t] : 0.f;
-          }
+          hop_read_acc_row(a, r, v); // v[t >= T] = 0 (drain_acc/hop_read_acc_row)
+          uint32_t const p =
+              base + Smem<RES>::OFF_ACC +
+              (uint32_t)(r * Smem<RES>::ACC_LD * 4);
+          hop_st_f4(p, v[0], v[1], v[2], v[3]);
+          hop_st_f4(p + 16u, v[4], v[5], v[6], v[7]);
         }
         hop_arrive_acc_empty2(a);
         int const physical_row = etid; // 0..63: this thread's gate row / feature
@@ -1816,17 +1824,112 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           }
         }
 #endif
-#if STATIC_HOPPER
-        asm volatile("bar.sync 1, 64;" ::: "memory");
-#else
-        asm volatile("bar.sync 1, 128;" ::: "memory");
-#endif
+        // (moe-sass 04b) No barrier is needed between the acc_s stores above and
+        // the reads below: thread etid writes rows etid and 64 + etid and reads
+        // exactly those two rows (same thread, shared memory ordered by the
+        // volatile stores/loads). The closing bar.sync 1,64 below still orders
+        // every thread's h_q / scale global stores before thread 64's release.
         // Quantization keeps contiguous feature groups across warp lanes.
         int const row = physical_row;
         if (row < 64) { // a warp's 32 lanes: one 32-feature group of h
           int const f = mt * 64 + row, kt2 = f >> 7, kb = (f >> 5) & 3;
           // 8 tokens at a time (the registers of 8; T = 8: once, t0 = 0)
           auto quant8 = [&](int t0) {
+#if STATIC_HOPPER
+            // (moe-sass 04b) TW == 8 and T <= 8: T live tokens only (no dead
+            // t >= T expf / div / shuffles), padded shared row stride
+            // (HOP_ACC_SSTRIDE), vector loads, and warp max by redux.sync.max.u32
+            // on nonnegative float bits (NaN falls back to the exact fmaxf/shfl
+            // chain).
+            static_assert(TW == 8, "Hopper quant8 expects TW == 8");
+            static_assert(HOP_ACC_SSTRIDE % 4 == 0,
+                          "acc_s row stride is 16-B aligned");
+            uint32_t const pg =
+                base + Smem<RES>::OFF_ACC + (uint32_t)(row * Smem<RES>::ACC_LD * 4);
+            uint32_t const pu =
+                base + Smem<RES>::OFF_ACC +
+                (uint32_t)((64 + row) * Smem<RES>::ACC_LD * 4);
+            float h[T], am[T];
+            auto sw_tok = [&](int t, float g_in, float u_in) {
+#if defined(DSV41_MOE_MEGA_SWIGLU) && DSV41_MOE_MEGA_SWIGLU
+              h[t] = mega_swiglu(g_in, u_in, lim);
+#else
+              float const gt = fminf(bf16r(g_in), lim);
+              float const up = fminf(fmaxf(bf16r(u_in), -lim), lim);
+              h[t] = bf16r(gt / (1.0f + expf(-gt)) * up);
+#endif
+              am[t] = fabsf(h[t]);
+            };
+            if constexpr (T >= 4) { // first 4 tokens: one 128-bit load per row
+              float4 const g0 = hop_ld_f4(pg), u0 = hop_ld_f4(pu);
+              float const gv[4] = {g0.x, g0.y, g0.z, g0.w};
+              float const uv[4] = {u0.x, u0.y, u0.z, u0.w};
+#pragma unroll
+              for (int t = 0; t < 4; t++) sw_tok(t, gv[t], uv[t]);
+            } else {
+#pragma unroll
+              for (int t = 0; t < T; t++)
+                sw_tok(t, hop_ld_f(pg + 4u * t), hop_ld_f(pu + 4u * t));
+            }
+            if constexpr (T == 5) {
+              sw_tok(4, hop_ld_f(pg + 16u), hop_ld_f(pu + 16u));
+            } else if constexpr (T == 6) {
+              float2 const g1 = hop_ld_f2(pg + 16u), u1 = hop_ld_f2(pu + 16u);
+              sw_tok(4, g1.x, u1.x);
+              sw_tok(5, g1.y, u1.y);
+            } else if constexpr (T == 7) {
+              float2 const g1 = hop_ld_f2(pg + 16u), u1 = hop_ld_f2(pu + 16u);
+              sw_tok(4, g1.x, u1.x);
+              sw_tok(5, g1.y, u1.y);
+              sw_tok(6, hop_ld_f(pg + 24u), hop_ld_f(pu + 24u));
+            } else if constexpr (T == 8) {
+              float2 const g1 = hop_ld_f2(pg + 16u), u1 = hop_ld_f2(pu + 16u);
+              float2 const g2 = hop_ld_f2(pg + 24u), u2 = hop_ld_f2(pu + 24u);
+              sw_tok(4, g1.x, u1.x);
+              sw_tok(5, g1.y, u1.y);
+              sw_tok(6, g2.x, u2.x);
+              sw_tok(7, g2.y, u2.y);
+            }
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+              uint32_t rbits;
+              asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;"
+                           : "=r"(rbits)
+                           : "r"(__float_as_uint(am[t])));
+              if (rbits > 0x7f800000u) { // NaN in some lane: fmaxf ignores it
+                float m = am[t];
+#pragma unroll
+                for (int d = 16; d > 0; d >>= 1) {
+                  m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, d));
+                }
+                rbits = __float_as_uint(m);
+              }
+              am[t] = __uint_as_float(rbits);
+            }
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+              int const tt = t0 + t;
+#if defined(DSV41_MOE_MEGA_SWIGLU) && DSV41_MOE_MEGA_SWIGLU
+              uint32_t const sf = mega_swiglu_scale(am[t]);
+              float const inv = __uint_as_float(sf == 254u ? 0x00400000u
+                                                          : (254u - sf) << 23);
+              float const scaled = __fmul_rn(h[t], inv);
+#else
+              int const ex = xq_exponent(am[t]);
+              uint32_t const sf = (uint32_t)(ex + 127);
+              float const scaled = h[t] * __uint_as_float((uint32_t)(127 - ex) << 23);
+#endif
+              buf_at<uint8_t>(g, RES::HQ)[((size_t)slot * TW + tt) * IRP + f] =
+                  cvt_e4m3_nv(scaled);
+              if (lane == 0) { // row tt of the chunk: byte 16 (tt % 32) + 4 (tt
+                               // / 32) + kb
+                buf_at<uint8_t>(
+                    g, RES::HSF)[((size_t)slot * KT2 + kt2) * SF_CHUNK +
+                                 (tt % 32) * 16 + 4 * (tt / 32) + kb] =
+                    (uint8_t)sf;
+              }
+            }
+#else
             float h[8], am[8];
 #pragma unroll
             for (int t = 0; t < 8; t++) {
@@ -1873,6 +1976,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                     (uint8_t)sf;
               }
             }
+#endif
           };
           if constexpr (TW == 8) {
             quant8(0);

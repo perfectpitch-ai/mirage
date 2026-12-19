@@ -690,6 +690,7 @@ __device__ __forceinline__ void
 // shared-memory addresses of the mbarriers (each 8 B, in `bars`)
 struct Rt {
   char *smp;       // generic pointer to the 1024-aligned dynamic shared memory
+  uint32_t smp32;  // the same as a shared-window address (ld/st.shared)
   uint32_t full0;  // [SMAX] ring stage loaded (count 1 + TMA bytes)
   uint32_t empty0; // [SMAX] ring stage free again (count 2: both issuers)
   uint32_t acc_full0;  // [4] TMEM accumulator stage complete (count 2: both
@@ -726,6 +727,7 @@ __device__ __forceinline__ void cta_prologue(char *sm) {
       return a;
     };
     rt.smp = sm;
+    rt.smp32 = su32(sm);
     rt.full0 = take(SMAX);
     rt.empty0 = take(SMAX);
     rt.acc_full0 = take(4);
@@ -798,6 +800,32 @@ __device__ __forceinline__ uint32_t hop_ld_u32(uint32_t a) {
   uint32_t v;
   asm volatile("ld.shared.b32 %0, [%1];" : "=r"(v) : "r"(a));
   return v;
+}
+// explicit shared-window float loads/stores for the padded accumulator scratch
+__device__ __forceinline__ float hop_ld_f(uint32_t a) {
+  float v;
+  asm volatile("ld.shared.f32 %0, [%1];" : "=f"(v) : "r"(a));
+  return v;
+}
+__device__ __forceinline__ float2 hop_ld_f2(uint32_t a) {
+  float2 v;
+  asm volatile("ld.shared.v2.f32 {%0, %1}, [%2];"
+               : "=f"(v.x), "=f"(v.y)
+               : "r"(a));
+  return v;
+}
+__device__ __forceinline__ float4 hop_ld_f4(uint32_t a) {
+  float4 v;
+  asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];"
+               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+               : "r"(a));
+  return v;
+}
+__device__ __forceinline__ void hop_st_f4(uint32_t a, float x, float y,
+                                          float z, float w) {
+  asm volatile("st.shared.v4.f32 [%0], {%1, %2, %3, %4};" ::"r"(a), "f"(x),
+               "f"(y), "f"(z), "f"(w)
+               : "memory");
 }
 // gemm_fp8 weight/activation fragments: one 16-B chunk a row of 8 b16 words
 // per 8-row matrix; x4 serves the 4 A words of an m16 tile, x2 the two B
@@ -1003,12 +1031,14 @@ __device__ __forceinline__ void hop_store_acc(uint32_t base, int iss, int a,
   int const lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
   uint32_t const off0 =
       base + ((uint32_t)HOP_ACC_OFF +
-              (uint32_t)((iss * ACC_STAGES + a) * 128 * TW * 4));
+              (uint32_t)((iss * ACC_STAGES + a) * 128 * HOP_ACC_STRIDE * 4));
 #pragma unroll
   for (int m = 0; m < MT; m++) {
     int const r = row0 + m * 16 + gid;
-    uint32_t const p0 = off0 + (uint32_t)(r * TW + 2 * tig) * 4u;
-    uint32_t const p1 = off0 + (uint32_t)((r + 8) * TW + 2 * tig) * 4u;
+    uint32_t const p0 =
+        off0 + (uint32_t)(r * HOP_ACC_STRIDE + 2 * tig) * 4u;
+    uint32_t const p1 =
+        off0 + (uint32_t)((r + 8) * HOP_ACC_STRIDE + 2 * tig) * 4u;
     asm volatile("st.shared.v2.f32 [%0], {%1, %2};" ::"r"(p0), "f"(acc[m][0]),
                  "f"(acc[m][1])
                  : "memory");
@@ -1083,6 +1113,27 @@ __device__ __forceinline__ uint32_t hop_e2m1x4_e4m3x4(uint32_t x16) {
 #ifndef HOP_MOE_WPACK
 #define HOP_MOE_WPACK 0
 #endif
+// (DSV41_HOP_MOE_WPACK64) the W64 piece layout keeps a lane's two row-half
+// words adjacent (weights.py hop_wpack64_piece), so one 64-bit shared load
+// fetches both. Same bytes and arithmetic as the two 32-bit loads.
+#ifndef HOP_MOE_WPACK64
+#define HOP_MOE_WPACK64 0
+#endif
+#if HOP_MOE_WPACK64 && !HOP_MOE_WPACK
+#error "HOP_MOE_WPACK64 requires HOP_MOE_WPACK=1"
+#endif
+#if HOP_MOE_WPACK64
+// one 64-bit shared load for the lane's two adjacent row-half words (same
+// volatile asm pattern as hop_ld_u32, no memory clobber so the schedule can
+// overlap it with the conversion arithmetic)
+__device__ __forceinline__ uint2 hop_ld_u64(uint32_t addr) {
+  uint2 r;
+  asm volatile("ld.shared.v2.u32 {%0, %1}, [%2];"
+               : "=r"(r.x), "=r"(r.y)
+               : "r"(addr));
+  return r;
+}
+#endif
 // (DSV41_HOP_MOE_TRIM) zero-padding trim with the compact weight layout
 // (weights.py hop_wtrim_piece13 / hop_wtrim_piece2): W13 pieces are m-order
 // [gate0,up0,gate1,up1,...] so the last item's 64 valid rows are its first
@@ -1120,7 +1171,11 @@ __device__ __forceinline__ void hop_mx_gemm(float (&acc)[MT][4], uint32_t waddr,
     float const sb0 = __uint_as_float(((sb0w >> (8 * j)) & 255u) << 23);
     float const sb1 = __uint_as_float(((sb1w >> (8 * j)) & 255u) << 23);
 #if HOP_MOE_WPACK
+#if HOP_MOE_WPACK64
+    uint32_t const wb = waddr + (uint32_t)lane * 8u + (uint32_t)(kk * 256);
+#else
     uint32_t const wb = waddr + (uint32_t)lane * 4u + (uint32_t)(kk * 256);
+#endif
 #else
     uint32_t const wbase = waddr + (uint32_t)(kb / 2 + 2 * tig);
 #endif
@@ -1132,8 +1187,13 @@ __device__ __forceinline__ void hop_mx_gemm(float (&acc)[MT][4], uint32_t waddr,
       float const sa0f = __uint_as_float(sa0 << 23);
       float const sa1f = __uint_as_float(sa1 << 23);
 #if HOP_MOE_WPACK
+#if HOP_MOE_WPACK64
+      uint2 const ww = hop_ld_u64(wb + (uint32_t)(m * 1024));
+      uint32_t const raw0 = ww.x, raw1 = ww.y;
+#else
       uint32_t const raw0 = hop_ld_u32(wb + (uint32_t)(m * 1024));
       uint32_t const raw1 = hop_ld_u32(wb + (uint32_t)(m * 1024 + 128));
+#endif
       uint32_t const a[4] = {hop_e2m1x4_e4m3x4(raw0),
                              hop_e2m1x4_e4m3x4(raw1),
                              hop_e2m1x4_e4m3x4(raw0 >> 16),
@@ -1186,7 +1246,11 @@ __device__ __forceinline__ void hop_mx_gemm_trim(float (&acc)[MT][4],
     float const sb0 = __uint_as_float(((sb0w >> (8 * j)) & 255u) << 23);
     float const sb1 = __uint_as_float(((sb1w >> (8 * j)) & 255u) << 23);
 #if HOP_MOE_WPACK
+#if HOP_MOE_WPACK64
+    uint32_t const wb = waddr + (uint32_t)lane * 8u + (uint32_t)(kk * 256);
+#else
     uint32_t const wb = waddr + (uint32_t)lane * 4u + (uint32_t)(kk * 256);
+#endif
 #else
     uint32_t const wbase = waddr + (uint32_t)(kb / 2 + 2 * tig);
 #endif
@@ -1199,8 +1263,13 @@ __device__ __forceinline__ void hop_mx_gemm_trim(float (&acc)[MT][4],
       float const sa0f = __uint_as_float(sa0 << 23);
       float const sa1f = __uint_as_float(sa1 << 23);
 #if HOP_MOE_WPACK
+#if HOP_MOE_WPACK64
+      uint2 const ww = hop_ld_u64(wb + (uint32_t)(m * 1024));
+      uint32_t const raw0 = ww.x, raw1 = ww.y;
+#else
       uint32_t const raw0 = hop_ld_u32(wb + (uint32_t)(m * 1024));
       uint32_t const raw1 = hop_ld_u32(wb + (uint32_t)(m * 1024 + 128));
+#endif
       uint32_t const a[4] = {hop_e2m1x4_e4m3x4(raw0),
                              hop_e2m1x4_e4m3x4(raw1),
                              hop_e2m1x4_e4m3x4(raw0 >> 16),
@@ -1257,7 +1326,11 @@ __device__ __forceinline__ void hop_mx_gemm_v2(float (&acc)[MT][4], uint32_t wad
     uint32_t const b1 = hop_ld_u32(hop_swz_addr(baddr, gid, kb + 16 + 4 * tig));
     float const sb0 = __uint_as_float(((sb0w >> (8 * j)) & 255u) << 23);
     float const sb1 = __uint_as_float(((sb1w >> (8 * j)) & 255u) << 23);
+#if HOP_MOE_WPACK64
+    uint32_t const wb = waddr + (uint32_t)lane * 8u + (uint32_t)(kk * KSTRIDE);
+#else
     uint32_t const wb = waddr + (uint32_t)lane * 4u + (uint32_t)(kk * KSTRIDE);
+#endif
 #pragma unroll
     for (int m = 0; m < MT; m++) {
       if (!((M_MASK >> m) & 1u)) continue;
@@ -1266,8 +1339,13 @@ __device__ __forceinline__ void hop_mx_gemm_v2(float (&acc)[MT][4], uint32_t wad
       uint32_t const sa1 = (sa_word[2 * m + 1] >> (8 * j)) & 255u;
       float const sa0f = __uint_as_float(sa0 << 23);
       float const sa1f = __uint_as_float(sa1 << 23);
+#if HOP_MOE_WPACK64
+      uint2 const ww = hop_ld_u64(wb + (uint32_t)(m * MSTRIDE));
+      uint32_t const raw0 = ww.x, raw1 = ww.y;
+#else
       uint32_t const raw0 = hop_ld_u32(wb + (uint32_t)(m * MSTRIDE));
       uint32_t const raw1 = hop_ld_u32(wb + (uint32_t)(m * MSTRIDE + 128));
+#endif
       uint32_t const a[4] = {hop_e2m1x4_e4m3x4(raw0),
                              hop_e2m1x4_e4m3x4(raw1),
                              hop_e2m1x4_e4m3x4(raw0 >> 16),
@@ -1892,13 +1970,26 @@ __device__ int drain_acc(uint32_t tb, int a, int parity, float *v) {
       (ROWS == 128) ? lgrp * 32 + lane : (lane < 16 ? lgrp * 16 + lane : -1);
   mbar_wait(rt.acc_full0 + 8 * a, parity);
   if (row >= 0) {
-    float const *const s0 = reinterpret_cast<float const *>(
-        rt.smp + HOP_ACC_OFF + ((0 * ACC_STAGES + a) * 128) * TW * 4);
-    float const *const s1 = reinterpret_cast<float const *>(
-        rt.smp + HOP_ACC_OFF + ((1 * ACC_STAGES + a) * 128) * TW * 4);
+    uint32_t const s0 =
+        rt.smp32 +
+        (uint32_t)(HOP_ACC_OFF +
+                   ((0 * ACC_STAGES + a) * 128 + row) * HOP_ACC_STRIDE * 4);
+    uint32_t const s1 =
+        rt.smp32 +
+        (uint32_t)(HOP_ACC_OFF +
+                   ((1 * ACC_STAGES + a) * 128 + row) * HOP_ACC_STRIDE * 4);
 #pragma unroll
-    for (int t = 0; t < TW; t++) {
-      v[t] = s0[row * TW + t] + s1[row * TW + t];
+    for (int t = 0; t < TW; t += 2) {
+      if (t + 1 < T) {
+        float2 const x = hop_ld_f2(s0 + 4u * t), y = hop_ld_f2(s1 + 4u * t);
+        v[t] = x.x + y.x;
+        v[t + 1] = x.y + y.y;
+      } else if (t < T) {
+        v[t] = hop_ld_f(s0 + 4u * t) + hop_ld_f(s1 + 4u * t);
+        v[t + 1] = 0.f;
+      } else {
+        v[t] = v[t + 1] = 0.f;
+      }
     }
   } else {
 #pragma unroll
@@ -1939,13 +2030,26 @@ __device__ __forceinline__ void hop_wait_acc_full(int a, int parity) {
   mbar_wait(rt.acc_full0 + 8 * a, parity);
 }
 __device__ __forceinline__ void hop_read_acc_row(int a, int row, float (&v)[TW]) {
-  float const *const s0 = reinterpret_cast<float const *>(
-      rt.smp + HOP_ACC_OFF + ((0 * ACC_STAGES + a) * 128) * TW * 4);
-  float const *const s1 = reinterpret_cast<float const *>(
-      rt.smp + HOP_ACC_OFF + ((1 * ACC_STAGES + a) * 128) * TW * 4);
+  uint32_t const s0 =
+      rt.smp32 +
+      (uint32_t)(HOP_ACC_OFF +
+                 ((0 * ACC_STAGES + a) * 128 + row) * HOP_ACC_STRIDE * 4);
+  uint32_t const s1 =
+      rt.smp32 +
+      (uint32_t)(HOP_ACC_OFF +
+                 ((1 * ACC_STAGES + a) * 128 + row) * HOP_ACC_STRIDE * 4);
 #pragma unroll
-  for (int t = 0; t < TW; t++) {
-    v[t] = s0[row * TW + t] + s1[row * TW + t];
+  for (int t = 0; t < TW; t += 2) {
+    if (t + 1 < T) {
+      float2 const x = hop_ld_f2(s0 + 4u * t), y = hop_ld_f2(s1 + 4u * t);
+      v[t] = x.x + y.x;
+      v[t + 1] = x.y + y.y;
+    } else if (t < T) {
+      v[t] = hop_ld_f(s0 + 4u * t) + hop_ld_f(s1 + 4u * t);
+      v[t + 1] = 0.f;
+    } else {
+      v[t] = v[t + 1] = 0.f;
+    }
   }
 }
 // the matching vector reader of hop_store_acc8 (base is the shared window):

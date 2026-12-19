@@ -113,8 +113,17 @@ __host__ __device__ constexpr int smem_launch_bytes(int need) {
 // ring task type: after the largest ring region (swiglu's: ring + its two
 // scale-chunk arrays + the W13 acc_s tile). gemm_tile / gemm_fp8 / swiglu
 // all place their dynamic shared memory at least HOP_ACC_END.
-constexpr int HOP_ACC_OFF = RING_BYTES + SMAX * 2 * SF_CHUNK + 128 * TW * 4;
-constexpr int HOP_ACC_BYTES = 2 * ACC_STAGES * 128 * TW * 4;
+// (moe-sass 04b) Padded accumulator row strides: HOP_ACC_STRIDE (10 fp32 = 40 B,
+// 8-B aligned) makes the issuer STS.64 / epilogue LDS.64 readers conflict-free;
+// HOP_ACC_SSTRIDE (12 fp32 = 48 B, 16-B aligned) does the same for swiglu's
+// 128 x TW W13 acc_s tile (now at the larger stride). gemm_fp8's XOR-swizzled
+// accumulator (hop_store_acc8/hop_read_acc_row8) keeps its own 32-B row stride
+// inside the enlarged region.
+constexpr int HOP_ACC_STRIDE = TW + 2;
+constexpr int HOP_ACC_SSTRIDE = 12;
+constexpr int HOP_ACC_OFF =
+    RING_BYTES + SMAX * 2 * SF_CHUNK + 128 * HOP_ACC_SSTRIDE * 4;
+constexpr int HOP_ACC_BYTES = 2 * ACC_STAGES * 128 * HOP_ACC_STRIDE * 4;
 constexpr int HOP_ACC_END = HOP_ACC_OFF + HOP_ACC_BYTES;
 // swiglu's x_q scale chunks (SWIGLU_FRONT_HOIST / phase_switch): staged here
 // instead of the ring's slot 0 (OFF_ZQ_SF == OFF_W == 0), KT_LAT * SF_CHUNK

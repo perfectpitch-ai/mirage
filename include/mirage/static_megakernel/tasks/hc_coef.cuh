@@ -211,10 +211,12 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
     reinterpret_cast<float4 *>(mix_s)[(threadIdx.x >> 5) * Q + lane] = a;
   }
   __syncthreads();
-  // The reductions and the Sinkhorn run on every warp in uniform control flow
-  // (the same mix_s/coef_s lanes; only the stores are warp 0's): ptxas keeps
-  // the shuffles plain instead of a divergent-outline guard per shuffle.
-  {
+  // (moe-sass 06) Only warp 0's coefficients are stored: its lanes are the
+  // sole consumers of the reduced mixes and the Sinkhorn result. Run both on
+  // warp 0 alone (all 32 lanes of warp 0 are active: the __shfl_*_sync masks
+  // stay full); the other seven warps skip the serial Sinkhorn chain and stop
+  // contending with warp 0's SMSP. The __syncthreads() points stay CTA-wide.
+  if (threadIdx.x < 32) {
     float m = 0.f;
 #pragma unroll
     for (int w = 0; w < 8; w++) {
@@ -223,18 +225,16 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
     float const rr =
         rsqrtf(__shfl_sync(0xffffffffu, m, NMIX) / (float)(HC * H) + rms_eps);
     float const z = __shfl_sync(0xffffffffu, m, ci) * rr * scale + base;
-    if (threadIdx.x < 32) {
-      float const val = lane >= CB && lane < CB + HC ? hc_sigmoid(z) + hc_eps
-                                                     : (lane < NMIX ? z : 0.f);
-      coef_s[ci] = val;
-    }
+    float const val = lane >= CB && lane < CB + HC ? hc_sigmoid(z) + hc_eps
+                                                   : (lane < NMIX ? z : 0.f);
+    coef_s[ci] = val;
   }
   __syncthreads();
   HC_MARK(3)
-  {
+  if (threadIdx.x < 32) {
     float const zv = coef_s[ci];
     float const c = hc_comb_post<HC, ITERS>(zv, lane, hc_eps, post_mult);
-    if (threadIdx.x < 32 && lane < NMIX) { // this lane's coefficient: its place in the row is ci
+    if (lane < NMIX) { // this lane's coefficient: its place in the row is ci
       float const val = lane >= CB && lane < CB + HC ? zv : c;
       coef[(size_t)t * HC_COEF + ci] = val;
       if (lane >= CB && lane < CB + HC) {
