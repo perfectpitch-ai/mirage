@@ -349,3 +349,22 @@ Negative results in round 7:
 - opt62 (opt57 + moe-sched `02_swiglu_w2_tail_tiles.patch` source + env `DSV41_SWIGLU_COARSE=2 DSV41_SWIGLU_COARSE_TAIL_TILES=132`, fresh cache r58): bit-exact gates pass; profile mean **5.9416 ms** (−54.6 us vs opt61, −71.5 us vs opt57), median **5.9393 ms**, 737.5 tok/s, per-block log 5.95 ms. Tail-tiles fine-claim tail (last 132 W2 output tiles claimed one tile each) stacks with coarse=2; strong win. **New best config.**
 - Source patch sched02 (env-gated default 0) committed/pushed; opt62 config adds env above.
 
+### Round 10d: opt63 e8m0 scale compression bit-exact but negative (reverted; best remains opt62)
+
+- opt63 (opt62 + moe-scale-next `01_hop_moe_wscale_lut8.patch`, env `DSV41_HOP_MOE_WSCALE=1`, fresh cache r59): compiled/ran, bit-exact full gates passed (spec_blocks/output_ids True, 8425 dumps identical), but profile mean **5.9785 ms** / median 5.9781 / 732.8 tok/s (+37 us vs opt62 5.9416). The 272-B LUT8+4bit scale records save ~106 MB/block HBM but PRMT decode/LDS overhead outweigh on H100. Reverted; keep opt62.
+
+### Round 10e: opt64 tail=264 neutral; opt65/65b graph conditional SWITCH neutral (bit-exact)
+
+- opt64 (`DSV41_SWIGLU_COARSE_TAIL_TILES=264`, fresh cache r60): bit-exact full gates pass, profile mean 5.9406 / median 5.9419 / 737.4 tok/s — same as tail=132 (5.9416/5.9417) within noise; keep tail=132 (slightly better median/lower entry overhead).
+- opt65/opt65b (opt62 + graph-next `01_postn_conditional_switch_fix.diff`, env `DSV41_POSTN_DEV=1`): wrapper built successfully (`[postn] wrapper ready: conditional SWITCH over 6 per-n post graphs (cuGraphAddNode_v2, pin=verify-tables)`) and remained bit-exact (spec + 8425 dumps), but perf neutral: opt65 mean 5.9642 / median 5.9300; opt65b cached mean 5.9476 / median 5.9412 vs opt62 5.9416/5.9417 (~+6 us mean, −3 us median, noise). Reverted (no measurable gain; avoid extra host complexity).
+
+### Round 10f: fuse-next outline standalone negative; fused on H100 blocked (tpshard plan mismatch / dynamic smem limit)
+
+- opt66 (opt62 + fuse-next `fuse_next_spill_free.patch`, standalone FUSE=0, env `DSV41_TASK_OUTLINE=1 DSV41_SW_OUTLINE=1 DSV41_GT_SHARED=1 DSV41_I1_SPILLS=1`, fresh cache r61): compiled/bit-exact (spec + dumps same), but profile mean **6.0877 ms** / median 6.0868 / 720.1 tok/s → **+146 us regression** vs opt62 5.9416. Outline call/ABI overhead exceeds spill savings on standalone. Reverted.
+- opt67 (FUSE=1 + outline flags + TP_SHARD=all, `DSV41_FUSE_ALLOW_LEGACY_KV=1`, fresh cache r62): failed at plan validation: `ValueError: GPU 1 SM 50: the plan lists task (0,0,0) of node 43, which is not a task of this GPU` — StaticFusedLayer reads only `schedule_gpu0.json` and replicates per_sm to all TP ranks; incompatible with per-GPU `parts_split_over_gpus` tpshard schedules. Not fixed.
+- opt68 (FUSE=1 + outline flags, TP_SHARD removed, fresh cache r63): compiled fused layers but failed at load: `cudaFuncSetAttribute(layer_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(STATIC_SMEM_BYTES)) invalid argument` — fused kernel dynamic smem at H100 opt-in limit; fused path not viable on H100 without smem reduction. Reverted fuse-next patch; tree back to a62740c opt62.
+
+### Round 10g: opt69 proper `SWIGLU_COARSE=2` + tail=132 negative (best remains opt62)
+
+- opt69 (`SWIGLU_COARSE=2` now actually applied via run-script env, verified compile log 15x `-DSTATIC_SWIGLU_COARSE=2` + 5x `SWIGLU_COARSE_TAIL_TILES=132`, fresh cache r64): bit-exact full gates pass, but mean 5.9589 / median 5.9639 / 735.6 tok/s vs opt62 (coarse=5 + tail=132) 5.9416 / 5.9393 / 737.5. Keep coarse=5 default + tail=132.
+
