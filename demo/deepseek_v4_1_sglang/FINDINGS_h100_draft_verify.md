@@ -303,3 +303,17 @@ Negative results in round 7:
 - opt48 (ACTQ-only): spec ids match but dump files 8105 vs 8425 (missing 320); **mean 6.6574 ms (+195 us)**. Rejected/reverted. Target fused ACTQ/QN approach abandoned.
 - opt42/opt44 numeric K-splits rejected (golden divergence), opt43 unroll regressed; see round 7 addendum.
 - All 10 attention agent memos complete; top remaining structural directions: TP8 sharding of replicated shared-latent attention branch (~37% duplicate tasks), H1 cross-layer PDL/xflag, persistent/overlapped megakernel, WGMMA-long.
+
+## 2026-12-19 round 9: opt50b–opt52b — H1/prefetch negatives; **TP8 hc_mix sharding structural WIN (mean 6.2311 ms, 703.2 tok/s)**
+
+- opt50b (H1 cross-layer xflag codegen + `DSV41_X_FLAG=2 DSV41_X_FLAG_ATTN=1 DSV41_STATIC_HCP_FAST_END=0`, after removing non-instantiated one_task #error): bit-exact (spec_blocks/output_ids/8425 dumps) but **slower**: mean 6.6898 vs opt49b 6.4547 (+235.1 us). Reverted.
+- opt51 (`DSV41_STATIC_PREFETCH_MB=24`, late=1): bit-exact but **slower**: mean 6.5123 vs opt49b 6.4547 (+57.6 us). Keep MB=12. Reverted.
+- struct agents (3) completed:
+  - `struct-tpshard`: TP8 shard of replicated hc_mix gemm_tile grid y (32 K parts -> 4 tasks/rank), 98,304B exchange buffer `hc_mix_x`, multimem stores, hc_coef gathers 32 parts into local buffer (dumps unchanged); compiler `parts_split_over_gpus`, per-GPU hand_plan filtering, reset-active exchange set sizes updated; HEFT disabled with shard (patch forbids combo).
+  - `struct-fusion`: spill analysis + patch `01_spill_free_outline.patch` (SaTailCtx const&, opt-in __noinline__ task hooks `DSV41_TASK_OUTLINE`, `DSV41_GT_SHARED`, `DSV41_I1_SPILLS`), expected standalone -30..-170 us central -70 us; not yet tested.
+  - `struct-overlap`: patch `01_gemm_tile_pdl_prefill.patch` (deferred PDL weight prefill for graph-input gemm_tile: MoE gate/full compressor/proj/hc_mix, `DSV41_DEFER_PDL_GT_SAFE=1`), model -100 us realistic -50..-85 us; patch 02 front prefetch include/refresh; not yet tested.
+- **opt52b ACCEPTED (NEW BEST)**: opt49b + struct-tpshard 3 patches (0001 compiler/plan, 0002 kernels, 0003 reset-active; fixed `exchange_offset[EXSLOT]` runtime odr-use by template param `hc_mix_tp_gather<..., exchange_offset[EXSLOT]>`), env `DSV41_TP_SHARD=1` (reuse/swa target layers only), `DSV41_SCHED_HEFT=0` (required), fresh cache r48:
+  - profile mean **6.2311 ms** vs opt49b 6.4547 (**-223.6 us**), median 6.2311 vs 6.4478, elapsed/blk 6.2810 vs 6.5043, tokens/s **703.2** vs 679.0 (+24.2 tok/s, +3.6%). Runlog mean inflated by startup outliers (max 66.9 ms) but profile steady window 6.2311.
+  - bit-exact: spec_blocks.json True, spec_output_ids.json True (228 emitted), 8425 dump md5 0 diff.
+  - reset-active log: built 3 exchange-set plans 91.46 MB non-exchange + 44.03 MB exchange/set; 80 modules gen7.
+- MoE 10-agent audit: moe-arch completed (roofline correction: MoE CUPTI sum 4.58 ms includes ~1.24 ms PDL wait; true MoE busy after attn end median 80 us/layer, sum 3.36 ms/block; per-reuse-layer wire 96.7MB -> 44 us floor; front/tail serialization main gap; top prototypes N1 MoE fixed-weight L2 prefetch + drop dead hc_fn_w prefetch (-0.10..-0.25 ms), N2 spill-free FUSE (-0.10..-0.30), N3 front/tail fusion (-0.08..-0.20); realistic stack -0.25..-0.55 ms). Other 9 MoE agents still running.

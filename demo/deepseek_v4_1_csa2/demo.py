@@ -229,6 +229,13 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
             raise ValueError("draft full context is window-only")
         # Only draft graphs attach the two additional tables. Target ws need not contain them.
         mpk.max_bufs = getattr(mpk, "max_bufs", MAX_BUFS) + 2
+    # (struct-tpshard) TP8 shard of the replicated hc_mix GEMM: grid y (32 K parts) is split over the 8 GPUs
+    # (4 tasks/rank), the peers' fp32 parts are exchanged by hc_coef's prefix through an exchange buffer
+    # [parts][T][N] and mirrored into the local hc_mix buffer (bit-exact; env-gated, default off). "1": reuse/swa
+    # target layers; "all": every target attention variant. Draft stages stay unsharded.
+    _tp_shard = os.environ.get("DSV41_TP_SHARD", "0")
+    shard_mix = (_tp_shard not in ("", "0") and not draft_full_context and mpk.num_gpus > 1
+                 and (variant in ("reuse", "swa") or _tp_shard == "all"))
     NQ, G = heads * D, heads // 8
     # (attn-proj rows64) DSV41_FP8_ROWS64_NAMES: comma-separated output tensor
     # names whose gemm_fp8_tile nodes use 64-row M tiles (bit-exact).  wq_b is
@@ -428,7 +435,8 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
                     sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
                     mpk.sum_store_layer(input=wo_b_part, output=None, sent=sent, external=_wob_nop)
                 mpk.dsv41_mhc_nodes(a, w, sent,
-                                    cluster=publish and os.environ.get("DSV41_ATTN_HCP_CLUSTER", "0") == "1")
+                                    cluster=publish and os.environ.get("DSV41_ATTN_HCP_CLUSTER", "0") == "1",
+                                    shard_mix=shard_mix)
             else:
                 # the graph tensor (`nt`, what sum_store_layer's _dtypes/plan need) and the torch tensor the host binds
                 # a `tensor` buf_slot to, under the same name (like `y` / its `w` entry).
@@ -923,6 +931,8 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     so that a task's 1024 K of weights fit its ring before o_q is there; x's act_quant in 2 column slices per token). The same
     lists on every GPU (sum_store_layer with num_gpus > 1 needs that)."""
     nodes = compiler.graph_nodes(mpk)
+    if os.environ.get("DSV41_SCHED_HEFT", "0") == "1" and any(n.info.get("parts_split_over_gpus") for n in nodes):
+        raise ValueError("parts_split_over_gpus (DSV41_TP_SHARD) requires the default hand plan, not DSV41_SCHED_HEFT")
     _no_post = os.environ.get("DSV41_NO_ATTN_POST", "0") != "0"
     bad = [(n.name, len(n.inputs), len(n.outputs), [compiler.tname(mpk, t) for t in n.inputs]) for n in nodes
            if not n.outputs and not (_no_post and n.name == "sum_store")]
@@ -1210,7 +1220,19 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
             _place(tk, _lightest(len(hcp) + i))
         for i, tk in enumerate(coef):
             _place(tk, _lightest(len(hcp) + len(mix) + i))
-    return {"grids": grids, "lists": [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]}
+    # parts_split_over_gpus nodes: each GPU's lists keep only its owned grid-y positions (compiler.gpu_tasks
+    # computes the same ranges via owned_row_blocks). The base `lists` carries every grid position once, so
+    # filtering leaves each owned task in exactly one SM list on each GPU.
+    split_nodes = {n.graph_idx for n in nodes if n.info.get("parts_split_over_gpus")}
+    lists_gpu = [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]
+    if split_nodes:
+        for idx in sorted(split_nodes):
+            gy = grids[idx][1]
+            for gpu in range(mpk.num_gpus):
+                lo, hi = compiler.owned_row_blocks(gy, gpu, mpk.num_gpus)
+                lists_gpu[gpu] = [[tk for tk in sm if not (tk[0] == idx and not (lo <= tk[1][1] < hi))]
+                                  for sm in lists_gpu[gpu]]
+    return {"grids": grids, "lists": lists_gpu}
 
 
 # H1 stage B: the nodes that read only weights, x and this kernel's own outputs (docs/h1_design.md 3.3)

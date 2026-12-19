@@ -253,6 +253,38 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
   }
 }
 
+
+// (struct-tpshard) TP shard of the hc_mix gemm_tile: its grid y (KS K parts) is split over the GPUs (rank r owns
+// parts [KS*r/GPUS, KS*(r+1)/GPUS)); every task still computes the unchanged partial of its part into the local
+// buffer [KS][T][MIXN] fp32 AND multicasts its [T][MIXN] tile into the exchange buffer [KS][T][MIXN] fp32
+// (EXOFF, 0xFF-filled per generation set; gemm_tile.cuh's exchange epilogue). hc_coef task t polls all KS parts
+// of token t from this GPU's exchange copy and mirrors them into the local buffer; every GPU's local copy then
+// holds the baseline full buffer bit for bit (the dump artifact stays at the same name/size), and hc_coef_task
+// runs unchanged. The producer's local buffer stores are scalar 4-B writes, but the exchange is written by whole
+// 16-B multicast stores; valid16w checks every 4-B word for safety.
+template <int KS, int MIXN, size_t EXOFF>
+__device__ __forceinline__ void hc_mix_tp_gather(G const &g, float *mix, int t) {
+  static_assert(GPUS > 1 && MIXN % 4 == 0 && MIXN > 0, "hc_mix_tp_gather: GPUS > 1, whole 16-B vectors");
+  constexpr int VECS = MIXN / 4;             // 16-B vectors per (part, token) row
+  constexpr size_t ROW_BYTES = (size_t)MIXN * 4;
+  unsigned char *const ex = g.rv + EXOFF + rg_set();
+  int const nall = KS * VECS;
+  for (int i = threadIdx.x; i < nall; i += 256) {
+    int const pp = i / VECS, v = i % VECS;
+    size_t const off = ((size_t)pp * T + t) * ROW_BYTES + (size_t)v * 16;
+    uint4 u = ld16_poll(ex + off);
+    int poll_spin = 0;
+    (void)poll_spin;
+    while (!valid16w(u)) {
+      u = ld16_poll(ex + off);
+      poll_pause_adaptive(poll_spin);
+    }
+    *reinterpret_cast<uint4 *>(reinterpret_cast<unsigned char *>(mix) + off) = u;
+  }
+  asm volatile("fence.acq_rel.gpu;" ::: "memory");
+  __syncthreads();
+}
+
 // hc_coef task (token x). MIX: the hc_mix node (its K parts MIX::x, params {HC,
 // H, NMIX}); PARAMS {rms eps, hc eps, post multiplier (fp32 bits), Sinkhorn
 // iterations}; BUF_SLOTS {hc_small (base [NMIX], scale [3] fp32), pre [T][HC]
@@ -277,6 +309,7 @@ __device__ __forceinline__ void run_hc_coef(
   // post; PARAMS[4]/[5] carry its counter and task count when it is an in-kernel producer. Wait it
   // directly before any residual read (the mix poll alone does not establish a release/acquire edge).
   constexpr int RES_CNT = param_or<PARAMS, 4, -1>();
+  constexpr int SHARD = param_or<PARAMS, 6, 0>();   // (struct-tpshard) hc_mix parts split over GPUs; slot 5: exchange
   // The input is a gemm_tile node's K parts in slots, laid out [split][T][N] (the epilogue's stride is N, the
   // weight's row count: 128, or 64 with DSV41_HC_FN64). This reader covers columns [0, 2 * NMIX) of a row:
   // mix + (split * T + t) * N + [0, 2*NMIX).
@@ -294,6 +327,13 @@ __device__ __forceinline__ void run_hc_coef(
   if constexpr (slot_at<BUF_SLOTS, 3>() >= 0) {
     h_post = buf_at<float>(g, slot_at<BUF_SLOTS, 3>());
     h_comb = buf_at<float>(g, slot_at<BUF_SLOTS, 4>());
+  }
+  if constexpr (SHARD != 0) {
+    constexpr int EXSLOT = slot_at<BUF_SLOTS, 5>();
+    static_assert(SHARD == 1 && EXSLOT >= 0 && GPUS > 1 && MIX::y > 0 &&
+                      exchange_bytes[EXSLOT] == (size_t)MIX::y * T * MIX::v[2] * 4 && MIX::v[2] % 4 == 0,
+                  "hc_coef: a sharded hc_mix needs its exchange buffer [MIX::y][T][MIX::v[2]] fp32 in buf_slots[5]");
+    hc_mix_tp_gather<MIX::y, MIX::v[2], exchange_offset[EXSLOT]>(g, buf_at<float>(g, MIX::buf), tk.x);
   }
   if constexpr (RES_CNT >= 0) {
     if (threadIdx.x == 0) cnt_wait(cnt_now(g) + RES_CNT, param_or<PARAMS, 5, 1>());

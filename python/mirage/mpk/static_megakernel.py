@@ -159,7 +159,8 @@ class StaticMegakernel(PersistentKernel):
                   changeable_grid_dims: dict = None, rows_split_over_gpus: bool = False, one_task_per_sm: bool = False,
                   concurrent_along_axis: int = None, cluster_pair_params: list = None, out_buffer=None, exchange: bool = False,
                   counters: int = 0, buf_slots: tuple = (), map_slots: tuple = (), dry: bool = False,
-                  cost_inputs: tuple = (), cluster_rank_axes: tuple = ()):
+                  cost_inputs: tuple = (), cluster_rank_axes: tuple = (),
+                  parts_split_over_gpus: bool = False):
         """Add one node, as MPK's layers do (customized + register_task), and keep for compiler.py what the graph does not hold:
           input_maps              input_maps[i] = which dimension of tensors[i] each grid axis cuts (MPK's input_map,
                                   TBGraph.new_input: (1, -1, -1) = grid x cuts dim 1); a task's slices follow from the input
@@ -173,6 +174,9 @@ class StaticMegakernel(PersistentKernel):
                                   other axes keep grid_dim
           rows_split_over_gpus    grid axis x is divided among the GPUs: each GPU computes its part, in blocks of grid_dim's x
                                   whatever the grid becomes (compiler.owned_positions)
+          parts_split_over_gpus   grid axis y (K parts) is divided among the GPUs in blocks of grid_dim's y
+                                  (compiler.gpu_tasks); the task arithmetic and output layout are unchanged. A consumer
+                                  reading the node's output must gather the peers' parts itself (hc_coef: hc_mix_tp_gather)
           one_task_per_sm         grid x = the number of SMs; task x runs on SM x (the plan puts it in SM x's list)
           concurrent_along_axis   tasks that differ only in this grid axis exchange data while they run: they must run at the
                                   same time, on different SMs
@@ -220,6 +224,7 @@ class StaticMegakernel(PersistentKernel):
         self._static_nodes[idx] = dict(
             name=name, input_maps=list(input_maps), changeable_grid_dims=dict(changeable_grid_dims or {}),
             rows_split_over_gpus=rows_split_over_gpus, gpu_split_blocks=grid_dim[0], one_task_per_sm=one_task_per_sm,
+            parts_split_over_gpus=parts_split_over_gpus,
             concurrent_along_axis=concurrent_along_axis, cluster_pair_params=cluster_pair_params,
             cluster_rank_axes=tuple(cluster_rank_axes),
             buf=buf, out_buffer=out_buffer, exchange=exchange, counter=counter, buf_slots=list(buf_slots), map_slots=list(map_slots),
@@ -381,8 +386,9 @@ class StaticMegakernel(PersistentKernel):
         for slot, b in enumerate(self._bufs):
             n = nodes.get(b.get("node"))
             nbytes, reset, by_reader = b["fill"](n)
-            name = {"out": lambda: names[n.outputs[0].guid], "exchange": lambda: names[n.outputs[0].guid],
-                     "scratch": lambda: b["name"], "tensor": lambda: names[b["guid"]]}[b["kind"]]()
+            name = {"out": lambda: names[n.outputs[0].guid],
+                    "exchange": lambda: b.get("name") or names[n.outputs[0].guid],
+                    "scratch": lambda: b["name"], "tensor": lambda: names[b["guid"]]}[b["kind"]]()
             args[f"buf.{slot}"] = f"{b['kind']} {name} {nbytes} {reset} {int(by_reader)}"
         set_bytes = self.exchange_layout()[0]
         for slot, (kind, source, dims, _) in enumerate(self._maps):
@@ -419,6 +425,8 @@ class StaticMegakernel(PersistentKernel):
         staged_rotated: bool = False,  # mode-6 attention completed; use its BF16 node buffer via TMA
         weight_valid_rows: int = None, # weight tensor map's global rows when fewer than weight.dim(0): TMA OOB-zeroes the rest
                                        # (hc_fn_w: 48 of 128 rows; N, the output shape and the box rows are unchanged)
+        parts_split_over_gpus: bool = False,  # grid y (K parts) split across the GPUs (hc_mix TP shard; static_megakernel
+                                              # compiler.gpu_tasks). Output layout and per-task arithmetic are unchanged.
     ):
         """Task (x, y) = weight rows [R x, R x + R) times K part y. Default grid: R = 128 rows, K in 1 part (polled: the fewest K
         parts with at most RING_STAGES K tiles per task); the compiler may change grid x to R = 64 rows (the kernel template has a
@@ -437,6 +445,9 @@ class StaticMegakernel(PersistentKernel):
             f"gemm_tile_layer: weight_valid_rows {weight_valid_rows} outside 1 .. {weight.dim(0)}"
         mode, N, K, T, GPUS = COMBINE[combine], weight.dim(0), weight.dim(1), self._tokens(input.dim(0)), self.num_gpus
         assert inverse_rope is None or (output_mxfp8 and input_polled and K == 4096)
+        assert not parts_split_over_gpus or (combine == "slots" and not input_polled and not output_mxfp8
+                                               and skip_seq is None and not rows_split_over_gpus), \
+            "parts_split_over_gpus needs a non-polled slots GEMM (hc_mix): per-task arithmetic and output layout unchanged"
         assert not output_mxfp8 or (((T == 1 or (os.environ.get("DSV41_MXA_TANY", "0") == "1" and T <= (32 if T <= 16 else 64)))
                                      and combine == "slots" and input_polled == (inverse_rope is not None)
                                      and not rows_split_over_gpus and skip_seq is None))
@@ -520,15 +531,29 @@ class StaticMegakernel(PersistentKernel):
             pos, freqs = inverse_rope
             self._dtypes("gemm_tile_layer", positions=(pos, int32), freqs=(freqs, float32))
             buf_slots += [self._tensor_slot(pos), self._tensor_slot(freqs)]
-        self._add_node("gemm_tile", (N // 128 if N % 128 == 0 else 1, parts, 1), block_dim, [input, weight, output],
+        if parts_split_over_gpus:
+            # PARAMS[9] = 1 -> run_gemm_tile also multicasts each task's [T][N] fp32 tile of its K part (split y)
+            # into the exchange buffer in BUF_SLOTS[0] (the local slots buffer keeps its baseline layout/bits).
+            assert len(params) == 4, "parts_split_over_gpus: slots GEMM with the default 4 params"
+            params = params + [0] * 5 + [1]
+        node_grid = (N // 128 if N % 128 == 0 else 1, parts, 1)
+        self._add_node("gemm_tile", node_grid, block_dim, [input, weight, output],
                        [(-1, 1, -1), (0, 1, -1), (1, -1, -1)], params,
                        # K: at least 2 tiles of 128 per task (the two MMA issuers take the stages in turn, runtime.cuh issue_job;
                        # with one stage issuer 1 has no MMA and its stale accumulator would be added)
                        changeable_grid_dims=changeable, rows_split_over_gpus=rows_split_over_gpus, out_buffer=out_buffer,
                        concurrent_along_axis=1 if mx_cluster else None, cluster_pair_params=cluster_params,
-                       counters=counters, map_slots=map_slots, buf_slots=buf_slots)
+                       counters=counters, map_slots=map_slots, buf_slots=buf_slots,
+                       parts_split_over_gpus=parts_split_over_gpus)
+        idx = self.kn_graph.get_num_operators() - 1
+        if parts_split_over_gpus:
+            exslot = self._new_buf({
+                "kind": "exchange", "node": idx, "name": "hc_mix_x",
+                "fill": lambda n, T=T, N=N: (n.grid[1] * T * N * 4, 0xFF, True)})
+            self._static_nodes[idx]["buf_slots"] = [exslot]
+            self._static_nodes[idx]["shard_exch"] = exslot
         if staged_rotated:
-            self._static_nodes[self.kn_graph.get_num_operators() - 1]["requires_cluster"] = True
+            self._static_nodes[idx]["requires_cluster"] = True
 
     def scaled_gemm_tile_layer(
         self,
@@ -2617,15 +2642,28 @@ class StaticMegakernel(PersistentKernel):
         _rn = producer_of(residual, graph_nodes(self))
         _rc = _rn.info.get("counter", -1) if _rn is not None else -1
         _rt = (_rn.grid[0] * _rn.grid[1] * _rn.grid[2]) if (_rn is not None and _rc >= 0) else 0
+        # TP shard of the mixes (hc_mix gemm_tile: grid y = K parts split over the GPUs): hc_coef's task t gathers
+        # the peers' parts through an exchange buffer [parts][T][N] fp32 (0xFF-filled, one gen-set per launch) and
+        # mirrors them into this GPU's local mix buffer before the unchanged hc_coef math runs (hc_coef_task).
+        _shard = bool(p.info.get("parts_split_over_gpus", False))
         _p = [float_bits(rms_eps), float_bits(hc_eps), float_bits(post_mult), sinkhorn_iters]
         if _rc >= 0:
             _p += [_rc, _rt]
+        if _shard:
+            if _rc < 0:
+                _p += [-1, 0]
+            _p += [1]
+        _slots = [self._tensor_slot(hc_small), self._tensor_slot(h_pre), self._tensor_slot(residual),
+                  -1 if h_post is None else self._tensor_slot(h_post),
+                  -1 if h_comb is None else self._tensor_slot(h_comb)]
+        if _shard:
+            _exslot = p.info.get("shard_exch")
+            assert _exslot is not None, "hc_coef_layer: sharded hc_mix has no exchange buffer slot"
+            _slots.append(_exslot)
         self._add_node("hc_coef", (T, 1, 1), block_dim, [mix, output],
                        [(0, -1, -1), (0, -1, -1)], _p,
                        out_buffer=lambda n: (T * 32 * 4, -1, False), counters=1, cost_inputs=[0],
-                       buf_slots=[self._tensor_slot(hc_small), self._tensor_slot(h_pre), self._tensor_slot(residual),
-                                  -1 if h_post is None else self._tensor_slot(h_post),
-                                  -1 if h_comb is None else self._tensor_slot(h_comb)])
+                       buf_slots=_slots)
 
     def hc_post_combine_layer(
         self,
@@ -2828,7 +2866,7 @@ class StaticMegakernel(PersistentKernel):
                        buf_slots=[self._tensor_slot(output), self._tensor_slot(ids)], counters=T,
                        out_buffer=lambda n: (T * parts * 8, -1, False))
 
-    def dsv41_mhc_nodes(self, a, w: dict, sent: DTensor, cluster: bool = False):
+    def dsv41_mhc_nodes(self, a, w: dict, sent: DTensor, cluster: bool = False, shard_mix: bool = False):
         """The mHC nodes of a DeepSeek-V4.1 sublayer whose tensors w holds them (the sublayer's sum_store only sends): a(name) =
         the graph tensor. streams, hc_fn, hc_small, h_pre, streams_out; gamma_next and x_out when the next sublayer's input is
         computed here. The buffer slots are then exactly the graph's."""
@@ -2836,7 +2874,8 @@ class StaticMegakernel(PersistentKernel):
         self.max_bufs = 64   # (until the slots are known, below)
         mix = self.new_tensor(dims=(T, w["hc_fn_w"].shape[0]), dtype=float32, name="hc_mix")
         self.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix,
-                             weight_valid_rows=hc_fn_valid_rows(w["hc_fn_w"].shape[0]))     # the mixes, fn as bf16 rows hi | lo
+                             weight_valid_rows=hc_fn_valid_rows(w["hc_fn_w"].shape[0]),  # the mixes, fn as bf16 rows hi | lo
+                             parts_split_over_gpus=shard_mix)
         coef = self.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
         self.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
         norm = "gamma_next" in w

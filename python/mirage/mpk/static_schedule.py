@@ -391,6 +391,9 @@ def pdl_prewait_safe(node: dict) -> bool:
             return True
         return len(p) == 6 and p[5] == 0
     if name == "gemm_tile":
+        # (struct-tpshard) a sharded hc_mix GEMM carries PARAMS[9] = 1 (exchange epilogue); 4..8 zero
+        if len(p) == 10:
+            return p[0] == 0 and p[3] == 0 and p[9] == 1 and not any(p[4:9])
         return len(p) == 4 and p[0] == 0 and p[3] == 0
     return False
 

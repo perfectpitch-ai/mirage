@@ -3256,8 +3256,8 @@ _RESET_ACTIVE_CHECK = os.environ.get("DSV41_RESET_ACTIVE_CHECK", "0") == "1"
 _RESET_WAIT_LATE = os.environ.get("DSV41_RESET_WAIT_LATE", "0") == "1"
 _RESET_ACTIVE = {"enabled": False, "init": False, "next_set": 0, "checked": 0, "disabled": ""}
 _RESET_ENTRY_STRUCT = None
-_RESET_EXCHANGE_BYTES = (491520, 1560576)        # y_sent, head_sent (T = 6 target build)
-_RESET_EXCHANGE_SET_BYTES = (495616, 987136, 2056192, 2547712)    # STATIC_EXCHANGE_SET: standalone y_sent / y_sent+head_sent; fused a+m y_sent / +head_sent
+_RESET_EXCHANGE_BYTES = (491520, 1560576, 98304)        # y_sent, head_sent, hc_mix_x (TP shard, DSV41_TP_SHARD; T = 6 build)
+_RESET_EXCHANGE_SET_BYTES = (495616, 987136, 2056192, 2547712, 593920, 1085440, 2154496, 2646016)    # STATIC_EXCHANGE_SET: standalone y_sent / y_sent+head_sent; fused a+m y_sent / +head_sent; +hc_mix_x (98304 B)
 
 
 def _reset_entry_struct():

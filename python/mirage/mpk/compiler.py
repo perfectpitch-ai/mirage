@@ -157,12 +157,17 @@ class Task:
 
 def gpu_tasks(pk, nodes: List[Node], gpu: int, num_gpus: int) -> List[Task]:
     """Every task GPU `gpu` computes: every grid position of every node (graph order, then position order); for a rows_split_over_gpus
-    node only its part of grid x (latent_down grid (28, 8, 1): GPU 0 gets positions (0..2, 0..7, 0); owned_positions)."""
+    node only its part of grid x (latent_down grid (28, 8, 1): GPU 0 gets positions (0..2, 0..7, 0); owned_positions); for a
+    parts_split_over_gpus node only its part of grid y (hc_mix grid (1, 32, 1): GPU 0 gets y 0..3)."""
     tasks = []
     for n in nodes:
         if n.info.get("ghost"):
             continue   # (DSV41_STATIC_QUANT_IN_COMBINE) a node with no task here: the kernel before wrote its buffer
         lo, hi = owned_positions(n, n.grid[0], gpu, num_gpus)
+        # parts_split_over_gpus: grid axis y (the K-part axis of a slots GEMM) is split over the GPUs in blocks of
+        # the declared grid's y (owned_row_blocks); every other axis keeps its full range.
+        plo, phi = (owned_row_blocks(n.grid[1], gpu, num_gpus)
+                    if n.info.get("parts_split_over_gpus") else (0, n.grid[1]))
         tensors = n.inputs + n.outputs
         # Slot-written tensors may differ in shape from the producer's graph output.
         # Runtime waits for the whole producer, so use its full output box here too.
@@ -175,7 +180,7 @@ def gpu_tasks(pk, nodes: List[Node], gpu: int, num_gpus: int) -> List[Task]:
                 alias_reads[i] = (tname(pk, out), tuple((0, d) for d in dims(out)))
         grouped_publish = n.info.get("cluster_rank_axes") and in_cluster_pairs(n)
         for pos in itertools.product(*(range(size) for size in n.grid)):
-            if not lo <= pos[0] < hi:
+            if not (lo <= pos[0] < hi and plo <= pos[1] < phi):
                 continue
             slices = [(tname(pk, t), box(t, m, n.grid, pos)) for t, m in zip(tensors, n.info["input_maps"])]
             for i, read in alias_reads.items():
