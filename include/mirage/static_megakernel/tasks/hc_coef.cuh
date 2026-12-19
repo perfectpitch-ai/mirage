@@ -156,6 +156,8 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
       v0 = ldf4_poll(m0);
       float4 v1 = ldf4_poll(m1);
       // both words in flight: reload only the one(s) still 0xFF (same values)
+      int poll_spin = 0;
+      (void)poll_spin;
       while (!validf4(v0) || !validf4(v1)) {
         if (!validf4(v0)) {
           v0 = ldf4_poll(m0);
@@ -163,6 +165,7 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
         if (!validf4(v1)) {
           v1 = ldf4_poll(m1);
         }
+        poll_pause_adaptive(poll_spin);
       }
       a = f4_add(v0, v1);
       if constexpr (REARM) {
@@ -184,8 +187,11 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
       if (pp2 < KS && !(4 * q2 < NMIX)) {
         float const *const r2 = mix + ((size_t)pp2 * T + t) * MIXN + 4 * q2;
         float4 v = ldf4_poll(r2);
+        int poll_spin = 0;
+        (void)poll_spin;
         while (!validf4(v)) {
           v = ldf4_poll(r2);
+          poll_pause_adaptive(poll_spin);
         }
       }
       asm volatile("fence.acq_rel.gpu;" ::: "memory");   // acquire: what that producer wrote is visible below

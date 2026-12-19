@@ -125,6 +125,8 @@ class StaticMegakernel(PersistentKernel):
         self.tokens = None        # tokens per step: the first dimension of the layers' token-major tensors (_tokens; config.cuh T)
         self.poll_ns = None       # the waits' sleep between polls, ns (runtime.cuh STATIC_*POLL_NS: cnt_wait and the tasks
                                   # that pause with poll_pause; the others keep their own sleeps); None: their defaults
+        self.cnt_poll_ns = None   # (vopt-sched) optional separate counter-wait pause (STATIC_CNT_POLL_NS); None: poll_ns
+        self.data_poll_ns = None  # (vopt-sched) optional separate data-poll pause (STATIC_POLL_NS); None: poll_ns
         self.moe_rows_poll = False   # (C12, 11-18) the layer is built with -DMOE_ROWS_POLL: swiglu_moe_experts' rows 0xFF
                                      # before the launch, polled and re-armed by sum_store (tasks/sum_store.cuh)
         self._static_nodes = {}   # graph index -> what compiler.py needs about a node (_add_node)
@@ -1181,7 +1183,9 @@ class StaticMegakernel(PersistentKernel):
                 part_rows = H if compact else tiles
                 slots.append(self._scratch("sparse_attn_part", T * part_rows * splits * D * 4, reset=0xFF, by_reader=True))
                 slots.append(self._scratch("sparse_attn_ml", T * tiles * splits * 4 * 4, reset=0xFF))
-                counters, concurrent = 1, 2
+                # word 0: task completion; words 1 + t * (H / HL) + g: the per-(token, head-group)
+                # release/acquire counters of the split tail (sparse_attn.cuh sa_tail_split)
+                counters, concurrent = 1 + T * (H // HL), 2
                 if compressed64:
                     extra.append(3)
                 elif compact:

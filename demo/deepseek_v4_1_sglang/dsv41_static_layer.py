@@ -931,6 +931,21 @@ class StaticAttn(MhcMixin):
             _sf_old = os.environ.get("DSV41_STATIC_FLAGS")
             _sf_new = [t for t in (_sf_old or "").split() if not t.startswith("-DSA_HEAD_TASK=")] + [f"-DSA_HEAD_TASK={_dsa_ht}"]
             os.environ["DSV41_STATIC_FLAGS"] = " ".join(_sf_new)
+        # (draft operator opt) draft-only build overrides, restored after _build_shared so the
+        # target (non-mtp) kernels keep their grids and K-part numerics:
+        #   DSV41_DRAFT_WOA_16X2=1     GRID_OVERRIDE wo_a_part=16,2 (64-row gemm_tile tasks; bit-exact
+        #                              N-split; candidate grid {0:(64,1,2)} + 64-row map already exist)
+        #   DSV41_DRAFT_WKV_PARTS=5    WKV_PARTS=5 for the draft attn stages (and, via copied stage
+        #                              grids, the writers): golden-gated (kv_post adds 5 parts vs 2)
+        _go_old = os.environ.get("GRID_OVERRIDE")
+        _wp_old = os.environ.get("WKV_PARTS")
+        if self.draft_full_context:
+            if os.environ.get("DSV41_DRAFT_WOA_16X2", "0") == "1":
+                _go = (_go_old + ";" if _go_old else "") + "wo_a_part=16,2"
+                os.environ["GRID_OVERRIDE"] = _go
+            _dwp = os.environ.get("DSV41_DRAFT_WKV_PARTS", "").strip()
+            if _dwp and _dwp != "0":
+                os.environ["WKV_PARTS"] = _dwp
         # (DSV41_STATIC_QUANT_IN_COMBINE) this attention's post writes the MoE's x (mHC): it offers x_q; its own act_quant of
         # x goes when the MoE before offered x_q
         _xq_from = _xq_prepare(w, "attn", xq_next=bool(mhc), name_prefix=name_prefix, dev=dev)
@@ -950,6 +965,15 @@ class StaticAttn(MhcMixin):
                 os.environ.pop("SA_DRY", None)
             else:
                 os.environ["SA_DRY"] = sa_dry
+            if self.draft_full_context:
+                if _go_old is None:
+                    os.environ.pop("GRID_OVERRIDE", None)
+                else:
+                    os.environ["GRID_OVERRIDE"] = _go_old
+                if _wp_old is None:
+                    os.environ.pop("WKV_PARTS", None)
+                else:
+                    os.environ["WKV_PARTS"] = _wp_old
         self.w = w
         _xq_link(self, "attn", _xq_from, w)
         self.exchange_view = getattr(exchange_pool, "last_view", None)   # (DSV41_E2E_HOP: the sum_store exchange)

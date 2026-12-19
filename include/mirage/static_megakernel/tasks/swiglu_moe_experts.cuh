@@ -563,6 +563,7 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
   constexpr bool PIPE = RES::MEGA_GEMM2_PIPE;
   constexpr bool WEIGHTS = !PIPE || LOADER == 0;
   constexpr bool ACTS = !PIPE || LOADER == 1;
+  uint32_t const full0 = rt.full0, empty0 = rt.empty0;
   int st = gq % SMAX;
   uint32_t ph = ((gq / SMAX) - 1) & 1;
   int const p0 = ex * (RES::OT2 * KT2) + ot * KT2;
@@ -572,13 +573,13 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
 #ifdef WS_ON
         unsigned long long const ws_t_ = __ws ? gtime() : 0; // wait-split: a free ring stage
 #endif
-        mbar_wait(rt.empty0 + 8 * st, ph);
+        mbar_wait(empty0 + 8 * st, ph);
 #ifdef WS_ON
         WS_SET(1, true, __ws[1] + gtime() - ws_t_)
 #endif
       }
       int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2;
-      uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
+      uint32_t const full = full0 + 8 * st, dst = base + st * FSTAGE;
       constexpr int H_BYTES = TW * 128 + SF_CHUNK;
 #if HOP_MOE_TRIM
       bool const wtrim = RES::PAD_SKIP && na == 1 && (2 * s) == KT2 - 1;
@@ -649,6 +650,7 @@ __device__ __forceinline__ int
 #endif
                 WS_PARAM) {
   constexpr int KT2 = RES::KT2, NST = RES::NST2;
+  uint32_t const full0 = rt.full0, empty0 = rt.empty0;
 #if STATIC_HOPPER
   // whole warp (issuer 0 even stages, issuer 1 odd), one M half of the 128
   // output rows (mh 0: rows 0..63, 1: rows 64..127): MXFP4 W2 piece x e4m3
@@ -665,11 +667,11 @@ __device__ __forceinline__ int
     // identical to the fixed-parity split.
     bool const mine = ((s & 1) ^ tp) == iss;
     int const st = g % SMAX;
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
     if (!mine) {
       __syncwarp();
       if (lane == 0) {
-        mbar_arrive(rt.empty0 + 8 * st);
+        mbar_arrive(empty0 + 8 * st);
       }
       continue;
     }
@@ -718,7 +720,7 @@ __device__ __forceinline__ int
     }
     __syncwarp();
     if (lane == 0) {
-      mbar_arrive(rt.empty0 + 8 * st);
+      mbar_arrive(empty0 + 8 * st);
     }
   }
   hop_store_acc<4>(base, iss, a, acc, mh * 64);
@@ -747,7 +749,7 @@ __device__ __forceinline__ int
 #ifdef WS_ON
     unsigned long long const ws_tf_ = __ws ? gtime() : 0; // wait-split: a second-stage ring stage landing
 #endif
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
 #ifdef WS_ON
     WS_SET(10, true, __ws[10] + gtime() - ws_tf_) // wait-split: issuer 0's sum of waits for a stage to land
 #endif
@@ -773,7 +775,7 @@ __device__ __forceinline__ int
       }
 #endif
       if (one) {
-        mbar_arrive(rt.empty0 + 8 * st);
+        mbar_arrive(empty0 + 8 * st);
       }
       continue;
     }
@@ -808,7 +810,7 @@ __device__ __forceinline__ int
       first = false;
     }
     if (one) {
-      tc_commit(rt.empty0 + 8 * st);
+      tc_commit(empty0 + 8 * st);
     }
   }
   if (issuer_lane<true>()) {
@@ -825,18 +827,19 @@ __device__ __forceinline__ int
 template <class RES>
 __device__ __forceinline__ int issue_w13_ordered(
     uint32_t base, uint32_t tb, int iss, int g, int a STAGE_STAMP_PARAM) {
+  uint32_t const full0 = rt.full0, empty0 = rt.empty0;
 #if STATIC_HOPPER
   static_assert(!sizeof(RES), "issue_w13_ordered: not ported to STATIC_HOPPER (MEGA_ROUTE off)");
 #else
   uint32_t const acc = tb + TW * a;
   for (int s = 0; s < (RES::KT_LAT + 1) / 2; ++s, ++g) {
     int const st = g % SMAX;
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
     fence_after();
     STAGE_STAMP(s == 0)
     if (issuer_lane<true>()) {
       if (iss != 0) {
-        mbar_arrive(rt.empty0 + 8 * st);
+        mbar_arrive(empty0 + 8 * st);
       } else {
         int const na = min(2, RES::KT_LAT - 2 * s);
         for (int at = 0; at < na; ++at) {
@@ -850,7 +853,7 @@ __device__ __forceinline__ int issue_w13_ordered(
           mma_mx(acc, dw + 4, db + 4, idesc_mx(2), 1u, sfa, sfb);
           mma_mx(acc, dw + 6, db + 6, idesc_mx(3), 1u, sfa, sfb);
         }
-        tc_commit(rt.empty0 + 8 * st);
+        tc_commit(empty0 + 8 * st);
       }
     }
   }
@@ -1879,8 +1882,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
               quant8(t0);
             }
           }
-        }
-        // the bar.sync orders every thread's h_q / scale stores before thread
+        }        // the bar.sync orders every thread's h_q / scale stores before thread
         // 64's red.release.gpu (as moe_experts.cuh)
 #if STATIC_HOPPER
         asm volatile("bar.sync 1, 64;" ::: "memory");

@@ -156,6 +156,7 @@ __device__ __forceinline__ void
   WS_AT(12, true) // wait-split: the loader entered (nothing armed yet)
 #endif
   int const npre = j.nst < SMAX ? j.nst : SMAX;
+  uint32_t const full0 = rt.full0, empty0 = rt.empty0;
 #if FP8_PREFETCH_LATE != 2
 #if FP8_LOADER_ORDER // (13.ar.556) stage npre's prefetch follows the first weight stage, below
   for (int s = npre + (npre > 0 ? 1 : 0); s < j.nst; s++) {
@@ -191,7 +192,7 @@ __device__ __forceinline__ void
   uint32_t ph = ((g / SMAX) - 1) & 1; // `empty` parity, advanced with g
   uint32_t const tx = (act_cnt || XQ_PREV) ? FP8_STAGE_TX : FP8_W_TX;
   auto weights = [&](int s, int st_) {
-    uint32_t const full = rt.full0 + 8 * st_;
+    uint32_t const full = full0 + 8 * st_;
     int const kt = j.kt0 + 2 * s;
     tma3(j.wmap, full, base + st_ * FSTAGE, 0, j.rb * 128, kt, EVICT_FIRST);
     tma3(j.wsf,
@@ -220,7 +221,7 @@ __device__ __forceinline__ void
       if (hi != lo) cnt_wait(act_cnt + 1 + hi, 1);
       asm volatile("fence.proxy.async.global;" ::: "memory");
     }
-    uint32_t const full = rt.full0 + 8 * st_;
+    uint32_t const full = full0 + 8 * st_;
     int const kt = j.kt0 + 2 * s;
     tma3(j.amap,
          full,
@@ -239,10 +240,10 @@ __device__ __forceinline__ void
   };
   for (int s = 0; s < npre; s++, g++) { // the weights ahead of x_q
     if (g >= SMAX) {
-      mbar_wait(rt.empty0 + 8 * st, ph);
+      mbar_wait(empty0 + 8 * st, ph);
     }
     STAGE_STAMP(FP8_STAMP == 1 && s == 0)
-    mbar_expect(rt.full0 + 8 * st, tx);
+    mbar_expect(full0 + 8 * st, tx);
     weights(s, st);
 #ifdef WS_ON
     WS_AT(14, s == 0) // wait-split: stage 0's weight tile and scale chunk issued
@@ -293,10 +294,10 @@ __device__ __forceinline__ void
   }
   for (int s = npre; s < j.nst; s++, g++) {
     if (g >= SMAX) {
-      mbar_wait(rt.empty0 + 8 * st, ph);
+      mbar_wait(empty0 + 8 * st, ph);
     }
     STAGE_STAMP(FP8_STAMP == 1 && s == 0)
-    mbar_expect(rt.full0 + 8 * st, tx);
+    mbar_expect(full0 + 8 * st, tx);
     weights(s, st);
     if (act_cnt || XQ_PREV) {
       activations(s, st);
@@ -334,6 +335,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
                                              int g,
                                              int a,
                                              int mh STAGE_STAMP_PARAM WS_PARAM) {
+  uint32_t const full0 = rt.full0, empty0 = rt.empty0;
 #if STATIC_HOPPER
   // whole warp: mma.sync e4m3 m16n8k32 per K 32 chunk with the block scales
   // applied in fp32 (the e8m0 scales are powers of 2: exact, and they commute
@@ -356,14 +358,14 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
   float acc[4][4] = {};
   for (int s = 0; s < j.nst; s++, g++) {
     int const st = g % SMAX;
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
     STAGE_STAMP(FP8_STAMP == 1 ? s == 0 : s == j.nst - 1)
     if ((s & 1) != iss) { // seen: the loader re-arms the slot only after both
                           // issuer pairs passed it
       __syncwarp();
       hop_fp8_pair_sync(iss);
       if (mh == 0 && lane == 0) {
-        mbar_arrive(rt.empty0 + 8 * st);
+        mbar_arrive(empty0 + 8 * st);
       }
       continue;
     }
@@ -415,7 +417,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
     __syncwarp();
     hop_fp8_pair_sync(iss);
     if (mh == 0 && lane == 0) {
-      mbar_arrive(rt.empty0 + 8 * st); // `empty` count 2: one per issuer pair
+      mbar_arrive(empty0 + 8 * st); // `empty` count 2: one per issuer pair
     }
   }
   hop_store_acc8<4>(base, iss, a, acc, mh * 64);
@@ -432,7 +434,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
   bool first = true;
   for (int s = 0; s < j.nst; s++, g++) {
     int const st = g % SMAX;
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
     fence_after();
 #ifdef WS_ON
     { int const wss = s >> 1; // wait-split: stage s landed (this issuer's wait returned)
@@ -445,7 +447,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
 #endif
     if ((s & 1) != iss) { // seen: the loader re-arms the slot only after both
                           // issuers passed it
-      mbar_arrive(rt.empty0 + 8 * st);
+      mbar_arrive(empty0 + 8 * st);
       continue;
     }
     for (int at = 0; at < 2; at++) {
@@ -473,8 +475,8 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
 #endif
       first = false;
     }
-    tc_commit(rt.empty0 + 8 * st); // `empty` count 2: these MMAs done + the
-                                   // other issuer's arrive
+    tc_commit(empty0 + 8 * st); // `empty` count 2: these MMAs done + the
+                                // other issuer's arrive
 #ifdef WS_ON
     { int const wss = s >> 1; // wait-split: this issuer's stage s committed
       WS_AT(iss == 0 ? 17 + 2 * (wss < 4 ? wss : 3) : 29 + 2 * (wss < 2 ? wss : 1), iss == 0 ? wss < 4 : wss < 2) }

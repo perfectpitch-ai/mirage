@@ -214,6 +214,8 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
     instead of a stub. Returning None falls back to attach_input. Only mpk is a StaticMegakernel either way."""
     compressed, full, reindex = variant != "swa", variant.startswith("full"), variant == "reindex"
     mpk.poll_ns = int(os.environ.get("DSV41_POLL_NS", "0"))   # the waits' sleep between polls, ns (0: spin)
+    mpk.cnt_poll_ns = int(os.environ.get("DSV41_CNT_POLL_NS", str(mpk.poll_ns)))
+    mpk.data_poll_ns = int(os.environ.get("DSV41_DATA_POLL_NS", str(mpk.poll_ns)))
     xb = int(mpk.num_gpus > 1)   # sum_store's exchange buffer
     if full or reindex:   # the indexer's tensors need more than config.cuh's default 24 slots (the layer defines STATIC_MAX_BUFS):
         mpk.max_bufs = (48 if full else 40) + xb   # exactly the slots the graph uses (each one more costs every launch)
@@ -459,6 +461,8 @@ def build_attn_tail_graph(mpk, w: dict, heads: int):
     """
     from mirage.mpk.static_megakernel import float32, bfloat16, uint8, zq_bytes
     mpk.poll_ns = int(os.environ.get("DSV41_POLL_NS", "0"))
+    mpk.cnt_poll_ns = int(os.environ.get("DSV41_CNT_POLL_NS", str(mpk.poll_ns)))
+    mpk.data_poll_ns = int(os.environ.get("DSV41_DATA_POLL_NS", str(mpk.poll_ns)))
     mpk.max_bufs = 64
     t = {}
     def a(k):
@@ -597,6 +601,8 @@ def build_attn_post_graph(mpk, w: dict):
     """
     from mirage.mpk.static_megakernel import float32, bfloat16
     mpk.poll_ns = int(os.environ.get("DSV41_POLL_NS", "0"))
+    mpk.cnt_poll_ns = int(os.environ.get("DSV41_CNT_POLL_NS", str(mpk.poll_ns)))
+    mpk.data_poll_ns = int(os.environ.get("DSV41_DATA_POLL_NS", str(mpk.poll_ns)))
     mpk.max_bufs = 64
     t = {}
     def a(k):
@@ -733,6 +739,164 @@ def hand_grids(heads: int, cap: int, cmp_rows: int = 0) -> dict:
 BEFORE = ["x_q", "wq_a_part", "wkv_part", "cmp_part", "wp_part", "qr_q", "window_cache", "latent", "compress_cache", "wk_part",
           "index_k", "iq_part", "wq_b_part", "q_idx", "scores", "compress_idx"]
 
+# (vopt-sched) Poll-window-aware list scheduler for the attention hand plan (DSV41_SCHED_HEFT=1).
+# The cost model is the vrf-sched fit to opt9a true spans (agents/vrf-sched/attn_fit_eff.json); the dependency
+# graph and the concurrent groups come from the compiler itself (gpu_tasks / add_dependencies / concurrent_groups),
+# so publisher split-K chains and all concurrent axes (sparse axis 2, hc_post axis 0, IT_CTAS axis 1) are honored.
+# A concurrent group is one scheduling unit placed on distinct SMs; the upward-rank order is topological, so the
+# lists deadlock-free by construction (validated on all 40 verify attn + 3 draft attn plans).
+_HEFT_LAT = {
+    "act_quant": 0.0794374615489967, "q_norm": 0.884500611352963, "kv_post": 1.2895303939281575,
+    "sum_store": 2.7726533738664747, "hc_coef": 2.511657030605772, "hc_post_combine": 7.950545177608905,
+    "topk_route": 8.0, "indexer_topk": 18.341194999575528, "indexer_score": 7.535586001848524,
+    "compressor": 12.79294619758574, "ckv_post": 5.680955734033558, "index_k_post": 1.8794534349041796,
+    "indexer_q": 10.988031634297663, "sparse_attn": 14.643217026963434, "allreduce_send": 0.5894285970386288,
+    "gather_f32": 2.0, "engram_gate": 8.0, "gemm_tile": 5.147890646551202, "gemm_fp8_tile": 4.13539490722333,
+    "swiglu_moe_experts": 166.8,
+}
+_HEFT_BW_INV, _HEFT_PRELOAD_CAP = 3.7501426929293333e-5, 4 * 32768
+
+
+def _heft_cost(node):
+    """(preload, compute-after-preload) us for one node, from the node's params/grid (vrf-sched fit_eff)."""
+    nm, p, g = node.name, node.params, node.grid
+    c = _HEFT_LAT.get(nm, 5.0)
+    b = 0.0
+    if nm == "gemm_fp8_tile":
+        b = p[2] * p[1] / float(g[0] * g[1]) * 1.03
+    elif nm == "gemm_tile":
+        b = p[2] * p[1] / float(g[0] * g[1]) * 2.03
+    if b > 0.0:
+        pr = min(b, _HEFT_PRELOAD_CAP) * _HEFT_BW_INV
+        return pr, c + b * _HEFT_BW_INV - pr
+    if nm == "indexer_score":
+        c = _HEFT_LAT["indexer_score"] * (p[2] / float(g[1])) / 1024.0
+    elif nm == "indexer_topk":
+        c = _HEFT_LAT["indexer_topk"] * (p[0] / 14336.0) * (0.5399282919288533 if g[1] > 1 else 1.0)
+    elif nm == "sparse_attn":
+        c = _HEFT_LAT["sparse_attn"] + 9.426699964661831e-13 * ((p[6] / 14336.0) if len(p) > 6 else 0.0)
+    return 0.0, c
+
+
+def _heft_plan(mpk, nodes, grids, tasks, sms):
+    """Upward-rank HEFT placement of every task over all `sms` lists, concurrent groups as atomic units.
+    TOPK_SM_EXCL (when set): an SM never mixes indexer_topk with a descendant of sparse_attn (the after chain)."""
+    import collections
+    import heapq
+    local_nodes = [compiler.Node(n.graph_idx, n.name, list(n.params), tuple(grids.get(n.graph_idx, n.grid)),
+                                 n.inputs, n.outputs, n.info) for n in nodes]
+    by_idx = {n.graph_idx: n for n in local_nodes}
+    gt = compiler.gpu_tasks(mpk, local_nodes, 0, mpk.num_gpus)
+    compiler.add_dependencies(gt)
+    N = len(gt)
+    if N != len(tasks):
+        raise ValueError(f"heft plan: {N} tasks, the hand task list has {len(tasks)}")
+    groups = [sorted(g) for g in compiler.concurrent_groups(gt, local_nodes) if len(g) > 1]
+    groups.sort(key=lambda g: g[0])
+    gid, units = {}, []
+    for g in groups:
+        u = len(units)
+        units.append(g)
+        for t in g:
+            gid[t] = u
+    for i in range(N):
+        if i not in gid:
+            u = len(units)
+            units.append([i])
+            gid[i] = u
+    U = len(units)
+    pre = [0.0] * N
+    post = [0.0] * N
+    for t in range(N):
+        pre[t], post[t] = _heft_cost(by_idx[gt[t].node])
+    cost = [pre[t] + post[t] for t in range(N)]
+    up = [set() for _ in range(U)]
+    for u, ts in enumerate(units):
+        for t in ts:
+            for d in gt[t].deps:
+                du = gid[d]
+                if du != u:
+                    up[u].add(du)
+    down = [set() for _ in range(U)]
+    for u in range(U):
+        for p in up[u]:
+            down[p].add(u)
+    indeg = [len(up[u]) for u in range(U)]
+    dq = collections.deque([u for u in range(U) if indeg[u] == 0])
+    topo = []
+    while dq:
+        u = dq.popleft()
+        topo.append(u)
+        for s in down[u]:
+            indeg[s] -= 1
+            if indeg[s] == 0:
+                dq.append(s)
+    if len(topo) != U:
+        raise ValueError("heft plan: dependency cycle")
+    rank = [0.0] * U
+    for u in reversed(topo):
+        rank[u] = max(cost[t] for t in units[u]) + max([rank[s] for s in down[u]], default=0.0)
+    # sparse descendants (the after chain) and indexer_topk tasks, for TOPK_SM_EXCL
+    succ = [[] for _ in range(N)]
+    for t in range(N):
+        for d in gt[t].deps:
+            succ[d].append(t)
+    sparse = [t for t in range(N) if by_idx[gt[t].node].name == "sparse_attn"]
+    after, dq = set(), collections.deque(sparse)
+    while dq:
+        t = dq.popleft()
+        for s in succ[t]:
+            if s not in after:
+                after.add(s)
+                dq.append(s)
+    topk = {t for t in range(N) if by_idx[gt[t].node].name == "indexer_topk"}
+    topk_excl = bool(os.environ.get("TOPK_SM_EXCL"))
+    rem = [set(up[u]) for u in range(U)]
+    keymin = [min(units[u]) for u in range(U)]
+    heap = [(-rank[u], keymin[u], u) for u in range(U) if not rem[u]]
+    heapq.heapify(heap)
+    sm_free = [0.0] * sms
+    sm_lists = [[] for _ in range(sms)]
+    sm_topk = [False] * sms
+    sm_after = [False] * sms
+    tfin = [0.0] * N
+    while heap:
+        _, _, u = heapq.heappop(heap)
+        ts = units[u]
+        rdy = {t: max([tfin[d] for d in gt[t].deps], default=0.0) for t in ts}
+        chosen = set()
+        for t in sorted(ts, key=lambda x: (-cost[x], x)):
+            is_topk, is_after = t in topk, t in after
+            best = None
+            for sm in range(sms):
+                if sm in chosen:
+                    continue
+                if topk_excl and ((is_topk and sm_after[sm]) or (is_after and sm_topk[sm])):
+                    continue
+                est = max(sm_free[sm] + pre[t], rdy[t]) + post[t]
+                key = (est, sm_free[sm], sm)
+                if best is None or key < best[0]:
+                    best = (key, sm, est)
+            if best is None:
+                raise ValueError(f"heft plan: no SM for task {t}")
+            _, sm, est = best
+            chosen.add(sm)
+            sm_free[sm] = est
+            tfin[t] = est
+            sm_lists[sm].append(t)
+            if is_topk:
+                sm_topk[sm] = True
+            if is_after:
+                sm_after[sm] = True
+        for s in down[u]:
+            rem[s].discard(u)
+            if not rem[s]:
+                heapq.heappush(heap, (-rank[s], keymin[s], s))
+    if any(t < 0 or t >= N for q in sm_lists for t in q) or sum(map(len, sm_lists)) != N:
+        raise ValueError("heft plan: assignment incomplete")
+    lists = [[(gt[t].node, tuple(gt[t].pos)) for t in q] for q in sm_lists]
+    return {"grids": grids, "lists": [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]}
+
 
 def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: int) -> dict:
     """sparse_attn's tasks first, one on each of SMs 0..; the nodes before it dealt round robin over the other SMs in the order
@@ -793,6 +957,14 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
         # DSV41_SA_FLASHMLA: no sparse_attn; round-robin the projection + hc_coef graph.
         from mirage.mpk import plan_gen
         return plan_gen.round_robin_plan(mpk, grids)
+    # DSV41_SCHED_HEFT=1: poll-window-aware HEFT placement over all SMs (supersedes the round-robin, ONE_WAVE,
+    # ATTN_SPREAD_AFTER and HC_SMS/HCP_SMS/EG_PLACE placement knobs; TOPK_SM_EXCL and the publisher grids stay honored).
+    if (os.environ.get("DSV41_SCHED_HEFT", "0") == "1" and T in (5, 6) and not _no_post
+            and "eg_emb" not in names.values()
+            and not any(n.info.get("rows_split_over_gpus") or n.info.get("ghost") or n.info.get("one_task_per_sm")
+                        or n.info.get("cluster_rank_axes") or n.info.get("cluster_pair_params")
+                        or compiler.wo_a_cluster_requested(n) for n in nodes)):
+        return _heft_plan(mpk, nodes, grids, tasks, sms)
     own = [tk for tk in tasks if tk[0] == sa]
     before = sorted((tk for tk in tasks if tk[0] < sa), key=lambda tk: BEFORE.index(names[tk[0]]))
     mix = [tk for tk in tasks if names[tk[0]] == "hc_mix"]

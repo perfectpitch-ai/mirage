@@ -86,7 +86,15 @@ __device__ __forceinline__ void sum_store_task(G const &g,
 #pragma unroll
             for (int k = 0; k < RK; ++k) {
               auto const *flag = rows_ready + ((size_t)t * RK + k) * (N / 128) + c / 128;
-              while (moe_ready_acquire(flag) != epoch) poll_pause(STATIC_POLL_NS);
+              int poll_spin = 0;
+              (void)poll_spin;
+              while (moe_ready_acquire(flag) != epoch) {
+#if STATIC_POLL_ADAPTIVE
+                poll_pause_adaptive(poll_spin);
+#else
+                poll_pause(STATIC_POLL_NS);
+#endif
+              }
             }
           }
           __syncwarp();
@@ -109,6 +117,8 @@ __device__ __forceinline__ void sum_store_task(G const &g,
       }
 #endif
       bool all; // all P loads in flight at once
+      int poll_spin = 0;
+      (void)poll_spin;
       do {
         all = true;
 #pragma unroll
@@ -142,7 +152,11 @@ __device__ __forceinline__ void sum_store_task(G const &g,
           all = all && ok[p];
         }
         if (!all && real) {
+#if STATIC_POLL_ADAPTIVE
+          poll_pause_adaptive(poll_spin);
+#else
           poll_pause(STATIC_POLL_NS);
+#endif
         }
       } while (!all && real);
 #ifdef WS_ON
@@ -261,6 +275,8 @@ __device__ __forceinline__ void sum_store_task(G const &g,
       uint4 u[GPUS];
       bool ok[GPUS] = {};
       bool all;
+      int poll_spin = 0;
+      (void)poll_spin;
       do {
         all = true;
 #pragma unroll
@@ -277,7 +293,11 @@ __device__ __forceinline__ void sum_store_task(G const &g,
           all = all && ok[r];
         }
         if (!all) {
+#if STATIC_POLL_ADAPTIVE
+          poll_pause_adaptive(poll_spin);
+#else
           poll_pause(STATIC_POLL_NS);
+#endif
         }
       } while (!all);
       float4 s = make_float4(0.f, 0.f, 0.f, 0.f);

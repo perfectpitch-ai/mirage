@@ -218,6 +218,29 @@ class ResetFillPlan:
                 _reset_fill_chunks64[(self.n_chunks,)](
                     self.ptrs, self.nbs, self.words, BLOCK=self.block, num_warps=self.num_warps)
 
+    @classmethod
+    def concat(cls, plans):
+        """DSV41_RESET_MERGE_FILL: one ResetFillPlan executing the concatenated chunk lists of `plans`
+        (same descriptors, same bytes/words, same grid/warps/block settings; one kernel instead of one
+        launch per plan).  The descriptor arrays are concatenated once on the device."""
+        plans = [p for p in plans if p is not None and p.n_chunks]
+        if not plans:
+            return None
+        first = plans[0]
+        obj = cls.__new__(cls)
+        obj.chunk_bytes = first.chunk_bytes
+        obj.block = first.block
+        obj.num_warps = first.num_warps
+        obj.grid = first.grid
+        obj.n_chunks = sum(p.n_chunks for p in plans)
+        if len(plans) == 1:
+            obj.ptrs, obj.nbs, obj.words = first.ptrs, first.nbs, first.words
+        else:
+            obj.ptrs = torch.cat([p.ptrs for p in plans])
+            obj.nbs = torch.cat([p.nbs for p in plans])
+            obj.words = torch.cat([p.words for p in plans])
+        return obj
+
 
 # ----------------------------------------------------------------------------
 # DSV41_FUSED_PV_TABLES (default on since 13.ar.613; 0 restores the torch path): the post-verify draft tables and their

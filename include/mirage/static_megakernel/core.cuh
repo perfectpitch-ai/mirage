@@ -402,6 +402,8 @@ __device__ __forceinline__ void
   // (pending mask, not bool ok[GPUS]: with 8 GPUs the predicate/byte packing of
   // the array forced PRMT/SEL chains and local spills in the poll loop)
   uint32_t pend = (1u << GPUS) - 1u;
+  int poll_spin = 0;
+  (void)poll_spin;
   while (pend) {
 #pragma unroll
     for (int r = 0; r < GPUS; r++) {
@@ -425,6 +427,9 @@ __device__ __forceinline__ void
           pend &= ~(1u << r);
         }
       }
+    }
+    if (pend) {
+      poll_pause_adaptive(poll_spin);
     }
   }
 #pragma unroll
@@ -452,6 +457,8 @@ __device__ __forceinline__ void
   for (int half = 0; half < 2; ++half) {
     uint4 u[GPUS];
     uint32_t pend = (1u << GPUS) - 1u;
+    int poll_spin = 0;
+    (void)poll_spin;
     while (pend) {
 #pragma unroll
       for (int r = 0; r < GPUS; ++r) {
@@ -464,6 +471,9 @@ __device__ __forceinline__ void
         if ((pend & (1u << r)) && valid16(u[r])) {
           pend &= ~(1u << r);
         }
+      }
+      if (pend) {
+        poll_pause_adaptive(poll_spin);
       }
     }
     float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -528,8 +538,11 @@ __device__ __forceinline__ uint4 ar_twoshot_get(G const &g, int t, int c) {
     }
   }
   uint4 u = ld16_poll(sl + gv);
+  int poll_spin = 0;
+  (void)poll_spin;
   while (!valid16(u)) {
     u = ld16_poll(sl + gv);
+    poll_pause_adaptive(poll_spin);
   }
   if constexpr (REARM) { // this GPU's one reader of this gathered vector
     rearm16(sl + gv);

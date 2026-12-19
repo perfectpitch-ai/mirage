@@ -198,7 +198,7 @@ class PreVerify:
 
 class PostVerify:
     def __init__(self, commit, drafts, writers, kv_buffers, w_proj, mn_w, eps, rows, width, qd6=None, sources=None,
-                 pinned=False, proj=None):
+                 pinned=False, proj=None, postn=None):
         dev = w_proj.device
         self.commit, self.drafts, self.writers, self.kv = commit, drafts, writers, kv_buffers
         self.w_proj, self.mn_w, self.eps, self.width = w_proj, mn_w, eps, width
@@ -220,18 +220,29 @@ class PostVerify:
         self.mx = torch.empty(rows, w_proj.shape[0], dtype=torch.bfloat16, device=dev)
         self.xf = torch.empty_like(self.mx)
         self.pos = torch.zeros(rows, dtype=torch.int32, device=dev)
-        # DSV41_PIN_ONE_COPY: pos_dev and k_dev are two halves of one 2-int32 device buffer, so
-        # the post graph's two 4-byte pinned H2D copies become one 8-byte copy (same values at
-        # the same addresses the tables/commit kernels read; one graph node less).
-        self.pin_dev = torch.zeros(2, dtype=torch.int32, device=dev)
-        self.pos_dev = self.pin_dev[0:1]
-        self.k_dev = self.pin_dev[1:2]
+        # DSV41_POSTN_DEV (postn not None): the device state kernel writes [P, k] into the two int32
+        # scalars the tables/commit kernels read and selects the matching per-n graph by a conditional
+        # SWITCH node; the host pinned pin copy is skipped and the graphs are captured keep_graph=True.
+        self.postn = postn
+        self.keep_graph = postn is not None
+        if postn is not None:
+            self.pin_dev = postn.post_pin
+            self.pos_dev = self.pin_dev[0:1]
+            self.k_dev = self.pin_dev[1:2]
+            self.pin = None
+        else:
+            # DSV41_PIN_ONE_COPY: pos_dev and k_dev are two halves of one 2-int32 device buffer, so
+            # the post graph's two 4-byte pinned H2D copies become one 8-byte copy (same values at
+            # the same addresses the tables/commit kernels read; one graph node less).
+            self.pin_dev = torch.zeros(2, dtype=torch.int32, device=dev)
+            self.pos_dev = self.pin_dev[0:1]
+            self.k_dev = self.pin_dev[1:2]
+            # DSV41_SPEC_EAGER_GRAPHS (pinned=True): position and k reach the graph through one pinned pair that
+            # the graph copies to the device, instead of two host launches before every replay.
+            self.pin = torch.zeros(2, dtype=torch.int32, pin_memory=True) if pinned else None
         self.hist = torch.empty(256, w_proj.shape[0], dtype=torch.bfloat16, device=dev)
         self.hcnt = torch.zeros(1, dtype=torch.int64, device=dev)
         self.graphs = {}
-        # DSV41_SPEC_EAGER_GRAPHS (pinned=True): position and k reach the graph through one pinned pair that
-        # the graph copies to the device, instead of two host launches before every replay.
-        self.pin = torch.zeros(2, dtype=torch.int32, pin_memory=True) if pinned else None
         # DSV41_POSTVERIFY_SIDE_STREAM (default off): the draft tables and the target commit do not read
         # the projection, so they ride a side stream under the 128 us main_x GEMM. The three prefix-KV
         # writers still wait for xf (the GEMM RMS) and for those tables. Same kernels, same values.
@@ -404,7 +415,7 @@ class PostVerify:
         if graph is None:
             self._launch(n)               # this block's real work, and the capture warm-up
             torch.cuda.synchronize(self.pos.device)
-            graph = torch.cuda.CUDAGraph()
+            graph = torch.cuda.CUDAGraph(keep_graph=True) if self.keep_graph else torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 self._launch(n)
             self.graphs[n] = graph

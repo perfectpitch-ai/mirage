@@ -3458,6 +3458,24 @@ def _srst_launch():
     plan.launch()
 
 
+def _merged_fill_plan(dg):
+    """DSV41_RESET_MERGE_FILL: the current active exchange-set plan + the draft modules' reset plan as one
+    ResetFillPlan (built once per plan set), or None when either plan is unavailable."""
+    from target_commit_gpu import ResetFillPlan
+    plans = globals().get("_SRST_FILL_PLANS")
+    dplan = getattr(dg, "_reset_plan", None)
+    if not (plans and dplan is not None and dplan.n_chunks):
+        return None
+    key = tuple(id(p) for p in plans) + (id(dplan),)
+    cache = globals().setdefault("_MERGED_RESET_PLANS", {})
+    ent = cache.get(key)
+    if ent is None:
+        ent = [ResetFillPlan.concat([plans[s], dplan]) for s in range(3)]
+        cache.clear()
+        cache[key] = ent
+    return ent[_RESET_ACTIVE["next_set"] % 3]
+
+
 def _reset_step_modules(rendezvous=True, target_fill=True):
     """Reset all executed target modules, on the current launch stream, before a whole-chain pass.
     target_fill=False (DSV41_RESET_SIDE_EARLY): the target modules' fill was already queued on the
@@ -3696,6 +3714,14 @@ _POST_SIDE_LATE = os.environ.get("DSV41_POST_SIDE_LATE", "1") == "1"
 # done before head/tail. Post-graph operands are disjoint from both modules' s.resets (given tensors
 # are never in s.resets). Off by default so the default path is unchanged.
 _POST_SIDE_WAIT_MERGE = os.environ.get("DSV41_POST_SIDE_LATE_WAIT_MERGE", "0") == "1"
+# DSV41_POSTN_DEV=1: device-selected post-verify wrapper (postn_graph.py). A 1-thread device kernel
+# computes k/n from the verify argmax and draft ids, writes the post pin [P,k] and selects the matching
+# per-n PostVerify graph with a raw CU_GRAPH_COND_TYPE_SWITCH node over the pre-captured per-n bodies
+# (keep_graph=True); the wrapper is queued behind the verify replay before the host wait, so the host
+# round-trip and its graph selection leave the GPU critical path. All per-n kernels are unchanged, so
+# the arithmetic is bit-identical; a failed build/node audit falls back to the host-selected path.
+_POSTN_DEV = os.environ.get("DSV41_POSTN_DEV", "0") == "1"
+_POSTN_AUDIT = os.environ.get("DSV41_POSTN_AUDIT", "0") == "1"
 # DSV41_AFTER_TAIL_GRAPH=1: capture ch2 barrier -> STEP_GEN bump -> Engram KV 0xFF fill -> ch3
 # barrier as one graph (replayed in place of the per-block launches in _eager3_target_reset).
 # With DSV41_RESET_WAIT_LATE the target-fill event is waited on the main stream just before the
@@ -3710,6 +3736,16 @@ _AFTER_TAIL_GRAPH = os.environ.get("DSV41_AFTER_TAIL_GRAPH", "0") == "1"
 # standalone gate, all inside verify; ch1 on the side stream already ordered every rank's verify complete
 # before the fill).  Falls back to DSV41_AFTER_TAIL_GRAPH / the eager path per block when the guards fail.
 _AFTER_TAIL_SIDE = os.environ.get("DSV41_AFTER_TAIL_SIDE", "0") == "1"
+# DSV41_RESET_MERGE_FILL=1 (steady blocks; requires the AFTER_TAIL_SIDE side path + RESET_ACTIVE_SET and the
+# P2P barrier): ONE fill kernel executes the target modules' active exchange-set plan followed by the draft
+# modules' full reset plan, then STEP_GEN bump + Engram KV fill + a single rank barrier (ch2); the main stream
+# waits that side event after the post-verify graph replay (before head/tail) and no wait_event sits between
+# the tail graph and the next verify replay.  Draft reset fill + target reset fill cannot race a peer: the
+# target exchange plan writes generation (n+1)%3 while every peer in verify n writes n%3, non-exchange reset
+# entries are local to this GPU and this GPU's verify n has completed, and the verify's per-layer cross-rank
+# waits keep every rank within the same launch; the single barrier orders every rank's fills before any
+# rank's head/tail/verify.  Default 0 restores the draft fill -> ch1 barrier -> target fill path.
+_RESET_MERGE_FILL = os.environ.get("DSV41_RESET_MERGE_FILL", "0") == "1"
 
 # DSV41_TAIL_PREFETCH=1: while pv_tail_fused runs the Engram rows, its idle warps 1..pf_wmax issue
 # cp.async.bulk.prefetch.L2 for the next verify's first-layer weights (read-only; bit-exact).  The ranges
@@ -5636,17 +5672,45 @@ if _GEN_N > 0:
             _vev = globals()["_RESET_VERIFY_EVENT"]
             _vev.record(torch.cuda.current_stream(dev))
             _rside.wait_event(_vev)
+            _merge_ok = (_RESET_MERGE_FILL and _AFTER_TAIL_SIDE
+                         and globals().get("_RESET_SIDE_ACTIVE")
+                         and _SPEC_EARLY_DRAFT and _RESET_WAIT_LATE_ON and STEP_GEN_OFF is None
+                         and not globals().get("_MOE_READY_SEND", False)
+                         and globals().get("_SRST_OWNER") is not None
+                         and os.environ.get("DSV41_P2P_BARRIER", "1") == "1"
+                         and bool(_RESET_ACTIVE.get("enabled"))
+                         and getattr(getattr(_dg, "_reset_plan", None), "n_chunks", 0) > 0)
+            globals()["_SIDE_MERGED_THIS"] = bool(_merge_ok)
+            globals()["_SIDE_EVENT_WAITED_EARLY"] = False
             with torch.cuda.stream(_rside):
-                _dg.reset_fill()
-                _dg.reset_drain()
-                if _POST_SIDE_LATE:
-                    globals()["_RESET_SIDE_DRAFT_EVENT"].record(_rside)
-                _srst_launch()
+                if _merge_ok:
+                    # build (torch.cat of the descriptor arrays, first steady block only) on the side
+                    # stream so the fill is ordered behind it; never on the main stream after verify.
+                    _mplan = _merged_fill_plan(_dg)
+                    if _mplan is None:
+                        raise RuntimeError("DSV41_RESET_MERGE_FILL: merged reset plan unavailable")
+                    _mplan.launch()
+                    if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
+                        STEP_GEN.add_(1)
+                    _EAGER3["reset_fn"](rendezvous=False, target_fill=False)
+                    _p2p_barrier().barrier(2)
+                    globals()["_AFTER_TAIL_SIDE_THIS"] = True
+                    if not globals().get("_MERGED_FILL_LOGGED"):
+                        globals()["_MERGED_FILL_LOGGED"] = True
+                        if RANK == 0:
+                            log("[reset-merge-fill] draft + target reset fill in one kernel, then STEP_GEN bump + "
+                                "Engram KV fill + one barrier; RESET_SIDE_EVENT awaited before head/tail")
+                else:
+                    _dg.reset_fill()
+                    _dg.reset_drain()
+                    if _POST_SIDE_LATE:
+                        globals()["_RESET_SIDE_DRAFT_EVENT"].record(_rside)
+                    _srst_launch()
                 # DSV41_AFTER_TAIL_SIDE=1: steady-block after-tail ordering on the side stream (hidden under
                 # the post/head/tail window).  ch1 above already ordered every rank's verify complete before
                 # the target fill/Engram KV fill; barrier(2) below orders every rank's target fill, bump and
                 # fill before the verify replay waits RESET_SIDE_EVENT.
-                if (_AFTER_TAIL_SIDE and globals().get("_RESET_SIDE_ACTIVE")
+                if (not _merge_ok and _AFTER_TAIL_SIDE and globals().get("_RESET_SIDE_ACTIVE")
                         and _SPEC_EARLY_DRAFT and _RESET_WAIT_LATE_ON and STEP_GEN_OFF is None
                         and not globals().get("_MOE_READY_SEND", False)
                         and globals().get("_SRST_OWNER") is not None
@@ -5686,9 +5750,13 @@ if _GEN_N > 0:
                 # DSV41_AFTER_TAIL_SIDE: the bump, Engram KV fills and rank barrier already ran on the side
                 # stream (hidden under post/head/tail); wait its event before the verify replay queued on
                 # this stream after the tail graph and take the flags step() skips.
+                # DSV41_RESET_MERGE_FILL: the event was already awaited on this stream right after the
+                # post-verify graph (before head/tail); skip the redundant wait node here so no stream
+                # event sits between the tail graph and the next verify replay.
                 _ev = globals().get("_RESET_SIDE_EVENT")
-                if _ev is not None:
+                if _ev is not None and not globals().get("_SIDE_EVENT_WAITED_EARLY"):
                     torch.cuda.current_stream(dev).wait_event(_ev)
+                globals()["_SIDE_EVENT_WAITED_EARLY"] = False
                 globals()["_EAGER3_GEN_DONE"] = True
                 globals()["_EAGER3_RESET_DONE"] = True
                 globals()["_EAGER3_DRAFT_RDV_DONE"] = True
@@ -5791,6 +5859,12 @@ if _GEN_N > 0:
             _k = 0
             while _k < len(_draft) and _out[_k] == _draft[_k]:
                 _k += 1
+            _preq = bool(globals().pop("_POSTN_PREQUEUED", False))
+            if _preq and _POSTN_AUDIT:
+                _pno = globals().get("_POSTN_OBJ")
+                if _pno is not None:
+                    _dv = _pno.dbg.cpu().tolist()
+                    assert _dv[0] == _k and _dv[1] == _P, ("postn device state differs", _dv, _k, _P)
             if _POST_SIDE_LATE:
                 _c = globals().get("_POST_SIDE_CHAIN")
                 if _c is None:
@@ -5813,24 +5887,39 @@ if _GEN_N > 0:
                     _cs = torch.cuda.current_stream(dev)
                     globals()["_POST_SIDE_CS"] = _cs
                 if _side_rst:
-                    if not (_POST_SIDE_WAIT_MERGE or _RESET_WAIT_LATE_ON):
+                    if not _preq and not (_POST_SIDE_WAIT_MERGE or _RESET_WAIT_LATE_ON):
                         _cs.wait_event(globals()["_RESET_SIDE_DRAFT_EVENT"])
                     globals()["_RESET_SIDE_PENDING"] = False
-                _g = _post.graphs.get(_k + 1)
-                if _pn is not None and _g is not None:
-                    _pn[0] = _P
-                    _pn[1] = _k
+                if _preq:
+                    # the device-selected wrapper (state kernel + conditional SWITCH over the per-n
+                    # post graphs) was queued behind the verify replay in _block_launch; its body
+                    # writes pos_dev/k_dev-equivalent outputs already. Only tables_shared once.
                     if not getattr(_post, "_ts_done", False):
                         for _d in _post.drafts:
                             _d.tables_shared = True
                         _post._ts_done = True
-                    _g.replay()
                 else:
-                    _post.run(_k + 1, _P, _k)
-                    if _pn is not None:
-                        _post._ts_done = True
+                    _g = _post.graphs.get(_k + 1)
+                    if _pn is not None and _g is not None:
+                        _pn[0] = _P
+                        _pn[1] = _k
+                        if not getattr(_post, "_ts_done", False):
+                            for _d in _post.drafts:
+                                _d.tables_shared = True
+                            _post._ts_done = True
+                        _g.replay()
+                    else:
+                        _post.run(_k + 1, _P, _k)
+                        if _pn is not None:
+                            _post._ts_done = True
                 if _side_rst:
-                    if _RESET_WAIT_LATE_ON and not _HEAD_IN_POST["on"]:
+                    if globals().get("_SIDE_MERGED_THIS"):
+                        # DSV41_RESET_MERGE_FILL: the side stream's single barrier event (draft + target
+                        # reset fill + Engram KV fill + ch2) is awaited here, before head/tail, so the
+                        # tail graph and next verify need no event wait between them.
+                        _cs.wait_event(globals()["_RESET_SIDE_EVENT"])
+                        globals()["_SIDE_EVENT_WAITED_EARLY"] = True
+                    elif _RESET_WAIT_LATE_ON and not _HEAD_IN_POST["on"]:
                         _cs.wait_event(globals()["_RESET_SIDE_DRAFT_EVENT"])
                     else:
                         _cs.wait_event(globals()["_RESET_SIDE_EVENT"])
@@ -5924,8 +6013,32 @@ if _GEN_N > 0:
                     globals()["_SPEC_GPU_TABLES_ACTIVE"] = False
                 _pt_add("replay_call", _t_rp)
                 _side_ok = _reset_side_begin()
+                _pn_obj = globals().get("_POSTN_OBJ")
+                _pn_use = bool(
+                    _pn_obj is not None and getattr(_pn_obj, "ready", False) and _side_ok
+                    and _POST_SIDE_LATE and _RESET_WAIT_LATE_ON
+                    and not _HEAD_IN_POST["on"] and not _EAGER3["audit"]
+                    and os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1") == "-1"
+                    and os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") != "1"
+                    and not os.environ.get("DSV41_E2E_DUMPS"))
+                globals()["_POSTN_PREQUEUED"] = False
+                if _pn_use:
+                    # Queue the device-selected post wrapper right behind the verify graph while the
+                    # host still waits only for the verify result: the event after the verify replay
+                    # wakes the host at verify completion (same point as before); the wrapper and the
+                    # reset side stream (queued by _reset_side_begin above) run concurrently.
+                    _ev = globals().get("_POSTN_VERIFY_EVT")
+                    if _ev is None:
+                        _ev = torch.cuda.Event()
+                        globals()["_POSTN_VERIFY_EVT"] = _ev
+                    _st = torch.cuda.current_stream(dev)
+                    _ev.record(_st)
+                    _pn_obj.launch(_st.cuda_stream)
+                    globals()["_POSTN_PREQUEUED"] = True
                 _t_sy = _pt_t0()
-                if _side_ok:
+                if _pn_use:
+                    _ev.synchronize()
+                elif _side_ok:
                     torch.cuda.current_stream(dev).synchronize()
                 else:
                     torch.cuda.synchronize(dev)
@@ -6352,9 +6465,23 @@ if _GEN_N > 0:
                              DRAFT_MOE[-1].w["logits"], T, prep, prep.pos,
                              mw1_bf=_mw1_bf if os.environ.get("DSV41_SPEC_MARKOV_BF16", "0") == "1" else None,
                              mw2_bf=_mw2_bf if os.environ.get("DSV41_SPEC_MARKOV_BF16", "0") == "1" else None)
+            _postn = None
+            if _POSTN_DEV and not _HEAD_IN_POST["on"] and globals().get("_EAGER_ARGMAX") is not None:
+                try:
+                    from postn_graph import PostNState
+                    _postn = PostNState(dev, globals()["_EAGER_ARGMAX"][1], _pre.dt, _pre.prep.pos,
+                                        T, _pre.n_draft, dbg=_POSTN_AUDIT)
+                    globals()["_POSTN_OBJ"] = _postn
+                    if RANK == 0:
+                        log("[postn] device post-verify wrapper requested (DSV41_POSTN_DEV=1, audit=%d)"
+                            % int(_POSTN_AUDIT))
+                except Exception as _e:
+                    _postn = None
+                    if RANK == 0:
+                        log("[postn] disabled at init: %r" % (_e,))
             _post = PostVerify(_gpu_commit, _DRAFT_KV_TABLES, _DRAFT_KV_WRITERS, _kv, W_PROJ, MN_W, cfg["norm_eps"],
                                T, _W_TAB, globals().get("_QD6_BUF"), _sources, pinned=_EAGER_GRAPHS_ON,
-                               proj=globals().get("PROJ_FP8"))
+                               proj=globals().get("PROJ_FP8"), postn=_postn)
             _c = SimpleNamespace(pre=_pre, post=_post)
             globals()["_DEV_CHAIN_OBJ"] = _c
             log("[device-chain] ready: precompute=%s" % (_DEV_CHAIN_ON,))
@@ -6467,6 +6594,13 @@ if _GEN_N > 0:
                     post.run(_n, int(P0), int(_n - 1))
                     _captured.append(_n)
                 torch.cuda.synchronize(dev)
+                if getattr(post, "postn", None) is not None and not post.postn.ready:
+                    _ok = post.postn.build_wrapper(post.graphs)
+                    if RANK == 0:
+                        log("[postn] wrapper %s" % (
+                            ("ready: conditional SWITCH over %d per-n post graphs" % len(post.graphs))
+                            if _ok else
+                            ("unavailable: %s (falling back to host-selected per-n replay)" % post.postn.error)))
             finally:
                 for _t, _old, _nm in _snap:
                     _t.copy_(_old)

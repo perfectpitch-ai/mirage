@@ -239,3 +239,24 @@ Environment note: agent-measured H100 L2 is ~50 MB (not 60 MiB); HBM ~2.2-2.3 TB
 - graph-reset: reset barriers hidden; exposed reset fill (grid264, 132 MB, ~61 us) serializes proj_split_ws (~43 us start delay); merge-fill patch `DSV41_RESET_MERGE_FILL=1` expected -10..-20 us (default off, deadlock/race risk); env grid sweep was tested and hung (opt31).
 - graph-pdl: API audit (driver 580.196.07/CUDA 12.9): PDL hard limit across graphs; latent 64B->72B buffer bug in `_graph_kernel_name` patch; merging tail+verify with pv_tail launch_dependents gives ~9-14 us (patches dry-run clean); conditional SWITCH ~30-55 us.
 - graph-timing: verify->post pin gap median 36.1 us (host wake 7.4 + Python 14.7 + launch 13.7 node-trace upper bound); post->tail 1.8 us; tail->verify 8.6 us pure idle; opt28/29 regression is verify SASS/spills.
+
+## 2026-12-19 round 6: opt30-opt39c — Markov cache, writer/KV-plane, graph reset merge, vopt-sched HEFT/waits (best 6.6933 ms mean)
+
+All accepted runs bit-exact: 48-block spec_blocks.json / spec_output_ids.json identical, 8425 dump md5 0 diff.
+Metric switched to profile 24-block **mean** host_wall_ms (primary), with elapsed_s/blocks and runlog mean as checks.
+
+- opt26b repeat (opt26 tree, cache r31): mean 6.7896 ms (drift check vs opt26 6.7932 mean).
+- opt30 **Markov token->y cache** (`DSV41_MARKOV_TCACHE=1`, 512-slot direct-mapped, bit-exact; needs preverify markov2 wp fix): mean **6.7526 ms (-37.0 us vs opt26b)**; median 6.7452. `lookahead-algo`/`lookahead-markov` predicted -65..-80 us; measured -37 us mean (-58 us median).
+- opt32 + `DSV41_SPEC_MARKOV_SLOG=0`: mean 6.7457 ms (-6.9 us), neutral/slightly positive.
+- opt33 + `DSV41_DRAFT_KV_WRITER_FUSED=1` (3 draft KV writers -> 1 module, 54 tasks) + `DSV41_DRAFT_KV_PLANE=1` + lookahead-ops `02_sass_spill_local_rebased`: mean **6.7413 ms**; first kv-plane run bit-exact. (Draft writer logs `fused 3-writer module`.)
+- opt35 (dopt-conn2 02 post_proj_fusion + 03 writer reset hoist + 05 host loop trims on opt33): mean 6.7358 (-5.5 us), median 6.7566, runlog +12 us; noise-level/neutral, reverted; can revisit.
+- opt36 + `DSV41_DRAFT_WOA_16X2=1` (needs dopt-ops 03 plumbing): mean **6.7356 ms**; median 6.7434, elapsed/blk 6.7825, runlog 6.7353; bit-exact.
+- opt37/38 + graph-postn conditional SWITCH patch (`DSV41_POSTN_DEV=1`) + graph-reset `DSV41_RESET_MERGE_FILL=1` + `DSV41_TAIL_ENG_PACK=2`:
+  - reset-merge-fill active (`[reset-merge-fill] draft + target reset fill in one kernel, then STEP_GEN bump + Engram KV fill + one barrier`), tail pack 2; mean **6.7199 ms** (opt38), median 6.7009, elapsed/blk 6.7673, runlog 6.7333; bit-exact vs opt36.
+  - postn conditional SWITCH did NOT activate: opt37 `postn .so file too short` (concurrent rank compile race), opt38 `postn driver: body[0] empty failed rc=1` (CUDA driver `phGraph_out` did not populate child graph handles in our ctypes struct; debug confirmed `bodies[]` stay None; needs fix before testing the promised -30..-50 us).
+- opt39/39b failed from full disk (root `/` 100%, 257 GB runs). Freed ~259 GB (deleted 135 old run dirs); opt39b also collided with a concurrent `/tmp/tmpxft_*` cleanup while nvcc was running (`proj_fp8 nvcc failed: missing .cudafe1.cpp`).
+- opt39c (opt38 + vopt-sched all patches + vopt-moe 04a/05; fresh cache r38; `DSV41_SCHED_HEFT=1`):
+  - vopt-sched: HEFT list scheduler, sparse tail per-(t,g) counter (replaces 0xFF poll), `cnt_wait` relaxed spin + acquire, MoE/attn poll_ns split (MoE default spin 0), sparse ci/cc wait split; vopt-moe 04a runtime barrier hoist, 05 gemm_tile roll_k_at.
+  - result: profile **mean 6.6933 ms (NEW BEST, -26.6 us vs opt38, -96.3 us vs opt26b)**; median 6.6926; elapsed/blk 6.7396; runlog mean 6.7145; bit-exact 48-block/dumps all pass. ~672 tok/s effective (E=4.646).
+- Failures recorded: `opt31 RESET_FILL_GRID=64` hang; `opt34c` draft micro bundle hang at precapture (integration bugs fixed for DTensor dtype assert and FusedDraftKvWriter x_q grid fallback; still hung, cause not isolated, bundle disabled); graph-pdl tail+verify merge only hooks/helper not wired; graph-headmerge NaN fixed with `DSV41_DRAFT_HEAD_MERGE=1` but merging head into tail is net +10 us (head 12 us hidden under post) so not enabled; fixed n=6 post graph not bit-exact.
+- 10-agent attention audit launched: moonshot memo says attention raw CUPTI sum 3.742 ms/block, incremental critical path 3.020 ms, real bytes ~1.51 GB/rank/block => true HBM floor 0.69 ms (5.4x gap); top moonshots WGMMA-prepacked projection core (-1.0..-1.4 ms raw), L2 prefetch + TP8 sharding replicated stages (-0.8..-1.3 ms raw), token-batched indexer/sparse + parallel topk (-0.3..-0.5 ms); honest <1ms is stretch, best-of-breed ~1.2-1.8 ms raw (~0.9-1.4 ms incremental).

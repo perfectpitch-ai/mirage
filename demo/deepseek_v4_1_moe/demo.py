@@ -448,6 +448,12 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
     # STATIC_FREE_SMS_MOE: SMs left out of the launch (no CTA there): a framework's side stream runs on them meanwhile
     sms = torch.cuda.get_device_properties(0).multi_processor_count - int(os.environ.get("STATIC_FREE_SMS_MOE", 0))
     mpk = StaticMegakernel(num_gpus=gpus, num_sms=sms)
+    # (vopt-sched) the MoE demo omitted poll_ns, so its layers silently compiled runtime.cuh's
+    # defaults STATIC_CNT_POLL_NS=200 / STATIC_POLL_NS=64. Default to DSV41_POLL_NS (0: spin, like
+    # the attention builders); DSV41_MOE_POLL_NS / DSV41_CNT_POLL_NS / DSV41_DATA_POLL_NS override.
+    mpk.poll_ns = int(os.environ.get("DSV41_MOE_POLL_NS", os.environ.get("DSV41_POLL_NS", "0")))
+    mpk.cnt_poll_ns = int(os.environ.get("DSV41_CNT_POLL_NS", str(mpk.poll_ns)))
+    mpk.data_poll_ns = int(os.environ.get("DSV41_DATA_POLL_NS", str(mpk.poll_ns)))
     if ready:
         mpk.moe_ready_send = True
         mpk.max_bufs = 64  # head/Engram graphs may already fill the default 24 slots

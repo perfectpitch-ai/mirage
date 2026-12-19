@@ -527,6 +527,8 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
 #ifdef DSV41_SA_QPOLL_DEBUG
   int spin = 0;
 #endif
+  int poll_spin = 0;
+  (void)poll_spin;
   do {
     all = true;
 #pragma unroll
@@ -556,7 +558,11 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
       all = all && ok[pp];
     }
     if (!all && real) {
+#if STATIC_POLL_ADAPTIVE
+      poll_pause_adaptive(poll_spin);
+#else
       poll_pause(STATIC_POLL_NS);
+#endif
     }
 #ifdef DSV41_SA_QPOLL_DEBUG
     // A bounded wait: a task that polls for ever says what it polled (the bytes there) and then leaves, so
@@ -716,6 +722,7 @@ struct SaTailCtx {
   float const *sink;
   int t, g, s;
   unsigned long long *stamp;
+  uint32_t *grp_cnt;   // per-(t, g) release/acquire counter: done_cnt + 1 + t * G + g
 };
 template <int H, int D, int NS, int HL, bool BF16O, bool V4
 #if SA_TAIL_COMPACT
@@ -877,13 +884,21 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
 #endif
       }
       if (real) {
+        // (vopt-sched) release/acquire group counter instead of the 0xFF partial/sum polls:
+        // the CTA's partial and pml stores (barrier above + the barrier here) precede this
+        // task's release add; wait for all NS splits, then one acquire orders the plain loads.
+        __syncthreads();
+        if (tid == 0) {
+          cnt_add(cx.grp_cnt, 1);
+          cnt_wait(cx.grp_cnt, NS);
+        }
+        __syncthreads();
         SA_MARK(16)
       }
-      // one polling loop for the group's sums (thread 16 rh: head rh's) and
-      // the share's partials (every quad: the share's 32-column groups 4 b0 ..
-      // 4 b1 - 1; the quads past them the share's first group, nothing polled
-      // or stored), their loads in flight together; then per head the
-      // official's chain over the pairs (-> fac, the denominator)
+      // the group's sums (thread 16 rh: head rh's) and the share's partials
+      // (every quad: the share's 32-column groups 4 b0 .. 4 b1 - 1; the quads
+      // past them the share's first group, nothing loaded or stored), loaded
+      // together; then per head the official's chain over the pairs (-> fac)
       int const qq = tid >> 2, act = qq < 4 * nb, gq = 4 * b0 + (act ? qq : 0),
                 r = gq >> 4, gi = gq & 15, rh = tid >> 4;
       bool const sumt = (tid & 15) == 0;
@@ -894,7 +909,7 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
         bool ok[NS], oks[NS];
 #pragma unroll
         for (int s2 = 0; s2 < NS; s2++) {
-          ok[s2] = !act || s2 == cx.s; // (the dry run loads once: its loop ends after the first round)
+          ok[s2] = !act || s2 == cx.s;
 #if SA_TAIL_COMPACT
           oks[s2] = !(sumt && (!TC || rh < HL));
 #else
@@ -904,30 +919,19 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
           v[s2][1] = *reinterpret_cast<float4 const *>(own + 4);
           sv[s2] = make_float4(0.f, 0.f, 1.f, 1.f);
         }
-        bool all;
-        do {
+        // Real pass: the acquire above already synchronized every split's stores, so
+        // these are plain relaxed loads (no 0xFF test/re-load). Dry pass: one warm round
+        // of the same addresses, then the stand-ins (0 maxima, unit sums).
 #pragma unroll
-          for (int s2 = 0; s2 < NS; s2++) {
-            if (!oks[s2]) {
-              sv[s2] = ldf4_poll(pml + (s2 * SA_HPT + rh) * 4);
-            }
-            if (!ok[s2]) {
-              v[s2][0] = ldf4_poll(src + (size_t)s2 * PART_ROWS * D);
-              v[s2][1] = ldf4_poll(src + (size_t)s2 * PART_ROWS * D + 4);
-            }
+        for (int s2 = 0; s2 < NS; s2++) {
+          if (!oks[s2]) {
+            sv[s2] = ldf4_relaxed(pml + (s2 * SA_HPT + rh) * 4);
           }
-          all = true;
-#pragma unroll
-          for (int s2 = 0; s2 < NS; s2++) {
-            if (!oks[s2]) {
-              oks[s2] = validf4(sv[s2]);
-            }
-            if (!ok[s2]) {
-              ok[s2] = validf4(v[s2][0]) && validf4(v[s2][1]);
-            }
-            all = all && ok[s2] && oks[s2];
+          if (!ok[s2]) {
+            v[s2][0] = ldf4_relaxed(src + (size_t)s2 * PART_ROWS * D);
+            v[s2][1] = ldf4_relaxed(src + (size_t)s2 * PART_ROWS * D + 4);
           }
-        } while (real && !all);
+        }
         if (!real) { // the dry pass's stand-ins (0 maxima, unit sums)
 #pragma unroll
           for (int s2 = 0; s2 < NS; s2++) {
@@ -2192,10 +2196,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         __syncthreads();
         SaTailCtx<D, NS, HL, BF16O, V4> cx{sm, part, mlb, out, sink, t, g, s,
 #ifdef STATIC_TIMING_BUILD
-                                         nullptr}; // no stamps from the dry run
+                                         nullptr,
 #else
-                                         nullptr};
+                                         nullptr,
 #endif
+                                         done_cnt + 1 + t * G + g}; // no stamps from the dry run
         sa_tail_split<H, D, NS, HL, BF16O, V4
 #if SA_TAIL_COMPACT
                        , SA_TAIL_COMPACT_ON
@@ -2672,13 +2677,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     if constexpr (SPLIT && (CNODE || CCNODE)) {
       if (!win) {
         if (real) {
-          if (tid == 0) {
-            if constexpr (CNODE) {
-              cnt_wait(ci_cnt + t, 1); // indexer_topk wrote token t's list
-            }
-            if constexpr (CCNODE) {
-              cnt_wait(cc_cnt + t, 1); // ckv_post wrote token t's new row
-            }
+          // (vopt-sched) the two counters on separate warps (warp 0 / warp 1) so full layers
+          // (CNODE && CCNODE) wait for the top-k and ckv_post counters concurrently instead of
+          // one after the other in one thread; same counters, targets, acquire loads and barrier.
+          if constexpr (CNODE) {
+            if (tid == 0) cnt_wait(ci_cnt + t, 1); // indexer_topk wrote token t's list
+          }
+          if constexpr (CCNODE) {
+            if (tid == (CNODE ? 32 : 0)) cnt_wait(cc_cnt + t, 1); // ckv_post wrote token t's new row
           }
           __syncthreads();
           SA_MARK(19)
@@ -3602,10 +3608,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       {
         SaTailCtx<D, NS, HL, BF16O, V4> cx{sm,     part, mlb, out, sink, t, g, s,
 #ifdef STATIC_TIMING_BUILD
-                                        stamp};
+                                        stamp,
 #else
-                                        nullptr};
+                                        nullptr,
 #endif
+                                        done_cnt + 1 + t * G + g};
         sa_tail_split<H, D, NS, HL, BF16O, V4
 #if SA_TAIL_COMPACT
                        , SA_TAIL_COMPACT_ON

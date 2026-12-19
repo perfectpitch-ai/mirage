@@ -478,6 +478,16 @@ __device__ __forceinline__ uint32_t cnt_ld(uint32_t const *c) {
                : "memory");
   return v;
 }
+// relaxed spin load: lowered to LDG.E.STRONG.GPU without the per-round CCTL.IVALL of
+// ld.acquire.gpu; the wait loops below take one acquire load after the target is seen
+// (and every shard word's acquire in cnt_wait_shards), preserving release/acquire order.
+__device__ __forceinline__ uint32_t cnt_ld_relaxed(uint32_t const *c) {
+  uint32_t v;
+  asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+               : "=r"(v)
+               : "l"(c));
+  return v;
+}
 // the pause between a poll's rounds (0: spin): STATIC_CNT_POLL_NS a counter's
 // (cnt_wait), STATIC_POLL_NS a polled buffer's (data-as-flag); a layer may
 // set them (StaticMegakernel.poll_ns)
@@ -492,10 +502,37 @@ __device__ __forceinline__ void poll_pause(int ns) {
     __nanosleep(ns);
   }
 }
+// (vopt-sched) optional adaptive poll backoff: spin STATIC_POLL_SPIN rounds, then sleep
+// STATIC_POLL_BACKOFF_NS. Off by default (STATIC_POLL_ADAPTIVE 0 -> the callers keep their
+// current poll_pause(STATIC_POLL_NS) / tight-spin behaviour, bit-identical SASS).
+#ifndef STATIC_POLL_ADAPTIVE
+#define STATIC_POLL_ADAPTIVE 0
+#endif
+#ifndef STATIC_POLL_SPIN
+#define STATIC_POLL_SPIN 64
+#endif
+#ifndef STATIC_POLL_BACKOFF_NS
+#define STATIC_POLL_BACKOFF_NS 32
+#endif
+__device__ __forceinline__ void poll_pause_adaptive(int &spin) {
+#if STATIC_POLL_ADAPTIVE
+  if (spin < STATIC_POLL_SPIN) {
+    spin++;
+    return;
+  }
+  __nanosleep(STATIC_POLL_BACKOFF_NS);
+#else
+  (void)spin;
+#endif
+}
 __device__ __forceinline__ void cnt_wait(uint32_t const *c, uint32_t target) {
-  while (cnt_ld(c) < target) {
+  if (cnt_ld(c) >= target) {
+    return;                       // already published: one acquire (fast path, as before)
+  }
+  while (cnt_ld_relaxed(c) < target) {
     poll_pause(STATIC_CNT_POLL_NS);
   }
+  (void)cnt_ld(c);                // one acquire at exit: synchronizes with the releases
 }
 // (IS_SHARDS) the same wait over S words: chunk c of `chunks` adds to word c % S, so word s has (chunks - s + S - 1) / S
 // arrivals. Every word is acquired, not just the one that is slowest: an acquire on word s synchronises only with the
@@ -511,21 +548,34 @@ __device__ __forceinline__ void cnt_wait_shards(uint32_t const *c, uint32_t chun
     for (int s = 0; s < S; s++) {
       tgt[s] = uint32_t(chunks) > uint32_t(s) ? (chunks - s + S - 1) / S : 0u;
     }
-    while (true) {
-      uint32_t v[S];
+    uint32_t v[S];
+    bool done = true;
+#pragma unroll
+    for (int s = 0; s < S; s++) {
+      v[s] = cnt_ld(c + s);
+    }
+#pragma unroll
+    for (int s = 0; s < S; s++) {
+      done &= v[s] >= tgt[s];
+    }
+    if (done) {
+      return;                     // fast path: the S acquires above cover every word
+    }
+    do {
+      poll_pause(STATIC_CNT_POLL_NS);
 #pragma unroll
       for (int s = 0; s < S; s++) {
-        v[s] = cnt_ld(c + s);
+        v[s] = cnt_ld_relaxed(c + s);
       }
-      bool done = true;
+      done = true;
 #pragma unroll
       for (int s = 0; s < S; s++) {
         done &= v[s] >= tgt[s];
       }
-      if (done) {
-        break;
-      }
-      poll_pause(STATIC_CNT_POLL_NS);
+    } while (!done);
+#pragma unroll
+    for (int s = 0; s < S; s++) {
+      (void)cnt_ld(c + s);        // acquire every shard once at exit (per-word sync)
     }
   }
 }
@@ -1239,18 +1289,20 @@ __device__ __forceinline__ void hop_mx_gemm_v2(float (&acc)[MT][4], uint32_t wad
 __device__ __forceinline__ void ring_reinit(bool acc_too, int full_arrivals = 1,
                                             int empty_arrivals = 2,
                                             int acc_full_arrivals = 2) {
+  uint32_t const full0 = rt.full0, empty0 = rt.empty0,
+                 acc_full0 = rt.acc_full0, acc_empty0 = rt.acc_empty0;
   for (int st = 0; st < SMAX; st++) {
-    mbar_inval(rt.full0 + 8 * st);
-    mbar_init(rt.full0 + 8 * st, full_arrivals);
-    mbar_inval(rt.empty0 + 8 * st);
-    mbar_init(rt.empty0 + 8 * st, empty_arrivals);
+    mbar_inval(full0 + 8 * st);
+    mbar_init(full0 + 8 * st, full_arrivals);
+    mbar_inval(empty0 + 8 * st);
+    mbar_init(empty0 + 8 * st, empty_arrivals);
   }
   if (acc_too) {
     for (int s_ = 0; s_ < 4; s_++) {
-      mbar_inval(rt.acc_full0 + 8 * s_);
-      mbar_init(rt.acc_full0 + 8 * s_, acc_full_arrivals);
-      mbar_inval(rt.acc_empty0 + 8 * s_);
-      mbar_init(rt.acc_empty0 + 8 * s_, 128);
+      mbar_inval(acc_full0 + 8 * s_);
+      mbar_init(acc_full0 + 8 * s_, acc_full_arrivals);
+      mbar_inval(acc_empty0 + 8 * s_);
+      mbar_init(acc_empty0 + 8 * s_, 128);
     }
   }
   asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -1408,6 +1460,7 @@ __device__ __forceinline__ void load_job(TileJob const &j,
                                          int par = -1,
                                          int s0 = 0,
                                          int s1 = 1 << 20 STAGE_STAMP_PARAM) {
+  uint32_t const full0 = rt.full0, empty0 = rt.empty0;
   int st = g % SMAX;
   uint32_t ph = ((g / SMAX) - 1) &
                 1; // stage slot and its `empty` parity, advanced as g advances
@@ -1422,10 +1475,10 @@ __device__ __forceinline__ void load_job(TileJob const &j,
       continue;
     } // wait on `empty` only for own stages (parity rule)
     if (g >= SMAX) {
-      mbar_wait(rt.empty0 + 8 * st, ph);
+      mbar_wait(empty0 + 8 * st, ph);
     }
     STAGE_STAMP(s == s0)
-    uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
+    uint32_t const full = full0 + 8 * st, dst = base + st * FSTAGE;
     if constexpr (DOUBLE_ARRIVE) {
       // MoE GEMM1 uses one producer per stage even in the two-arrival ring.
       mbar_arrive(full);
@@ -1500,13 +1553,14 @@ __device__ __forceinline__ void load_job(TileJob const &j,
 template <int ROWS = 128, int PIECE_BYTES = 8192, bool WSF = true>
 __device__ __forceinline__ void
     prefill_weights(TileJob const &j, uint32_t base, int g, int n) {
+  uint32_t const full0 = rt.full0, empty0 = rt.empty0;
   int st = g % SMAX;
   uint32_t ph = ((g / SMAX) - 1) & 1;
   for (int s = 0; s < n; s++, g++) {
     if (g >= SMAX) {
-      mbar_wait(rt.empty0 + 8 * st, ph);
+      mbar_wait(empty0 + 8 * st, ph);
     }
-    uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
+    uint32_t const full = full0 + 8 * st, dst = base + st * FSTAGE;
     if (j.kind == 0) {
       mbar_expect(full, ROWS * 256 + A_STAGE);
       // (13.ar.50) BF16_WEIGHT_HINT: the bf16 tile GEMM is the node whose per-task time doubles on a slow replay
@@ -1542,9 +1596,10 @@ __device__ __forceinline__ void
 }
 __device__ __forceinline__ void
     prefill_acts(TileJob const &j, uint32_t base, int g, int n) {
+  uint32_t const full0 = rt.full0;
   int st = g % SMAX;
   for (int s = 0; s < n; s++) {
-    uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE + W_STAGE;
+    uint32_t const full = full0 + 8 * st, dst = base + st * FSTAGE + W_STAGE;
     if (j.kind == 0) {
       tma3(j.amap, full, dst, 0, 0, (j.k0 + s) * 2, EVICT_LAST);
     } else if (j.natoms - 2 * s >= 2) {
@@ -1583,6 +1638,7 @@ __device__ __forceinline__ int issue_job(TileJob const &j,
                                          int iss,
                                          int g,
                                          int a STAGE_STAMP_PARAM) {
+  uint32_t const full0 = rt.full0, empty0 = rt.empty0;
 #if STATIC_HOPPER
   // whole warp (all 32 lanes call it): mma.sync bf16, 128-B swizzled tiles
   constexpr int MT = ROWS / 16;
@@ -1591,19 +1647,25 @@ __device__ __forceinline__ int issue_job(TileJob const &j,
   for (int s = 0; s < j.nst; s++, g++) {
     bool const mine = (s & 1) == iss;
     int const st = g % SMAX;
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
     STAGE_STAMP(s == 0)
     if (!mine) {
       __syncwarp();
       if (lane == 0) {
-        mbar_arrive(rt.empty0 + 8 * st);
+        mbar_arrive(empty0 + 8 * st);
       }
       continue;
     }
     uint32_t const wst = base + st * FSTAGE, ast = base + st * FSTAGE + W_STAGE;
+    // vrf-bf16-post #1: roll the at/k loops so one 128x128 bf16 stage is a
+    // small loop (~34 LDS + 8 HMMA per k16) instead of a fully unrolled 272
+    // LDS + 64 HMMA basic block; the m loop stays unrolled (acc in registers).
+    // Same (s, at, k, m) loads and MMA order: bit-identical.
+#pragma unroll 1
     for (int at = 0; at < 2; at++) { // two K 64 halves (ROWS x 128 B weight,
                                      // TW x 128 B activation)
       uint32_t const wp = wst + at * ROWS * 128, ap = ast + at * (TW * 128);
+#pragma unroll 1
       for (int k = 0; k < 4; k++) { // 4 k16 steps
         int const kb = k * 16;      // bf16 column offset in the row
         uint32_t const b[2] = {
@@ -1623,8 +1685,8 @@ __device__ __forceinline__ int issue_job(TileJob const &j,
     }
     __syncwarp();
     if (lane == 0) {
-      mbar_arrive(rt.empty0 + 8 * st); // `empty` count 2: this issuer's MMAs
-                                       // done + the other issuer's arrive
+      mbar_arrive(empty0 + 8 * st); // `empty` count 2: this issuer's MMAs
+                                    // done + the other issuer's arrive
     }
   }
   hop_store_acc<MT>(base, iss, a, acc);
@@ -1638,7 +1700,7 @@ __device__ __forceinline__ int issue_job(TileJob const &j,
   for (int s = 0; s < j.nst; s++, g++) {
     bool const mine = (s & 1) == iss;
     int const st = g % SMAX;
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
     fence_after();
     STAGE_STAMP(s == 0)
     // the issuer that does not own this stage arrives on `empty` once it has
@@ -1646,7 +1708,7 @@ __device__ __forceinline__ int issue_job(TileJob const &j,
     // it (otherwise an issuer 5+ stages behind waits for a `full` phase that
     // already completed twice: deadlock)
     if (!mine) {
-      mbar_arrive(rt.empty0 + 8 * st);
+      mbar_arrive(empty0 + 8 * st);
       continue;
     }
     uint32_t const wst = base + st * FSTAGE, ast = base + st * FSTAGE + W_STAGE;
@@ -1661,8 +1723,8 @@ __device__ __forceinline__ int issue_job(TileJob const &j,
       }
       first = false;
     }
-    tc_commit(rt.empty0 + 8 * st); // `empty` count 2: the owning issuer's MMAs
-                                   // done + the other issuer's arrive
+    tc_commit(empty0 + 8 * st); // `empty` count 2: the owning issuer's MMAs
+                                // done + the other issuer's arrive
   }
   tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: every job gives both
                                    // issuers at least one stage / piece
@@ -1691,6 +1753,7 @@ __device__ __forceinline__ int
                    int a,
                    int mh,
                    uint32_t sfb_base STAGE_STAMP_PARAM) {
+  uint32_t const full0 = rt.full0, empty0 = rt.empty0;
 #if STATIC_HOPPER
   // kind 1 (MXFP4 weight piece x e4m3 z_q, block 32): whole warp, one M half
   // of the 128 output rows (mh 0: rows 0..63, 1: rows 64..127). The z_q
@@ -1700,12 +1763,12 @@ __device__ __forceinline__ int
   for (int s = 0; s < j.nst; s++, g++) {
     bool const mine = (s & 1) == iss;
     int const st = g % SMAX;
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
     STAGE_STAMP(s == 0)
     if (!mine) {
       __syncwarp();
       if (lane == 0) {
-        mbar_arrive(rt.empty0 + 8 * st);
+        mbar_arrive(empty0 + 8 * st);
       }
       continue;
     }
@@ -1749,7 +1812,7 @@ __device__ __forceinline__ int
     }
     __syncwarp();
     if (lane == 0) {
-      mbar_arrive(rt.empty0 + 8 * st);
+      mbar_arrive(empty0 + 8 * st);
     }
   }
   hop_store_acc<4>(base, iss, a, acc, mh * 64);
@@ -1764,7 +1827,7 @@ __device__ __forceinline__ int
   for (int s = 0; s < j.nst; s++, g++) {
     bool const mine = (s & 1) == iss;
     int const st = g % SMAX;
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
     fence_after();
     STAGE_STAMP(s == 0)
     // the issuer that does not own this stage arrives on `empty` once it has
@@ -1774,7 +1837,7 @@ __device__ __forceinline__ int
     bool const one = issuer_lane<true>(); // the elected lane that issues
     if (!mine) {
       if (one) {
-        mbar_arrive(rt.empty0 + 8 * st);
+        mbar_arrive(empty0 + 8 * st);
       }
       continue;
     }
@@ -1798,8 +1861,8 @@ __device__ __forceinline__ int
       first = false;
     }
     if (one) {
-      tc_commit(rt.empty0 + 8 * st); // `empty` count 2: the owning issuer's
-                                     // MMAs done + the other issuer's arrive
+      tc_commit(empty0 + 8 * st); // `empty` count 2: the owning issuer's
+                                  // MMAs done + the other issuer's arrive
     }
   }
   if (issuer_lane<true>()) {
