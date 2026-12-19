@@ -217,6 +217,13 @@ __device__ __forceinline__ void is_epi_term2(float a0, float a1, uint32_t w2,
 }
 #endif
 
+#ifndef IS_TASK_INLINE
+#ifdef IS_NOINLINE
+#define IS_TASK_INLINE __noinline__
+#else
+#define IS_TASK_INLINE __forceinline__
+#endif
+#endif
 template <int H,
           int HD,
           int CAP,
@@ -226,7 +233,7 @@ template <int H,
           int WN,
           bool KNODE,
           int NCH>
-__device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
+__device__ IS_TASK_INLINE void indexer_score_task(__nv_bfloat16 const *q,
                                                    float const *wpart,
                                                    unsigned char const *kc,
                                                    int const *pages,

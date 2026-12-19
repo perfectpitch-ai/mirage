@@ -320,3 +320,10 @@ Negative results in round 7:
 
 ### Round 9 addendum: opt53 `DSV41_TP_SHARD=all` (extends hc_mix shard to full/reindex layers)
 - opt53 = opt52b with `DSV41_TP_SHARD=all` (all 40 target layers; HEFT=0 required): profile mean **6.2206 ms** vs opt52b 6.2311 (-10.5 us), median 6.2057 vs 6.2311, elapsed/blk 6.2673 vs 6.2810, 704.7 tok/s; bit-exact spec_blocks/output_ids/8425 dumps all pass. **New best.** (runlog mean still inflated by startup outliers max 63.8 ms; profile 24-block window 6.2206.)
+
+## 2026-12-19 round 10: opt54 (negative) / opt55 (rebased struct-overlap PDL prefill + I1_SPILLS, NEW BEST 6.1347 ms mean / 714.6 tok/s)
+
+- opt54: opt53 + struct-fusion 01_spill_free_outline.patch with DSV41_TASK_OUTLINE=1 DSV41_GT_SHARED=1 DSV41_I1_SPILLS=1: bit-exact (spec_blocks/output_ids/8425 dumps) but **+1.62 ms regression** (mean 7.8371 vs opt53 6.2206). Root cause (struct-fusion analysis): noinline `run_*` wrappers take `G const&/Maps const&/KernelLocals&/StaticTask const&`, forcing ptxas to copy ~1.4 KB G struct per thread to local stack (attn0 STACK 96->1584 B, moe12 0->1312 B, STL/LDL 0/0->212/143; ~3.5-4 GB/block local traffic ~+1.6-1.8 ms); GT_SHARED secondary small negative (gemm_tile_task 9 STL/10 LDL). I1_SPILLS harmless (0..-30 us). Reverted.
+- opt55: opt53 + rebased struct-overlap `01_gemm_tile_pdl_prefill.patch` (env `DSV41_DEFER_PDL_GT_SAFE=1`, extends deferred PDL weight prefill to graph-input gemm_tile: MoE gate, full compressor, proj/hc_mix; splits prefill_weights -> pdl_wait_task -> prefill_acts + late L2 prefetch) + struct-fusion patch with only `DSV41_I1_SPILLS=1` (TASK_OUTLINE/GT_SHARED off), fresh cache r50:
+  - profile mean **6.1347 ms** vs opt53 6.2206 (**-85.9 us**), median 6.1361 vs 6.2057, elapsed/blk 6.1810 vs 6.2673, runlog mean 6.150 (max 8.8, no cold-start outliers) vs 7.5041, tokens/s **714.6** vs 704.7 (+9.9 tok/s).
+  - bit-exact: spec_blocks.json True, spec_output_ids.json True (228 emitted), 8425 dump md5 0 diff. **ACCEPTED — new best; push.**

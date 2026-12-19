@@ -69,8 +69,15 @@ __device__ __forceinline__ void
   }
 }
 
+#ifndef CT_TASK_INLINE
+#ifdef CT_NOINLINE
+#define CT_TASK_INLINE __noinline__
+#else
+#define CT_TASK_INLINE __forceinline__
+#endif
+#endif
 template <int D, int R, int NW, int P, int EPS_BITS>
-__device__ __forceinline__ void compressor_task(float const *part,
+__device__ CT_TASK_INLINE void compressor_task(float const *part,
                                                 __nv_bfloat16 const *gamma,
                                                 int const *pos,
                                                 float *state,

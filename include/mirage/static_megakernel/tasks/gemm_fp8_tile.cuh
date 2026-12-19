@@ -1610,13 +1610,20 @@ __device__ __noinline__ void wob_mega_task(
 // epilogue start after named barrier 5 (all warps). warm (a fused node is
 // `dry`): not the node's first task on the SM, so fq_last is this launch's
 // (fp8_fused_copy)
+#ifndef GF8_RUN_INLINE
+#ifdef GF8_RUN_NOINLINE
+#define GF8_RUN_INLINE __noinline__
+#else
+#define GF8_RUN_INLINE __forceinline__
+#endif
+#endif
 template <class SELF,
           class PARAMS,
           class BUF_SLOTS,
           class MAP_SLOTS,
           class ACT,
           class... IN>
-__device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
+__device__ GF8_RUN_INLINE void run_gemm_fp8_tile(Maps const &maps,
                                                   G const &g,
                                                   KernelLocals &L,
                                                   StaticTask const &tk,

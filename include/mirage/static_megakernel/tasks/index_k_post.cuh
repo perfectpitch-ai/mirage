@@ -40,8 +40,15 @@
 
 namespace static_mk {
 
+#ifndef IKP_TASK_INLINE
+#ifdef IKP_NOINLINE
+#define IKP_TASK_INLINE __noinline__
+#else
+#define IKP_TASK_INLINE __forceinline__
+#endif
+#endif
 template <int HD, int RD, int R, int CAP, int P, int EPS_BITS>
-__device__ __forceinline__ void index_k_post_task(float const *part,
+__device__ IKP_TASK_INLINE void index_k_post_task(float const *part,
                                                   __nv_bfloat16 const *gamma,
                                                   int const *pos,
                                                   float const *freqs,

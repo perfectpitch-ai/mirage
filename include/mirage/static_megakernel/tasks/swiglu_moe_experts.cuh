@@ -2021,6 +2021,13 @@ using SwigluSlotsOf = swiglu_moe::Slots<slot_at<BUF_SLOTS, 0>(),
 // node's counter: all of act_quant's tasks), phase switch, routing table, then
 // the queue -> the routed rows [T][K][LAT] in the node's output buffer; its
 // counter counts the SMs done. PARAMS {I, clamp as fp32 bits[, W2 layout]}
+#ifndef SW_RUN_INLINE
+#ifdef SW_RUN_NOINLINE
+#define SW_RUN_INLINE __noinline__
+#else
+#define SW_RUN_INLINE __forceinline__
+#endif
+#endif
 template <class SELF,
           class PARAMS,
           class BUF_SLOTS,
@@ -2028,7 +2035,7 @@ template <class SELF,
           class XQ,
           class PAIRS,
           class... REST>
-__device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
+__device__ SW_RUN_INLINE void run_swiglu_moe_experts(Maps const &maps,
                                                        G const &g,
                                                        KernelLocals &L,
                                                        StaticTask const &tk) {

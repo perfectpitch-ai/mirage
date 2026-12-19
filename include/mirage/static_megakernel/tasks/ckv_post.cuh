@@ -41,8 +41,15 @@
 
 namespace static_mk {
 
+#ifndef CKV_TASK_INLINE
+#ifdef CKV_NOINLINE
+#define CKV_TASK_INLINE __noinline__
+#else
+#define CKV_TASK_INLINE __forceinline__
+#endif
+#endif
 template <int D, int RD, int R, int CAP, bool MEGA = false>
-__device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
+__device__ CKV_TASK_INLINE void ckv_post_task(__nv_bfloat16 const *latent,
                                               int const *pos,
                                               float const *freqs,
                                               unsigned char *cache,

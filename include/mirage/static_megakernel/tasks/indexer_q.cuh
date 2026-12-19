@@ -38,8 +38,15 @@
 
 namespace static_mk {
 
+#ifndef IQ_TASK_INLINE
+#ifdef IQ_NOINLINE
+#define IQ_TASK_INLINE __noinline__
+#else
+#define IQ_TASK_INLINE __forceinline__
+#endif
+#endif
 template <int H, int HD, int RD, int P>
-__device__ __forceinline__ void indexer_q_task(float const *part,
+__device__ IQ_TASK_INLINE void indexer_q_task(float const *part,
                                                int const *pos,
                                                float const *freqs,
                                                __nv_bfloat16 *out,

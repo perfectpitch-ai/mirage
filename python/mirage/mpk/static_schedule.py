@@ -278,6 +278,9 @@ def header_code(pk, nodes: Dict[str, dict], num_gpus: int, num_lists: int, profi
             f"#define STATIC_MIN_BLOCKS {int(os.environ.get('DSV41_STATIC_MIN_BLOCKS', '1'))}"] + (
             ["#define STATIC_DEFER_PDL_WAIT 1   // (attn-persist) defer griddepcontrol.wait behind weight prefill",
              ""] if os.environ.get("DSV41_DEFER_PDL_WAIT", "") not in ("", "0") else [""]) + (
+            ["#define STATIC_DEFER_PDL_GT_SAFE 1   // (struct-overlap) graph-input gemm_tile weight prefill before the PDL wait",
+             ""] if (os.environ.get("DSV41_DEFER_PDL_WAIT", "") not in ("", "0")
+                    and os.environ.get("DSV41_DEFER_PDL_GT_SAFE", "") not in ("", "0")) else []) + (
             # the polls' sleep between rounds (runtime.cuh poll_pause): a layer of few tasks and short chains waits 0 (spin);
             # StaticMegakernel.poll_ns (None: runtime.cuh's defaults). cnt_poll_ns / data_poll_ns override the two
             # macros separately (vopt-sched; default: both from poll_ns).
@@ -383,6 +386,14 @@ def pdl_prewait_safe(node: dict) -> bool:
     p = node.get("params") or []
     ins = node.get("inputs") or []
     if not ins or not isinstance(ins[0], dict):
+        # (struct-overlap) a non-polled graph-input gemm_tile also preloads its
+        # weights before the wait when DSV41_DEFER_PDL_GT_SAFE is on
+        # (gemm_tile.cuh ACT::x == 0 branch: prefill_weights -> pdl_wait_task ->
+        # prefill_acts). The len-10 EXCH form keeps its own branch below.
+        if (name == "gemm_tile" and len(p) == 4 and p[0] == 0 and p[3] == 0
+                and os.environ.get("DSV41_DEFER_PDL_WAIT", "") not in ("", "0")
+                and os.environ.get("DSV41_DEFER_PDL_GT_SAFE", "") not in ("", "0")):
+            return True
         return False   # graph-input activation: read the previous kernel
     if name == "gemm_fp8_tile":
         if p[:1] != [0]:

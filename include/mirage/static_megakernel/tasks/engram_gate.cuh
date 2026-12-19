@@ -42,8 +42,15 @@ namespace static_mk {
 // SGLang does after an Engram (deepseek_v4_mhc _combine -> hc_combine_norm):
 // y = bf16(sum_k pre_k R''_k) (fp32 sum), x = bf16(y rsqrt(mean(y^2) +
 // norm_eps) gamma) (the squares of the bf16 y) into xo [T][H]
+#ifndef EG_TASK_INLINE
+#ifdef EG_NOINLINE
+#define EG_TASK_INLINE __noinline__
+#else
+#define EG_TASK_INLINE __forceinline__
+#endif
+#endif
 template <size_t SOFF, int H, int HC, int W, bool TEN = false, bool NX = false>
-__device__ __forceinline__ void
+__device__ EG_TASK_INLINE void
     engram_gate_task(G const &g,
                      __nv_bfloat16 const *__restrict__ R,
                      float const *__restrict__ wqk,

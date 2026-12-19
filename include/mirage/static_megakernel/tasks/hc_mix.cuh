@@ -14,8 +14,15 @@
 
 namespace static_mk {
 
+#ifndef HCM_TASK_INLINE
+#ifdef HCM_NOINLINE
+#define HCM_TASK_INLINE __noinline__
+#else
+#define HCM_TASK_INLINE __forceinline__
+#endif
+#endif
 template <int H, int HC, int NMIX>
-__device__ __forceinline__ void hc_mix_task(__nv_bfloat16 const *res,
+__device__ HCM_TASK_INLINE void hc_mix_task(__nv_bfloat16 const *res,
                                             float const *fn,
                                             float *mix,
                                             int s,

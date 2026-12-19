@@ -434,13 +434,20 @@ __device__ __forceinline__ void act_quant_swiglu_task(float const *part,
 // graph input's node, which has none). PARAMS {K}, or {K, I, L as fp32 bits}:
 // h = SwiGLU of a gemm_fp8_tile's gate | up K parts (X::v[2] = 2 I; grid (T,
 // 1, 1); act_quant_swiglu_task)
+#ifndef AQ_RUN_INLINE
+#ifdef AQ_RUN_NOINLINE
+#define AQ_RUN_INLINE __noinline__
+#else
+#define AQ_RUN_INLINE __forceinline__
+#endif
+#endif
 template <class SELF,
           class PARAMS,
           class BUF_SLOTS,
           class MAP_SLOTS,
           class X,
           class... REST>
-__device__ __forceinline__ void run_act_quant(Maps const &,
+__device__ AQ_RUN_INLINE void run_act_quant(Maps const &,
                                               G const &g,
                                               KernelLocals &L,
                                               StaticTask const &tk,

@@ -198,6 +198,36 @@ _PF = {"mb": 0.0, "done": False, "bytes": 0}
 SHARE_KINDS = os.environ.get("DSV41_SHARE_KINDS", "attn,moe").split(",")
 _KIND_SEQ = [0]
 
+# ---- (struct-fusion) spill-free task outlining / shared gemm_tile / I1 spill flags -------------------------------
+# All opt-in (default off); bit-exact codegen-only flags except -DI1_BF16/-DI1B_FQ which only change where the same
+# values are loaded (prefetch/reload after the wait; bf16-packed across the rms_norm barrier).
+#   DSV41_TASK_OUTLINE=1     every task body (attention + MoE, and the fused layers that inherit both flag lists) as a
+#                            __noinline__ function: each task gets its own register frame, so the layer_kernel/switch
+#                            keeps no live ranges and no poll loop inherits a neighbour's pressure (the FUSE spills).
+#   DSV41_GT_SHARED=1        gemm_tile_task __noinline__ (TileJob by value): one copy per ROWS (64/128) shared by all
+#                            gemm_tile nodes instead of one inlined copy per node (4x on full/reindex layers).
+#   DSV41_I1_SPILLS=1        -DI1_BF16 -DI1B_FQ: fq/gamma/x reloaded after the poll wait instead of held across it
+#                            (kills the local fq[4]/gamma/x[] spills in q_norm/kv_post/ckv_post/index_k_post/indexer_q).
+_OUTLINE_DEFS = (
+    "-DSA_NOINLINE", "-DHC_RUN_NOINLINE", "-DQN_NOINLINE", "-DKVP_NOINLINE",
+    "-DGT_RUN_NOINLINE", "-DGF8_RUN_NOINLINE",
+    "-DAQ_RUN_NOINLINE", "-DSU_NOINLINE", "-DCT_NOINLINE", "-DCKV_NOINLINE",
+    "-DIKP_NOINLINE", "-DIQ_NOINLINE", "-DIS_NOINLINE", "-DIT_NOINLINE",
+    "-DTR_NOINLINE", "-DEG_NOINLINE", "-DHCM_NOINLINE", "-DSW_RUN_NOINLINE",
+)
+
+
+def _struct_fusion_flags() -> list:
+    out = []
+    ol = os.environ.get("DSV41_TASK_OUTLINE", "").strip()
+    if ol and ol != "0":
+        out += list(_OUTLINE_DEFS)
+    if os.environ.get("DSV41_GT_SHARED", "0") == "1":
+        out.append("-DGT_TASK_NOINLINE")
+    if os.environ.get("DSV41_I1_SPILLS", "0") == "1":
+        out += ["-DI1_BF16", "-DI1B_FQ"]
+    return out
+
 
 def _kind(build) -> str:
     tag = f"{getattr(build, '__module__', '')}.{getattr(build, '__qualname__', '')}".lower()
@@ -853,6 +883,7 @@ class StaticAttn(MhcMixin):
             w["step_gen"] = step_gen   # TO_T) into generation step_gen % 3, the one the gate's reader polls
         out = os.path.join(out_root, f"rank{rank}", f"attn{layer}" + (f"_t{T}" if T != 8 else ""))   # (each T its own: its .so)
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
+        flags += _struct_fusion_flags()
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the
         # kernel always runs its TP start barrier). The serving build resets only 3 buffers per launch and leaves the
         # 7 by_reader ones to their readers, so whatever the harness wrote into them is consumed once.
@@ -1327,6 +1358,7 @@ class StaticMoE(MhcMixin):
                 raise
         out = os.path.join(out_root, f"rank{rank}", f"moe{layer}" + (f"_t{T}" if T != 8 else ""))
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split() + os.environ.get("DSV41_MOE_STATIC_FLAGS", "").split()
+        flags += _struct_fusion_flags()
         if balanced_ep is False:   # (13.ar.333) the draft stages: the plain TP8 MoE, no top-6 EP kernel
             flags = [f for f in flags if f.split("=", 1)[0] != "-DDSV41_MOE_BALANCED_EP"]
         # (native_expert_tail) DSV41_STATIC_EXPERT_TWO_RANGE=1: the expert node's W2 entries cut evenly over every CTA

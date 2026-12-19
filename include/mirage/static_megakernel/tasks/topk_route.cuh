@@ -138,6 +138,13 @@ constexpr int topk_scratch_bytes() {
 // padding, not read); SCALE_BITS: the fp32 bits of the routed scaling factor
 // (0: none); DUP: sub-experts per expert; SHARED: the shared bank experts
 // (above); SCORE: the gate (above)
+#ifndef TR_TASK_INLINE
+#ifdef TR_NOINLINE
+#define TR_TASK_INLINE __noinline__
+#else
+#define TR_TASK_INLINE __forceinline__
+#endif
+#endif
 template <int NSPLIT,
           int NE,
           int N,
@@ -148,7 +155,7 @@ template <int NSPLIT,
           int ROWS = T,
           int SCORE = 0,
           bool COPY0 = false>
-__device__ __forceinline__ void topk_route_task(float const *bias,
+__device__ TR_TASK_INLINE void topk_route_task(float const *bias,
                                                 float *lpart,
                                                 unsigned long long *pairs,
                                                 int t,

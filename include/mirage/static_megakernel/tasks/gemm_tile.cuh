@@ -25,7 +25,8 @@
 // Enabled for the draft attention builds (DSV41_DRAFT_FULL_CONTEXT=1); -DGT_LATE_PREFETCH=0 opts out
 // and -DGT_LATE_PREFETCH=1 opts in for other builds.
 #ifndef GT_LATE_PREFETCH
-#if defined(DSV41_DRAFT_FULL_CONTEXT) && DSV41_DRAFT_FULL_CONTEXT
+#if (defined(DSV41_DRAFT_FULL_CONTEXT) && DSV41_DRAFT_FULL_CONTEXT) || \
+    (defined(STATIC_DEFER_PDL_GT_SAFE) && STATIC_DEFER_PDL_GT_SAFE)
 #define GT_LATE_PREFETCH 1
 #else
 #define GT_LATE_PREFETCH 0
@@ -179,10 +180,17 @@ __device__ __forceinline__ void woa_quant_tile(
   }
 }
 
+#ifndef GT_TASK_INLINE
+#ifdef GT_TASK_NOINLINE
+#define GT_TASK_INLINE __noinline__
+#else
+#define GT_TASK_INLINE __forceinline__
+#endif
+#endif
 template <int ROWS = 128, bool POLLED = false, bool MX = false,
           bool MX_READY = false, bool SHARE_READY = false, bool MX_CLUSTER = false,
           bool MX_STAGED = false>
-__device__ __forceinline__ void gemm_tile_task(TileJob const &j,
+__device__ GT_TASK_INLINE void gemm_tile_task(TileJob const j,
                                                uint32_t base,
                                                uint32_t tb,
                                                int &gl,
@@ -739,6 +747,38 @@ __device__ __forceinline__ void run_gemm_tile(
       L.wt = 0;
       __syncthreads();
     }
+#if defined(STATIC_DEFER_PDL_WAIT) && defined(STATIC_DEFER_PDL_GT_SAFE)
+    else if constexpr (!MX) {
+      // (struct-overlap) graph-input activation (ACT::x == 0): the weight tiles
+      // are still static. Issue the first npre weight stages before the deferred
+      // PDL wait (the previous grid is draining; these CTAs are already resident
+      // on the SMs it freed), wait once, then issue the activations into the same
+      // stages. The remaining stages' weights are L2-prefetched by warps 1..7
+      // while thread 0 waits. Mirrors the ACT::x > 0 branch above; no arithmetic
+      // or ordering of the GEMM changes.
+      __syncthreads();
+      npre = prefill_stages(j.nst);
+      if (threadIdx.x == 0) {
+        if (npre) {
+          prefill_weights<ROWS>(j, L.base, L.gl, npre);
+        }
+        pdl_wait_task();
+        if (npre) {
+          prefill_acts(j, L.base, L.gl, npre);
+        }
+      }
+#if GT_LATE_PREFETCH
+      else if (npre < j.nst && (threadIdx.x & 31) == 0) {
+        int const gw = (threadIdx.x >> 5) - 1; // 0..6
+        for (int s = npre + gw; s < j.nst; s += 7) {
+          gt_tma3_l2(j.wmap, 0, j.row0, (j.k0 + s) * 2, EVICT_LAST);
+        }
+      }
+#endif
+      L.gl += npre;
+      __syncthreads();
+    }
+#endif
     static_assert(!MX || (T == 1 && ROWS == 128 && SELF::counter >= 0));
     constexpr int MX_PARTS = slot_or<BUF_SLOTS, 0, -1>();
     static_assert(!MX || MX_PARTS >= 0);

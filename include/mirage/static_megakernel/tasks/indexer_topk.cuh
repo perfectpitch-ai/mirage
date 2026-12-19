@@ -959,8 +959,15 @@ __device__ __noinline__ void it_csrc_write_mask_ni(uint16_t *keys, uint16_t *bke
 }
 #endif
 
+#ifndef IT_TASK_INLINE
+#ifdef IT_NOINLINE
+#define IT_TASK_INLINE __noinline__
+#else
+#define IT_TASK_INLINE __forceinline__
+#endif
+#endif
 template <int CAP, int KTOP, int R, bool CSRC, int TOPB>
-__device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
+__device__ IT_TASK_INLINE void indexer_topk_task(__nv_bfloat16 const *scores,
                                                   int const *pos,
                                                   int *idx,
                                                   unsigned char *cand,
@@ -1780,7 +1787,7 @@ __device__ __forceinline__ void
 // (13.ar.199) CSRC-only CTA: wait for indexer_score, build block keys from scores, write the top-TOPB mask.
 // No compress_idx, no done_cnt. Lives on its own SM under hand_plan topk_first.
 template <int CAP, int R, int TOPB>
-__device__ __forceinline__ void indexer_csrc_task(__nv_bfloat16 const *scores,
+__device__ IT_TASK_INLINE void indexer_csrc_task(__nv_bfloat16 const *scores,
                                                   int const *pos,
                                                   unsigned char *cand,
                                                   uint32_t const *s_cnt,

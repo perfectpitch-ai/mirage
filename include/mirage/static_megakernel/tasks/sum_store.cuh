@@ -38,8 +38,15 @@
 
 namespace static_mk {
 
+#ifndef SU_TASK_INLINE
+#ifdef SU_NOINLINE
+#define SU_TASK_INLINE __noinline__
+#else
+#define SU_TASK_INLINE __forceinline__
+#endif
+#endif
 template <int N, int NC, int P, size_t XOFF, int RK = 0, bool SEND_ONLY = false, bool LOCAL_ONLY = false, bool FP32_MAILBOX = false, bool LAMPORT = false>
-__device__ __forceinline__ void sum_store_task(G const &g,
+__device__ SU_TASK_INLINE void sum_store_task(G const &g,
                                                float const *part,
                                                float const *rows,
                                                uint32_t const *rows_cnt,

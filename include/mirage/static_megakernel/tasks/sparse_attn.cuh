@@ -729,7 +729,7 @@ template <int H, int D, int NS, int HL, bool BF16O, bool V4
           , bool TC
 #endif
 >
-__device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, bool real, float bs0, float bs1) {
+__device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> const &cx, bool real, float bs0, float bs1) {
   constexpr int G = H / HL;
 #if SA_TAIL_COMPACT
   constexpr int NB = TC ? HL * D / 128 : SA_HPT * D / 128;
@@ -740,14 +740,20 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
   constexpr size_t N = (size_t)H * D;
   constexpr int RD = 64; // the task's (static_asserted)
   int const tid = threadIdx.x;
+  // (struct-fusion) cache the ctx fields once: the struct lives in the caller's local stack (its address is this
+  // function's argument), so every cx.s / cx.t reload inside the loops was an LDL from local memory.
+  int const cx_t = cx.t, cx_g = cx.g, cx_s = cx.s;
+  float *const cx_part = cx.part, *const cx_mlb = cx.mlb;
+  unsigned char *const cx_out = cx.out;
+  uint32_t *const cx_grp = cx.grp_cnt;
   unsigned long long *const stamp = cx.stamp;
   char *const sm = cx.sm;
   float *const os = reinterpret_cast<float *>(sm + SA_OFF_O);
   float *const rs = reinterpret_cast<float *>(sm + SA_OFF_R);
   float2 const *const fs = reinterpret_cast<float2 const *>(sm + SA_OFF_F);
   unsigned char *const es = reinterpret_cast<unsigned char *>(sm + SA_OFF_E);
-  float const snk = cx.sink[cx.g * HL + (tid >> 4 < HL ? tid >> 4 : HL - 1)];
-  float *const pml = cx.mlb + (size_t)(cx.t * G + cx.g) * NS * SA_HPT * 4;
+  float const snk = cx.sink[cx_g * HL + (tid >> 4 < HL ? tid >> 4 : HL - 1)];
+  float *const pml = cx_mlb + (size_t)(cx_t * G + cx_g) * NS * SA_HPT * 4;
   constexpr bool LOCAL_SOFTMAX = false; // this is the default split tail (the task excludes the others)
     int const q4 = tid & 3;
     auto quant8 = [&](int r, int gi, float(&x)[8], float den, bool st) {
@@ -817,8 +823,8 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
             return (uint32_t)__bfloat16_as_ushort(__float2bfloat16(a)) |
                    ((uint32_t)__bfloat16_as_ushort(__float2bfloat16(b)) << 16);
           };
-          *reinterpret_cast<uint4 *>(cx.out + 2 * ((size_t)cx.t * N +
-                                                (size_t)(cx.g * HL + r) * D + c)) =
+          *reinterpret_cast<uint4 *>(cx_out + 2 * ((size_t)cx_t * N +
+                                                (size_t)(cx_g * HL + r) * D + c)) =
               make_uint4(p2(x[0], x[1]), p2(x[2], x[3]), p2(x[4], x[5]),
                          p2(x[6], x[7]));
         }
@@ -839,8 +845,8 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
       int const ex = xq_exponent(amax);
       uint2 const qb = make_uint2(xq_pack4(x, ex), xq_pack4(x + 4, ex));
       if (real && st && r < HL) { // (a tile row past this task's heads: its bytes are not this token's)
-        *reinterpret_cast<uint2 *>(cx.out + (size_t)cx.t * N +
-                                   (size_t)(cx.g * HL + r) * D + c) = qb;
+        *reinterpret_cast<uint2 *>(cx_out + (size_t)cx_t * N +
+                                   (size_t)(cx_g * HL + r) * D + c) = qb;
       }
       if (q4 == 0 && st) {
         es[r * 16 + gi] = (unsigned char)(ex + 127);
@@ -848,17 +854,17 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
     };
   {
       int b0, nb;
-      sa_tail_span(cx.s, NB, NS, b0, nb);
+      sa_tail_span(cx_s, NB, NS, b0, nb);
       int const b1 = b0 + nb;
-      size_t const grp = (size_t)(cx.t * G + cx.g) * NS;
-      float *const po = cx.part + grp * (PART_ROWS * D);
+      size_t const grp = (size_t)(cx_t * G + cx_g) * NS;
+      float *const po = cx_part + grp * (PART_ROWS * D);
       float *const fac = reinterpret_cast<float *>(sm + SA_OFF_Y); // [NS][16]
       if (real) {
         for (int i = tid; i < PART_ROWS * D / 4; i += 256) {
           int const r = i / (D / 4), c = 4 * (i % (D / 4)),
                     b = (r * D + c) / 128;
           if (b < b0 || b >= b1) {
-            *reinterpret_cast<float4 *>(po + ((size_t)cx.s * PART_ROWS + r) * D + c) =
+            *reinterpret_cast<float4 *>(po + ((size_t)cx_s * PART_ROWS + r) * D + c) =
                 *reinterpret_cast<float4 const *>(os + r * SA_OSLD + c);
           }
         }
@@ -868,11 +874,11 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
         if ((tid & 15) == 0) {
 #if defined(SA_XFENCE) && SA_XFENCE == 2 // measurement: the sums as one atomic exchange
           atomicExch(reinterpret_cast<unsigned long long *>(
-                         pml + (cx.s * SA_HPT + (tid >> 4)) * 4 + 2),
+                         pml + (cx_s * SA_HPT + (tid >> 4)) * 4 + 2),
                      (unsigned long long)__float_as_uint(bs0) |
                          ((unsigned long long)__float_as_uint(bs1) << 32));
 #else
-          *reinterpret_cast<float2 *>(pml + (cx.s * SA_HPT + (tid >> 4)) * 4 + 2) =
+          *reinterpret_cast<float2 *>(pml + (cx_s * SA_HPT + (tid >> 4)) * 4 + 2) =
               make_float2(bs0, bs1);
 #endif
 #if defined(SA_XFENCE) && SA_XFENCE == 3 // measurement: the storing threads' fence
@@ -889,8 +895,8 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
         // task's release add; wait for all NS splits, then one acquire orders the plain loads.
         __syncthreads();
         if (tid == 0) {
-          cnt_add(cx.grp_cnt, 1);
-          cnt_wait(cx.grp_cnt, NS);
+          cnt_add(cx_grp, 1);
+          cnt_wait(cx_grp, NS);
         }
         __syncthreads();
         SA_MARK(16)
@@ -909,7 +915,7 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
         bool ok[NS], oks[NS];
 #pragma unroll
         for (int s2 = 0; s2 < NS; s2++) {
-          ok[s2] = !act || s2 == cx.s;
+          ok[s2] = !act || s2 == cx_s;
 #if SA_TAIL_COMPACT
           oks[s2] = !(sumt && (!TC || rh < HL));
 #else
