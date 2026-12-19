@@ -62,7 +62,7 @@ import torch
 from mirage.core import bfloat16, float32, int64, uint8
 from mirage.mpk import compiler
 from mirage.mpk.static_harness import Harness
-from mirage.mpk.static_megakernel import StaticMegakernel
+from mirage.mpk.static_megakernel import StaticMegakernel, hc_fn_valid_rows
 
 try:
     from .weights import (checkpoint_reader, download_layer, layer_tensors, model_config, routed_tensors, unpack_pieces,
@@ -108,11 +108,18 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     x_q = nt((T, HID), uint8, "x_q")
     mpk.act_quant_layer(input=a("x"), output=x_q, ghost=bool(w.pop("xq_ghost", False)))   # x -> e4m3, per 32 (popped: w becomes the kernel's tensors; xq_ghost: the kernel before's post wrote it)
     sgu_part = nt((T, 2 * I), float32, "sgu_part")
-    mpk.gemm_fp8_tile_layer(input=x_q, weight=a("sgu_weight"), weight_scales=a("sgu_scales"), output=sgu_part)
-    shared_fold = os.environ.get("DSV41_MOE_MEGA_SHARED_FOLD", "0") == "1"
+    # TP8 shared-expert padding (weights.py: I=288, IP=320, shared_down_k=512):
+    # sgu rows 608..639 (up pad) and sd columns 384..511 are stored zero bytes
+    # (their scales 2^0), so the TMA maps can OOB-zero-fill those box rows/K
+    # tiles: the bytes the MMA sees are identical. Gate's row gap 288..319 and
+    # sd's columns 288..319 are interior/partial tiles and stay loaded.
+    _sgu_sd_trim = (w["sgu_weight"].shape[0], w["sd_weight"].shape[1]) == (640, 512)
+    mpk.gemm_fp8_tile_layer(input=x_q, weight=a("sgu_weight"), weight_scales=a("sgu_scales"), output=sgu_part,
+                            weight_valid_rows=608 if _sgu_sd_trim else None)
+    shared_fold = os.environ.get("DSV41_MOE_MEGA_SHARED_FOLD", "0") == "1" and T in (1, 6)
     if shared_fold:
-        if (T, mpk.num_gpus) != (1, 8) or (I, KO) not in ((320, 512), (576, 768)) or not mega_w2_pack:
-            raise ValueError("Mega shared fold requires B=1, eight GPUs, TP8 or TP4 shared weights, and packed W2")
+        if mpk.num_gpus != 8 or (I, KO) not in ((320, 512), (576, 768)) or (T == 1 and not mega_w2_pack):
+            raise ValueError("Mega shared fold requires eight GPUs, TP8 or TP4 shared weights, and T=1 with packed W2 or T=6")
         # The down CTA reduces gate/up and writes its MXFP8 operand into its ring.
         hs = sgu_part
     else:
@@ -120,7 +127,8 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
         mpk.act_quant_layer(input=sgu_part, output=hs, swiglu_limit=SWIGLU_LIMIT)
     sd_part = nt((T, HID), float32, "sd_part")
     mpk.gemm_fp8_tile_layer(input=hs, weight=a("sd_weight"), weight_scales=a("sd_scales"), output=sd_part,
-                           swiglu_limit=SWIGLU_LIMIT if shared_fold else None)
+                           swiglu_limit=SWIGLU_LIMIT if shared_fold else None,
+                           weight_valid_k=384 if _sgu_sd_trim else None)
     routed = nt((T * K_, HID), float32, "routed_rows")
     mpk.swiglu_moe_experts_layer(x_q=x_q, pairs=pairs, w13=a("w13"), w13_scales=a("w13_scales"), w2=a("w2"),
                                  w2_scales=a("w2_scales"), output=routed, swiglu_limit=SWIGLU_LIMIT,
@@ -144,7 +152,8 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
             mb = getattr(mpk, "max_bufs", 24)
             mpk.max_bufs = 64
             mix = mpk.new_tensor(dims=(T, w["hc_fn_w"].shape[0]), dtype=float32, name="hc_mix")
-            mpk.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)
+            mpk.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix,
+                                weight_valid_rows=hc_fn_valid_rows(w["hc_fn_w"].shape[0]))
             coef = mpk.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
             mpk.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
             mpk.max_bufs = max(mb, len(mpk._bufs))
@@ -277,7 +286,14 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     # not the GPU) bounds -- min(E, T K) experts x (MT13 + OT2) entries.
     ex_grid = next(tuple(n.grid) for n in nodes if n.name == "swiglu_moe_experts")
     _E = next(int(n.inputs[0].dim(1)) for n in nodes if n.name == "topk_route")   # (13.ar.293) 384 main, 128 draft
-    grid = {"logit_part": (_E // 128, ROUTER_PARTS, 1), "pairs": (T, 1, 1), "x_q": (T, _xq_y, 1), "sgu_part": (blocks, kg, 1),
+    # DSV41_MOE_GATE_ROWS: the router gate GEMM's rows per task, 64 or 128.
+    # 64 uses gemm_tile's ROWS=64 path (the weight map's next slot, 64-row
+    # box) and doubles the gate tasks (main T6: 24 -> 48); every output slot
+    # [K part][T][N] is written by one 64-row task with the same K-tile order,
+    # so the result is bit-identical. Default 64 for the main T6 TP8 layers.
+    _gate_rows = int(os.environ.get("DSV41_MOE_GATE_ROWS", "64" if (T == 6 and _E == 384) else "128"))
+    assert _gate_rows in (64, 128) and _E % _gate_rows == 0, "DSV41_MOE_GATE_ROWS: 64 or 128, dividing E"
+    grid = {"logit_part": (_E // _gate_rows, ROUTER_PARTS, 1), "pairs": (T, 1, 1), "x_q": (T, _xq_y, 1), "sgu_part": (blocks, kg, 1),
             "hs_q": (T, 1, 1), "sd_part": (HID // 128, 1, 1), "routed_rows": ex_grid, "y": (HID // 128, 1, 1),
             "y_sent": (HID // 128, 1, 1)}
     grid.update({names[n.graph_idx]: n.grid for n in nodes if n.name in ("hc_coef", "hc_post_combine")})
@@ -321,11 +337,27 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     for i, tk in enumerate(order[sms:]):
         lists[16 + i].append(tk)
     # mHC's coefficients before the experts' queue opens; the sublayer's end after sum_store's tasks
-    idle = max(sms - len(order), 1)   # the SMs with no task before the experts: the mixes run there first (their input is ready)
-    for i, tk in enumerate(tasks("hc_mix")):
-        lists[len(order) % sms + i % idle].append(tk)
-    for i, tk in enumerate(tasks("hc_coef")):
-        lists[sms - 1 - i].append(tk)
+    # (DSV41_MOE_MIX_FRONT / 64-row gate / DSV41_MOE_XQ_Y>1) when the front order fills most SMs
+    # (leaves < 25 idle), stack every hc_mix on the len(order)%sms list instead: spread the mixes
+    # one per SM over the empties, the x_q SMs (short) and the gate SMs (one hc_mix before the
+    # first gate task finishes are avoided by placing after the gate task in the SM's list), and
+    # hc_coef on the first six of those SMs (after their hc_mix, so the plan has no cycle).
+    if len(order) > sms - 25 or os.environ.get("DSV41_MOE_MIX_FRONT", "0") == "1":
+        xq, gate = set(tasks("x_q")), set(tasks("logit_part"))
+        pref = [sm for sm in range(sms) if not lists[sm]]
+        pref += [sm for sm in range(sms) if len(lists[sm]) == 1 and lists[sm][0] in xq]
+        pref += [sm for sm in range(sms) if len(lists[sm]) == 1 and lists[sm][0] in gate and sm not in pref]
+        pref += [sm for sm in range(sms) if sm not in pref]
+        for i, tk in enumerate(tasks("hc_mix")):
+            lists[pref[i % len(pref)]].append(tk)
+        for i, tk in enumerate(tasks("hc_coef")):
+            lists[pref[i % len(pref)]].append(tk)
+    else:
+        idle = max(sms - len(order), 1)   # the SMs with no task before the experts: the mixes run there first (their input is ready)
+        for i, tk in enumerate(tasks("hc_mix")):
+            lists[len(order) % sms + i % idle].append(tk)
+        for i, tk in enumerate(tasks("hc_coef")):
+            lists[sms - 1 - i].append(tk)
     # (DSV41_MOE_SLOT) the expert node can be bigger than the GPU: with its own launch its grid is the plan's entry upper
     # bound (294 for the decode shape, against 148 SMs), so the tasks past the SM count have no SM of their own. Their place
     # in these lists is bookkeeping only -- both cut kernels skip the node by index, and the node's own kernel takes its

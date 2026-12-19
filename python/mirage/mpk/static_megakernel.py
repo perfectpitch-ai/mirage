@@ -52,6 +52,20 @@ COMBINE = {"slots": 0, "add": 1, "store": 2, "store_bf16": 3}
 SF_CHUNK = 512   # one MX scale chunk (config.cuh): 128 rows x 4 B
 MAX_SUM_PARTS = 14   # the most K parts sum_send adds (tasks/sum_send.cuh)
 HC_MIX_STRIDE = 32   # floats per (part, token) of hc_post_mix's mixes
+# (DSV41_HC_FN_TRIM, default on) hc_mix's gemm_tile reads hc_fn_w through a tensor map whose global row count is
+# 48: hc_coef reads only columns [0, 2 * NMIX) = [0, 48) of hc_mix (tasks/hc_coef.cuh; NMIX = 24), and rows
+# 48..127 of the 128-row weight are zeros. TMA zero-fills the out-of-bounds rows 48..127 instead of reading them
+# from HBM, while the box stays 128 (or 64) rows and N, the grid and the output buffer keep all 128 rows.
+# DSV41_HC_FN_TRIM=0 rebuilds the full 128-row map (the A/B baseline).
+HC_FN_VALID_ROWS = 48
+
+
+def hc_fn_valid_rows(fn_rows: int):
+    """weight_valid_rows for an hc_fn_w gemm_tile: HC_FN_VALID_ROWS, or None (the full tensor) with DSV41_HC_FN_TRIM=0."""
+    if os.environ.get("DSV41_HC_FN_TRIM", "1") == "0":
+        return None
+    assert 0 < HC_FN_VALID_ROWS <= fn_rows, f"hc_fn_w has {fn_rows} rows; hc_coef needs {HC_FN_VALID_ROWS}"
+    return HC_FN_VALID_ROWS
 # DSA constants (dsa_common.cuh, tasks/dsa_index_topk.cuh):
 #   DSA_TOPK_BINS        the bins of a token histogram of the index scores (TOPK_BINS)
 #   DSA_TOPK_REC         the ints of a chunk record of the top-k count node (TOPK_REC)
@@ -257,7 +271,8 @@ class StaticMegakernel(PersistentKernel):
         by its tensor; ("b", buffer slot, byte offset); ("x", exchange buffer slot, byte offset, set) in the exchange region's set.
         kind and dims as host.cuh reads them: bf16 (rows, K, box rows), wblk (MXFP4 pieces, box pieces), wblk8 (e4m3 pieces, box
         pieces), sf (chunks, box chunks), act8 (K bytes, rows), act8kt (K bytes, rows, K tiles; box 8 rows), w8kt (K bytes, rows,
-        K tiles; box 128 rows). Returns the slot."""
+        K tiles[, valid rows, valid K tiles]; box 128 rows; the optional pair narrows the TMA global dims for OOB zero fill).
+        Returns the slot."""
         key = (kind, (source[0], source[1].guid) + tuple(source[2:]) if source[0] == "t" else tuple(source), tuple(dims))
         for i, m in enumerate(self._maps):
             if m[3] == key:
@@ -267,18 +282,22 @@ class StaticMegakernel(PersistentKernel):
         self._maps.append((kind, source, tuple(dims), key))
         return len(self._maps) - 1
 
-    def _gemm_map(self, tensor: DTensor, box_rows: tuple) -> int:
-        """The map slots of a bf16 [rows, K] tensor, one per box row count in box_rows (consecutive slots; the same tensor and
-        boxes again: the same slots). Returns the first."""
+    def _gemm_map(self, tensor: DTensor, box_rows: tuple, valid_rows: int = None) -> int:
+        """The map slots of a bf16 [rows, K] tensor, one per box row count in box_rows (consecutive slots; the same tensor,
+        valid rows and boxes again: the same slots). valid_rows (not None): the map's global row count, fewer than the
+        tensor's rows: TMA reads rows [0, valid_rows) and zero-fills the box's rows from there on (host.cuh's bf16 map
+        takes the global rows separately from the box rows). Returns the first."""
         rows, K = tensor.dim(0), tensor.dim(1)
+        vrows = rows if valid_rows is None else int(valid_rows)
+        assert 0 < vrows <= rows, f"_gemm_map: valid_rows {valid_rows} outside 1 .. {rows}"
         for i in range(len(self._maps) - len(box_rows) + 1):
-            if all(self._maps[i + j][3] == ("bf16", ("t", tensor.guid), (rows, K, b)) for j, b in enumerate(box_rows)):
+            if all(self._maps[i + j][3] == ("bf16", ("t", tensor.guid), (vrows, K, b)) for j, b in enumerate(box_rows)):
                 return i
         mm = getattr(self, "max_maps", MAX_MAPS)
         assert len(self._maps) + len(box_rows) <= mm, f"more than {mm} tensor maps (StaticMegakernel.max_maps, config.cuh MAX_MAPS)"
         first = len(self._maps)
         for b in box_rows:
-            self._maps.append(("bf16", ("t", tensor), (rows, K, b), ("bf16", ("t", tensor.guid), (rows, K, b))))
+            self._maps.append(("bf16", ("t", tensor), (vrows, K, b), ("bf16", ("t", tensor.guid), (vrows, K, b))))
         return first
 
     def exchange_layout(self):
@@ -390,18 +409,24 @@ class StaticMegakernel(PersistentKernel):
         output_mxfp8: bool = False,  # B=1: the last K part publishes the quantized output tile
         inverse_rope: tuple = None,  # (positions, freqs), applied while staging the polled BF16 input
         staged_rotated: bool = False,  # mode-6 attention completed; use its BF16 node buffer via TMA
+        weight_valid_rows: int = None, # weight tensor map's global rows when fewer than weight.dim(0): TMA OOB-zeroes the rest
+                                       # (hc_fn_w: 48 of 128 rows; N, the output shape and the box rows are unchanged)
     ):
         """Task (x, y) = weight rows [R x, R x + R) times K part y. Default grid: R = 128 rows, K in 1 part (polled: the fewest K
         parts with at most RING_STAGES K tiles per task); the compiler may change grid x to R = 64 rows (the kernel template has a
         64-row tile, MMA M = 64) and grid y (K parts), in whole 128-column pieces, at least 2 per task ("store": one K part, 128 rows,
         no options; polled: 128 rows, at most RING_STAGES pieces per task, as the whole K part is written into the stages up front).
         The weight and the activation reach the task through tensor maps (map slots in Maps::m: the weight's 128- and 64-row boxes, the
-        activation's; polled: the weight's 128-row box only), the output through the node's buffer slot. params = [mode, K, N,
+        activation's; polled: the weight's 128-row box only), the output through the node's buffer slot. weight_valid_rows (not None):
+        the weight map's global rows fewer than N; TMA zero-fills the rows at/after it (the box and N stay unchanged).
+        params = [mode, K, N,
         polled (0 / 1)[, L of skip_seq]]; map_slots = [weight map slot, activation map slot (-1: polled)]; buf_slots = [seq_lens of
         skip_seq] or none."""
         assert input.num_dims == 2 and weight.num_dims == 2 and weight.dim(1) == input.dim(1)
         assert (output.num_dims == 2 and output.dim(1) == weight.dim(0) and
                 (weight.dim(0) % 128 == 0 or weight.dim(0) == 64) and weight.dim(1) % 128 == 0)
+        assert weight_valid_rows is None or 0 < weight_valid_rows <= weight.dim(0), \
+            f"gemm_tile_layer: weight_valid_rows {weight_valid_rows} outside 1 .. {weight.dim(0)}"
         mode, N, K, T, GPUS = COMBINE[combine], weight.dim(0), weight.dim(1), self._tokens(input.dim(0)), self.num_gpus
         assert inverse_rope is None or (output_mxfp8 and input_polled and K == 4096)
         assert not output_mxfp8 or (((T == 1 or (os.environ.get("DSV41_MXA_TANY", "0") == "1" and T <= (32 if T <= 16 else 64)))
@@ -437,7 +462,7 @@ class StaticMegakernel(PersistentKernel):
         tiles = K // 128
         if input_polled:
             parts = next(y for y in range(1, tiles + 1) if tiles % y == 0 and tiles // y <= ring_stages(T))
-            params, map_slots = [mode, K, N, 1], [self._gemm_map(weight, (128,)), -1]
+            params, map_slots = [mode, K, N, 1], [self._gemm_map(weight, (128,), weight_valid_rows), -1]
             changeable = {1: (128, 2, ring_stages(T))}
         else:
             parts = 1
@@ -449,7 +474,7 @@ class StaticMegakernel(PersistentKernel):
                 raise ValueError("staged rotated wo_a requires a mode-6 attention producer")
             # N = 64 (hc_fn_w under DSV41_HC_FN64): one 64-row tile (M = 64); two 64-row map slots keep
             # run_gemm_tile's ROWS==64 map selection (WMAP + 1) valid without a kernel change.
-            w_map = self._gemm_map(weight, (128, 64) if N % 128 == 0 else (64, 64))
+            w_map = self._gemm_map(weight, (128, 64) if N % 128 == 0 else (64, 64), weight_valid_rows)
             a_map = (self._map("bf16", ("b", p.info["buf"], 0), (T, K, max(T, 8))) if dsm_input
                      else self._gemm_map(input, (max(T, 8),)))
             params, map_slots = [mode, K, N, 0], [w_map, a_map]
@@ -771,6 +796,8 @@ class StaticMegakernel(PersistentKernel):
         warp_mxfp8: bool = False, # B=1 wo_b: fragment-packed weight, register MMA, same mailbox
         swiglu_limit: float = None,  # B=1 shared down: fuse clamped SwiGLU and MXFP8 from split gate/up
         producer_quant: bool = False,  # native wo_a: last split owns BF16 -> MXFP8
+        weight_valid_rows: int = None,  # TMA weight map's global rows when fewer than N (stored rows at/after are zeros)
+        weight_valid_k: int = None,     # TMA weight map's global K bytes when fewer than K (stored columns after are zeros)
     ):
         """Task (x, y) = weight rows [128 x, 128 x + 128) times K part y: DeepSeek-V4.1's fp8_gemm (e4m3 x e4m3, a weight scale per
         32 x 32 block and an activation scale per token and 32 columns, applied by the MMA; fp32 accumulation). Default grid: K in
@@ -837,6 +864,10 @@ class StaticMegakernel(PersistentKernel):
                      output=(output, uint8 if producer_quant else bfloat16 if publish and output.dtype != float32 else int64 if combine == "add" else float32))
         assert N % 128 == 0 and K % 256 == 0 and K >= 512, "128-row tasks; K in stages of 2 tiles of 128, at least 2 per task"
         assert groups >= 1 and N % (128 * groups) == 0, "groups of whole 128-row blocks"
+        assert weight_valid_rows is None or 0 < weight_valid_rows <= N, \
+            f"gemm_fp8_tile_layer: weight_valid_rows {weight_valid_rows} outside 1 .. {N}"
+        assert weight_valid_k is None or (weight_valid_k % 128 == 0 and 0 < weight_valid_k <= K), \
+            f"gemm_fp8_tile_layer: weight_valid_k {weight_valid_k} not a whole 128-byte tile count in 1 .. {K}"
         assert weight_scales.num_dims == 3 and (weight_scales.dim(0), weight_scales.dim(1), weight_scales.dim(2)) == \
             (N // 128, K // 128, SF_CHUNK)
         # the same output layout; the width: act_quant's and q_norm's params[0], sparse_attn's H D (tasks/gemm_fp8_tile.cuh);
@@ -845,10 +876,10 @@ class StaticMegakernel(PersistentKernel):
                  "sparse_attn": lambda: p.params[0] * p.params[1], "gemm_fp8_tile": lambda: p.params[2],
                  "gemm_tile": lambda: p.params[2]}   # bf16 wo_a's K parts: the same params[0]/[2] meanings
         if fold:
-            if (T, self.num_gpus, N) != (1, 8, 5120) or (input.dim(1), K) not in ((640, 512), (1152, 768)) or \
+            if (T not in (1, 6)) or (self.num_gpus, N) != (8, 5120) or (input.dim(1), K) not in ((640, 512), (1152, 768)) or \
                     not fused or p.name != "gemm_fp8_tile" or combine != "slots" or groups != 1 or \
                     publish or warp_mxfp8 or tap is not None or not math.isfinite(swiglu_limit) or swiglu_limit <= 0:
-                raise ValueError("shared SwiGLU fold requires B=1 TP8 or TP4 shared GEMMs on eight GPUs")
+                raise ValueError("shared SwiGLU fold requires T=1 or T=6 TP8 or TP4 shared GEMMs on eight GPUs")
         elif p is None or p.name not in width or (p.name in ("gemm_fp8_tile", "gemm_tile") and not (fused or mx_epilogue or pq_input)) or width[p.name]() != KA:
             raise ValueError(f"gemm_fp8_tile_layer: x_q must be an act_quant, q_norm or sparse_attn node's output of width {KA}, "
                              f"or a gemm_fp8_tile node's K parts in slots; it comes from {p.name if p else 'the graph inputs'}")
@@ -883,7 +914,13 @@ class StaticMegakernel(PersistentKernel):
             # Graph dimensions stay logical; the device reads fragment-packed weight bytes.
             map_slots = []
         else:
-            map_slots = [self._map("w8kt", ("t", weight), (K, N, 2)), self._map("sf", ("t", weight_scales), ((N // 128) * (K // 128), 2))]
+            if weight_valid_rows is None and weight_valid_k is None:
+                wmap = self._map("w8kt", ("t", weight), (K, N, 2))
+            else:   # TMA OOB zero fill of the stored zero padding (rows / K tiles)
+                vrows = N if weight_valid_rows is None else int(weight_valid_rows)
+                vkt = (K // 128) if weight_valid_k is None else int(weight_valid_k) // 128
+                wmap = self._map("w8kt", ("t", weight), (K, N, 2, vrows, vkt))
+            map_slots = [wmap, self._map("sf", ("t", weight_scales), ((N // 128) * (K // 128), 2))]
             if not fused:
                 map_slots += [self._map("act8kt", ("t", input), (KA, T, 2)), self._map("sf", ("b", p.info["buf"], T * KA), (KA // 128, 2))]
         # the scales: grid x cuts their row blocks; grid y not (its unit of 256 columns does not cut K / 128 chunks), and as a
@@ -2549,8 +2586,14 @@ class StaticMegakernel(PersistentKernel):
         assert hc_small.dim(0) >= NMIX + 3 and output.dim(1) == 32 and (h_pre.dim(0), h_pre.dim(1)) == (T, HC)
         self._dtypes("hc_coef_layer", mix=(mix, float32), hc_small=(hc_small, float32), h_pre=(h_pre, float32),
                      output=(output, float32))
-        self._add_node("hc_coef", (T, 1, 1), block_dim, [mix, output], [(0, -1, -1), (0, -1, -1)],
-                       [float_bits(rms_eps), float_bits(hc_eps), float_bits(post_mult), sinkhorn_iters],
+        _rn = producer_of(residual, graph_nodes(self))
+        _rc = _rn.info.get("counter", -1) if _rn is not None else -1
+        _rt = (_rn.grid[0] * _rn.grid[1] * _rn.grid[2]) if (_rn is not None and _rc >= 0) else 0
+        _p = [float_bits(rms_eps), float_bits(hc_eps), float_bits(post_mult), sinkhorn_iters]
+        if _rc >= 0:
+            _p += [_rc, _rt]
+        self._add_node("hc_coef", (T, 1, 1), block_dim, [mix, output],
+                       [(0, -1, -1), (0, -1, -1)], _p,
                        out_buffer=lambda n: (T * 32 * 4, -1, False), counters=1, cost_inputs=[0],
                        buf_slots=[self._tensor_slot(hc_small), self._tensor_slot(h_pre), self._tensor_slot(residual),
                                   -1 if h_post is None else self._tensor_slot(h_post),
@@ -2764,7 +2807,8 @@ class StaticMegakernel(PersistentKernel):
         T = w["streams"].shape[0]
         self.max_bufs = 64   # (until the slots are known, below)
         mix = self.new_tensor(dims=(T, w["hc_fn_w"].shape[0]), dtype=float32, name="hc_mix")
-        self.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)     # the mixes, fn as bf16 rows hi | lo
+        self.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix,
+                             weight_valid_rows=hc_fn_valid_rows(w["hc_fn_w"].shape[0]))     # the mixes, fn as bf16 rows hi | lo
         coef = self.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
         self.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
         norm = "gamma_next" in w
@@ -2783,7 +2827,8 @@ class StaticMegakernel(PersistentKernel):
         T = w["streams"].shape[0]
         self.max_bufs = 64   # (until the slots are known, below)
         mix = self.new_tensor(dims=(T, w["hc_fn_w"].shape[0]), dtype=float32, name="hc_mix")
-        self.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)
+        self.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix,
+                             weight_valid_rows=hc_fn_valid_rows(w["hc_fn_w"].shape[0]))
         coef = self.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
         self.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef,
                            h_post=a("h_post"), h_comb=a("h_comb"))

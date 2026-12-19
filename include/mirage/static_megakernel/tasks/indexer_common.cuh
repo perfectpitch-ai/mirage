@@ -36,17 +36,23 @@ __device__ __forceinline__ float pow2f(int e) { // 2^e, -126 <= e <= 127
 __device__ __forceinline__ uint32_t fp4_quant4(float const *x,
                                                int e,
                                                float *deq) {
-  float const inv = pow2f(-e), s = pow2f(e);
+  float const inv = pow2f(-e);
 #if STATIC_HOPPER
   uint32_t const b0 = hop_e2m1x2(x[0] * inv, x[1] * inv);
   uint32_t const b1 = hop_e2m1x2(x[2] * inv, x[3] * inv);
   uint16_t const r = (uint16_t)(b0 | (b1 << 8));
-  deq[0] = __uint_as_float(hop_e2m1_nib_bf16(b0 & 15u) << 16) * s;
-  deq[1] = __uint_as_float(hop_e2m1_nib_bf16((b0 >> 4) & 15u) << 16) * s;
-  deq[2] = __uint_as_float(hop_e2m1_nib_bf16(b1 & 15u) << 16) * s;
-  deq[3] = __uint_as_float(hop_e2m1_nib_bf16((b1 >> 4) & 15u) << 16) * s;
+  // PRMT byte dequant + bf16x2 multiply by 2^e (bit-exact: the comment at
+  // hop_e2m1_byte_bf16x2 / hop_bf16x2_mul, checked over all 254 e8m0 scales)
+  uint32_t const sc = hop_e8m0_bf16x2((uint32_t)(e + 127));
+  uint32_t const d0 = hop_bf16x2_mul(hop_e2m1_byte_bf16x2(b0), sc);
+  uint32_t const d1 = hop_bf16x2_mul(hop_e2m1_byte_bf16x2(b1), sc);
+  deq[0] = __uint_as_float((d0 & 0xFFFFu) << 16);
+  deq[1] = __uint_as_float(d0 & 0xFFFF0000u);
+  deq[2] = __uint_as_float((d1 & 0xFFFFu) << 16);
+  deq[3] = __uint_as_float(d1 & 0xFFFF0000u);
   return r;
 #else
+  float const s = pow2f(e);
   uint32_t h0, h1;
   uint16_t r;
   asm("{\n.reg .b8 b0, b1;\n"

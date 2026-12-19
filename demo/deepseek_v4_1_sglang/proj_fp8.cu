@@ -282,3 +282,34 @@ extern "C" int proj_launch_ws(const float *q, const uint8_t *w16, const float *s
   proj_combine_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, M, S, R);
   return (int)cudaGetLastError();
 }
+
+// DSV41_PROJ_FP8_WS_NT64 / _NT160: the same warp-specialised kernel instantiated with NT=64 (2 consumer +
+// 2 producer warps, grid R/64 x S = 640 CTAs for S=8; fits one wave on 132 SMs at 5-6 CTAs/SM) or NT=160
+// (5+5 warps, grid 32 x S = 320 CTAs for S=10, fits 3 CTAs/SM).  The producer/consumer arithmetic, the
+// split count S (cuBLAS's chunk order) and the combine are unchanged, so the output bits are identical
+// (checked by `python proj_fp8.py <ckpt>` -> TOTAL_BAD 0).  NT must be a multiple of 32.
+#define PROJ_DEFINE_WS_NT(NAME, NTT, NTW) \
+extern "C" int NAME(const float *q, const uint8_t *w16, const float *sp, \
+                    float *partial, float *out, int M, int S, int R, \
+                    int C, int nt, void *stream) { \
+  int const chunk = C / S; \
+  if (C % S != 0 || chunk % 16 != 0 || R % NTT != 0 || M < 1 || M > 6) return -2; \
+  if (nt != NTT || ((chunk >> 4) % 4) != 0 || (chunk >> 4) < 4) return -4; \
+  size_t const shmem = (size_t)M * chunk * sizeof(float) + (size_t)4 * NTT * 16; \
+  if (shmem > 48 * 1024) return -3; \
+  cudaStream_t st = (cudaStream_t)stream; \
+  dim3 const grid(R / NTT, S); \
+  if (0) {} \
+  if (M == 1) proj_split_ws_kernel<1, NTT, 4><<<grid, NTW, shmem, st>>>(q, w16, sp, partial, R, C, S); \
+  else if (M == 2) proj_split_ws_kernel<2, NTT, 4><<<grid, NTW, shmem, st>>>(q, w16, sp, partial, R, C, S); \
+  else if (M == 3) proj_split_ws_kernel<3, NTT, 4><<<grid, NTW, shmem, st>>>(q, w16, sp, partial, R, C, S); \
+  else if (M == 4) proj_split_ws_kernel<4, NTT, 4><<<grid, NTW, shmem, st>>>(q, w16, sp, partial, R, C, S); \
+  else if (M == 5) proj_split_ws_kernel<5, NTT, 4><<<grid, NTW, shmem, st>>>(q, w16, sp, partial, R, C, S); \
+  else proj_split_ws_kernel<6, NTT, 4><<<grid, NTW, shmem, st>>>(q, w16, sp, partial, R, C, S); \
+  int const total = M * R; \
+  proj_combine_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, M, S, R); \
+  return (int)cudaGetLastError(); \
+}
+PROJ_DEFINE_WS_NT(proj_launch_ws64, 64, 128)
+PROJ_DEFINE_WS_NT(proj_launch_ws160, 160, 320)
+#undef PROJ_DEFINE_WS_NT

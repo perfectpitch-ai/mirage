@@ -37,6 +37,14 @@ constexpr int T = STATIC_TOKENS; // tokens per step
 // the tensor, host.cuh) and an accumulator has 8 columns, of which a task
 // reads the first T.
 constexpr int TW = T < 8 ? 8 : T;
+#if defined(KV_PLANE_DRAFT) && KV_PLANE_DRAFT
+// Draft-only window-cache plane layout (DSV41_DRAFT_KV_PLANE=1): logical row id r's 512 B data at
+// r * 512 (512-B aligned) and its 16 B e8m0 scales in a separate plane starting at row 256 * 512.
+// The [T][W][528] tensor's size is unchanged (T >= 5, W = 128: 405504 B at T = 6); row ids used
+// by the draft are 0 .. W + T - 1 <= 133 (ring 0..127 + staging 128..132).
+constexpr int KVP_PLANE_SF_OFF = 256 * 512;
+constexpr int KVP_PLANE_SF_BYTES = 16;
+#endif
 constexpr int GPUS =
     STATIC_GPUS; // GPUs (an exchange buffer has one slot per GPU)
 constexpr int NSM = STATIC_SMS; // CTAs of the launch, one per SM

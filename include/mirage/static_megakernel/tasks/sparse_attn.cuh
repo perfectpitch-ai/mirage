@@ -54,6 +54,16 @@
 
 namespace static_mk {
 
+#if defined(KV_PLANE_DRAFT) && KV_PLANE_DRAFT
+// Draft window-cache plane layout (config.cuh): row id's 512 B data and 16 B scales.
+__device__ __forceinline__ unsigned char const *sa_kv_data(unsigned char const *cache, int id) {
+  return cache + (size_t)id * 512;
+}
+__device__ __forceinline__ unsigned char const *sa_kv_scale(unsigned char const *cache, int id) {
+  return cache + (size_t)KVP_PLANE_SF_OFF + (size_t)id * KVP_PLANE_SF_BYTES;
+}
+#endif
+
 // shared memory (dynamic, from the base: in the ring area, where no GEMM load
 // is in flight between tasks)
 constexpr int SA_HPT = 16;      // heads per task: the MMA's M
@@ -106,6 +116,14 @@ constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
 #ifndef SA_TAIL_COMPACT
 #define SA_TAIL_COMPACT 1
 #endif
+// Balanced split of NB 128-column blocks over NS splits: the first NB % NS splits take one extra block (the
+// window split s = 0 absorbs the extra block instead of the last split).
+__device__ __forceinline__ constexpr void sa_tail_span(int s, int NB, int NS, int &b0, int &nb) {
+  int const q = NB / NS, r = NB % NS;
+  b0 = s * q + (s < r ? s : r);
+  nb = q + (s < r ? 1 : 0);
+}
+
 #ifndef SA_SLEEP_NS
 // (13.ar.171) DIAGNOSTIC ONLY, never a default: a pure delay inside a window task, just before its tail stores O. This
 // is the *additive* probe. 13.ar.169 measured that removing half the rounds changes the step by 0.0 us, which says the
@@ -223,6 +241,12 @@ __device__ __forceinline__ void sa_ldsm_x4_t(uint32_t addr, uint32_t (&r)[4]) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, "
                "%3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(addr));
+}
+// (DRAFT_TAIL pair1) one n8 K tile: matrices from lanes 0..7 and 8..15 only
+__device__ __forceinline__ void sa_ldsm_x2(uint32_t addr, uint32_t (&r)[2]) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+               : "=r"(r[0]), "=r"(r[1])
                : "r"(addr));
 }
 // c += a b: bf16 x bf16 -> fp32, m16n8k16 (the instruction tilelang's
@@ -458,6 +482,20 @@ __device__ __forceinline__ void sa_v4_swapab_qk(
 }
 #endif
 
+// The q tile's rows HL .. SA_HPT - 1 are the MMA's padding rows: zero them once per task (sa_q_parts writes only
+// the HL live rows; the 16-row QK ldmatrix still reads the padding rows, whose outputs are discarded).
+template <int H, int D>
+__device__ __forceinline__ void sa_q_pad_zero(__nv_bfloat16 *qs) {
+  constexpr int HL = SA_HL<H>, QCH = D / 8; // uint4 chunks (8 bf16) per row
+  if constexpr (HL < SA_HPT) {
+#pragma unroll
+    for (int i = threadIdx.x; i < (SA_HPT - HL) * QCH; i += 256) {
+      *reinterpret_cast<uint4 *>(qs + (HL + i / QCH) * SA_QLD + 8 * (i % QCH)) =
+          make_uint4(0, 0, 0, 0);
+    }
+  }
+}
+
 // q for this task's 16 heads, from wq_b's QP K
 // parts in slots: polled (all loads in flight), added in part order -> bf16
 // (wq_b's output) -> RoPE of each head's last RD columns at position p (re =
@@ -476,8 +514,10 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
                                            bool real) {
   constexpr size_t N = (size_t)H * D;
   constexpr int HL = SA_HL<H>; // this task's heads (the tile has SA_HPT rows)
+  constexpr int KACT = (HL + 1) / 2; // 256 threads x KACT float4 rows cover the HL live rows
+  static_assert(KACT >= 1 && KACT <= 8, "sparse_attn: q parts rows");
   float const *src = part + (size_t)t * N + (size_t)g * HL * D;
-  float4 v[QP][8];
+  float4 v[QP][KACT];
   bool ok[QP];
 #pragma unroll
   for (int pp = 0; pp < QP; pp++) {
@@ -493,11 +533,11 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
     for (int pp = 0; pp < QP; pp++) {
       if (!ok[pp]) {
 #pragma unroll
-        for (int k = 0; k < 8; k++) {
+        for (int k = 0; k < KACT; k++) {
           int const i = threadIdx.x + 256 * k; // (head i >> 7, columns 4 (i & 127))
-          if ((i >> 7) < HL) {
+          if ((HL % 2) == 0 || (i >> 7) < HL) {
             v[pp][k] = ldf4_poll(src + (size_t)pp * T * N + 4 * i);
-          } else { // a tile row past this task's heads: not read (it is the next token's q), 0 here
+          } else { // a tile row past this task's heads (HL odd: HL = 1, upper 128 threads): 0, as before
             v[pp][k] = make_float4(0.f, 0.f, 0.f, 0.f);
           }
         }
@@ -508,7 +548,7 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
       if (!ok[pp]) {
         bool o = true;
 #pragma unroll
-        for (int k = 0; k < 8; k++) {
+        for (int k = 0; k < KACT; k++) {
           o = o && validf4(v[pp][k]);
         }
         ok[pp] = o;
@@ -525,7 +565,7 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
       if (threadIdx.x < 8) {            // the pollers that never saw q written: which columns, which bytes
         int bad = -1;
 #pragma unroll
-        for (int k = 0; k < 8; k++) {
+        for (int k = 0; k < KACT; k++) {
           if (bad < 0 && !validf4(v[0][k])) bad = k;
         }
         int const ii = threadIdx.x + 256 * (bad < 0 ? 0 : bad);
@@ -538,9 +578,21 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
     }
 #endif
   } while (!all && real);
+  // Live rows 0 .. HL - 1 are written here; the padding rows HL .. SA_HPT - 1 were zeroed once per task
+  // (sa_q_pad_zero). c is the same for all k; the RoPE freqs at p are loaded once per thread.
+  int const c = 4 * (threadIdx.x & 127);
+  bool const rope = c >= D - RD;
+  float4 f;
+  if (rope) {
+    f = *reinterpret_cast<float4 const *>(
+        freqs + ((size_t)p * (RD / 2) + (c - (D - RD)) / 2) * 2);
+  }
 #pragma unroll
-  for (int k = 0; k < 8; k++) {
-    int const i = threadIdx.x + 256 * k, r = i >> 7, c = 4 * (i & 127);
+  for (int k = 0; k < KACT; k++) {
+    int const i = threadIdx.x + 256 * k, r = i >> 7;
+    if ((HL % 2) != 0 && r >= HL) {
+      continue; // (HL odd: only HL = 1; the upper 128 threads' second row is padding, zeroed above)
+    }
     float x[4] = {v[0][k].x, v[0][k].y, v[0][k].z, v[0][k].w};
 #pragma unroll
     for (int pp = 1; pp < QP; pp++) { // in part order
@@ -549,13 +601,11 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
       x[2] += v[pp][k].z;
       x[3] += v[pp][k].w;
     }
+    if (rope) { // 2 RoPE pairs: (c, c + 1), (c + 2, c + 3); wq_b's output is rounded to bf16 first
 #pragma unroll
-    for (int e = 0; e < 4; e++) {
-      x[e] = bf16r(x[e]); // wq_b's output
-    }
-    if (c >= D - RD) { // 2 RoPE pairs: (c, c + 1), (c + 2, c + 3)
-      float4 const f = *reinterpret_cast<float4 const *>(
-          freqs + ((size_t)p * (RD / 2) + (c - (D - RD)) / 2) * 2);
+      for (int e = 0; e < 4; e++) {
+        x[e] = bf16r(x[e]);
+      }
       float const a0 = x[0], b0 = x[1], a1 = x[2], b1 = x[3];
       x[0] = __fmaf_rn(a0, f.x, -__fmul_rn(b0, f.y));
       x[1] = __fmaf_rn(b0, f.x, __fmul_rn(a0, f.y));
@@ -573,7 +623,7 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
       if (real) {
 #pragma unroll
         for (int pp = 0; pp < QP; pp++) {
-          rearm16(src + (size_t)pp * T * N + 4 * (threadIdx.x + 256 * k));
+          rearm16(src + (size_t)pp * T * N + 4 * i);
         }
       }
     }
@@ -790,7 +840,9 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
       }
     };
   {
-      int const b0 = cx.s * NB / NS, b1 = (cx.s + 1) * NB / NS, nb = b1 - b0;
+      int b0, nb;
+      sa_tail_span(cx.s, NB, NS, b0, nb);
+      int const b1 = b0 + nb;
       size_t const grp = (size_t)(cx.t * G + cx.g) * NS;
       float *const po = cx.part + grp * (PART_ROWS * D);
       float *const fac = reinterpret_cast<float *>(sm + SA_OFF_Y); // [NS][16]
@@ -965,6 +1017,36 @@ __device__ __forceinline__ void sa_stage_rows(unsigned char const *ccache,
                                               int pr,
                                               bool real,
                                               char *sm) {
+  if constexpr (KEYS == 128) {
+    // 128 rows x 18 chunks of 16 B = 2304 chunks: two threads a row, 9 chunks (144 B) each. Same chunks,
+    // destinations, source bytes and cp.async sizes as the generic loop; one id load and one address a thread.
+    constexpr int HALF = SA_CROW / 2; // 9 * 16 B
+    static_assert(SA_CROW == 18 * 16 && HALF == 9 * 16, "sparse_attn: compressed row chunks");
+    int const row = threadIdx.x >> 1, half = threadIdx.x & 1;
+#ifdef SA_DRY_NOLOAD // the dry pass stages zeros (src-size 0): the same instructions, no global loads
+    int const id = real ? ids[KEYS * pr + row] : -1;
+#else
+    int const id = real ? ids[KEYS * pr + row] : 0;
+#endif
+    unsigned char const *const src =
+        ccache + (size_t)(id >= 0 ? id : 0) * SA_CROW + half * HALF;
+    uint32_t const dst =
+        su32(sm + SA_OFF_X) + (uint32_t)(row * SA_CROW + half * HALF);
+    uint32_t const sz = id >= 0 ? 16u : 0u;
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n\t"
+        "cp.async.cg.shared.global [%0+16], [%1+16], 16, %2;\n\t"
+        "cp.async.cg.shared.global [%0+32], [%1+32], 16, %2;\n\t"
+        "cp.async.cg.shared.global [%0+48], [%1+48], 16, %2;\n\t"
+        "cp.async.cg.shared.global [%0+64], [%1+64], 16, %2;\n\t"
+        "cp.async.cg.shared.global [%0+80], [%1+80], 16, %2;\n\t"
+        "cp.async.cg.shared.global [%0+96], [%1+96], 16, %2;\n\t"
+        "cp.async.cg.shared.global [%0+112], [%1+112], 16, %2;\n\t"
+        "cp.async.cg.shared.global [%0+128], [%1+128], 16, %2;\n\t"
+        "cp.async.commit_group;"
+        ::"r"(dst), "l"(src), "r"(sz)
+        : "memory");
+  } else {
   uint32_t const x = su32(sm + SA_OFF_X);
 #pragma unroll
   for (int k = 0; k < (KEYS * 18 + 255) / 256; k++) {
@@ -983,7 +1065,9 @@ __device__ __forceinline__ void sa_stage_rows(unsigned char const *ccache,
         : "memory");
   }
   asm volatile("cp.async.commit_group;" ::: "memory");
+  }
 }
+
 // 4 bytes of e2m1 x2 (low nibble first) -> their 8 values x 2^-112 as 4 bf16
 // x2 (exact): f16 x2 (the bytes as .b8 operands: no shifts and masks to
 // pick them), then each half's bits >> 3 (f16's 5 exponent bits into bf16's
@@ -991,10 +1075,20 @@ __device__ __forceinline__ void sa_stage_rows(unsigned char const *ccache,
 __device__ __forceinline__ void sa_e2m1x8_bf16(uint32_t d, uint32_t (&o)[4]) {
 #if STATIC_HOPPER
   // the same bits as cvt.rn.f16x2.e2m1x2 + (f16 >> 3 to bf16): the 16 e2m1
-  // values x 2^-112 as bf16 (runtime.cuh hop_e2m1_nib_bf16_112)
+  // values x 2^-112 as bf16 (runtime.cuh hop_e2m1_nib_bf16_112). Vectorized:
+  // each 16-bit word (4 nibbles) -> two bf16x2 words with PRMT (exact over
+  // all 65536 words; the tables live in immediates/one asm block).
 #pragma unroll
-  for (int k = 0; k < 4; k++) {
-    o[k] = hop_e2m1_byte_bf16x2_112((d >> (8 * k)) & 0xFFu);
+  for (int h = 0; h < 2; h++) {
+    uint32_t const w = (d >> (16 * h)) & 0xFFFFu;
+    uint32_t const sel = w & 0x7777u;
+    uint32_t hi, lo, sg;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(0x07070700u), "r"(0x08080808u), "r"(sel));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(0xC0800000u), "r"(0xC0804000u), "r"(sel));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(sg) : "r"(0x80808080u), "r"(0x80808080u), "r"(w));
+    hi |= (sg << 1) & 0x80808080u;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(o[2 * h]) : "r"(lo), "r"(hi), "r"(0x5140u));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(o[2 * h + 1]) : "r"(lo), "r"(hi), "r"(0x7362u));
   }
 #else
   uint32_t h[4];
@@ -1708,19 +1802,27 @@ __device__ __forceinline__ void sa_draft_tail_rows(
     unsigned char const *cache, int const *rows, char *sm) {
   int const w = threadIdx.x >> 5, l = threadIdx.x & 31;
   auto *ks = reinterpret_cast<__nv_bfloat16 *>(sm + SA_OFF_K);
-  // (DRAFT_TAIL specialization) QK warp 0's 4 n8 tiles read key rows 0..31 (warps 1..7 are skipped below);
-  // PV only runs k=0 (keys 0..15). Together with the 5 real rows fill rows 5..31 with zeros, and stop at 32:
-  // rows 32..127 are never read for the draft tail. Same bytes for the real rows and the rows 0..31 zero fill as
-  // the 128-row fill did; the skip is bit-identical (masked keys are -inf, P is +0.0).
-  constexpr int nrow = 32;
+  // (DRAFT_TAIL specialization) pair 1 computes one n8 tile (keys 0..7; warps 1..7 are skipped below) and PV
+  // runs k=0 only (keys 0..15, V rows 0..15 must be finite zeros where masked). Together with the 5 real rows
+  // fill rows 5..15 with zeros and stop at 16: rows 16..127 are never read for the draft tail. Same bytes for
+  // the real rows and the rows 5..15 zero fill as the 128-row fill did; the skip is bit-identical (masked keys
+  // are -inf, P is +0.0).
+  constexpr int nrow = 16;
 #pragma unroll 1
   for (int li = w; li < nrow; li += 8) {
     int const id = li < TAIL ? rows[li] : -1;
     auto *dst = ks + li * SA_QLD + 16 * l;
     if (id >= 0) {
+#if defined(KV_PLANE_DRAFT) && KV_PLANE_DRAFT
+      auto const *row = sa_kv_data(cache, id);
+      auto const *srow = sa_kv_scale(cache, id);
+      uint4 const v = ld16_relaxed(row + 16 * l);
+      uint4 const sv = ld16_relaxed(srow);
+#else
       auto const *row = cache + (size_t)id * (512 + 512 / 32);
       uint4 const v = ld16_relaxed(row + 16 * l);
       uint4 const sv = ld16_relaxed(row + 512);
+#endif
       int const b = l / 2;
       uint32_t const sw = b < 4 ? sv.x : b < 8 ? sv.y : b < 12 ? sv.z : sv.w;
       sa_dequant16(v, (sw >> (8 * (b & 3))) & 0xFFu, dst);
@@ -1935,6 +2037,19 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // wait for L2, not HBM (L2 is emptied before each launch; the loop's
   // rounds wait one after another)
   if (!SA_NO_PF_WIN) {
+#if defined(KV_PLANE_DRAFT) && KV_PLANE_DRAFT
+  for (int i = tid; win && i < W * 4; i += 256) {
+    int const j = i % W; // line i / W of the 512-B data row wr[j] (4 lines, aligned)
+    if (j < W - lo && W - 1 - j >= key0 && W - 1 - j < key1 &&
+        (DRAFT_TAIL == 0 || wr[j] >= 0)) {
+      auto const *row = sa_kv_data(cache, wr[j]);
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(row + 128 * (i / W)));
+    }
+  }
+  for (int i = tid; win && i < W / 8; i += 256) { // scale plane: 8 x 16 B scales a 128-B line
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(cache + (size_t)KVP_PLANE_SF_OFF + (size_t)i * 128));
+  }
+#else
   for (int i = tid; win && i < W * 5; i += 256) {
     int const j = i % W; // line i / W of the row wr[j]
     if (j < W - lo && W - 1 - j >= key0 && W - 1 - j < key1 &&
@@ -1943,6 +2058,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       asm volatile("prefetch.global.L2 [%0];" ::"l"(row + 128 * (i / W)));
     }
   }
+#endif
   }
   // what waits for nothing: the RoPE pairs at p (thread i < RD / 2: pair i,
   // into fs after the barrier), the head's sink (softmax thread: head tid /
@@ -1959,6 +2075,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   if (tid < RD / 2) {
     fs[tid] = fq;
   }
+  if (warm) sa_q_pad_zero<H, D>(qs); // QK's padding rows HL .. 15 (a cold task's full zero-fill follows; sa_q_parts writes HL live rows)
   // the compressed list and its rows into L2 (each 3 lines of 128 B): graph
   // inputs (a Reuse layer) here, ready now; the list an indexer_topk's output
   // (CNODE) or the cache ckv_post's (CCNODE): after the inputs' wait of the
@@ -2033,8 +2150,10 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         if constexpr (!FP4_RAW_PIPE)
 #endif
         if constexpr (!V4_TILE) sa_unpack_k<CK, V4>(ccache, ids, s - 1, true, sm);
-#ifdef STATIC_TIMING_BUILD
+        // (race) all warps must finish reading the SA_OFF_X raw staging (V4 USTAGE) before the dry tail
+        // zeros SA_OFF_O == SA_OFF_X; sa_unpack_k itself ends with only __syncwarp.
         __syncthreads();
+#ifdef STATIC_TIMING_BUILD
         SA_MARK(48)
 #endif
       }
@@ -2056,13 +2175,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   auto sa_dry_tail = [&] {
     if constexpr (SA_TAIL_WARM_OK) {
       if (warm) { // a cold task runs the whole dry pass anyway
-        int const q4 = tid & 3,
+        int const q4 = tid & 3, qq = tid >> 2;
+        int b0, nb;
 #if SA_TAIL_COMPACT
-                  b0 = s * SA_TAIL_NB / NS, nb = (s + 1) * SA_TAIL_NB / NS - b0,
+        sa_tail_span(s, SA_TAIL_NB, NS, b0, nb);
 #else
-                  b0 = s * NB / NS, nb = (s + 1) * NB / NS - b0,
+        sa_tail_span(s, NB, NS, b0, nb);
 #endif
-                  qq = tid >> 2, act = qq < 4 * nb;
+        int const act = qq < 4 * nb;
         int const gq = 4 * b0 + (act ? qq : 0), r = gq >> 4, gi = gq & 15;
         float *const os = reinterpret_cast<float *>(sm + SA_OFF_O);
         // the stand-in: this thread's pair of the share as 0 (an inactive thread's pair is the share's first, which the
@@ -2114,14 +2234,20 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         int const li = w + 8 * (4 * h + i);
         if (li < W - 1 && li >= lo && (DRAFT_TAIL == 0 || wr[W - 1 - li] >= 0)) {
           int const id = wr[W - 1 - li];
+#if defined(KV_PLANE_DRAFT) && KV_PLANE_DRAFT
+          auto const *row = sa_kv_data(cache, id);
+          auto const *srow = sa_kv_scale(cache, id);
+#else
           auto const *row = cache + (size_t)id * ROW;
+          auto const *srow = row + D;
+#endif
           uint32_t const d = wb + (uint32_t)((w * 4 + i) * SA_WST_ROW);
           asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;" ::"r"(d + 16 * l),
                        "l"(row + 16 * l)
                        : "memory");
           if (l == 0) {
             asm volatile("cp.async.ca.shared.global [%0], [%1], 16, 16;" ::"r"(d + D),
-                         "l"(row + D)
+                         "l"(srow)
                          : "memory");
           }
         }
@@ -2184,9 +2310,16 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #if SA_PROLOGUE_FAST
           // staged above into SA_OFF_W
 #else
+#if defined(KV_PLANE_DRAFT) && KV_PLANE_DRAFT
+          int const _id = wr[W - 1 - li];
+          unsigned char const *row = sa_kv_data(cache, _id);
+          v[i] = *reinterpret_cast<uint4 const *>(row + 16 * l);
+          s[i] = sa_kv_scale(cache, _id)[l / 2];
+#else
           unsigned char const *row = cache + (size_t)wr[W - 1 - li] * ROW;
           v[i] = *reinterpret_cast<uint4 const *>(row + 16 * l);
           s[i] = row[D + l / 2];
+#endif
 #endif
         } else if (SA_V4_PIPE) {
           pid[i] = wr[W - 1 - li];
@@ -2302,8 +2435,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       cnt_wait(kv_cnt + tid, 1);
     }
     if constexpr (NC > 0 && CCNODE) {
-      // compressed rows of earlier tokens can appear in token t's list: keep the all-T cc wait
-      if (tid < T) cnt_wait(cc_cnt + tid, 1);
+      // compressed rows of earlier tokens can appear in token t's list: keep the all-T cc wait for the compressed
+      // pairs (!win); the window split (s == 0, win) reads only the window cache
+      if (!win && tid < T) cnt_wait(cc_cnt + tid, 1);
     }
 #ifdef WS_ON
     WS_PAT(stamp ? stamp + 2 : nullptr, 22, tid == 0); // (prologue probe) this task's counters seen
@@ -2314,7 +2448,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     if (tid < T) {
       cnt_wait(kv_cnt + tid, 1);
       if constexpr (NC > 0 && CCNODE) {
-        cnt_wait(cc_cnt + tid, 1);
+        if (!win) cnt_wait(cc_cnt + tid, 1);
       }
 #ifdef WS_ON
       WS_PAT(stamp ? stamp + 2 : nullptr, 22, tid == 0); // (prologue probe) kv counters all seen
@@ -2326,8 +2460,10 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     int const need_tok = (SA_WAIT_NEEDED && !V4_TILE) ? (win ? (t + 1) : 0) : T;
     for (int _tt = 0; _tt < need_tok; ++_tt) cnt_wait(kv_cnt + _tt, 1);
     if constexpr (NC > 0 && CCNODE) {
-      // compressed rows of earlier tokens can appear in token t's list: keep the all-T cc wait
-      for (int _tt = 0; _tt < T; ++_tt) cnt_wait(cc_cnt + _tt, 1);
+      // compressed rows of earlier tokens can appear in token t's list: keep the all-T cc wait for !win
+      if (!win) {
+        for (int _tt = 0; _tt < T; ++_tt) cnt_wait(cc_cnt + _tt, 1);
+      }
     }
 #ifdef WS_ON
     WS_PAT(stamp ? stamp + 2 : nullptr, 22, true); // (prologue probe) kv counters all seen by thread 0
@@ -2394,7 +2530,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   if (tid < T) {
     cnt_wait(kv_cnt + tid, 1);
     if constexpr (NC > 0 && CCNODE) {
-      cnt_wait(cc_cnt + tid, 1);
+      if (!win) cnt_wait(cc_cnt + tid, 1);
     }
 #ifdef WS_ON
     WS_PAT(stamp ? stamp + 2 : nullptr, 22, tid == 0); // (prologue probe) kv counters all seen
@@ -2405,7 +2541,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);
     if constexpr (NC > 0 && CCNODE) {
       // same defect on the compressed side: row t reads compressed rows peers ckv_post wrote this launch
-      for (int _tt = 0; _tt < T; ++_tt) cnt_wait(cc_cnt + _tt, 1);
+      if (!win) {
+        for (int _tt = 0; _tt < T; ++_tt) cnt_wait(cc_cnt + _tt, 1);
+      }
     }
 #ifdef WS_ON
     WS_PAT(stamp ? stamp + 2 : nullptr, 22, true); // (prologue probe) kv counters all seen by thread 0
@@ -2435,9 +2573,15 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       } else if constexpr (V4) {
         sa_v4_load16(cache, wr[0], l, ks + (W - 1) * SA_QLD + 16 * l);
       } else {
+#if defined(KV_PLANE_DRAFT) && KV_PLANE_DRAFT
+        unsigned char const *row = sa_kv_data(cache, wr[0]);
+        uint4 const v = ld16_relaxed(row + 16 * l);
+        uint4 const sv = ld16_relaxed(sa_kv_scale(cache, wr[0]));
+#else
         unsigned char const *row = cache + (size_t)wr[0] * ROW;
         uint4 const v = ld16_relaxed(row + 16 * l);
         uint4 const sv = ld16_relaxed(row + D);
+#endif
         int const b = l / 2; // the scale byte
         uint32_t const sw = b < 4 ? sv.x : b < 8 ? sv.y : b < 12 ? sv.z : sv.w;
         sa_dequant16(
@@ -2613,9 +2757,15 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         } else if constexpr (V4) {
           sa_v4_load16(cache, wr[0], l, ks + (W - 1) * SA_QLD + 16 * l);
         } else {
+#if defined(KV_PLANE_DRAFT) && KV_PLANE_DRAFT
+          unsigned char const *row = sa_kv_data(cache, wr[0]);
+          uint4 const v = ld16_relaxed(row + 16 * l);
+          uint4 const sv = ld16_relaxed(sa_kv_scale(cache, wr[0]));
+#else
           unsigned char const *row = cache + (size_t)wr[0] * ROW;
           uint4 const v = ld16_relaxed(row + 16 * l);
           uint4 const sv = ld16_relaxed(row + D);
+#endif
           int const b = l / 2; // the scale byte
           uint32_t const sw = b < 4 ? sv.x : b < 8 ? sv.y : b < 12 ? sv.z : sv.w;
           sa_dequant16(
@@ -2645,6 +2795,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                                                (real ? NC / 128 : (NC > 0 ? 1 : 0)));
 #pragma unroll 1
     for (int pr = first; pr < npair; pr++) {
+      // (DRAFT_TAIL=5) pair 1 is the draft tail: 5 real keys, only keys 0..7 can hold a score; keys 8..127 are
+      // -inf (P=+0) and PV's only 16-key k-step is keys 0..15.
+      bool const tail1 = DRAFT_TAIL > 0 && pr > 0;
       if constexpr (!BF16K && DRAFT_TAIL == 0) {
         if (pr + 1 < npair) { // the next pair's rows: raw bytes into the
                               // staging area (cp.async: no registers held)
@@ -2691,8 +2844,29 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
             mbar_wait(su32(sm + SA_OFF_B) + 8 * (KW * w / 64), (pr - 1) & 1);
           }
         }
-        bool const tail_skip = DRAFT_TAIL > 0 && pr > 0 && KW * w >= DRAFT_TAIL;
-        if (sw && owns && (pr > 0 || KW * w + KW - 1 >= lo) && !tail_skip) {
+        bool const tail_skip = tail1 && KW * w >= DRAFT_TAIL;
+        if constexpr (DRAFT_TAIL > 0) {
+          if (tail1) {
+            // pair 1: warp 0 computes only the keys 0..7 n8 tile (1 mma + 1 x2 ldmatrix a k-step, 4x fewer
+            // mma than the generic 4-tile loop). Keys 8..31 are masked -inf (written by the softmax path
+            // below as NEG_INF), keys >=32 are never read.
+            if (w == 0) {
+              uint32_t const qa = su32(qs) + ((l & 15) * SA_QLD + (l >> 4) * 8) * 2;
+              uint32_t const kb =
+                  su32(ks) + (((l >> 4) * 8 + (l & 7)) * SA_QLD +
+                              ((l >> 3) & 1) * 8) *
+                                 2;
+#pragma unroll 8
+              for (int k = 0; k < D / 16; k++) {
+                uint32_t a[4], b[2];
+                sa_ldsm_x4(qa + k * 32, a);
+                sa_ldsm_x2(kb + (k * 16) * 2, b);
+                sa_mma(acc_s[0], a, b[0], b[1]);
+              }
+            }
+          }
+        }
+        if (!tail1 && sw && owns && (pr > 0 || KW * w + KW - 1 >= lo) && !tail_skip) {
           uint32_t const qa = su32(qs) + ((l & 15) * SA_QLD + (l >> 4) * 8) * 2;
           uint32_t const kb =
               su32(ks) + ((KW * w + (l >> 4) * 8 + (l & 7)) * SA_QLD +
@@ -2715,6 +2889,29 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           SA_DMARK(32) // (measurement: the dry pass, thread 0's warp's S tiles done)
         }
         float const scale = __int_as_float(SCALE_BITS);
+        if constexpr (DRAFT_TAIL > 0) {
+          if (tail1) {
+            // pair 1: only the keys 0..7 tile (j=0) is live; warp 0 stores it (rows < HL only at HL <= 8)
+            if (w == 0) {
+              int const li = 2 * qd;
+              bool v0 = li < DRAFT_TAIL && dr[li] >= 0;
+              bool v1 = li + 1 < DRAFT_TAIL && dr[li + 1] >= 0;
+#pragma unroll
+              for (int hh = 0; hh < 2; hh++) {
+                if constexpr (HL < SA_HPT) {
+                  if (gr + 8 * hh >= HL) {
+                    continue;
+                  }
+                }
+                float2 v;
+                v.x = v0 ? __fmul_rn(acc_s[0][2 * hh], scale) : NEG_INF;
+                v.y = v1 ? __fmul_rn(acc_s[0][2 * hh + 1], scale) : NEG_INF;
+                *reinterpret_cast<float2 *>(ss + (gr + 8 * hh) * SA_SLD + li) = v;
+              }
+            }
+          }
+        }
+        if (!tail1) {
 #pragma unroll
         for (int j = 0; j < NT; j++) {
           if (!sw) {
@@ -2736,11 +2933,19 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           }
 #pragma unroll
           for (int hh = 0; hh < 2; hh++) {
+            // (draft, HL < 16) rows past this task's heads are padding: their S is never read by a
+            // stored output (the softmax and the output epilogue below skip them too).
+            if constexpr (DRAFT_TAIL > 0 && HL < SA_HPT) {
+              if (gr + 8 * hh >= HL) {
+                continue;
+              }
+            }
             float2 v;
             v.x = v0 ? __fmul_rn(acc_s[j][2 * hh], scale) : NEG_INF;
             v.y = v1 ? __fmul_rn(acc_s[j][2 * hh + 1], scale) : NEG_INF;
             *reinterpret_cast<float2 *>(ss + (gr + 8 * hh) * SA_SLD + li) = v;
           }
+        }
         }
       }
 #endif
@@ -2767,18 +2972,45 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       {
         int const r = tid >> 4, b = (tid >> 3) & 1, wh = (tid >> 2) & 1;
         int const base = 64 * b + 32 * wh + 2 * qd;
+        // (draft, HL < 16, no split) each warp holds the two padding rows of a 32-row group once
+        // 2*SA_HL <= SA_HPT: its softmax is discarded (the output epilogue stores r < HL only), so a
+        // padding warp skips the whole block. Warp-uniform for the supported HL = 2, 4, 8.
+        constexpr bool SA_SM_SKIP = DRAFT_TAIL > 0 && !SPLIT && HL < SA_HPT && (HL % 2) == 0;
+        if (!SA_SM_SKIP || r < HL) {
+        // (DRAFT_TAIL pair1) only the 4 threads per head with b=0, wh=0 (base 0..6) hold live keys 0..7; the
+        // other 12 hold -inf and contribute mx = -inf / s = +0 to the same warp shuffles. Their S/P loads and
+        // stores are skipped; the active threads set the remaining 6 keys to NEG_INF (the same bit pattern the
+        // full S had) and keep the identical 8-value expf/sum order.
+        bool const sm_act = !tail1 || (b == 0 && wh == 0);
         float x[8];
+        float mx;
+        if (sm_act) {
+          if (tail1) {
+            float2 const v = *reinterpret_cast<float2 const *>(ss + r * SA_SLD + base);
+            x[0] = v.x;
+            x[4] = v.y;
 #pragma unroll
-        for (int k = 0; k < 4; k++) {
-          float2 const v =
-              *reinterpret_cast<float2 const *>(ss + r * SA_SLD + base + 8 * k);
-          x[k] = v.x;
-          x[4 + k] = v.y;
-        }
-        float mx = x[0];
+            for (int i = 1; i < 8; i++) {
+              if (i != 4) {
+                x[i] = NEG_INF;
+              }
+            }
+          } else {
 #pragma unroll
-        for (int i = 1; i < 8; i++) {
-          mx = fmaxf(mx, x[i]);
+            for (int k = 0; k < 4; k++) {
+              float2 const v =
+                  *reinterpret_cast<float2 const *>(ss + r * SA_SLD + base + 8 * k);
+              x[k] = v.x;
+              x[4 + k] = v.y;
+            }
+          }
+          mx = x[0];
+#pragma unroll
+          for (int i = 1; i < 8; i++) {
+            mx = fmaxf(mx, x[i]);
+          }
+        } else {
+          mx = NEG_INF;
         }
         for (int d = 1; d < 8; d <<= 1) { // the block's 8 threads of head r
           mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
@@ -2857,13 +3089,25 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         float const m1 = fmaxf(mr, b ? mo : mx), m2 = fmaxf(m1, b ? mx : mo);
         float const mb = b ? m2 : m1;
         float s = 0.f;
+        if (sm_act) {
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-          x[i] = expf(__fsub_rn(x[i], mb));
-          s = __fadd_rn(s, x[i]);
+          for (int i = 0; i < 8; i++) {
+            x[i] = expf(__fsub_rn(x[i], mb));
+            s = __fadd_rn(s, x[i]);
+          }
+        } else {
+          // pair-1 inactive threads: all 8 keys are -inf; the same expf/add result as the full loop (one expf)
+          float const xb = expf(__fsub_rn(NEG_INF, mb));
+#pragma unroll
+          for (int i = 0; i < 8; i++) {
+            s = __fadd_rn(s, xb);
+          }
         }
 #pragma unroll
         for (int k = 0; k < 4; k++) {
+          if (!sm_act || (tail1 && k >= 2)) { // pair 1: only P keys 0..15 are read (PV k=0)
+            continue;
+          }
           auto const hi = __floats2bfloat162_rn(x[k], x[4 + k]);
 #ifdef DSV41_SA_V4_SWAPAB_PV
           if constexpr (V4_TILE) {
@@ -2915,6 +3159,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                  t, g, r, p, lo, NC, npair, SPLIT ? 1 : 0, mr, sr, sum0, sum1, m1, m2, snk, sv[0], sv[7]);
         }
 #endif
+        }
       }
       __syncthreads();
 #ifdef WS_ON
@@ -2995,6 +3240,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                 2;
 #pragma unroll
         for (int blk = 0; blk < 2; blk++) {
+          if (tail1 && blk == 1) {
+            // pair 1: block 1 (keys 64..127) is all masked; m1 == m2 so sc1 == 1.0f exactly (a __fmul_rn by
+            // 1.0f is the identity) and the k>=1 steps are skipped by the loop condition below.
+            break;
+          }
           if constexpr (BF16K) { // rows 0 .. 63 read: the next pair's half 0
             if (blk == 1 && real && pr + 1 < npair) {
               asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -3253,6 +3503,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #pragma unroll 1
       for (int it = 0; it < 4; it++) {
         int const gq = (tid >> 2) + 64 * it, r = gq >> 4, gi = gq & 15;
+        // (draft, HL < 16) r = (tid >> 6) + 4*it is constant per warp and rises with it: once it
+        // reaches the task's heads, every remaining iteration is a padding row whose store was
+        // already gated by r < HL inside quant8. Break saves 3/4 of the epilogue at 4 heads.
+        if constexpr (DRAFT_TAIL > 0 && HL < SA_HPT) {
+          if (r >= HL) {
+            break;
+          }
+        }
         int const c = 32 * gi + 8 * q4;
         float4 const v0 = *reinterpret_cast<float4 const *>(os + r * SA_OSLD +
                                                             c),
@@ -3262,7 +3520,8 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         quant8(r, gi, x, rs[4 * r + 2], true);
       }
     } else if constexpr (WINDOW_CLUSTER) {
-      int const b0 = s * NB / NS, nb = NB / NS;
+      int b0, nb;
+      sa_tail_span(s, NB, NS, b0, nb);
       lb0 = b0;
       lnb = nb;
       if (real) {
@@ -3354,14 +3613,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                        >(cx, true, bs0, bs1);
       }
 #if SA_TAIL_COMPACT
-      lb0 = s * SA_TAIL_NB / NS;
-      lnb = (s + 1) * SA_TAIL_NB / NS - lb0;
+      sa_tail_span(s, SA_TAIL_NB, NS, lb0, lnb);
 #else
-      lb0 = s * NB / NS;
-      lnb = (s + 1) * NB / NS - lb0;
+      sa_tail_span(s, NB, NS, lb0, lnb);
 #endif
 #else
-      int const b0 = s * NB / NS, b1 = (s + 1) * NB / NS, nb = b1 - b0;
+      int b0, nb;
+      sa_tail_span(s, NB, NS, b0, nb);
+      int const b1 = b0 + nb;
       size_t const grp = (size_t)(t * G + g) * NS;
       float *const po = part + grp * (PART_ROWS * D);
       float *const fac = reinterpret_cast<float *>(sm + SA_OFF_Y); // [NS][16]
@@ -3660,10 +3919,13 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     // CTA's stores before it, not these; the next writers are the next
     // launch's): the other partials' share values this task polled, and q's
     // parts of its share (every split read them before its maxima)
-    int const b0 = s * NB / NS, nb = (s + 1) * NB / NS - b0, qq = tid >> 2;
+    int b0, nb;
+    sa_tail_span(s, NB, NS, b0, nb);
+    int const qq = tid >> 2;
 #if SA_TAIL_COMPACT
     if constexpr (SA_TAIL_COMPACT_ON) {
-      int const pb0 = s * SA_TAIL_NB / NS, pnb = (s + 1) * SA_TAIL_NB / NS - pb0;
+      int pb0, pnb;
+      sa_tail_span(s, SA_TAIL_NB, NS, pb0, pnb);
       if (!WINDOW_CLUSTER && qq < 4 * pnb) {
         float *const src = part + (size_t)(t * G + g) * NS * (SA_TAIL_PR * D) +
                            32 * (4 * pb0 + qq) + 8 * (tid & 3);
@@ -3688,9 +3950,12 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         }
       }
     }
-    float const *src = q + (size_t)t * N + (size_t)g * SA_HPT * D + 128 * b0;
-    for (int i = tid; i < QP * nb * 32; i += 256) {
-      int const pp = i / (nb * 32), v4 = i - pp * (nb * 32);
+    // q's share: this task's HL rows (NBL 128-column blocks, matching sa_q_parts' reads), balanced over the splits
+    int qb0, qnb;
+    sa_tail_span(s, NBL, NS, qb0, qnb);
+    float const *src = q + (size_t)t * N + (size_t)g * HL * D + 128 * qb0;
+    for (int i = tid; i < QP * qnb * 32; i += 256) {
+      int const pp = i / (qnb * 32), v4 = i - pp * (qnb * 32);
       rearm16(src + (size_t)pp * T * N + 4 * v4);
     }
   }
@@ -3829,6 +4094,7 @@ __device__ __noinline__ void sa_flashmla_fused(
   // Q staging aliases the raw KV tile, which is filled only after Q moves to TMEM.
   auto *qs = reinterpret_cast<__nv_bfloat16 *>(plan.u.kv.raw_quant[0].data());
   int const p = *pos;
+  sa_q_pad_zero<H, D>(qs);
   sa_q_parts<H, D, RD, QP, false>(q, freqs, qs, 0, 0, p, true);
   if (threadIdx.x == 0 && tb != 0) asm volatile("trap;");
   uint32_t const *index_ready = nullptr;

@@ -177,6 +177,13 @@ constexpr int IT_KEY_PINF = 0xFFFF; // above every bf16 key (a forced block)
 #define IT_SEL_VEC 0
 #endif
 
+// (H100 topk prep) IT_FILL_PIPE (default 1): split the vector fill into dry stand-ins and
+// the real 4-load pipeline (4 uint4 loads in flight before any use) and convert a 32-bit
+// word with it_key2; bit-exact keys.
+#ifndef IT_FILL_PIPE
+#define IT_FILL_PIPE 1
+#endif
+
 // one 32-bit word per 32 positions, per thread: a thread owns whole words, so no atomics
 __host__ __device__ constexpr int it_mask_words(int cap) {
   return 256 * (((cap + 255) / 256 + 31) / 32);
@@ -548,6 +555,23 @@ __device__ __forceinline__ void it_tmem_pass(unsigned char const *sb, bool real,
   fence_after();
 }
 
+// (H100 topk prep) IT_SEL_PRED (default 1): the second radix pass uses one predicated
+// shared-memory reduction atomic per key instead of a branch around atomicAdd; same
+// increments, same histogram bits.
+#ifndef IT_SEL_PRED
+#define IT_SEL_PRED 1
+#endif
+// predicated shared +1 at hist[key & 0xFF] when key >> 8 == prefix (hbase = su32(hist)).
+// The address is formed unconditionally and the increment is predicated in PTX.
+__device__ __forceinline__ void it_hist_add_low(uint32_t hbase, uint32_t key,
+                                                uint32_t prefix) {
+  uint32_t const addr = hbase + (key & 0xFFu) * 4u;
+  asm volatile("{\n\t.reg .pred p;\n\tsetp.eq.u32 p, %0, %1;\n\t"
+               "@p red.shared.add.u32 [%2], 1;\n\t}"
+               ::"r"(key >> 8), "r"(prefix), "r"(addr)
+               : "memory");
+}
+
 // the k-th largest (1 <= k <= n) of the n keys in shared memory: tk the
 // threshold key, gt the keys above it (k - gt of the keys equal to tk make k).
 // hist: 256 + 2 ints of shared memory. Every thread calls it (barriers)
@@ -565,6 +589,8 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
   for (int pass = 0; pass < 2; pass++) {
     hist[tid] = 0; // 256 threads, 256 bins
     __syncthreads();
+    uint32_t const hbase = su32(hist);
+    (void)hbase;
     if (IT_SEL_VEC || IT_TOPK_FAST) { // 8 keys a load; the tail is the same scalar loop
       uint4 const *const src = reinterpret_cast<uint4 const *>(keys);
       int const nw = n >> 3;
@@ -577,8 +603,14 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
           uint32_t const key = (wv[j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
           if (pass == 0) {
             atomicAdd(&hist[key >> 8], 1);
-          } else if ((key >> 8) == prefix) {
-            atomicAdd(&hist[key & 0xFFu], 1);
+          } else {
+#if IT_SEL_PRED
+            it_hist_add_low(hbase, key, prefix);
+#else
+            if ((key >> 8) == prefix) {
+              atomicAdd(&hist[key & 0xFFu], 1);
+            }
+#endif
           }
         }
       }
@@ -586,8 +618,14 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
         uint32_t const key = keys[i];
         if (pass == 0) {
           atomicAdd(&hist[key >> 8], 1);
-        } else if ((key >> 8) == prefix) {
-          atomicAdd(&hist[key & 0xFFu], 1);
+        } else {
+#if IT_SEL_PRED
+          it_hist_add_low(hbase, key, prefix);
+#else
+          if ((key >> 8) == prefix) {
+            atomicAdd(&hist[key & 0xFFu], 1);
+          }
+#endif
         }
       }
     } else {
@@ -595,8 +633,14 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
         uint32_t const key = keys[i];
         if (pass == 0) {
           atomicAdd(&hist[key >> 8], 1);
-        } else if ((key >> 8) == prefix) {
-          atomicAdd(&hist[key & 0xFFu], 1);
+        } else {
+#if IT_SEL_PRED
+          it_hist_add_low(hbase, key, prefix);
+#else
+          if ((key >> 8) == prefix) {
+            atomicAdd(&hist[key & 0xFFu], 1);
+          }
+#endif
         }
       }
     }
@@ -645,7 +689,13 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
 // position-ordered compaction of the selection: the keys above tk, and the
 // first `eq` (by position) of those equal to tk. Thread: a run of positions;
 // emit(i, j): position i is the j-th selected. Every thread calls it.
-template <class EMIT>
+// (H100 topk prep) IT_MASK_REG (default 1): the default compaction keeps a thread's
+// selected-bit mask in registers instead of a shared mask or a second key scan.
+#ifndef IT_MASK_REG
+#define IT_MASK_REG 1
+#endif
+
+template <int CAP = 32768, class EMIT>
 __device__ __forceinline__ void it_compact(uint16_t const *keys,
                                            int n,
                                            uint32_t tk,
@@ -750,6 +800,53 @@ __device__ __forceinline__ void it_compact(uint16_t const *keys,
 #endif
   int const per = (n + 255) / 256, lo = min(n, (int)threadIdx.x * per),
             hi = min(n, lo + per);
+#if IT_MASK_REG
+  // Bit (i - lo) is set for key >= tk, in a compile-time local array (registers,
+  // static word index: no local memory, shared mask or rotation). The count pass
+  // is the same unaligned LDS.U16 run (bank-conflict free); the emit walks only
+  // the set bits in ascending position order and rereads keys[i] only for the
+  // selected candidates to split > tk from the tie budget.
+  constexpr int PER_MAX = (CAP + 255) / 256;
+  constexpr int NW = (PER_MAX + 31) / 32;
+  uint32_t m[NW];
+  int ngt = 0, neq = 0;
+#pragma unroll
+  for (int w = 0; w < NW; w++) {
+    uint32_t bits = 0;
+    int const base = lo + (w << 5);
+    int const end = min(hi, base + 32);
+    for (int i = base; i < end; i++) {
+      uint32_t const key = keys[i];
+      bool const g = key > tk, e = key == tk;
+      ngt += g;
+      neq += e;
+      bits |= (uint32_t)(g | e) << (uint32_t)(i - base);
+    }
+    m[w] = bits;
+  }
+  int pg, pe;
+  it_scan2(ngt, neq, pg, pe, red);
+  IT_MARK(7)
+  int o = pg + min(pe, eq), es = pe;
+#pragma unroll
+  for (int w = 0; w < NW; w++) {
+    uint32_t bits = m[w];
+    int const base = lo + (w << 5);
+    while (bits) {
+      int const b = __ffs(bits) - 1;
+      bits &= bits - 1;
+      int const i = base + b;
+      if (keys[i] > tk) { // only >= tk is set: the other case is the tie
+        emit(i, o++);
+      } else {
+        if (es < eq) {
+          emit(i, o++);
+        }
+        es++;
+      }
+    }
+  }
+#else
   int ngt = 0, neq = 0;
   for (int i = lo; i < hi; i++) {
     uint32_t const key = keys[i];
@@ -766,6 +863,7 @@ __device__ __forceinline__ void it_compact(uint16_t const *keys,
       emit(i, o++);
     }
   }
+#endif
 }
 
 // (13.ar.198) Post-release candidate mask body. NOINLINE moves its register frame out of indexer_topk_task so the
@@ -810,7 +908,7 @@ __device__ __forceinline__ static void it_csrc_write_mask(uint16_t *keys, uint16
     uint32_t tk;
     int gt;
     it_select(bkeys, nb, kb, hist, tk, gt);
-    it_compact(bkeys, nb, tk, kb - gt, red, nullptr, [&](int b, int) {
+    it_compact<CAP>(bkeys, nb, tk, kb - gt, red, nullptr, [&](int b, int) {
       cb[b] = bkeys[b] != IT_KEY_NINF;
     });
   }
@@ -894,6 +992,40 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       unsigned char const *sb =
           reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
       if (IT_FILL_VEC || IT_TOPK_FAST) { // 16 B a load, no clobber (the loads pipeline), one 16-B store
+#if IT_FILL_PIPE
+        if (real) {
+          // four 16-B loads issued before any of their uses; it_key2 converts both bf16 of a word
+#pragma unroll 1
+          for (int i0 = 8 * tid; i0 < nd; i0 += 4 * 8 * 256) {
+            uint4 v[4];
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+              int const i = i0 + q * 8 * 256;
+              if (i < nd) {
+                v[q] = ld16_poll(sb + 2 * i);
+              }
+            }
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+              int const i = i0 + q * 8 * 256;
+              if (i < nd) {
+                uint32_t const wv[4] = {v[q].x, v[q].y, v[q].z, v[q].w};
+                *reinterpret_cast<uint4 *>(keys + i) =
+                    make_uint4(it_key2(wv[0]), it_key2(wv[1]), it_key2(wv[2]), it_key2(wv[3]));
+              }
+            }
+          }
+        } else {
+#pragma unroll 4
+          for (int i = 8 * tid; i < nd; i += 8 * 256) {
+            uint4 const v = make_uint4(i * 0x9E3779B9u, i * 0x85EBCA6Bu,
+                                       i * 0xC2B2AE35u, i * 0x27D4EB2Fu);
+            uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+            *reinterpret_cast<uint4 *>(keys + i) =
+                make_uint4(it_key2(wv[0]), it_key2(wv[1]), it_key2(wv[2]), it_key2(wv[3]));
+          }
+        }
+#else
 #pragma unroll 4
         for (int i = 8 * tid; i < nd; i += 8 * 256) {
           uint4 const v = real ? ld16_poll(sb + 2 * i)
@@ -910,6 +1042,7 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
           *reinterpret_cast<uint4 *>(keys + i) =
               make_uint4(p[0], p[1], p[2], p[3]);
         }
+#endif
       } else {
         for (int i = 8 * tid; i < nd; i += 8 * 256) {
           uint4 const v = real ? ld16_relaxed(sb + 2 * i)
@@ -918,10 +1051,11 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
                                             i * 0xC2B2AE35u,
                                             i * 0x27D4EB2Fu);
           uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+          uint32_t const kw[4] = {it_key2(wv[0]), it_key2(wv[1]),
+                                  it_key2(wv[2]), it_key2(wv[3])};
 #pragma unroll
           for (int j = 0; j < 8; j++) {
-            keys[i + j] =
-                (uint16_t)it_key((wv[j / 2] >> (16 * (j & 1))) & 0xFFFFu);
+            keys[i + j] = (uint16_t)(kw[j / 2] >> (16 * (j & 1)));
           }
         }
       }
@@ -938,7 +1072,7 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       if (real) {
         IT_MARK(4)
       }
-      it_compact(keys, nd, tk, kd - gt, red, imask, [&](int i, int j) {
+      it_compact<CAP>(keys, nd, tk, kd - gt, red, imask, [&](int i, int j) {
         if (real) {
           sel[j] = i;
         }
@@ -998,7 +1132,7 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       uint32_t tk;
       int gt;
       it_select(bkeys, nb2, kb2, hist, tk, gt);
-      it_compact(bkeys, nb2, tk, kb2 - gt, red, nullptr, [&](int b, int) {
+      it_compact<CAP>(bkeys, nb2, tk, kb2 - gt, red, nullptr, [&](int b, int) {
         cb2[b] = bkeys[b] != IT_KEY_NINF;
       });
     }
@@ -1322,7 +1456,7 @@ __device__ __forceinline__ void
           uint32_t tk2;
           int gt2;
           it_select(bkeys, nb, kb, lhist, tk2, gt2);
-          it_compact(bkeys, nb, tk2, kb - gt2, lhist + 260, nullptr, [&](int b, int) {
+          it_compact<CAP>(bkeys, nb, tk2, kb - gt2, lhist + 260, nullptr, [&](int b, int) {
             cb[b] = bkeys[b] != IT_KEY_NINF;
           });
         }

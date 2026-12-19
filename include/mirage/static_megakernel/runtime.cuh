@@ -749,6 +749,20 @@ __device__ __forceinline__ uint32_t hop_ld_u32(uint32_t a) {
   asm volatile("ld.shared.b32 %0, [%1];" : "=r"(v) : "r"(a));
   return v;
 }
+// gemm_fp8 weight/activation fragments: one 16-B chunk a row of 8 b16 words
+// per 8-row matrix; x4 serves the 4 A words of an m16 tile, x2 the two B
+// words of a K 32 chunk (lanes 16..31's B addresses are ignored by ldmatrix).
+__device__ __forceinline__ void hop_ldsm_x4(uint32_t a, uint32_t (&r)[4]) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, "
+               "[%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(a));
+}
+__device__ __forceinline__ void hop_ldsm_x2(uint32_t a, uint32_t (&r)[2]) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+               : "=r"(r[0]), "=r"(r[1])
+               : "r"(a));
+}
 __device__ __forceinline__ uint32_t hop_ld_u16(uint32_t a) {
   uint16_t v;
   asm volatile("ld.shared.u16 %0, [%1];" : "=h"(v) : "r"(a));
@@ -821,29 +835,32 @@ __device__ __forceinline__ uint32_t hop_e8m0_bf16x2(uint32_t sbyte) {
   uint32_t const v = (sbyte << 7) & 0x7F80u;
   return v | (v << 16);
 }
+// e2m1 magnitude of |x| from its bits (ab = bits & 0x7fffffff): the same
+// thresholds and ties-to-even as the nested if/else (0.25 -> 0, 0.75 -> 2,
+// 1.25 -> 2, 1.75 -> 4, 2.5 -> 4, 3.5 -> 6, 5 -> 6); NaN (ab > inf) -> 7.
+__device__ __forceinline__ uint32_t hop_e2m1_quant_mag(uint32_t ab) {
+  float const a = __uint_as_float(ab);
+  uint32_t const m = (uint32_t)(a > 0.25f) + (uint32_t)(a >= 0.75f) +
+                     (uint32_t)(a > 1.25f) + (uint32_t)(a >= 1.75f) +
+                     (uint32_t)(a > 2.5f) + (uint32_t)(a >= 3.5f) +
+                     (uint32_t)(a > 5.0f);
+  return ab > 0x7F800000u ? 7u : m;
+}
 // e2m1 quantize one float (round to nearest even, satfinite to +-6) -> nibble
 __device__ __forceinline__ uint32_t hop_e2m1_quant(float x) {
-  uint32_t const sgn = (__float_as_uint(x) >> 28) & 8u;
-  float const a = fabsf(x);
-  uint32_t m;
-  if (a <= 0.25f) {
-    m = 0;
-  } else if (a < 0.75f) {
-    m = 1;
-  } else if (a <= 1.25f) {
-    m = 2;
-  } else if (a < 1.75f) {
-    m = 3;
-  } else if (a <= 2.5f) {
-    m = 4;
-  } else if (a < 3.5f) {
-    m = 5;
-  } else if (a <= 5.0f) {
-    m = 6;
-  } else {
-    m = 7;
-  }
-  return sgn | m;
+  uint32_t const ux = __float_as_uint(x);
+  return ((ux >> 28) & 8u) | hop_e2m1_quant_mag(ux & 0x7FFFFFFFu);
+}
+// x / s (s > 0, r = __frcp_rn(s)) quantized: gq_div is the correctly rounded
+// quotient; the nibble's sign is x's, since x / s has x's sign (gq_div
+// returns +0 for a -0 input). Validated over all 65536 bf16 x and the 126
+// nonzero positive e4m3 scales: 0 nibble mismatches (including overflow/inf/NaN
+// which both map to magnitude 7).
+__device__ __forceinline__ uint32_t
+    hop_e2m1_quant_div(float x, float s, float r) {
+  uint32_t const qb = __float_as_uint(gq_div(x, s, r));
+  return ((__float_as_uint(x) >> 28) & 8u) |
+         hop_e2m1_quant_mag(qb & 0x7FFFFFFFu);
 }
 // one packed byte: the two floats -> low nibble (lo) / high nibble (hi)
 __device__ __forceinline__ uint32_t hop_e2m1x2(float lo, float hi) {
@@ -942,6 +959,34 @@ __device__ __forceinline__ void hop_store_acc(uint32_t base, int iss, int a,
     int const r = row0 + m * 16 + gid;
     uint32_t const p0 = off0 + (uint32_t)(r * TW + 2 * tig) * 4u;
     uint32_t const p1 = off0 + (uint32_t)((r + 8) * TW + 2 * tig) * 4u;
+    asm volatile("st.shared.v2.f32 [%0], {%1, %2};" ::"r"(p0), "f"(acc[m][0]),
+                 "f"(acc[m][1])
+                 : "memory");
+    asm volatile("st.shared.v2.f32 [%0], {%1, %2};" ::"r"(p1), "f"(acc[m][2]),
+                 "f"(acc[m][3])
+                 : "memory");
+  }
+}
+// gemm_fp8's accumulator scratch layout (TW = 8): each 32-B row is two 16-B
+// chunks (cols 0..3 / 4..7) stored at row*32 + ((c ^ s) << 4), s = (row >> 2)
+// & 1. The issuer's STS.64 stores (s = (gid >> 2) & 1 = (lane >> 4) & 1 for a
+// row0 multiple of 8) and the epilogue's LDS.128 readers are conflict-free.
+template <int MT>
+__device__ __forceinline__ void hop_store_acc8(uint32_t base, int iss, int a,
+                                               float const (&acc)[MT][4],
+                                               int row0 = 0) {
+  int const lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+  int const s = (lane >> 4) & 1;
+  uint32_t const off0 =
+      base + ((uint32_t)HOP_ACC_OFF +
+              (uint32_t)((iss * ACC_STAGES + a) * 128 * TW * 4));
+  uint32_t const col =
+      (((uint32_t)((tig >> 1) ^ s)) << 4) + 8u * (uint32_t)(tig & 1);
+#pragma unroll
+  for (int m = 0; m < MT; m++) {
+    int const r = row0 + m * 16 + gid;
+    uint32_t const p0 = off0 + (uint32_t)(r * (TW * 4)) + col;
+    uint32_t const p1 = p0 + (uint32_t)(8 * TW * 4);
     asm volatile("st.shared.v2.f32 [%0], {%1, %2};" ::"r"(p0), "f"(acc[m][0]),
                  "f"(acc[m][1])
                  : "memory");
@@ -1532,12 +1577,12 @@ __device__ __forceinline__ void prefetch_tmap(void const *m) {
 // (T fp32 each: ticks 0..3 of issuer 0, then of issuer 1, 8 T columns in all).
 // timing build: *stamp = when the job's first stage has landed
 template <int ROWS = 128>
-__device__ __forceinline__ void issue_job(TileJob const &j,
-                                          uint32_t base,
-                                          uint32_t tb,
-                                          int iss,
-                                          int &g,
-                                          int a STAGE_STAMP_PARAM) {
+__device__ __forceinline__ int issue_job(TileJob const &j,
+                                         uint32_t base,
+                                         uint32_t tb,
+                                         int iss,
+                                         int g,
+                                         int a STAGE_STAMP_PARAM) {
 #if STATIC_HOPPER
   // whole warp (all 32 lanes call it): mma.sync bf16, 128-B swizzled tiles
   constexpr int MT = ROWS / 16;
@@ -1622,6 +1667,7 @@ __device__ __forceinline__ void issue_job(TileJob const &j,
   tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: every job gives both
                                    // issuers at least one stage / piece
 #endif
+  return g;
 }
 
 // the TMEM column of issue_job_warp's first weight-scale slot: 232, between the
@@ -1636,12 +1682,12 @@ constexpr int TM_W13_SF = T == 64 ? 256 : 232;
 // copy never overwrites the slot the previous piece's MMAs read; z_q's scales
 // from sfb_base
 template <bool TRIM = false, uint32_t TRIM_M_MASK = 0xFFFFFFFFu>
-__device__ __forceinline__ void
+__device__ __forceinline__ int
     issue_job_warp(TileJob const &j,
                    uint32_t base,
                    uint32_t tb,
                    int iss,
-                   int &g,
+                   int g,
                    int a,
                    int mh,
                    uint32_t sfb_base STAGE_STAMP_PARAM) {
@@ -1761,6 +1807,7 @@ __device__ __forceinline__ void
                                      // issuers at least one stage / piece
   }
 #endif
+  return g;
 }
 
 // epilogue (warps 2..5, 128 threads): wait for accumulator stage a, add the two
@@ -1833,6 +1880,46 @@ __device__ __forceinline__ void hop_read_acc_row(int a, int row, float (&v)[TW])
   for (int t = 0; t < TW; t++) {
     v[t] = s0[row * TW + t] + s1[row * TW + t];
   }
+}
+// the matching vector reader of hop_store_acc8 (base is the shared window):
+// physical chunk s holds logical cols 0..3, chunk 1 - s cols 4..7; two
+// conflict-free LDS.128 per issuer per row (GW: TW = 8, asserted in config).
+__device__ __forceinline__ void hop_read_acc_row8(uint32_t base, int a, int row,
+                                                  float (&v)[TW]) {
+  int const s = (row >> 2) & 1;
+  uint32_t const off0 =
+      base + ((uint32_t)HOP_ACC_OFF +
+              (uint32_t)((0 * ACC_STAGES + a) * 128 * TW * 4));
+  uint32_t const off1 =
+      base + ((uint32_t)HOP_ACC_OFF +
+              (uint32_t)((1 * ACC_STAGES + a) * 128 * TW * 4));
+  uint32_t const rowa = (uint32_t)(row * (TW * 4)) + (uint32_t)(s * 16);
+  uint32_t const rowb = (uint32_t)(row * (TW * 4)) + (uint32_t)((1 - s) * 16);
+  float4 x0, y0, x1, y1;
+  asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];"
+               : "=f"(x0.x), "=f"(x0.y), "=f"(x0.z), "=f"(x0.w)
+               : "r"(off0 + rowa)
+               : "memory");
+  asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];"
+               : "=f"(y0.x), "=f"(y0.y), "=f"(y0.z), "=f"(y0.w)
+               : "r"(off1 + rowa)
+               : "memory");
+  asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];"
+               : "=f"(x1.x), "=f"(x1.y), "=f"(x1.z), "=f"(x1.w)
+               : "r"(off0 + rowb)
+               : "memory");
+  asm volatile("ld.shared.v4.f32 {%0, %1, %2, %3}, [%4];"
+               : "=f"(y1.x), "=f"(y1.y), "=f"(y1.z), "=f"(y1.w)
+               : "r"(off1 + rowb)
+               : "memory");
+  v[0] = x0.x + y0.x;
+  v[1] = x0.y + y0.y;
+  v[2] = x0.z + y0.z;
+  v[3] = x0.w + y0.w;
+  v[4] = x1.x + y1.x;
+  v[5] = x1.y + y1.y;
+  v[6] = x1.z + y1.z;
+  v[7] = x1.w + y1.w;
 }
 __device__ __forceinline__ void hop_arrive_acc_empty2(int a) {
   mbar_arrive(rt.acc_empty0 + 8 * a);

@@ -38,6 +38,11 @@ class DraftStageGraph:
         # DSV41_HEAD_SIDE_STREAM=1: replay the draft head graph on its own stream so it overlaps the
         # post-verify graph (proj/writers); the main stream waits its event before the tail graph.
         self._head_side=os.environ.get("DSV41_HEAD_SIDE_STREAM","0")=="1"
+        # DSV41_HEAD_COPY_IN_GRAPH=1: capture the head's two pinned H2D copies inside the head graph
+        # (DraftHead.launch's !_side_copy path) instead of two eager torch .copy_() calls on a side
+        # stream before the replay.  Same values, same streams' order; removes ~10-15 us host dispatch
+        # from the post-replay -> head/tail host path (measured ~35 us in nsys).
+        self._head_copy_in_graph=os.environ.get("DSV41_HEAD_COPY_IN_GRAPH","0")=="1"
         self.head_stream=torch.cuda.Stream(device=device) if self._head_side else None
         self._head_ev=torch.cuda.Event() if self._head_side else None
         torch.cuda.synchronize(device)
@@ -97,6 +102,8 @@ class DraftStageGraph:
         if not prepared:
             self.x.copy_(x);self.R.view_as(R).copy_(R)
         if head is not None:
+            if _dh_side and self._head_copy_in_graph:
+                _hobj._copy_in_graph = True
             if getattr(self,"head_graph",None) is None:
                 from dsv41_static_layer import set_launch_stream
                 set_launch_stream();head();torch.cuda.synchronize(self.device)
@@ -104,7 +111,7 @@ class DraftStageGraph:
                 with torch.cuda.graph(self.head_graph):
                     set_launch_stream();head()
                 torch.cuda.synchronize(self.device)
-            if _dh_side:
+            if _dh_side and not self._head_copy_in_graph:
                 _sev = _hobj.side_copy()
                 if self._head_side:
                     hs = self.head_stream
@@ -116,6 +123,12 @@ class DraftStageGraph:
                 else:
                     torch.cuda.current_stream(self.device).wait_event(_sev)
                     self.head_graph.replay()
+            elif _dh_side and self._head_copy_in_graph and self._head_side:
+                hs = self.head_stream
+                with torch.cuda.stream(hs):
+                    self.head_graph.replay()
+                self._head_ev.record(hs)
+                torch.cuda.current_stream(self.device).wait_event(self._head_ev)
             else:
                 self.head_graph.replay()
             head=None
@@ -257,7 +270,7 @@ class DraftHead:
                 self._dh_plan = DraftHeadTables(self.stage, self.pos, self.atts, self.pk.ids,
                                                 self.prep.pos, self.pre.anchor, self.pre.plen,
                                                 self.T, self.W, self.NOISE)
-            _side_copy = self._side_copy_on
+            _side_copy = self._side_copy_on and not getattr(self, "_copy_in_graph", False)
             if not _side_copy:
                 self.stage.copy_(self.pin, non_blocking=True)
             self._dh_plan.launch()

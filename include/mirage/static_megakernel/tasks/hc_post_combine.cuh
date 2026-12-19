@@ -300,12 +300,6 @@ __device__ HC_TASK_INLINE void
       g.rv + SOFF + rg_set() + ((size_t)t * H + (size_t)q * COLS) * ELEM_BYTES;
 #if defined(I1C_HCP) && HCP_EPI_EARLY
   uint4 ru[HC]; // (HCP_EPI_EARLY) R here, as the other kernels hold it: its partial sums are formed before the wait
-  if (v < NV) {
-#pragma unroll
-    for (int i = 0; i < HC; i++) {
-      ru[i] = *reinterpret_cast<uint4 const *>(res + ((size_t)t * HC + i) * H + c);
-    }
-  }
 #endif
 #ifdef I1C_HCP
   // I1c (11-19; -DI1C_HCP, the index layers' attention kernels only: their
@@ -325,16 +319,6 @@ __device__ HC_TASK_INLINE void
   }
 #else
   uint4 ru[HC], gm = {};
-  if (v < NV) {
-#pragma unroll
-    for (int i = 0; i < HC; i++) {
-      ru[i] =
-          *reinterpret_cast<uint4 const *>(res + ((size_t)t * HC + i) * H + c);
-    }
-    if constexpr (NORM) {
-      gm = __ldg(reinterpret_cast<uint4 const *>(gamma + c));
-    }
-  }
 #endif
   __shared__ float coef_s[HC_COEF];
   __shared__ float red_s[8];
@@ -378,6 +362,21 @@ __device__ HC_TASK_INLINE void
   if (v < 2 * HC + CB) {
     coef_s[v] = real ? coef[(size_t)t * HC_COEF + v] : 0.f;
   }
+#ifndef I1C_HCP
+  // (FUSE) the residual R (a.streams_out) is written by the attention sublayer's post in THIS kernel.
+  // Load it only after the coef_cnt acquire wait above: loading it before the wait reads the stale
+  // (0xFF / previous-step) residual -- release/acquire only orders stores before the wait's loads.
+  if (v < NV) {
+#pragma unroll
+    for (int i = 0; i < HC; i++) {
+      ru[i] =
+          *reinterpret_cast<uint4 const *>(res + ((size_t)t * HC + i) * H + c);
+    }
+    if constexpr (NORM) {
+      gm = __ldg(reinterpret_cast<uint4 const *>(gamma + c));
+    }
+  }
+#endif
   __syncthreads();
 #ifdef WS_ON
   WS_AT(1, threadIdx.x == 0) // wait-split: the coefficients in shared memory (the own sums that need no mailbox follow)
@@ -393,17 +392,18 @@ __device__ HC_TASK_INLINE void
   float yb[8];
 #endif
   if (v < NV) {
-    float pre[HC], post[HC], comb[HC][HC];
+#if HCP_EPI_EARLY
+    // Only the combine weights are needed before the poll to form ea; pre and
+    // post are read from coef_s after it, so they are not live across the
+    // mailbox poll (where the 8 uint4 loads and ea otherwise spilled).
+    float comb[HC][HC];
 #pragma unroll
     for (int j = 0; j < HC; j++) {
-      pre[j] = coef_s[j];
-      post[j] = coef_s[HC + j];
 #pragma unroll
       for (int i = 0; i < HC; i++) {
         comb[i][j] = coef_s[2 * HC + i * HC + j];
       }
     }
-#if HCP_EPI_EARLY
     float ea[HC][8];
 #pragma unroll
     for (int j = 0; j < HC; j++) {
@@ -438,7 +438,7 @@ __device__ HC_TASK_INLINE void
         if (g.rank == 0 && t == 0 && v == 0 && c == 0) {
           printf("[hop-land] sum=%08x,%08x,%08x coef=%08x,%08x off=%llu\n",
                  __float_as_uint(s[0]), __float_as_uint(s[1]), __float_as_uint(s[2]),
-                 __float_as_uint(pre[0]), __float_as_uint(post[0]), (unsigned long long)SOFF);
+                 __float_as_uint(coef_s[0]), __float_as_uint(coef_s[HC]), (unsigned long long)SOFF);
         }
       }
 #endif
@@ -534,6 +534,25 @@ __device__ HC_TASK_INLINE void
       }
     }
 #else
+    // pre, post and comb are only needed here (after the poll): reading them
+    // after the wait keeps them out of the poll loop's live registers. The
+    // values are the same coef_s reads as before.
+    float pre[HC], post[HC];
+#pragma unroll
+    for (int j = 0; j < HC; j++) {
+      pre[j] = coef_s[j];
+      post[j] = coef_s[HC + j];
+    }
+#if !HCP_EPI_EARLY
+    float comb[HC][HC];
+#pragma unroll
+    for (int j = 0; j < HC; j++) {
+#pragma unroll
+      for (int i = 0; i < HC; i++) {
+        comb[i][j] = coef_s[2 * HC + i * HC + j];
+      }
+    }
+#endif
 #pragma unroll
     for (int j = 0; j < HC; j++) {
       uint4 ou;
@@ -1110,6 +1129,12 @@ __device__ __forceinline__ void run_hc_post_combine(
   constexpr int CLUSTER_WIDTH = param_or0<PARAMS, 4>();
   constexpr int DATA_RANKS = param_or0<PARAMS, 5>();
   constexpr int Q = CLUSTER_WIDTH == 0 ? SELF::x : (DATA_RANKS == 0 ? 4 : DATA_RANKS);
+  // (FUSE) wait directly on the residual producer (the attention sublayer's post in a fused kernel);
+  // its release/acquisition orders the residual stores before the loads below.
+  if constexpr (RES::counter >= 0 && RES::x > 0) {
+    if (threadIdx.x == 0) cnt_wait(cnt_now(g) + RES::counter, RES::x * RES::y * RES::z);
+    __syncthreads();
+  }
   static_assert(CLUSTER_WIDTH == 0 || Q != 5 || H == 5120,
                 "five-part mHC uses the Mega H5120 partition");
   static_assert(CLUSTER_WIDTH == 0 ||

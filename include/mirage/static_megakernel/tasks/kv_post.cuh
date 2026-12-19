@@ -182,12 +182,21 @@ __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
       amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
     }
     int const ex = xq_exponent(amax);
+#if defined(KV_PLANE_DRAFT) && KV_PLANE_DRAFT
+    unsigned char *row = cache + (size_t)loc_t * D;
+    unsigned char *sfrow = cache + (size_t)KVP_PLANE_SF_OFF + (size_t)loc_t * KVP_PLANE_SF_BYTES;
+#else
     unsigned char *row = cache + (size_t)loc_t * (D + D / 32);
+#endif
     *reinterpret_cast<uint2 *>(row + c) =
         make_uint2(xq_pack4(y, ex), xq_pack4(y + 4, ex));
     uint32_t const s4 = xq_scale_word<16>(ex); // 16 threads = 4 groups
     if ((l & 15) == 0) {
+#if defined(KV_PLANE_DRAFT) && KV_PLANE_DRAFT
+      *reinterpret_cast<uint32_t *>(sfrow + c / 32) = s4; // groups c / 32 ..
+#else
       *reinterpret_cast<uint32_t *>(row + D + c / 32) = s4; // groups c / 32 ..
+#endif
     }
     }
 #ifdef WS_ON

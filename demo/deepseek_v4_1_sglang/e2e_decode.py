@@ -402,16 +402,22 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS or FUSE:   # (13.ar.109) the fused launch
             and os.environ.get("DSV41_WO_B_NOP", "0") == "0"):
         raise SystemExit("Mega decode chain requires native KV, B=1 TP8, CUDA Graph and in-kernel mHC")
     sm_count = torch.cuda.get_device_properties(LOCAL).multi_processor_count
-    parity = os.environ.get("DSV41_MEGA_PARITY_WIP", "0") == "1"
-    wob_cluster = os.environ.get("DSV41_WOB_CLUSTER", "2" if parity or MEGA_PROJECTION_SLOTS else "1")
-    hcp_cluster = os.environ.get("DSV41_ATTN_HCP_CLUSTER", "1")
+    # Hopper (sm90) fused T>1: the B300 fused path forces raw-BF16/V4-KV attention
+    # (T==1-only asserts, 13.ar.442/445/446) and the parity macros MEGA_ROUTE /
+    # MEGA_W13_PACK (static_assert-excluded under STATIC_HOPPER, swiglu_moe_experts.cuh:735,1673).
+    # Keep the validated legacy path (528-B KV, e4m3 wo_a, BF16 mailbox) and no cluster.
+    _hopper_fuse = (torch.cuda.get_device_capability(LOCAL)[0] == 9 and FUSE
+                    and not MEGA_GRAPH_SLOTS and not MEGA_PROJECTION_SLOTS)
+    parity = os.environ.get("DSV41_MEGA_PARITY_WIP", "0") == "1" and not _hopper_fuse
+    wob_cluster = os.environ.get("DSV41_WOB_CLUSTER", "0" if _hopper_fuse else ("2" if parity or MEGA_PROJECTION_SLOTS else "1"))
+    hcp_cluster = os.environ.get("DSV41_ATTN_HCP_CLUSTER", "0" if _hopper_fuse else "1")
+    woa_cluster = os.environ.get("DSV41_WOA_CLUSTER", "0" if _hopper_fuse else "1")
     # The attention slot reserves room for the measured 120-CTA resident grid on B300.
     # Only the fused launch shares this reservation with MoE.
     attn_default = 28 if MEGA_GRAPH_SLOTS and sm_count == 148 else 0
     free_sms = int(os.environ.get("STATIC_FREE_SMS_ATTN", attn_default))
     if FUSE:
         free_sms = max(free_sms, int(os.environ.get("STATIC_FREE_SMS_MOE", 0)))
-    woa_cluster = os.environ.get("DSV41_WOA_CLUSTER", "1")
     cluster_w = 8 if (SA_MEGA_DSM or woa_cluster == "1" or wob_cluster in ("1", "2") or hcp_cluster == "1") else 1
     sms = (sm_count - free_sms) // cluster_w * cluster_w
     min_sms = 80 if SA_MEGA_DSM else 72
@@ -440,7 +446,7 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS or FUSE:   # (13.ar.109) the fused launch
     _swg = os.environ.get("DSV41_SWIGLU_COARSE", "5")
     if _swg != "0" and not any(_t.startswith("-DSTATIC_SWIGLU_") for _t in os.environ.get("DSV41_STATIC_FLAGS", "").split()):
         os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + f" -DSTATIC_SWIGLU_COARSE={_swg}").strip()
-    os.environ.update({
+    _mega_env = {
         "STATIC_FREE_SMS_ATTN": str(sm_count - sms),
         "DSV41_SA_LOCAL_SOFTMAX": "1",
         "DSV41_SA_WINDOW64": "1",
@@ -471,7 +477,17 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS or FUSE:   # (13.ar.109) the fused launch
         "WO_B_PARTS": os.environ.get("WO_B_PARTS", "4" if wob_cluster == "2" else "2"),
         "DSV41_ATTN_HOP_EPILOGUE": "1",
         "DSV41_MOE_FP32_MAILBOX": "1",
-    })
+    }
+    if _hopper_fuse:
+        for _k in ("DSV41_SA_LOCAL_SOFTMAX", "DSV41_SA_WINDOW64", "DSV41_SA_WINDOW64_CLUSTER",
+                   "DSV41_SA_FLASHMLA_FUSED", "DSV41_WO_A_BF16", "DSV41_WO_A_MX_EPILOGUE",
+                   "SA_DRY", "DSV41_WOA_INVERSE_ROPE", "DSV41_WOA_SHARE_READY", "DSV41_WOB_STAGE_READY",
+                   "DSV41_WO_B_WARP_MXFP8", "DSV41_ATTN_HOP_EPILOGUE", "DSV41_MOE_FP32_MAILBOX"):
+            _mega_env.pop(_k, None)
+        _mega_env["TOPK_SM_EXCL"] = os.environ.get("TOPK_SM_EXCL", "1")
+        _mega_env["WO_B_PARTS"] = os.environ.get("WO_B_PARTS", "2")
+        log("[fuse] Hopper fused T>1: legacy 528-B KV / e4m3 wo_a env, parity/mega defines off")
+    os.environ.update(_mega_env)
     # (13.ar.477) the fused T=6 build on the pre-mxfp8 wo_a path: see the switch's note
     _legacy_woa = os.environ.get("DSV41_FORCE_LEGACY_WOA", "0") == "1"
     if _legacy_woa:
@@ -550,11 +566,12 @@ if MEGA_FUSE_CHAIN or MEGA_GRAPH_SLOTS or FUSE:   # (13.ar.109) the fused launch
         _mega_defines.add("DSV41_MOE_MEGA_GEMM2_PIPE")
     else:
         _flags_to_remove.add("DSV41_MOE_MEGA_GEMM2_PIPE")
-    os.environ["DSV41_STATIC_FLAGS"] = " ".join(
-        [flag for flag in _flags if not (flag.startswith("-D") and
-                                         flag[2:].split("=", 1)[0] in (_mega_defines | _flags_to_remove))]
-        + [f"-D{name}=1" for name in sorted(_mega_defines)]
-    )
+    if not _hopper_fuse:
+        os.environ["DSV41_STATIC_FLAGS"] = " ".join(
+            [flag for flag in _flags if not (flag.startswith("-D") and
+                                             flag[2:].split("=", 1)[0] in (_mega_defines | _flags_to_remove))]
+            + [f"-D{name}=1" for name in sorted(_mega_defines)]
+        )
 
 if SA_MEGA_DSM:
     if not MHC or HOP_ON or WO_B_LL or os.environ.get("DSV41_NO_ATTN_POST", "0") != "0" or os.environ.get("DSV41_WO_B_NOP", "0") != "0":
@@ -1422,6 +1439,19 @@ for L in range(a.layers):
                     if globals().get("DRAFT_SMALL_GRID"):
                         # DSV41_SPEC_DRAFT_SMALL_GRID: the five-row stages cannot take these T rows; the six-row prefix-KV
                         # writers rebuild the ring from the same rows, positions and ring locations (their tables: the stand-ins)
+                        if getattr(_DRAFT_KV_WRITERS, "fused", False):
+                            if _st == 0:
+                                for _dt in _DRAFT_KV_TABLES:
+                                    _dt.tables_shared = True
+                                    _dt.w["positions"].copy_(_pos)
+                                    _dt.w["window_loc"].copy_(torch.tensor(_loc, dtype=torch.int32, device=dev))
+                                _wtr = _DRAFT_KV_WRITERS
+                                _wtr.sk.reset_state_mode(torch.cuda.current_stream().cuda_stream, 0)
+                                _wtr.run(_xf, _pos)
+                                torch.cuda.synchronize(dev)
+                                _dsect()
+                                _sync()
+                            continue
                         _dt = _DRAFT_KV_TABLES[_st]
                         _dt.tables_shared = True
                         _dt.w["positions"].copy_(_pos)
@@ -1486,10 +1516,17 @@ for L in range(a.layers):
                          if globals().get("DRAFT_SMALL_GRID") else
                          "[draft-kv-writer] tables decoupled: the %d writers use six-row stand-ins (T=%d); DraftHead owns the stage tables")
                         % (len(_DRAFT_KV_TABLES), _DRAFT_KV_TABLES[0].T))
-            for _st, _d in enumerate(_DRAFT_KV_TABLES):
-                _DRAFT_KV_WRITERS.append(DraftKvWriter(_d, os.path.join(a.out,"draft_kv_writer","rank%d" % RANK,"stage%d" % _st), dev))
+            if (_draft_kv_mode == "writer" and len(_DRAFT_KV_TABLES) == 3
+                    and os.environ.get("DSV41_DRAFT_KV_WRITER_FUSED", "0") == "1"):
+                from draft_kv_writer import FusedDraftKvWriter
+                _DRAFT_KV_WRITERS = FusedDraftKvWriter(
+                    _DRAFT_KV_TABLES, os.path.join(a.out, "draft_kv_writer", "rank%d" % RANK, "fused"), dev)
+            else:
+                for _st, _d in enumerate(_DRAFT_KV_TABLES):
+                    _DRAFT_KV_WRITERS.append(DraftKvWriter(_d, os.path.join(a.out,"draft_kv_writer","rank%d" % RANK,"stage%d" % _st), dev))
             if RANK == 0:
-                log("[draft-kv-writer] exact projection grids %s" % [w.grid_contract for w in _DRAFT_KV_WRITERS])
+                log("[draft-kv-writer] exact projection grids %s%s" % ([w.grid_contract for w in _DRAFT_KV_WRITERS],
+                                                                      " (fused 3-writer module)" if getattr(_DRAFT_KV_WRITERS, "fused", False) else ""))
 
         def _draft_prefix_kv(_P, _rows):
             """(13.ar.296) the accepted rows' prefix KV: main_x from the target layers' INPUT streams, fed through
@@ -2098,6 +2135,12 @@ if FUSE:
             fl._finalize()
         log(f"loaded {len(fused)} fused layers (queued {_tq:.1f} s, total {(time.perf_counter() - t0) / 60:.1f} min)")
     log(f"built {len(fused)} fused layers in {(time.perf_counter() - t0) / 60:.1f} min on rank {RANK}")
+    # (FUSE) StaticFusedLayer builds a fresh kernel and does not inherit StaticAttn's eg_kv_mc rebind (the
+    # gathered-key multicast address). Without it allreduce_send pushes the Engram kv into the stand-in
+    # zeros tensor and engram_gate spins forever on 0xFF (L0/L13): bind it here from EG_KV.
+    for _L in range(len(fused)):
+        if _L in EG_KV:
+            fused[_L]._rb("a.eg_kv_mc", EG_KV[_L][2])
 
 if a.build_only:
     torch.cuda.synchronize()
@@ -3214,7 +3257,7 @@ _RESET_WAIT_LATE = os.environ.get("DSV41_RESET_WAIT_LATE", "0") == "1"
 _RESET_ACTIVE = {"enabled": False, "init": False, "next_set": 0, "checked": 0, "disabled": ""}
 _RESET_ENTRY_STRUCT = None
 _RESET_EXCHANGE_BYTES = (491520, 1560576)        # y_sent, head_sent (T = 6 target build)
-_RESET_EXCHANGE_SET_BYTES = (495616, 2056192)    # STATIC_EXCHANGE_SET: y_sent only / y_sent + head_sent
+_RESET_EXCHANGE_SET_BYTES = (495616, 987136, 2056192, 2547712)    # STATIC_EXCHANGE_SET: standalone y_sent / y_sent+head_sent; fused a+m y_sent / +head_sent
 
 
 def _reset_entry_struct():
@@ -3431,8 +3474,9 @@ def _reset_step_modules(rendezvous=True, target_fill=True):
         # makes it a step boundary: every rank s reset has landed before any rank writes into the exchange region.
         _mods = globals().get("_STEP_RESET_MODS")
         if _mods is None:   # (the eager step runs before the GEN setup: build the list on first use)
-            _mods = [m for m in (list(attn) + list(moe) + list(ATTN_TAIL) + list(attn_post)
-                                 + ([f[0] for f in FSUB] if FUSE else []))
+            _mods = [m for m in ((list(ATTN_TAIL) + list(attn_post) + [f[0] for f in FSUB])
+                                 if FUSE else
+                                 (list(attn) + list(moe) + list(ATTN_TAIL) + list(attn_post)))
                      if getattr(m, "sk", None) is not None]
             globals()["_STEP_RESET_MODS"] = _mods
         _st_rst = torch.cuda.current_stream().cuda_stream
@@ -3657,6 +3701,63 @@ _POST_SIDE_WAIT_MERGE = os.environ.get("DSV41_POST_SIDE_LATE_WAIT_MERGE", "0") =
 # With DSV41_RESET_WAIT_LATE the target-fill event is waited on the main stream just before the
 # replay (the fill ran under post/head/tail), so ch2/ch3 still order it across ranks.
 _AFTER_TAIL_GRAPH = os.environ.get("DSV41_AFTER_TAIL_GRAPH", "0") == "1"
+# DSV41_AFTER_TAIL_SIDE=1 (steady blocks; requires RESET_WAIT_LATE + POST_SIDE_LATE + P2P_BARRIER=1 and the
+# side-reset path active): move the after-tail ordering (STEP_GEN bump -> Engram KV 0xFF fill -> rank
+# barrier) onto the post-verify reset side stream right after the target reset fill, before RESET_SIDE_EVENT.
+# The tail graph -> verify graph path then has no after-tail barrier/fill at all; the verify replay waits
+# RESET_SIDE_EVENT (recorded after the side barrier, already satisfied under post/head/tail).  The draft
+# tail touches neither EG_KV nor STEP_GEN (the only readers/writers are target attn0/13 + moe0/13 and the
+# standalone gate, all inside verify; ch1 on the side stream already ordered every rank's verify complete
+# before the fill).  Falls back to DSV41_AFTER_TAIL_GRAPH / the eager path per block when the guards fail.
+_AFTER_TAIL_SIDE = os.environ.get("DSV41_AFTER_TAIL_SIDE", "0") == "1"
+
+# DSV41_TAIL_PREFETCH=1: while pv_tail_fused runs the Engram rows, its idle warps 1..pf_wmax issue
+# cp.async.bulk.prefetch.L2 for the next verify's first-layer weights (read-only; bit-exact).  The ranges
+# come from the layer modules' static weight tensors in the order of DSV41_TAIL_PREFETCH_SET (default
+# "l0" = l0a+l0m; l0a/l0m/l1a/l1m are attn/moe of layers 0/1); DSV41_TAIL_PREFETCH_MB (default 40) is the
+# byte budget, DSV41_TAIL_PREFETCH_WARPS (default 15) the idle warps per Engram block used for issue.
+_TAIL_PF_KEYS = {
+    "l0a": ("attn", 0, ("wkv_weight", "wkv_scales", "wq_a_weight", "wq_a_scales", "wq_b_weight",
+                        "wq_b_scales", "wo_a_weight", "wo_a_scales", "wo_b_weight", "wo_b_scales")),
+    "l0m": ("moe", 0, ("gate_weight", "gate_bias", "sgu_weight", "sgu_scales", "sd_weight", "sd_scales",
+                       "hc_fn_w")),
+    "l1a": ("attn", 1, ("wkv_weight", "wkv_scales", "wq_a_weight", "wq_a_scales", "wq_b_weight",
+                        "wq_b_scales", "wo_a_weight", "wo_a_scales", "wo_b_weight", "wo_b_scales")),
+    "l1m": ("moe", 1, ("gate_weight", "gate_bias", "sgu_weight", "sgu_scales", "sd_weight", "sd_scales",
+                       "hc_fn_w")),
+}
+_TAIL_PF_GROUPS = {"l0": ("l0a", "l0m"), "l1": ("l1a", "l1m")}
+
+
+def _tail_prefetch_entries(attn, moe, sets, budget):
+    """(DSV41_TAIL_PREFETCH) read-only weight tensors of the named sets, in order, within budget bytes."""
+    out, tot, todo = [], 0, []
+    for s in sets:
+        todo.extend(_TAIL_PF_GROUPS.get(s, (s,)))
+    for s in todo:
+        if s not in _TAIL_PF_KEYS:
+            continue
+        kind, L, keys = _TAIL_PF_KEYS[s]
+        mods = attn if kind == "attn" else moe
+        if L >= len(mods):
+            continue
+        w = mods[L].w
+        for k in keys:
+            t = w.get(k)
+            if not torch.is_tensor(t) or t.numel() == 0:
+                continue
+            nb = int(t.numel()) * int(t.element_size())
+            if nb > budget - tot:
+                nb = max(0, budget - tot)
+            if nb <= 0:
+                break
+            out.append((int(t.data_ptr()), int(nb)))
+            tot += nb
+            if tot >= budget:
+                break
+        if tot >= budget:
+            break
+    return out
 # DSV41_FAST_HIST=1 (default on): early-draft history length from the consecutive _DHIST bounds
 # instead of building a 256-element list per block.
 _FAST_HIST = os.environ.get("DSV41_FAST_HIST", "1") == "1"
@@ -5514,6 +5615,7 @@ if _GEN_N > 0:
             """DSV41_RESET_SIDE_EARLY: after the verify graph replay is queued on the main stream, record
             its completion event, fork the draft reset fill + ch1 rendezvous + target reset fill onto a
             dedicated side stream, and leave the main stream to wait the side event before the post graph."""
+            globals()["_AFTER_TAIL_SIDE_THIS"] = False
             _dg = _draft_graph[0] if _draft_graph else None
             _ok = (_reset_side_enabled()
                    and _dg is not None and globals().get("__DRAFT_HEAD") is not None
@@ -5540,6 +5642,25 @@ if _GEN_N > 0:
                 if _POST_SIDE_LATE:
                     globals()["_RESET_SIDE_DRAFT_EVENT"].record(_rside)
                 _srst_launch()
+                # DSV41_AFTER_TAIL_SIDE=1: steady-block after-tail ordering on the side stream (hidden under
+                # the post/head/tail window).  ch1 above already ordered every rank's verify complete before
+                # the target fill/Engram KV fill; barrier(2) below orders every rank's target fill, bump and
+                # fill before the verify replay waits RESET_SIDE_EVENT.
+                if (_AFTER_TAIL_SIDE and globals().get("_RESET_SIDE_ACTIVE")
+                        and _SPEC_EARLY_DRAFT and _RESET_WAIT_LATE_ON and STEP_GEN_OFF is None
+                        and not globals().get("_MOE_READY_SEND", False)
+                        and globals().get("_SRST_OWNER") is not None
+                        and os.environ.get("DSV41_P2P_BARRIER", "1") == "1"):
+                    if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
+                        STEP_GEN.add_(1)
+                    _EAGER3["reset_fn"](rendezvous=False, target_fill=False)
+                    _p2p_barrier().barrier(2)
+                    globals()["_AFTER_TAIL_SIDE_THIS"] = True
+                    if not globals().get("_AFTER_TAIL_SIDE_LOGGED"):
+                        globals()["_AFTER_TAIL_SIDE_LOGGED"] = True
+                        if RANK == 0:
+                            log("[after-tail-side] STEP_GEN bump + Engram KV fill + ch2 barrier moved to the "
+                                "post-verify side stream (before RESET_SIDE_EVENT)")
             globals()["_RESET_SIDE_EVENT"].record(_rside)
             globals()["_RESET_SIDE_PENDING"] = True
             if not globals().get("_RESET_SIDE_LOGGED"):
@@ -5561,6 +5682,17 @@ if _GEN_N > 0:
             the fill is one captured replay of the same launches."""
             if globals().get("_EAGER3_GEN_DONE"):
                 return                                   # already on the stream for this step
+            if globals().pop("_AFTER_TAIL_SIDE_THIS", False):
+                # DSV41_AFTER_TAIL_SIDE: the bump, Engram KV fills and rank barrier already ran on the side
+                # stream (hidden under post/head/tail); wait its event before the verify replay queued on
+                # this stream after the tail graph and take the flags step() skips.
+                _ev = globals().get("_RESET_SIDE_EVENT")
+                if _ev is not None:
+                    torch.cuda.current_stream(dev).wait_event(_ev)
+                globals()["_EAGER3_GEN_DONE"] = True
+                globals()["_EAGER3_RESET_DONE"] = True
+                globals()["_EAGER3_DRAFT_RDV_DONE"] = True
+                return
             _side_rst = bool(globals().get("_RESET_SIDE_ACTIVE"))
             if (_AFTER_TAIL_GRAPH and _side_rst and STEP_GEN_OFF is None
                     and os.environ.get("DSV41_P2P_BARRIER", "1") == "1"):
@@ -6256,6 +6388,14 @@ if _GEN_N > 0:
             if _f is None:
                 from preverify_fused import PreVerifyFused
                 _f = PreVerifyFused(_c.pre, rest_fused=_SPEC_PREVERIFY_FUSED, markov_kernel=_SPEC_MARKOV_KERNEL)
+                if os.environ.get("DSV41_TAIL_PREFETCH", "0") == "1":
+                    _pf_sets = [s.strip() for s in os.environ.get("DSV41_TAIL_PREFETCH_SET", "l0").split(",")
+                                if s.strip()]
+                    _pf_mb = float(os.environ.get("DSV41_TAIL_PREFETCH_MB", "40") or 40)
+                    _pf_ents = _tail_prefetch_entries(attn, moe, _pf_sets, int(_pf_mb * (1 << 20)))
+                    _pf_nb = _f.set_prefetch(_pf_ents)
+                    log("[tail-prefetch] %d bytes in %d chunks from %d ranges (set=%s, warps=%d)" % (
+                        _pf_nb, _f.pf_nchunks, len(_pf_ents), ",".join(_pf_sets), _f.pf_wmax))
                 globals()["__PV_FUSED"] = _f
                 log("[preverify-fused] markov kernel %s; rest fused %s: the tail graph's pre-verify work is %s"
                     % (("on (DSV41_SPEC_MARKOV_KERNEL=%d), torch.mv's order: the product by mk_pair, then one kernel "
@@ -6508,6 +6648,18 @@ if _GEN_N > 0:
                     if globals().get("DRAFT_SMALL_GRID"):
                         # DSV41_SPEC_DRAFT_SMALL_GRID: the five-row stages cannot take these T rows; the six-row prefix-KV
                         # writers fill the ring with the same rows, positions and ring locations (their tables: the stand-ins)
+                        if getattr(_DRAFT_KV_WRITERS, "fused", False):
+                            if _st == 0:
+                                for _dt in _DRAFT_KV_TABLES:
+                                    _dt.tables_shared = True
+                                    _dt.w["positions"].copy_(_posw)
+                                    _dt.w["window_loc"].copy_(torch.tensor(_locw, dtype=torch.int32, device=dev))
+                                _wtr = _DRAFT_KV_WRITERS
+                                _wtr.sk.reset_state_mode(torch.cuda.current_stream().cuda_stream, 0)
+                                _wtr.run(_xf, _posw)
+                                torch.cuda.synchronize(dev)
+                                _sync()
+                            continue
                         _dt = _DRAFT_KV_TABLES[_st]
                         _dt.tables_shared = True
                         _dt.w["positions"].copy_(_posw)
@@ -6589,6 +6741,7 @@ if _GEN_N > 0:
             and not os.environ.get("DSV41_E2E_EXTRA_REPLAYS") and not os.environ.get("DSV41_E2E_RECAPTURE_EACH")
             and not os.environ.get("DSV41_E2E_RECAP_AFTER_INPUTS") and not os.environ.get("DSV41_E2E_PIN_GEN")
             and not os.environ.get("DSV41_E2E_STEP_GEN_PIN") and not os.environ.get("DSV41_STALL_WATCHDOG")
+            and os.environ.get("DSV41_E2E_DISABLE_EAGER3", "0") != "1"
             and not os.environ.get("DSV41_E2E_DUMPS") and not os.environ.get("DSV41_E2E_DLDUMP")
             and not os.environ.get("DSV41_SPEC_DRAFT_RANK") and not os.environ.get("DSV41_SPEC_LOGIT_AUDIT")
             and float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0")) == 0
@@ -7530,8 +7683,9 @@ if _GEN_N > 0:
     # `.item()` syncs) are off by default: each one drains the step's replay and writes to disk, and together they
     # were ~2 ms of the wall time the TPOT line is measured on. Validation runs set DSV41_E2E_DUMPS=1.
     _DUMPS = os.environ.get("DSV41_E2E_DUMPS", "0") != "0"
-    _STEP_RESET_MODS = [m for m in (list(attn) + list(moe) + list(ATTN_TAIL) + list(attn_post)
-                                   + [f[0] for f in FSUB] if FUSE else list(attn) + list(moe) + list(ATTN_TAIL) + list(attn_post))
+    _STEP_RESET_MODS = [m for m in ((list(ATTN_TAIL) + list(attn_post) + [f[0] for f in FSUB])
+                                   if FUSE else
+                                   (list(attn) + list(moe) + list(ATTN_TAIL) + list(attn_post)))
                         if getattr(m, "sk", None) is not None]
     _g0_dev = g0.float().to(dev)                      # the layer-0 norm gamma, on the device (g0 is host)
     _toks, _dev_us, _wall_us, _lhs = [], [], [], []

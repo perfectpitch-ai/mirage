@@ -624,8 +624,7 @@ __device__ __forceinline__ void run_expert_dynamic(G const &g,
   } else if (warp == 1 || warp == 6) { // the issuers: the whole warp runs the
                                        // loop, one elected lane issues
     int const iss = warp_same<true>((warp == 1) ? 0 : 1);
-    int &gi = (warp == 1) ? gi0 : gi1;
-    gi = warp_same<true>(gi);
+    int gi = warp_same<true>((iss == 0) ? gi0 : gi1);
     uint32_t const tbu = (uint32_t)warp_same<true>((int)tb),
                    baseu = (uint32_t)warp_same<true>((int)base);
     int wtt0 = warp_same<true>(wt), w2k = 0;
@@ -692,7 +691,7 @@ __device__ __forceinline__ void run_expert_dynamic(G const &g,
         if (wtt0 >= 4) {
           mbar_wait(rt.acc_empty0 + 8 * a, ((wtt0 >> 2) - 1) & 1);
         }
-        issue_job_warp(
+        gi = issue_job_warp(
             j,
             baseu,
             tbu,
@@ -703,6 +702,11 @@ __device__ __forceinline__ void run_expert_dynamic(G const &g,
             tbu + 72 STAGE_STAMP_ARG((iss == 0 && qn == 0) ? stamp : nullptr));
         wtt0++;
       }
+    }
+    if (iss == 0) {
+      gi0 = gi;
+    } else {
+      gi1 = gi;
     }
   } else if (warp == 7) { // second loader: the odd W13 stages, the odd W2 tiles
     int w2k7 = 0, chk7 = -1;

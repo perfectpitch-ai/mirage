@@ -867,6 +867,10 @@ class StaticAttn(MhcMixin):
             flags.append("-DHCP_EPI_EARLY=1")
         if self.draft_full_context:
             flags.append("-DDSV41_DRAFT_FULL_CONTEXT=1")
+            # DSV41_DRAFT_KV_PLANE=1: draft-only 512+16 plane window-cache layout (config.cuh KVP_PLANE_*;
+            # kv_post.cuh / sparse_attn.cuh): 512-B aligned data plane, scales at row 256*512. Bit-exact values.
+            if os.environ.get("DSV41_DRAFT_KV_PLANE", "0") == "1":
+                flags.append("-DKV_PLANE_DRAFT=1")
         # the index layers' scores by tcgen05 MMAs (tasks/indexer_score.cuh IS_TCGEN05, from mirage-opt: the same y bits, 1.4 to
         # 4.6 us less a layer); DSV41_STATIC_IS_TCGEN05=1 turns it on here (default off: this tree's measured builds)
         # The exact warp compaction changes only the native indexer's select/candidate output scans.
@@ -911,6 +915,22 @@ class StaticAttn(MhcMixin):
         sa_dry = os.environ.get("SA_DRY")
         if os.environ.get("DSV41_SA_DRY_IDX", "0") != "0" and self.variant in ("full_r2", "full_r1", "reindex"):
             os.environ["SA_DRY"] = "1"
+        # (draft-attn-deep) DSV41_DRAFT_SA_HEAD_TASK=<1|2|4|8|16>: override SA_HEAD_TASK for the draft
+        # (`mtp.*`) attention stages only. static_megakernel.sparse_attn_layer reads the flag from
+        # DSV41_STATIC_FLAGS for the node's grid (HL), so the environment is swapped for the build and
+        # restored after it; the target layers keep the run's SA_HEAD_TASK (4). HT=8 gives 5 sparse
+        # tasks of 8 heads instead of 10 of 4 (same per-task 16-row MMA tile, half the window copies;
+        # 5 SMs freed). The exactness is per head (every head arithmetic is independent).
+        _dsa_ht = (os.environ.get("DSV41_DRAFT_SA_HEAD_TASK") or "").strip()
+        if _dsa_ht and self.draft_full_context:
+            if _dsa_ht not in ("1", "2", "4", "8", "16"):
+                raise ValueError("DSV41_DRAFT_SA_HEAD_TASK must be one of 1, 2, 4, 8, 16")
+            flags = [f for f in flags if not f.startswith("-DSA_HEAD_TASK=")] + [f"-DSA_HEAD_TASK={_dsa_ht}"]
+        _sf_old = None
+        if _dsa_ht and self.draft_full_context:
+            _sf_old = os.environ.get("DSV41_STATIC_FLAGS")
+            _sf_new = [t for t in (_sf_old or "").split() if not t.startswith("-DSA_HEAD_TASK=")] + [f"-DSA_HEAD_TASK={_dsa_ht}"]
+            os.environ["DSV41_STATIC_FLAGS"] = " ".join(_sf_new)
         # (DSV41_STATIC_QUANT_IN_COMBINE) this attention's post writes the MoE's x (mHC): it offers x_q; its own act_quant of
         # x goes when the MoE before offered x_q
         _xq_from = _xq_prepare(w, "attn", xq_next=bool(mhc), name_prefix=name_prefix, dev=dev)
@@ -921,6 +941,11 @@ class StaticAttn(MhcMixin):
                                                                        profile=_timing_profile(name_prefix),
                                                                        **rk, **xk)
         finally:
+            if _sf_old is not None or (_dsa_ht and self.draft_full_context):
+                if _sf_old is None:
+                    os.environ.pop("DSV41_STATIC_FLAGS", None)
+                else:
+                    os.environ["DSV41_STATIC_FLAGS"] = _sf_old
             if sa_dry is None:
                 os.environ.pop("SA_DRY", None)
             else:
@@ -1969,6 +1994,12 @@ class StaticFusedLayer:
         assert not XFLAG, "DSV41_X_FLAG: the fused layer's MoE reads the attention's x through a graph edge, not a flag"
         sms = torch.cuda.get_device_properties(dev).multi_processor_count - int(os.environ.get("STATIC_FREE_SMS_ATTN", 0))
         mpk = fused_megakernel(num_gpus=tp, num_sms=sms)
+        # (DSV41_HOP_MOE_TRIM) the MoE weights were packed in the compact trim layout; the fused graph's
+        # swiglu node needs the same trim flag and the extra trim maps (standalone moe_demo.build sets them
+        # from extra_flags; the fused path calls build_graph directly with a fresh StaticMegakernel).
+        _li = moe_weights.local_inter(tp)
+        if os.environ.get("DSV41_HOP_MOE_TRIM", "0") == "1" and _li[0] < _li[1]:
+            mpk.hop_trim, mpk.hop_i_true = True, _li[0]
         mpk._floor("bufs", 96)            # the two sublayers' slots together (config.cuh's 24 is one sublayer's)
         mpk._floor("maps", 96)            # (config.cuh's 32 is one sublayer's)
         mpk._floor("counter_lines", 48)   # (config.cuh's 16 is one sublayer's)
@@ -2186,6 +2217,10 @@ class StaticFusedLayer:
         # ---- compile and load ------------------------------------------------------------------------------------
         flags = ["-DSTATIC_RESET_IN_KERNEL"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
         tpb_flag(flags, tp, self.pdl, f"the fused L{self.layer} build")
+        # PDL: the sublayer flags carry STATIC_PDL_TRIGGER=1, which the loop below drops; without this
+        # define config.cuh defaults to PDL_TRIGGER=2 (fires only in a residual_add task, absent here),
+        # so the fused kernel would never call griddepcontrol.launch_dependents (no early launch).
+        flags.append(f"-DSTATIC_PDL_TRIGGER={int(self.pdl)}")
         for extra in sa.flags + sm.flags:      # the sublayers' own graph-selecting flags, once each
             if extra not in flags and not extra.startswith("-DSTATIC_PDL_TRIGGER"):
                 flags.append(extra)
@@ -2193,6 +2228,11 @@ class StaticFusedLayer:
         # run after the mixes' poll (tasks/hc_coef.cuh HC_RES_LATE), and the GEMM in front of it needs the fence the
         # head's build uses (its TMA reads of the post's generic stores)
         flags += ["-DHC_RES_LATE", "-DGEMM_ACT_PROXY_FENCE"]
+        # (fused Hopper) the attention post's counter is consumed in-kernel by the MoE's gemm_tile/act_quant/
+        # hc_coef/hc_post_combine: HCP_FAST_END publishes it relaxed (plus early re-arm, invalid in FUSE) and
+        # #errors in the fused TU when engram_gate is present. Strip it for every fused layer.
+        flags = [f for f in flags if not (f == "-DHCP_FAST_END" or f.startswith("-DHCP_FAST_END=")
+                                          or f == "-DHCP_FAST_REARM" or f.startswith("-DHCP_FAST_REARM="))]
         if XLAYER:
             # C: no start wait (each CTA polls the previous layer's x flag before the first task that reads x) and
             # no HCP_FAST_END/HCP_FAST_REARM (they #error with STATIC_X_FLAG: the fast end re-arms the ring that
@@ -2226,6 +2266,7 @@ class StaticFusedLayer:
                     self.primed = True
                 except KeyError:
                     self.primed = False
+                self._seed_binds()
                 self.enabled = True
             self.sk, self._finalize = None, _finalize
             self.primed, self.enabled = False, False
@@ -2237,11 +2278,20 @@ class StaticFusedLayer:
             self.primed = True
         except KeyError:
             self.primed = False
+        self._seed_binds()
         if XLAYER:
             _xflag_out_fused(self)
         self.enabled = True
 
     # ---- the launch, the same shape as StaticAttn.run / StaticMoE.run ---------------------------------------------
+
+    def _seed_binds(self) -> None:
+        """Propagate the sublayers' static bindings (eg_kv_mc multicast address, eg_emb_mc, pool caches, ...) into
+        the fresh fused module; run() rebinds the per-step tensors (x, positions, streams, eg_emb, eg_ids)."""
+        for pre, lay in (("a.", self.sa), ("m.", self.sm)):
+            for nm, ptr in getattr(lay, "binds", {}).items():
+                if not nm.startswith("@"):
+                    self._rb(pre + nm, ptr)
 
     def _rb(self, name: str, ptr: int) -> None:
         """Rebind one of the fused kernel's graph tensors (the sublayer's name, prefixed). A name this graph does not

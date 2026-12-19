@@ -224,7 +224,9 @@ __device__ __forceinline__ void hc_pre_task(float const *mix,
   STAGE_STAMP_T0(0) // timing build: the mixes landed
   // 2. warp 0: the 8 warps' sums added, / rms(R[t]), z = m s + b of
   // coefficient ci; pre finished here, post and comb by task (t, 1)
-  if (threadIdx.x < 32) {
+  // Uniform control flow on every warp for the shuffles and the Sinkhorn (the
+  // same mix_s/coef_s lane values; only the stores are warp 0's), as hc_coef.
+  {
     float m = 0.f;
 #pragma unroll
     for (int w = 0; w < 8; w++) {
@@ -233,15 +235,17 @@ __device__ __forceinline__ void hc_pre_task(float const *mix,
     float const rr =
         rsqrtf(__shfl_sync(0xffffffffu, m, NMIX) / (float)(HC * H) + rms_eps);
     float const z = __shfl_sync(0xffffffffu, m, ci) * rr * scale + base;
-    float const val = lane >= CB && lane < CB + HC ? hc_sigmoid(z) + hc_eps
-                                                   : (lane < NMIX ? z : 0.f);
-    coef_s[ci] = val;
+    if (threadIdx.x < 32) {
+      float const val = lane >= CB && lane < CB + HC ? hc_sigmoid(z) + hc_eps
+                                                     : (lane < NMIX ? z : 0.f);
+      coef_s[ci] = val;
+    }
   }
   __syncthreads();
   if (part == 1) { // post and comb finished (warp 0), no x
+    float const c =
+        hc_comb_post<HC, ITERS>(coef_s[ci], lane, hc_eps, post_mult);
     if (threadIdx.x < 32) {
-      float const c =
-          hc_comb_post<HC, ITERS>(coef_s[ci], lane, hc_eps, post_mult);
       if (lane < CB) {
         h_res_out[(size_t)t * CB + lane] = c;
       } else if (lane >= CB + HC && lane < CB + 2 * HC) {
@@ -269,11 +273,13 @@ __device__ __forceinline__ void hc_pre_task(float const *mix,
     float const pi = coef_s[i];
 #pragma unroll
     for (int k8 = 0; k8 < PER / 8; k8++) {
-      __nv_bfloat16 const *b =
-          reinterpret_cast<__nv_bfloat16 const *>(&r[i][k8]);
+      __nv_bfloat162 const *b =
+          reinterpret_cast<__nv_bfloat162 const *>(&r[i][k8]);
 #pragma unroll
-      for (int k = 0; k < 8; k++) {
-        y[8 * k8 + k] += pi * __bfloat162float(b[k]);
+      for (int k = 0; k < 4; k++) {
+        float2 const f = __bfloat1622float2(b[k]);
+        y[8 * k8 + 2 * k] += pi * f.x;
+        y[8 * k8 + 2 * k + 1] += pi * f.y;
       }
     }
   }
@@ -299,12 +305,16 @@ __device__ __forceinline__ void hc_pre_task(float const *mix,
   float const rn = rsqrtf(tot / (float)H + norm_eps);
 #pragma unroll
   for (int k8 = 0; k8 < PER / 8; k8++) {
-    __nv_bfloat16 const *gb = reinterpret_cast<__nv_bfloat16 const *>(&gm[k8]);
+    __nv_bfloat162 const *g2 = reinterpret_cast<__nv_bfloat162 const *>(&gm[k8]);
     uint4 ou;
-    __nv_bfloat16 *ob = reinterpret_cast<__nv_bfloat16 *>(&ou);
+    uint32_t *ow = reinterpret_cast<uint32_t *>(&ou);
 #pragma unroll
-    for (int k = 0; k < 8; k++) { // SGLang's fused norm: one rounding
-      ob[k] = __float2bfloat16(y[8 * k8 + k] * rn * __bfloat162float(gb[k]));
+    for (int k = 0; k < 4; k++) { // SGLang's fused norm: one rounding
+      float2 const gv = __bfloat1622float2(g2[k]);
+      __nv_bfloat162 const v = __floats2bfloat162_rn(
+          y[8 * k8 + 2 * k] * rn * gv.x,
+          y[8 * k8 + 2 * k + 1] * rn * gv.y);
+      ow[k] = *reinterpret_cast<uint32_t const *>(&v);
     }
     *reinterpret_cast<uint4 *>(x + (size_t)t * H + c0 + 8 * k8) = ou;
   }

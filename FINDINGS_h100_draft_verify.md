@@ -201,3 +201,41 @@ strict80 `VERIFY_BRANCH_AUDIT=-3`; keep failures in this file.
   produces row/timing-dependent batch-vs-serial divergence in strict80 audit; disabled until root cause is found.
 - opt8b timing (7.45 ms / 577.3 tok/s) was measured with HC64=1 and is kept as reference only; opt8c (same env,
   HC_FN64=0, cache r15) is the final-config 48-block perf run.
+
+## 2026-12-19 round 5: non-FUSE operator/graph optimization (opt9..opt35) + 10-agent lookahead/graph audit
+
+Environment note: agent-measured H100 L2 is ~50 MB (not 60 MiB); HBM ~2.2-2.3 TB/s. Standard perf unit: 48-block SPEC=48 WARM=4, profile window 24 blocks (median host_wall_ms), run.log avg. All accepted runs below passed the bit-exact gate: `spec_blocks.json` identical, `spec_output_ids.json` identical (228 emitted), 8425 dump md5 0 diff vs opt26 where checked.
+
+### Accepted chain (non-FUSE; FUSE=1 kept OFF, slower 8.4-8.6 ms due register spills)
+- opt17 7.218 ms: W2 issuer parity rotation + sparse_attn e2m1 16-bit PRMT decode.
+- opt19b 7.197 ms: indexer_score b0/b1 16-bit PRMT merge.
+- opt20 7.167 ms: hc_fn_w 48-row TMA trim.
+- opt21 7.103 ms: prep-sparse (q_parts HL, tail block rebalance, cc wait guard, stage_rows 2-thread) + prep-micro (hc_post mailbox, hc_coef RES_LATE/uniform Sinkhorn, xq_pack4, branchless e2m1 quant/dequant).
+- opt22 7.083 ms: prep-topk (register bitmask emit, fill pipeline, predicated pass2, score epilogue bf16x2).
+- opt23 7.074 ms: prep-draft (Markov L2 pin 43 MB policy, pv_tail table prefetch, draft DRAFT_TAIL pair1, dead hist removal).
+- opt24 7.058 ms: INDEXER_CHUNKS=19 + DSV41_TAIL_TABLES_L2=0.
+- opt25 6.906 ms: gemm_fp8 ldmatrix.x4/x2 + accumulator XOR swizzle + vector epilogue.
+- opt26 6.811 ms (median 6.8067, ~649 tok/s): vopt-moe 01 gi ring regs + 02 shared-expert TMA trim + 03 MOE_GATE_ROWS=64. This was the best before round-5 graph/draft work.
+- opt30 6.7452 ms (-57.8 us vs opt26b 6.8030): preverify markov2 stack (wp scope fix) + exact Markov token->y direct-mapped cache 512 slots, `DSV41_MARKOV_TCACHE=1` (bit-exact hit/miss memoization of W2*W1[t]; 252 MiB/rank).
+- opt32 6.7438 ms: + `DSV41_SPEC_MARKOV_SLOG=0` (diagnostic slog off; neutral/little positive, bit-exact).
+- opt33 6.7142 ms (runlog mean 6.7396, ~660 tok/s) **current best**: + `DSV41_DRAFT_KV_WRITER_FUSED=1` (3 draft KV writers -> 1 module, 54 tasks) + `DSV41_DRAFT_KV_PLANE=1` (draft-only 512+16 plane window cache) + SASS spill cleanup (`02_sass_spill_local_rebased`), fresh cache r35. Bit-exact gate passed (spec_blocks/output_ids/8425 dumps).
+- opt26b repeat 6.8030 ms and opt27r repeat 6.8323 ms establish run-to-run drift ~10-15 us; small deltas (<20 us) need repeats/pairs.
+
+### Failures / rejected this round (do NOT re-enable without new fix)
+- opt27 (6.8197 ms, +13 us): dopt-ops 02-06 + markov2 stack. Bit-exact but neutral/negative; introduced `moe2_t5` SASS REG255 STACK1152 (144 STL.64 prologue, 61 LDL/144 STL, 38.9 MB local-store traffic per moe2 launch) vs opt26 STACK0; reverted.
+- opt28 (6.8448 ms, +38 us) / opt29 (6.8466 ms): vopt-attn2 8 + vopt-post2 02/04/05 + dopt-conn2 02/03/05. Bit-exact but verify-layer stack/spill regression: attn3 STACK 224->368, attn13 320->440 (LDL 60->178, STL 68->223), attn20 504->584, attn24 384->480, attn2 504->520; reverting indexer_score 05/06 did not recover stack. Reverted.
+- opt31 (`DSV41_RESET_FILL_GRID=64`): **hang/deadlock** at block 6->7 with all GPUs 100%; killed. Keep `RESET_FILL_GRID=264`; do not use env grid sweep without a reset-plan fix.
+- opt34c (draft stage micro bundle: DSV41_DRAFT_FUSED_ACTQ/QN + SA_WIN_DBUF + head/static L2 prefetch): **hang** at 100% GPU after `[precapture] post-verify graphs ... captured`, killed. Fixed two build/integration bugs found first: DTensor dtype assert in fused_qnorm (`_gam.dtype` is internal enum, not torch.dtype) and FusedDraftKvWriter missing `x_q` grid when source stage act_quant is fused (fallback `(T,1,1)`). Root cause of the remaining hang not isolated (suspect SA_WIN_DBUF or fused_actq/qnorm); bundle disabled/reverted.
+- opt35 (dopt-conn2 02 post_proj_fusion + 03 writer reset hoist + 05 host loop trims on opt33): bit-exact but median 6.7566 vs opt33 6.7142 (mean -5.5 us, runlog +12 us) = neutral/noisy; reverted.
+- Earlier rejected: FUSE=1 (8.4-8.6 ms due spills), WOB_EPI_PUBLISH=1 (+0.74 ms), PROJ_FP8_WS_NT64/160 slower, MARKOV_BF16_ILP 0 gain, DRAFT_SA_HEAD_TASK=8 (+0.03 ms), gemm_tile unroll1 (+0.019 ms, reverted), HC_FN64=1 strict80 audit failure.
+- Agent audit negatives: n-gram/prompt-lookup drafting E~2.1 vs MTP 4.65 (break-even E_ng/E_mtp>0.90); tree/branch drafting chain-optimal at measured hazards; cross-block verify/draft overlap blocked (verify occupies 132 SM 1 CTA/SM, 0 other-stream overlap in 56 spans); fixed n=6 masked post graph not bit-exact and not faster; cross-graph PDL impossible without merging (programmatic edges only within one cudaGraph_t; cuGraphLaunch has no attributes).
+
+### 10-agent lookahead/graph audit (read-only; memos/patches local under agents/)
+- lookahead-algo & lookahead-markov: bit-exact Markov y/bias cache (-65..-80 us predicted; opt30 measured -57.8 us); int8 W2 golden-gated (-55..-85 us); adaptive T oracle +14.6-17.5% (realistic ROC +5-10%, fixed T4/T2 negative); Jacobi pass-count gated only.
+- lookahead-systems: cross-rank draft-start skew median 83.4 us (rank4 latest in 6/6 blocks); pre-sync fixed-M6 proj sidecar + head early -80..-140 us (needs non-node trace confirmation and golden gate for n<6); reset fill can overlap proj.
+- lookahead-ops: opt27 moe2_t5 spill root; PDL pre-wait cross-stage weight prefetch -6..-24 us; draft micro bundle -17..-40 us (hung in opt34c; isolate).
+- graph-headmerge: DraftHead merge NaN root cause = programmatic edge from non-PDL Triton/torch head node without launch_dependents/fence; fix DSV41_DRAFT_HEAD_MERGE=1 (pdl=False on stage0 during capture), but merging into tail serializes +10 us (head 12 us hidden under post); option capture head as side branch in post graph.
+- graph-postn: argmax_end->first post kernel 54.6 us; exposed host bubble ~25-35 us (non-node real); conditional SWITCH over 6 per-n graphs + device accept kernel ~30-50 us, patch `DSV41_POSTN_DEV=1` (default off, fallback).
+- graph-reset: reset barriers hidden; exposed reset fill (grid264, 132 MB, ~61 us) serializes proj_split_ws (~43 us start delay); merge-fill patch `DSV41_RESET_MERGE_FILL=1` expected -10..-20 us (default off, deadlock/race risk); env grid sweep was tested and hung (opt31).
+- graph-pdl: API audit (driver 580.196.07/CUDA 12.9): PDL hard limit across graphs; latent 64B->72B buffer bug in `_graph_kernel_name` patch; merging tail+verify with pv_tail launch_dependents gives ~9-14 us (patches dry-run clean); conditional SWITCH ~30-55 us.
+- graph-timing: verify->post pin gap median 36.1 us (host wake 7.4 + Python 14.7 + launch 13.7 node-trace upper bound); post->tail 1.8 us; tail->verify 8.6 us pure idle; opt28/29 regression is verify SASS/spills.

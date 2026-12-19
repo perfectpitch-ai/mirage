@@ -496,6 +496,14 @@ __device__ __forceinline__ void mkt_cp16(uint32_t sdst, const void* gsrc) {
   if constexpr (MKT_CA) asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(sdst), "l"((uint64_t)gsrc) : "memory");
   else asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sdst), "l"((uint64_t)gsrc) : "memory");
 }
+// (DSV41_MARKOV_L2_PIN_MB) cp.async with an explicit L2 cache policy (createpolicy.fractional.L2::evict_last /
+// evict_first): the same 16-byte copy into the same shared-memory address, only the L2 replacement priority of the
+// line changes. Values are bit-identical; used by mk_tile_fused_bf16 / _ilp to keep a per-block row subset resident
+// across steps 1..4 and stream the rest evict_first (this does not alter the loads, FMA order, argmax or finalize).
+__device__ __forceinline__ void mkt_cp16_pol(uint32_t sdst, const void* gsrc, uint64_t pol) {
+  asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
+               :: "r"(sdst), "l"((uint64_t)gsrc), "l"(pol) : "memory");
+}
 
 __global__ void __launch_bounds__(MKT_T) mk_tile(const float* __restrict__ A, const float* __restrict__ MW1,
                                                  const int64_t* __restrict__ idx_ptr, float* __restrict__ mv,
@@ -734,7 +742,7 @@ __global__ void __launch_bounds__(MKT_T) mk_tile_fused(
 // final tree is ((s0+s4)+(s2+s6)) + ((s1+s5)+(s3+s7)). Slabs are streamed through padded shared memory (528 B a row,
 // 16 bytes of padding so 16-byte reads spread over all banks) with 16-byte cp.async, two 128-row buffers. `rev` walks
 // the slabs of a block backwards (slab nslab-1 first); the driver alternates it per step so that steps 1..4 may find
-// the tail of the previous step's 66.2 MB still in the 60 MiB L2. The logit row is read directly, coalesced, before
+// the tail of the previous step's 66.2 MB still in the 50 MB H100 L2. The logit row is read directly, coalesced, before
 // the row's product; the argmax and ticket finalize are mk_tile_fused's verbatim.
 constexpr int MKB_T = 128, MKB_SLAB = 128, MKB_NBUF = 2;
 constexpr int MKB_SB = 528;                                  // 256 bf16 = 512 B + 16 B pad (bank spread)
@@ -748,7 +756,8 @@ __global__ __launch_bounds__(MKB_T) void mk_tile_fused_bf16(
     const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ MW1,
     const int64_t* __restrict__ idx_ptr, const void* __restrict__ lg, float* __restrict__ slog,
     int64_t* __restrict__ dt, float* __restrict__ mv, unsigned long long* __restrict__ key,
-    int* __restrict__ ticket, int V, int K, int lg_f32, int rev) {
+    int* __restrict__ ticket, int V, int K, int lg_f32, int rev, int pin_slabs, int half_mode,
+    float* __restrict__ ycache, int64_t* __restrict__ tags, int cache_slots) {
   extern __shared__ __align__(16) unsigned char smem[];
   __shared__ float xs[256];
   __shared__ float sv[4];
@@ -756,70 +765,128 @@ __global__ __launch_bounds__(MKB_T) void mk_tile_fused_bf16(
   __shared__ int sn[4];
   __shared__ int slast;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  const int per = (((V + (int)gridDim.x - 1) / (int)gridDim.x) + 3) & ~3;   // multiple of 4: logits alignment
-  const int r_lo = min(V, (int)blockIdx.x * per), r_hi = min(V, r_lo + per);
-  const int nslab = (r_hi - r_lo + MKB_SLAB - 1) / MKB_SLAB;
-  const unsigned char* sbase = smem;
-  auto slab = [&](int s) { return rev ? (nslab - 1 - s) : s; };
-  auto issue = [&](int s) {
-    const int sl = slab(s), buf = s % MKB_NBUF;
-    const int r0 = r_lo + sl * MKB_SLAB, rows = min(MKB_SLAB, r_hi - r0);
-    const unsigned char* src = reinterpret_cast<const unsigned char*>(A + (size_t)r0 * 256);
-    const int n16 = rows * 32;
-    for (int i = tid; i < n16; i += MKB_T) {
-      const int row = i >> 5, c = i & 31;
-      const uint32_t dst = (uint32_t)__cvta_generic_to_shared(sbase + (buf * MKB_SLAB + row) * MKB_SB + c * 16);
-      mkt_cp16(dst, src + (size_t)row * 512 + c * 16);
-    }
-    asm volatile("cp.async.commit_group;" ::: "memory");
-  };
-  int issued = 0;
-  for (; issued < nslab && issued < MKB_NBUF; ++issued) issue(issued);   // slab 0 (+1) in flight first
-  if (tid < 32) {
-    // x = MW1[idx], widened exactly to fp32, while slab 0 streams; 32 lanes x 16 B = one row
-    const uint4 raw = reinterpret_cast<const uint4*>(MW1 + (*idx_ptr) * 256)[tid];
-    const float2 f0 = mkb_bf16x2(raw.x), f1 = mkb_bf16x2(raw.y);
-    const float2 f2 = mkb_bf16x2(raw.z), f3 = mkb_bf16x2(raw.w);
-    float* xd = xs + tid * 8;
-    xd[0] = f0.x; xd[1] = f0.y; xd[2] = f1.x; xd[3] = f1.y;
-    xd[4] = f2.x; xd[5] = f2.y; xd[6] = f3.x; xd[7] = f3.y;
+  // (DSV41_MARKOV_TCACHE) token -> y(t) = W2 * embed(t) cache: exact memoization of the product.
+  // On a hit only the cached fp32 y row and the step's logits are read (1 MB, no 66 MB A sweep);
+  // on a miss the code below is mk_tile_fused_bf16's exact instruction sequence and the resulting
+  // v[r] is stored into the slot for later blocks.  Cache hits/misses cannot change any bit:
+  // hit s = __fadd_rn(v_cached, lgv), miss s = __fadd_rn(v, lgv); same pv_better / pv_key / dt.
+  int64_t tok = 0;
+  int cslot = 0;
+  bool hit = false;
+  float* vout = mv;
+  if (cache_slots > 0) {
+    tok = *idx_ptr;
+    cslot = (int)((uint64_t)tok & (uint64_t)(cache_slots - 1));
+    hit = (tags[cslot] == tok);
+    if (!hit) vout = ycache + (size_t)cslot * (size_t)V;
   }
   float bv = NEG_INF;
   int bi = 0, nn = V;
-  for (int done = 0; done < nslab; ++done) {
-    if (done + MKB_NBUF <= nslab) asm volatile("cp.async.wait_group %0;" :: "n"(MKB_NBUF - 1) : "memory");
-    else asm volatile("cp.async.wait_group 0;" ::: "memory");
-    __syncthreads();                        // slab and xs visible
-    const int buf = done % MKB_NBUF, sl = slab(done);
-    const int r0 = r_lo + sl * MKB_SLAB, rows = min(MKB_SLAB, r_hi - r0);
-    const int row0 = tid;
-    if (row0 < rows) {
-      const int r = r0 + row0;
+  if (hit) {
+    const float* ys = ycache + (size_t)cslot * (size_t)V;
+    const int stride = (int)gridDim.x * MKB_T;
+    for (int r = (int)blockIdx.x * MKB_T + tid; r < V; r += stride) {
       const float lgv = pv_lg(lg, r, lg_f32);
-      const unsigned char* srow = sbase + (buf * MKB_SLAB + row0) * MKB_SB;
-      const float4* xs4 = reinterpret_cast<const float4*>(xs);
-      float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-      for (int m = 0; m < 32; ++m) {
-        const uint4 raw = *reinterpret_cast<const uint4*>(srow + m * 16);
-        const float4 xa = xs4[2 * m], xb = xs4[2 * m + 1];
-        const float2 f0 = mkb_bf16x2(raw.x), f1 = mkb_bf16x2(raw.y);
-        const float2 f2 = mkb_bf16x2(raw.z), f3 = mkb_bf16x2(raw.w);
-        c[0] = fmaf(f0.x, xa.x, c[0]); c[1] = fmaf(f0.y, xa.y, c[1]);
-        c[2] = fmaf(f1.x, xa.z, c[2]); c[3] = fmaf(f1.y, xa.w, c[3]);
-        c[4] = fmaf(f2.x, xb.x, c[4]); c[5] = fmaf(f2.y, xb.y, c[5]);
-        c[6] = fmaf(f3.x, xb.z, c[6]); c[7] = fmaf(f3.y, xb.w, c[7]);
-      }
-      const float v = __fadd_rn(__fadd_rn(__fadd_rn(c[0], c[4]), __fadd_rn(c[2], c[6])),
-                                __fadd_rn(__fadd_rn(c[1], c[5]), __fadd_rn(c[3], c[7])));
-      if (mv != nullptr) mv[r] = v;
-      const float s = __fadd_rn(v, lgv);
+      const float s = __fadd_rn(ys[r], lgv);
       if (slog != nullptr) slog[r] = s;
       if (isnan(s)) nn = min(nn, r);
       if (pv_better(s, r, bv, bi)) { bv = s; bi = r; }
     }
-    __syncthreads();
-    if (issued < nslab) { issue(issued); ++issued; }
+  } else {
+    const int Vh = V >> 1;
+    const int per = half_mode
+        ? ((((Vh + (int)gridDim.x - 1) / (int)gridDim.x) + 3) & ~3)
+        : ((((V + (int)gridDim.x - 1) / (int)gridDim.x) + 3) & ~3);   // multiple of 4: logits alignment
+    const int r_lo = min(half_mode ? Vh : V, (int)blockIdx.x * per);
+    const int r_hi = min(half_mode ? Vh : V, r_lo + per);
+    const int nslab_seg = (r_hi - r_lo + MKB_SLAB - 1) / MKB_SLAB;
+    const int nslab = half_mode ? 2 * nslab_seg : nslab_seg;
+    const unsigned char* sbase = smem;
+    uint64_t pol_last = 0, pol_first = 0;
+    if (pin_slabs >= 0 || half_mode) {
+      asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_last));
+      asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_first));
+    }
+    auto slab = [&](int s) { return rev ? (nslab - 1 - s) : s; };
+    auto seg_of = [&](int s) { return half_mode ? ((rev ? 1 : 0) ^ (s >= nslab_seg ? 1 : 0)) : 0; };
+    auto loc_of = [&](int s) { return half_mode ? (s >= nslab_seg ? s - nslab_seg : s)
+                                                : (rev ? nslab - 1 - s : s); };
+    auto r0_of = [&](int s) { return (seg_of(s) ? Vh : 0) + r_lo + loc_of(s) * MKB_SLAB; };
+    auto rows_of = [&](int s) { return min(MKB_SLAB, (r_hi - r_lo) - loc_of(s) * MKB_SLAB); };
+    auto issue = [&](int s) {
+      const int buf = s % MKB_NBUF;
+      const int r0 = r0_of(s), rows = rows_of(s);
+      const unsigned char* src = reinterpret_cast<const unsigned char*>(A + (size_t)r0 * 256);
+      const int n16 = rows * 32;
+      int sl = 0;
+      uint64_t pol = 0;
+      bool hinted = false;
+      if (half_mode) {
+        // half_mode 1: first-visited chunk evict_first (dead after this step), second-visited chunk evict_last
+        // (it is read FIRST in the next step).  half_mode 2: every weight load evict_last (let L2 LRU keep the
+        // most recent ~60 MiB of the 66.2 MB head).
+        if (half_mode == 1) pol = (s < nslab_seg) ? pol_first : pol_last;
+        else pol = pol_last;
+        hinted = true;
+      } else if (pin_slabs >= 0) {
+        sl = slab(s);
+        pol = sl < pin_slabs ? pol_last : pol_first;
+        hinted = true;
+      }
+      for (int i = tid; i < n16; i += MKB_T) {
+        const int row = i >> 5, c = i & 31;
+        const uint32_t dst = (uint32_t)__cvta_generic_to_shared(sbase + (buf * MKB_SLAB + row) * MKB_SB + c * 16);
+        if (!hinted) mkt_cp16(dst, src + (size_t)row * 512 + c * 16);
+        else mkt_cp16_pol(dst, src + (size_t)row * 512 + c * 16, pol);
+      }
+      asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    int issued = 0;
+    for (; issued < nslab && issued < MKB_NBUF; ++issued) issue(issued);   // slab 0 (+1) in flight first
+    if (tid < 32) {
+      // x = MW1[idx], widened exactly to fp32, while slab 0 streams; 32 lanes x 16 B = one row
+      const uint4 raw = reinterpret_cast<const uint4*>(MW1 + (*idx_ptr) * 256)[tid];
+      const float2 f0 = mkb_bf16x2(raw.x), f1 = mkb_bf16x2(raw.y);
+      const float2 f2 = mkb_bf16x2(raw.z), f3 = mkb_bf16x2(raw.w);
+      float* xd = xs + tid * 8;
+      xd[0] = f0.x; xd[1] = f0.y; xd[2] = f1.x; xd[3] = f1.y;
+      xd[4] = f2.x; xd[5] = f2.y; xd[6] = f3.x; xd[7] = f3.y;
+    }
+    for (int done = 0; done < nslab; ++done) {
+      if (done + MKB_NBUF <= nslab) asm volatile("cp.async.wait_group %0;" :: "n"(MKB_NBUF - 1) : "memory");
+      else asm volatile("cp.async.wait_group 0;" ::: "memory");
+      __syncthreads();                        // slab and xs visible
+      const int buf = done % MKB_NBUF;
+      const int r0 = r0_of(done), rows = rows_of(done);
+      const int row0 = tid;
+      if (row0 < rows) {
+        const int r = r0 + row0;
+        const float lgv = pv_lg(lg, r, lg_f32);
+        const unsigned char* srow = sbase + (buf * MKB_SLAB + row0) * MKB_SB;
+        const float4* xs4 = reinterpret_cast<const float4*>(xs);
+        float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  #pragma unroll
+        for (int m = 0; m < 32; ++m) {
+          const uint4 raw = *reinterpret_cast<const uint4*>(srow + m * 16);
+          const float4 xa = xs4[2 * m], xb = xs4[2 * m + 1];
+          const float2 f0 = mkb_bf16x2(raw.x), f1 = mkb_bf16x2(raw.y);
+          const float2 f2 = mkb_bf16x2(raw.z), f3 = mkb_bf16x2(raw.w);
+          c[0] = fmaf(f0.x, xa.x, c[0]); c[1] = fmaf(f0.y, xa.y, c[1]);
+          c[2] = fmaf(f1.x, xa.z, c[2]); c[3] = fmaf(f1.y, xa.w, c[3]);
+          c[4] = fmaf(f2.x, xb.x, c[4]); c[5] = fmaf(f2.y, xb.y, c[5]);
+          c[6] = fmaf(f3.x, xb.z, c[6]); c[7] = fmaf(f3.y, xb.w, c[7]);
+        }
+        const float v = __fadd_rn(__fadd_rn(__fadd_rn(c[0], c[4]), __fadd_rn(c[2], c[6])),
+                                  __fadd_rn(__fadd_rn(c[1], c[5]), __fadd_rn(c[3], c[7])));
+        if (vout != nullptr) vout[r] = v;
+        const float s = __fadd_rn(v, lgv);
+        if (slog != nullptr) slog[r] = s;
+        if (isnan(s)) nn = min(nn, r);
+        if (pv_better(s, r, bv, bi)) { bv = s; bi = r; }
+      }
+      __syncthreads();
+      if (issued < nslab) { issue(issued); ++issued; }
+    }
   }
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
@@ -859,6 +926,7 @@ __global__ __launch_bounds__(MKB_T) void mk_tile_fused_bf16(
     dt[0] = (int64_t)i;
     *key = 0ULL;
     *ticket = 0;
+    if (cache_slots > 0 && !hit) tags[cslot] = tok;   // publish after every CTA has read the old tag
   }
 }
 
@@ -1209,6 +1277,870 @@ __global__ __launch_bounds__(512) void pv_tail_fused(
   }
 }
 
+
+
+// ---- DSV41_TAIL_FUSED_V3=1: the spread pv_tail_fused with every small table preloaded into shared memory
+// in one batch of independent warp loads at block entry, the n-gram terms computed in parallel by lanes
+// 0..i (XOR-reduced with shfl_xor) and the owner by ballot over lanes 0..P-1. pv_tail_fused is latency-
+// bound on a serial dependent-load chain (plen -> prefix/dt -> token_map[token] -> primes/offsets -> up to P
+// serial starts loads -> wb/sb -> the peer weight row), all of whose small tables are evicted from L2 by
+// the 5 x 66 MB markov sweep right before; the preload turns ~10 serialized HBM loads into one parallel
+// batch plus token -> token_map -> peer weight. Every integer op (same XOR set, same 64-bit modulo, same
+// owner = last j with starts[j] <= id) and every per-element arithmetic step is identical to pv_tail_fused.
+// Requirements (checked in Python before selection): n - 1 + count <= 31 and P0, P1 <= 32.
+__global__ __launch_bounds__(512, 3) void pv_tail_fused3(
+    const __nv_bfloat16* __restrict__ emb, const float* __restrict__ g, float eps,
+    __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ zeros_R,
+    __nv_bfloat16* __restrict__ ax, __nv_bfloat16* __restrict__ aR,
+    int N, int HC, int count, int64_t* __restrict__ ids_out,
+    const int64_t* __restrict__ anchor, const int64_t* __restrict__ dt, int n_draft,
+    const int64_t* __restrict__ prefix, const int64_t* __restrict__ plen_ptr,
+    const int64_t* __restrict__ token_map, const int64_t* __restrict__ mult,
+    const int64_t* __restrict__ primes, const int64_t* __restrict__ offsets, int64_t pad_id,
+    int n, int layers, int heads, int cols,
+    int i0, __nv_bfloat16* __restrict__ out0, const int64_t* __restrict__ wb0,
+    const int64_t* __restrict__ sb0, const int64_t* __restrict__ st0, int rows0, int P0,
+    int i1, __nv_bfloat16* __restrict__ out1, const int64_t* __restrict__ wb1,
+    const int64_t* __restrict__ sb1, const int64_t* __restrict__ st1, int rows1, int P1,
+    int n_eng_blocks, int n_embed_blocks, float factor, int tok_lo, int tok_hi, int eng_pack) {
+  __shared__ float shared[512];
+  __shared__ float smean;
+  // (DSV41_TAIL_ENG_PACK) one Engram row per warp for warps 0..eng_pack-1 (eng_pack <= 4): a block can
+  // pack several independent rows, cutting the block count from total_rows to ceil(total_rows/eng_pack);
+  // each warp keeps its own preload tables in shared memory. Rows and per-row arithmetic are unchanged.
+  __shared__ int64_t sh_tok[4][32], sh_st[4][32], sh_wb[4][32], sh_sb[4][32], sh_mult[4][32];
+  __shared__ int64_t sh_sc[4][4];   // per-warp: plen, prime, offset
+  const int tid = threadIdx.x, bid = blockIdx.x, lane = tid & 31, warp = tid >> 5;
+  if (bid < n_eng_blocks) {
+    if (warp >= eng_pack || warp >= 4) return;
+    const int total_rows = rows0 + rows1;
+    const int row = bid * eng_pack + warp;
+    if (row >= total_rows) return;
+    int l, r, P;
+    __nv_bfloat16* out;
+    const int64_t* wb; const int64_t* sb; const int64_t* st;
+    if (row < rows0) {
+      l = i0; r = tok_lo * cols + row; out = out0; wb = wb0; sb = sb0; st = st0; P = P0;
+    } else {
+      l = i1; r = tok_lo * cols + (row - rows0); out = out1; wb = wb1; sb = sb1; st = st1; P = P1;
+    }
+    const int c = r % cols;
+    const int r_tok = r / cols;
+    const int i = c / heads + 1;
+    const int ntok = n - 1 + count + 1;   // tokens[0..n-1+count]: prefix, anchor, dt (t clamped as pv_row_token)
+    int64_t v_tok = 0, v_st = 0, v_wb = 0, v_sb = 0, v_mult = 0, v_plen = 0, v_prime = 0, v_off = 0;
+    // Only entries 0 .. n-1+r_tok can be read by this row (all gg <= n-1+r_tok): the guard keeps a
+    // token-slice launch (DSV41_TAIL_PIPE group t) from reading dt[t..] while later Markov steps write it.
+    if (lane < ntok && lane <= n - 1 + r_tok) {
+      const int tpos = lane - (n - 1);
+      const int64_t* tp = (lane < n - 1) ? (prefix + lane)
+                         : (tpos == 0 ? anchor
+                                      : dt + ((tpos < n_draft ? tpos : n_draft) - 1));
+      v_tok = *tp;
+    }
+    // (DSV41_TAIL_TABLES_L2_FULL=0) only the ~ntok distinct token_map entries are needed by this block; issue
+    // the line prefetch from the actual token ids now so it overlaps the independent table loads below.
+    if (lane < ntok && lane <= n - 1 + r_tok && v_tok >= 0) {
+      asm volatile("prefetch.global.L2 [%0];" :: "l"(token_map + v_tok));
+    }
+    if (lane < P) { v_st = st[lane]; v_wb = wb[lane]; v_sb = sb[lane]; }
+    if (lane <= i) v_mult = mult[l * n + lane];
+    if (lane == 0) {
+      v_plen = *plen_ptr;
+      v_prime = primes[(l * (n - 1) + (i - 1)) * heads + (c % heads)];
+      v_off = offsets[l * cols + c];
+    }
+    const int wpp = warp;
+    sh_tok[wpp][lane] = v_tok; sh_st[wpp][lane] = v_st; sh_wb[wpp][lane] = v_wb;
+    sh_sb[wpp][lane] = v_sb; sh_mult[wpp][lane] = v_mult;
+    if (lane == 0) { sh_sc[wpp][0] = v_plen; sh_sc[wpp][1] = v_prime; sh_sc[wpp][2] = v_off; }
+    __syncwarp();
+    int64_t term = 0;
+    if (lane <= i) {
+      const int64_t plen = sh_sc[wpp][0];
+      const int64_t idx = plen + r_tok - lane;
+      const bool valid = idx >= 0;
+      int64_t gg = (valid && idx < plen) ? idx : idx - plen + (n - 1);
+      gg = gg < 0 ? 0 : (gg > n - 1 + count ? n - 1 + count : gg);
+      const int64_t token = valid ? sh_tok[wpp][(int)gg] : 0;
+      const int64_t compressed = valid ? token_map[token] : pad_id;
+      term = compressed * sh_mult[wpp][lane];
+    }
+    int64_t roll = term;
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 1);
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 2);
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 4);
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 8);
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 16);
+    int64_t id = 0;
+    if (lane == 0) id = roll % sh_sc[wpp][1] + sh_sc[wpp][2];
+    id = __shfl_sync(0xffffffffu, id, 0);
+    unsigned bit = 0u;
+    if (lane < P && sh_st[wpp][lane] <= id) bit = 1u;
+    const unsigned mask = __ballot_sync(0xffffffffu, bit);
+    const int owner = mask ? (31 - __clz((int)mask)) : 0;
+    const uint64_t waddr = (uint64_t)sh_wb[wpp][owner] + (uint64_t)id * 256ULL;
+    const uint64_t saddr = (uint64_t)sh_sb[wpp][owner] + (uint64_t)id * 8ULL;
+    const uint8_t* wp = (const uint8_t*)(uintptr_t)waddr + (size_t)lane * 8;
+    const uint8_t* sp = (const uint8_t*)(uintptr_t)saddr + (size_t)(lane >> 2);
+    const uint2 w8 = *reinterpret_cast<const uint2*>(wp);
+    const float sc = pv_eg_scale(*sp);
+    const uint32_t wx = w8.x, wy = w8.y;
+    __nv_bfloat16 o8[8];
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+      const uint32_t word = q < 4 ? wx : wy;
+      const uint8_t b = (uint8_t)((word >> (8 * (q & 3))) & 0xFFu);
+      float v = __fmul_rn(pv_eg_fp8(b), sc);
+      if (v == 0.0f) v = 0.0f;
+      o8[q] = __float2bfloat16(v);
+    }
+    uint4* dst = reinterpret_cast<uint4*>(out + (int64_t)r * 256 + (size_t)lane * 8);
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(o8);
+    *dst = make_uint4(src[0], src[1], src[2], src[3]);
+    return;
+  }
+  if (bid < n_eng_blocks + n_embed_blocks) {
+    const int eb = bid - n_eng_blocks;
+    const int h = eb % HC;
+    const int t = tok_lo + eb / HC;
+    if (t >= tok_hi) return;
+    const int64_t id = pv_row_token(anchor, dt, t, n_draft);
+    const __nv_bfloat16* row = emb + id * (int64_t)N;
+    const int64_t off0 = ((int64_t)t * HC + h) * N;
+    const int n8 = N >> 3;
+    for (int cc = tid; cc < n8; cc += 512) {
+      const uint4 raw = *reinterpret_cast<const uint4*>(row + cc * 8);
+      *reinterpret_cast<uint4*>(zeros_R + off0 + cc * 8) = raw;
+      if (aR != nullptr) *reinterpret_cast<uint4*>(aR + off0 + cc * 8) = raw;
+    }
+    for (int i = (N & ~7) + tid; i < N; i += 512) {
+      const __nv_bfloat16 v = row[i];
+      zeros_R[off0 + i] = v;
+      if (aR != nullptr) aR[off0 + i] = v;
+    }
+    return;
+  }
+  const int t = tok_lo + (bid - n_eng_blocks - n_embed_blocks);
+  if (t >= tok_hi) return;
+  const int64_t id = pv_row_token(anchor, dt, t, n_draft);
+  if (tid == 0) ids_out[t] = id;
+  const __nv_bfloat16* row = emb + id * (int64_t)N;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  const int nv = N / 4;
+  for (int v = tid; v < nv; v += 512) {
+    const __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(row + 4 * v);
+    const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(row + 4 * v + 2);
+    const float2 fa = __bfloat1622float2(a), fb = __bfloat1622float2(b);
+    acc[0] = __fadd_rn(acc[0], __fmul_rn(fa.x, fa.x));
+    acc[1] = __fadd_rn(acc[1], __fmul_rn(fa.y, fa.y));
+    acc[2] = __fadd_rn(acc[2], __fmul_rn(fb.x, fb.x));
+    acc[3] = __fadd_rn(acc[3], __fmul_rn(fb.y, fb.y));
+  }
+  for (int e = (N / 4) * 4 + tid; e < N; e += 512) {
+    const float f = __bfloat162float(row[e]);
+    acc[0] = __fadd_rn(acc[0], __fmul_rn(f, f));
+  }
+  float value = __fadd_rn(__fadd_rn(__fadd_rn(acc[0], acc[1]), acc[2]), acc[3]);
+  shared[tid] = value;
+  for (int off = 256; off >= 32; off >>= 1) {
+    __syncthreads();
+    if (tid < off) {
+      value = __fadd_rn(value, shared[tid + off]);
+      shared[tid] = value;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) value = __fadd_rn(value, __shfl_down_sync(0xffffffffu, value, off));
+  if (tid == 0) smean = __fmul_rn(value, factor);
+  __syncthreads();
+  const float r = rsqrtf(__fadd_rn(smean, eps));
+  const int64_t xb = (int64_t)t * N;
+  const int nch = N >> 3;
+  for (int c = tid; c < nch; c += 512) {
+    const int i = c * 8;
+    union { uint4 u; __nv_bfloat16 b[8]; } raw;
+    raw.u = *reinterpret_cast<const uint4*>(row + i);
+    const float4 g0 = *reinterpret_cast<const float4*>(g + i);
+    const float4 g1 = *reinterpret_cast<const float4*>(g + i + 4);
+    union { uint4 u; __nv_bfloat16 b[8]; } out;
+    out.b[0] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[0]), r), g0.x));
+    out.b[1] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[1]), r), g0.y));
+    out.b[2] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[2]), r), g0.z));
+    out.b[3] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[3]), r), g0.w));
+    out.b[4] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[4]), r), g1.x));
+    out.b[5] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[5]), r), g1.y));
+    out.b[6] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[6]), r), g1.z));
+    out.b[7] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[7]), r), g1.w));
+    *reinterpret_cast<uint4*>(x + xb + i) = out.u;
+    if (ax != nullptr) *reinterpret_cast<uint4*>(ax + xb + i) = out.u;
+  }
+  for (int i = (N & ~7) + tid; i < N; i += 512) {
+    const float e = __bfloat162float(row[i]);
+    const __nv_bfloat16 xn = __float2bfloat16(__fmul_rn(__fmul_rn(e, r), g[i]));
+    x[xb + i] = xn;
+    if (ax != nullptr) ax[xb + i] = xn;
+  }
+}
+
+// ---- DSV41_TAIL_FUSED_V2=1: pv_tail_fused with the per-row hash and owner lookup spread across the
+// warp's lanes: lanes 0..i compute the n-gram terms and XOR-reduce them with shfl_xor (integer XOR is
+// associative and commutative, so the rolling value is the same 64-bit integer), lanes 0..P-1 compare
+// their owner start against the id and ballot-reduce to the last matching owner (the loop's semantics).
+// Every output and every per-element arithmetic step is identical to pv_tail_fused.
+__global__ __launch_bounds__(512) void pv_tail_fused2(
+    const __nv_bfloat16* __restrict__ emb, const float* __restrict__ g, float eps,
+    __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ zeros_R,
+    __nv_bfloat16* __restrict__ ax, __nv_bfloat16* __restrict__ aR,
+    int N, int HC, int count, int64_t* __restrict__ ids_out,
+    const int64_t* __restrict__ anchor, const int64_t* __restrict__ dt, int n_draft,
+    const int64_t* __restrict__ prefix, const int64_t* __restrict__ plen_ptr,
+    const int64_t* __restrict__ token_map, const int64_t* __restrict__ mult,
+    const int64_t* __restrict__ primes, const int64_t* __restrict__ offsets, int64_t pad_id,
+    int n, int layers, int heads, int cols,
+    int i0, __nv_bfloat16* __restrict__ out0, const int64_t* __restrict__ wb0,
+    const int64_t* __restrict__ sb0, const int64_t* __restrict__ st0, int rows0, int P0,
+    int i1, __nv_bfloat16* __restrict__ out1, const int64_t* __restrict__ wb1,
+    const int64_t* __restrict__ sb1, const int64_t* __restrict__ st1, int rows1, int P1,
+    int n_eng_blocks, int n_embed_blocks, float factor) {
+  __shared__ float shared[512];
+  __shared__ float smean;
+  const int tid = threadIdx.x, bid = blockIdx.x, lane = tid & 31, warp = tid >> 5;
+  if (bid < n_eng_blocks) {
+    const int total_rows = rows0 + rows1;
+    const int row = bid * 16 + warp;
+    if (row >= total_rows) return;
+    int l, r, P;
+    __nv_bfloat16* out;
+    const int64_t* wb; const int64_t* sb; const int64_t* st;
+    if (row < rows0) {
+      l = i0; r = row; out = out0; wb = wb0; sb = sb0; st = st0; P = P0;
+    } else {
+      l = i1; r = row - rows0; out = out1; wb = wb1; sb = sb1; st = st1; P = P1;
+    }
+    const int c = r % cols;
+    const int r_tok = r / cols;
+    const int i = c / heads + 1;
+    int64_t term = 0;
+    if (lane <= i) {
+      const int64_t plen = *plen_ptr;
+      const int s = lane;
+      const int64_t idx = plen + r_tok - s;
+      const bool valid = idx >= 0;
+      int64_t gg = (valid && idx < plen) ? idx : idx - plen + (n - 1);
+      gg = gg < 0 ? 0 : (gg > n - 1 + count ? n - 1 + count : gg);
+      const int64_t token = valid
+          ? (gg < n - 1 ? prefix[gg] : pv_row_token(anchor, dt, (int)(gg - (n - 1)), n_draft))
+          : 0;
+      const int64_t compressed = valid ? token_map[token] : pad_id;
+      term = compressed * mult[l * n + s];
+    }
+    int64_t roll = term;
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 1);
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 2);
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 4);
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 8);
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 16);
+    int64_t id = 0;
+    if (lane == 0) {
+      const int64_t prime = primes[(l * (n - 1) + (i - 1)) * heads + (c % heads)];
+      id = roll % prime + offsets[l * cols + c];
+    }
+    id = __shfl_sync(0xffffffffu, id, 0);
+    int owner = 0;
+    if (P <= 32) {
+      unsigned bit = 0u;
+      if (lane < P && st[lane] <= id) bit = 1u;
+      const unsigned mask = __ballot_sync(0xffffffffu, bit);
+      if (lane == 0) owner = mask ? (31 - __clz((int)mask)) : 0;
+    } else if (lane == 0) {
+      for (int j = 0; j < P; ++j) if (st[j] <= id) owner = j;
+    }
+    owner = __shfl_sync(0xffffffffu, owner, 0);
+    const uint64_t waddr = (uint64_t)wb[owner] + (uint64_t)id * 256ULL;
+    const uint64_t saddr = (uint64_t)sb[owner] + (uint64_t)id * 8ULL;
+    const uint8_t* wp = (const uint8_t*)(uintptr_t)waddr + (size_t)lane * 8;
+    const uint8_t* sp = (const uint8_t*)(uintptr_t)saddr + (size_t)(lane >> 2);
+    const uint2 w8 = *reinterpret_cast<const uint2*>(wp);
+    const float sc = pv_eg_scale(*sp);
+    const uint32_t wx = w8.x, wy = w8.y;
+    __nv_bfloat16 o8[8];
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+      const uint32_t word = q < 4 ? wx : wy;
+      const uint8_t b = (uint8_t)((word >> (8 * (q & 3))) & 0xFFu);
+      float v = __fmul_rn(pv_eg_fp8(b), sc);
+      if (v == 0.0f) v = 0.0f;
+      o8[q] = __float2bfloat16(v);
+    }
+    uint4* dst = reinterpret_cast<uint4*>(out + (int64_t)r * 256 + (size_t)lane * 8);
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(o8);
+    *dst = make_uint4(src[0], src[1], src[2], src[3]);
+    return;
+  }
+  if (bid < n_eng_blocks + n_embed_blocks) {
+    const int eb = bid - n_eng_blocks;
+    const int t = eb / HC, h = eb % HC;
+    if (t >= count) return;
+    const int64_t id = pv_row_token(anchor, dt, t, n_draft);
+    const __nv_bfloat16* row = emb + id * (int64_t)N;
+    const int64_t off0 = ((int64_t)t * HC + h) * N;
+    const int n8 = N >> 3;
+    for (int cc = tid; cc < n8; cc += 512) {
+      const uint4 raw = *reinterpret_cast<const uint4*>(row + cc * 8);
+      *reinterpret_cast<uint4*>(zeros_R + off0 + cc * 8) = raw;
+      if (aR != nullptr) *reinterpret_cast<uint4*>(aR + off0 + cc * 8) = raw;
+    }
+    for (int i = (N & ~7) + tid; i < N; i += 512) {
+      const __nv_bfloat16 v = row[i];
+      zeros_R[off0 + i] = v;
+      if (aR != nullptr) aR[off0 + i] = v;
+    }
+    return;
+  }
+  const int t = bid - n_eng_blocks - n_embed_blocks;
+  if (t >= count) return;
+  const int64_t id = pv_row_token(anchor, dt, t, n_draft);
+  if (tid == 0) ids_out[t] = id;
+  const __nv_bfloat16* row = emb + id * (int64_t)N;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  const int nv = N / 4;
+  for (int v = tid; v < nv; v += 512) {
+    const __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(row + 4 * v);
+    const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(row + 4 * v + 2);
+    const float2 fa = __bfloat1622float2(a), fb = __bfloat1622float2(b);
+    acc[0] = __fadd_rn(acc[0], __fmul_rn(fa.x, fa.x));
+    acc[1] = __fadd_rn(acc[1], __fmul_rn(fa.y, fa.y));
+    acc[2] = __fadd_rn(acc[2], __fmul_rn(fb.x, fb.x));
+    acc[3] = __fadd_rn(acc[3], __fmul_rn(fb.y, fb.y));
+  }
+  for (int e = (N / 4) * 4 + tid; e < N; e += 512) {
+    const float f = __bfloat162float(row[e]);
+    acc[0] = __fadd_rn(acc[0], __fmul_rn(f, f));
+  }
+  float value = __fadd_rn(__fadd_rn(__fadd_rn(acc[0], acc[1]), acc[2]), acc[3]);
+  shared[tid] = value;
+  for (int off = 256; off >= 32; off >>= 1) {
+    __syncthreads();
+    if (tid < off) {
+      value = __fadd_rn(value, shared[tid + off]);
+      shared[tid] = value;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) value = __fadd_rn(value, __shfl_down_sync(0xffffffffu, value, off));
+  if (tid == 0) smean = __fmul_rn(value, factor);
+  __syncthreads();
+  const float r = rsqrtf(__fadd_rn(smean, eps));
+  const int64_t xb = (int64_t)t * N;
+  const int nch = N >> 3;
+  for (int c = tid; c < nch; c += 512) {
+    const int i = c * 8;
+    union { uint4 u; __nv_bfloat16 b[8]; } raw;
+    raw.u = *reinterpret_cast<const uint4*>(row + i);
+    const float4 g0 = *reinterpret_cast<const float4*>(g + i);
+    const float4 g1 = *reinterpret_cast<const float4*>(g + i + 4);
+    union { uint4 u; __nv_bfloat16 b[8]; } out;
+    out.b[0] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[0]), r), g0.x));
+    out.b[1] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[1]), r), g0.y));
+    out.b[2] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[2]), r), g0.z));
+    out.b[3] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[3]), r), g0.w));
+    out.b[4] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[4]), r), g1.x));
+    out.b[5] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[5]), r), g1.y));
+    out.b[6] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[6]), r), g1.z));
+    out.b[7] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[7]), r), g1.w));
+    *reinterpret_cast<uint4*>(x + xb + i) = out.u;
+    if (ax != nullptr) *reinterpret_cast<uint4*>(ax + xb + i) = out.u;
+  }
+  for (int i = (N & ~7) + tid; i < N; i += 512) {
+    const float e = __bfloat162float(row[i]);
+    const __nv_bfloat16 xn = __float2bfloat16(__fmul_rn(__fmul_rn(e, r), g[i]));
+    x[xb + i] = xn;
+    if (ax != nullptr) ax[xb + i] = xn;
+  }
+}
+
+// ---- DSV41_AFTER_TAIL_FILL: the captured after-tail's STEP_GEN bump and Engram KV 0xFF fills as one
+// launch. Same values as STEP_GEN.add_(1) (int32 wrap) and each uint8 buffer's fill_(0xFF); used inside
+// the tail/after-tail graph so the three small launches and their graph gaps become one node.
+__global__ void pv_after_tail_fill(int* __restrict__ step_gen, int add_step,
+    unsigned char* __restrict__ f0, unsigned long long n0,
+    unsigned char* __restrict__ f1, unsigned long long n1,
+    unsigned char* __restrict__ f2, unsigned long long n2,
+    unsigned char* __restrict__ f3, unsigned long long n3) {
+  if (blockIdx.x == 0 && threadIdx.x == 0 && add_step != 0) step_gen[0] = step_gen[0] + 1;
+  const unsigned long long n[4] = {n0, n1, n2, n3};
+  unsigned char* f[4] = {f0, f1, f2, f3};
+  unsigned long long off[4], acc = 0;
+  for (int b = 0; b < 4; ++b) { off[b] = acc; acc += n[b] >> 4; }
+  const unsigned long long total4 = acc;
+  const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+  const unsigned long long gtid = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+  const uint4 ff = make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+  for (unsigned long long idx = gtid; idx < total4; idx += stride) {
+    int b = 0;
+    while (b < 3 && idx >= off[b + 1]) ++b;
+    reinterpret_cast<uint4*>(f[b])[idx - off[b]] = ff;
+  }
+  if (gtid < 4ULL) {
+    const unsigned long long m = n[gtid] & ~15ULL;
+    for (unsigned long long i = m; i < n[gtid]; ++i) f[gtid][i] = 0xFF;
+  }
+}
+
+// ---- DSV41_SPEC_MARKOV_BF16_ILP=1: mk_tile_fused_bf16 with mk_tile_fused's two-lane-per-row layout,
+// 64-row cp.async slabs (67.6 KB dynamic smem -> two CTAs per SM) and a 4x unrolled m loop. Lane half 0
+// holds partials q0..q3 and half 1 q4..q7 of one row; the first combine level is one shfl_xor between the
+// lanes, so the FMA chains, the combine tree, slog, argmax and the 64-bit key are bit-identical.
+constexpr int MKB2_T = 128, MKB2_SLAB = 64, MKB2_NBUF = 2, MKB2_U = 4;
+constexpr int MKB2_SB = 528;
+constexpr int MKB2_SMEM = MKB2_NBUF * MKB2_SLAB * MKB2_SB;   // 67584 B
+
+__global__ __launch_bounds__(MKB2_T) void mk_tile_fused_bf16_ilp(
+    const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ MW1,
+    const int64_t* __restrict__ idx_ptr, const void* __restrict__ lg, float* __restrict__ slog,
+    int64_t* __restrict__ dt, float* __restrict__ mv, unsigned long long* __restrict__ key,
+    int* __restrict__ ticket, int V, int K, int lg_f32, int rev, int pin_slabs, int half_mode) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  __shared__ float xs[256];
+  __shared__ float sv[4];
+  __shared__ int si[4];
+  __shared__ int sn[4];
+  __shared__ int slast;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int pair = tid >> 1, half = tid & 1;
+  const unsigned char* sbase = smem;
+  // (DSV41_MARKOV_HALF_TRAVERSE) same two-chunk-per-CTA half-vocabulary traversal as mk_tile_fused_bf16,
+  // for the 64-row-slab / two-CTAs-per-SM ILP kernel; rev alternates the chunk order per step.
+  const int Vh = V >> 1;
+  const int per = half_mode
+      ? ((((Vh + (int)gridDim.x - 1) / (int)gridDim.x) + 3) & ~3)
+      : ((((V + (int)gridDim.x - 1) / (int)gridDim.x) + 3) & ~3);
+  const int r_lo = min(half_mode ? Vh : V, (int)blockIdx.x * per);
+  const int r_hi = min(half_mode ? Vh : V, r_lo + per);
+  const int nslab_seg = (r_hi - r_lo + MKB2_SLAB - 1) / MKB2_SLAB;
+  const int nslab = half_mode ? 2 * nslab_seg : nslab_seg;
+  uint64_t pol_last = 0, pol_first = 0;
+  if (pin_slabs >= 0 || half_mode) {
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_last));
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol_first));
+  }
+  auto slab = [&](int s) { return rev ? (nslab - 1 - s) : s; };
+  auto seg_of = [&](int s) { return half_mode ? ((rev ? 1 : 0) ^ (s >= nslab_seg ? 1 : 0)) : 0; };
+  auto loc_of = [&](int s) { return half_mode ? (s >= nslab_seg ? s - nslab_seg : s)
+                                              : (rev ? nslab - 1 - s : s); };
+  auto r0_of = [&](int s) { return (seg_of(s) ? Vh : 0) + r_lo + loc_of(s) * MKB2_SLAB; };
+  auto rows_of = [&](int s) { return min(MKB2_SLAB, (r_hi - r_lo) - loc_of(s) * MKB2_SLAB); };
+  auto issue = [&](int s) {
+    const int buf = s % MKB2_NBUF;
+    const int r0 = r0_of(s), rows = rows_of(s);
+    const unsigned char* src = reinterpret_cast<const unsigned char*>(A + (size_t)r0 * 256);
+    const int n16 = rows * 32;
+    int sl = 0;
+    uint64_t pol = 0;
+    bool hinted = false;
+    if (half_mode) {
+      if (half_mode == 1) pol = (s < nslab_seg) ? pol_first : pol_last;
+      else pol = pol_last;
+      hinted = true;
+    } else if (pin_slabs >= 0) {
+      sl = slab(s);
+      pol = sl < pin_slabs ? pol_last : pol_first;
+      hinted = true;
+    }
+    for (int i = tid; i < n16; i += MKB2_T) {
+      const int row = i >> 5, c = i & 31;
+      const uint32_t dst = (uint32_t)__cvta_generic_to_shared(sbase + (buf * MKB2_SLAB + row) * MKB2_SB + c * 16);
+      if (!hinted) mkt_cp16(dst, src + (size_t)row * 512 + c * 16);
+      else mkt_cp16_pol(dst, src + (size_t)row * 512 + c * 16, pol);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+  };
+  int issued = 0;
+  for (; issued < nslab && issued < MKB2_NBUF; ++issued) issue(issued);
+  if (tid < 32) {
+    const uint4 raw = reinterpret_cast<const uint4*>(MW1 + (*idx_ptr) * 256)[tid];
+    const float2 f0 = mkb_bf16x2(raw.x), f1 = mkb_bf16x2(raw.y);
+    const float2 f2 = mkb_bf16x2(raw.z), f3 = mkb_bf16x2(raw.w);
+    float* xd = xs + tid * 8;
+    xd[0] = f0.x; xd[1] = f0.y; xd[2] = f1.x; xd[3] = f1.y;
+    xd[4] = f2.x; xd[5] = f2.y; xd[6] = f3.x; xd[7] = f3.y;
+  }
+  const float4* x4 = reinterpret_cast<const float4*>(xs) + half;
+  float bv = NEG_INF;
+  int bi = 0, nn = V;
+  for (int done = 0; done < nslab; ++done) {
+    if (done + MKB2_NBUF <= nslab) asm volatile("cp.async.wait_group %0;" :: "n"(MKB2_NBUF - 1) : "memory");
+    else asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    const int buf = done % MKB2_NBUF;
+    const int r0 = r0_of(done), rows = rows_of(done);
+    const int row0 = pair;
+    const bool row_valid = row0 < rows;
+    const int row = row_valid ? row0 : 0;
+    const unsigned char* srow = sbase + (buf * MKB2_SLAB + row) * MKB2_SB;
+    float c[4] = {0.f, 0.f, 0.f, 0.f};
+    if (row_valid) {
+#pragma unroll
+      for (int m0 = 0; m0 < 32; m0 += MKB2_U) {
+        uint2 a[MKB2_U]; float4 x[MKB2_U];
+#pragma unroll
+        for (int q = 0; q < MKB2_U; ++q) {
+          a[q] = *reinterpret_cast<const uint2*>(srow + (m0 + q) * 16 + half * 8);
+          x[q] = x4[2 * (m0 + q)];
+        }
+#pragma unroll
+        for (int q = 0; q < MKB2_U; ++q) {
+          const float2 f0 = mkb_bf16x2(a[q].x), f1 = mkb_bf16x2(a[q].y);
+          c[0] = fmaf(f0.x, x[q].x, c[0]); c[1] = fmaf(f0.y, x[q].y, c[1]);
+          c[2] = fmaf(f1.x, x[q].z, c[2]); c[3] = fmaf(f1.y, x[q].w, c[3]);
+        }
+      }
+    }
+    float tt[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) tt[q] = __fadd_rn(c[q], __shfl_xor_sync(0xffffffffu, c[q], 1));
+    const float v = __fadd_rn(__fadd_rn(tt[0], tt[2]), __fadd_rn(tt[1], tt[3]));
+    if (half == 0 && row_valid) {
+      const int r = r0 + row0;
+      const float lgv = pv_lg(lg, r, lg_f32);
+      if (mv != nullptr) mv[r] = v;
+      const float s = __fadd_rn(v, lgv);
+      if (slog != nullptr) slog[r] = s;
+      if (isnan(s)) nn = min(nn, r);
+      if (pv_better(s, r, bv, bi)) { bv = s; bi = r; }
+    }
+    __syncthreads();
+    if (issued < nslab) { issue(issued); ++issued; }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    float ov = __shfl_down_sync(0xffffffffu, bv, off);
+    int oi = __shfl_down_sync(0xffffffffu, bi, off);
+    if (pv_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    nn = min(nn, __shfl_down_sync(0xffffffffu, nn, off));
+  }
+  if (lane == 0) { sv[warp] = bv; si[warp] = bi; sn[warp] = nn; }
+  __syncthreads();
+  nn = sn[0];
+  for (int w = 1; w < 4; ++w) nn = min(nn, sn[w]);
+  if (warp == 0) {
+    bv = lane < 4 ? sv[lane] : NEG_INF;
+    bi = lane < 4 ? si[lane] : V;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float ov = __shfl_down_sync(0xffffffffu, bv, off);
+      int oi = __shfl_down_sync(0xffffffffu, bi, off);
+      if (pv_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) {
+      unsigned long long k = (nn < V) ? pv_key(__int_as_float(0x7fc00000), nn) : pv_key(bv, bi);
+      atomicMax(key, k);
+    }
+  }
+  if (tid == 0) {
+    __threadfence();
+    slast = atomicAdd(ticket, 1) == (int)gridDim.x - 1;
+  }
+  __syncthreads();
+  if (!slast) return;
+  __threadfence();
+  if (tid == 0) {
+    unsigned long long k = *key;
+    int i = (int)(0xFFFFFFFFu - (unsigned int)k);
+    dt[0] = (int64_t)i;
+    *key = 0ULL;
+    *ticket = 0;
+  }
+}
+
+
+// ---- DSV41_MARKOV_JACOBI=1: the five Markov steps as ONE persistent kernel (batched-Jacobi fixed point). ----
+// out[j] = argmax_r (logits[j][r] + W2[r] . W1[out[j-1]]) for j=0..4, out[-1] = anchor, W2 the bf16 head.
+// All five products of one pass share one 66.2 MB read of W2: each weight row is widened once and multiplied into
+// five fp32 accumulator chains c[j][0..7], each chain in the SAME element order and combined with the SAME tree as
+// mk_tile_fused_bf16 (c[q] accumulates elements 8m+q for m=0..31 ascending, v = ((c0+c4)+(c2+c6))+((c1+c5)+(c3+c7))),
+// so every row value and slog[j][r] is bit-identical to the sequential kernel.  Pass 0 inputs are x_0 = embed[anchor]
+// and four guesses x_{1..4} = embed[argmax(logits[0..3])] (computed in a phase-0 argmax with the same pv_better /
+// 64-bit key / NaN rules); after each pass the outputs argmax_r(slog[j][r]) are written to dt[0..4] with the same
+// atomicMax key / NaN category / smaller-index tie rule, and the next pass's inputs are embed[dt[0..3]].  The loop
+// stops when dt[0..3] equal the guesses used in that pass (then the next pass would use the same inputs -> the
+// outputs are a fixed point, and the fixed point equals the sequential chain: dt[0] = argmax(W embed[anchor]+logits0)
+// is exact in pass 0, and if dt[0..j] equal the chain so far then embed[dt[j]] is exact in the next pass, so dt[j+1]
+// is exact; hence at most five passes reproduce the chain, and an early stop is exact).  Weight loads use L2 default
+// caching and consecutive passes walk the slabs in opposite directions (pass&1), so a second pass finds most of the
+// 66.2 MB head still in the 50 MB H100 L2.  The grid (default sm_count-4 blocks, one CTA per SM, ~140.6 KB smem) is
+// fully resident; a device-scope sense barrier (bar[0] arrivals, bar[1] monotonic generation) synchronises the
+// passes, and the last CTA finalises dt/jg/jconv and resets the keys before releasing the next generation.
+constexpr int MJ_T = 128, MJ_SLAB = 128, MJ_NBUF = 2, MJ_SB = 528, MJ_ND = 5;
+constexpr int MJ_SMEM = MJ_NBUF * MJ_SLAB * MJ_SB;      // 135168 B dynamic + ~5.4 KB static
+
+__device__ __forceinline__ float mj_pv_lg(const void* lg, int j, int V, int r, int lg_f32) {
+  if (lg_f32) return ((const float*)lg)[(size_t)j * V + r];
+  return __bfloat162float(((const __nv_bfloat16*)lg)[(size_t)j * V + r]);
+}
+__device__ __forceinline__ long long mj_ld_cg64(const void* p) {
+  long long v; asm volatile("ld.global.cg.s64 %0, [%1];" : "=l"(v) : "l"(p) : "memory"); return v;
+}
+__device__ __forceinline__ int mj_ld_cg32(const void* p) {
+  int v; asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v;
+}
+__device__ __forceinline__ unsigned long long mj_ld_cg_u64(const void* p) {
+  unsigned long long v; asm volatile("ld.global.cg.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory"); return v;
+}
+__device__ __forceinline__ void mj_st_cg64(void* p, long long v) {
+  asm volatile("st.global.cg.s64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+}
+__device__ __forceinline__ void mj_st_cg32(void* p, int v) {
+  asm volatile("st.global.cg.s32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+__device__ __forceinline__ void mj_st_cg_u64(void* p, unsigned long long v) {
+  asm volatile("st.global.cg.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+}
+__device__ __forceinline__ int mj_barrier_begin(int* bar, int nblocks, int gen, int* s_last) {
+  if (threadIdx.x == 0) {
+    __threadfence();
+    const int old = atomicAdd(&bar[0], 1);
+    if (old == nblocks - 1) {
+      atomicExch(&bar[0], 0);
+      *s_last = 1;
+    } else {
+      *s_last = 0;
+      unsigned int v;
+      do { asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(&bar[1]) : "memory"); }
+      while ((int)v == gen);
+    }
+  }
+  __syncthreads();
+  return *s_last;
+}
+__device__ __forceinline__ void mj_barrier_release(int* bar) {
+  if (threadIdx.x == 0) {
+    __threadfence();
+    asm volatile("red.release.gpu.global.add.u32 [%0], 1;" :: "l"((unsigned int*)&bar[1]) : "memory");
+  }
+}
+
+__global__ __launch_bounds__(MJ_T) void mk_jacobi_bf16(
+    const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ MW1,
+    const int64_t* __restrict__ anchor_ptr, const void* __restrict__ lg, float* __restrict__ slog,
+    int64_t* __restrict__ dt, unsigned long long* __restrict__ key, int* __restrict__ bar,
+    int64_t* __restrict__ jg, int* __restrict__ jconv, int V, int K, int lg_f32) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  __shared__ float xs[MJ_ND][256];
+  __shared__ float sbv[4][MJ_ND];
+  __shared__ int sbi[4][MJ_ND];
+  __shared__ int sbn[4][MJ_ND];
+  __shared__ int s_last;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int per = (((V + (int)gridDim.x - 1) / (int)gridDim.x) + 3) & ~3;
+  const int r_lo = min(V, (int)blockIdx.x * per), r_hi = min(V, r_lo + per);
+  const int nslab = (r_hi - r_lo + MJ_SLAB - 1) / MJ_SLAB;
+  const bool has_rows = r_lo < r_hi;
+  const unsigned char* sbase = smem;
+  int gen = 0;
+  if (tid == 0) gen = mj_ld_cg32(&bar[1]);
+  auto reduce_block = [&](float* bv, int* bi, int* nn) {
+#pragma unroll
+    for (int j = 0; j < MJ_ND; j++) {
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv[j], off);
+        const int oi = __shfl_down_sync(0xffffffffu, bi[j], off);
+        if (pv_better(ov, oi, bv[j], bi[j])) { bv[j] = ov; bi[j] = oi; }
+        nn[j] = min(nn[j], __shfl_down_sync(0xffffffffu, nn[j], off));
+      }
+      if (lane == 0) { sbv[warp][j] = bv[j]; sbi[warp][j] = bi[j]; sbn[warp][j] = nn[j]; }
+    }
+    __syncthreads();
+    if (tid < MJ_ND && has_rows) {
+      const int j = tid;
+      float v = sbv[0][j]; int ix = sbi[0][j]; int n = sbn[0][j];
+      for (int w = 1; w < 4; w++) {
+        if (pv_better(sbv[w][j], sbi[w][j], v, ix)) { v = sbv[w][j]; ix = sbi[w][j]; }
+        n = min(n, sbn[w][j]);
+      }
+      const unsigned long long k = (n < V) ? pv_key(__int_as_float(0x7fc00000), n) : pv_key(v, ix);
+      atomicMax(&key[j], k);
+      __threadfence();
+    }
+    __syncthreads();
+  };
+  // phase 0: guesses g[j] = argmax_r logits[j][r] for j = 0..3 (same argmax/NaN rules as a step)
+  {
+    float bv[MJ_ND]; int bi[MJ_ND], nn[MJ_ND];
+#pragma unroll
+    for (int j = 0; j < MJ_ND; j++) { bv[j] = NEG_INF; bi[j] = 0; nn[j] = V; }
+    if (has_rows) {
+      for (int r = r_lo + tid; r < r_hi; r += MJ_T) {
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          const float s = mj_pv_lg(lg, j, V, r, lg_f32);
+          if (isnan(s)) nn[j] = min(nn[j], r);
+          if (pv_better(s, r, bv[j], bi[j])) { bv[j] = s; bi[j] = r; }
+        }
+      }
+    }
+    reduce_block(bv, bi, nn);
+    const int is_last = mj_barrier_begin(bar, gridDim.x, gen, &s_last);
+    if (is_last) {
+      if (tid == 0) {
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          const unsigned long long k = mj_ld_cg_u64(&key[j]);
+          const int idx = (int)(0xFFFFFFFFu - (unsigned int)k);
+          mj_st_cg64(&jg[j], (long long)idx);
+          mj_st_cg_u64(&key[j], 0ULL);
+        }
+        // phase 0 only scanned logits rows 0..3; reduce_block still wrote pv_key(-inf, 0) into key[4]
+        // (benign: that equals the all -inf fallback, but pass 0's atomicMax must start from a clean key).
+        mj_st_cg_u64(&key[MJ_ND - 1], 0ULL);
+        mj_st_cg32(jconv, 0);
+        mj_barrier_release(bar);
+      }
+      __syncthreads();
+    }
+    ++gen;
+    __syncthreads();
+  }
+  for (int pass = 0; pass < MJ_ND; pass++) {
+    auto slab_of = [&](int s) { return (pass & 1) ? (nslab - 1 - s) : s; };
+    auto issue = [&](int s) {
+      const int buf = s % MJ_NBUF;
+      const int sl = slab_of(s);
+      const int r0 = r_lo + sl * MJ_SLAB, rows = min(MJ_SLAB, r_hi - r0);
+      const unsigned char* src = reinterpret_cast<const unsigned char*>(A + (size_t)r0 * 256);
+      const int n16 = rows * 32;
+      for (int i = tid; i < n16; i += MJ_T) {
+        const int row = i >> 5, c = i & 31;
+        const uint32_t dst = (uint32_t)__cvta_generic_to_shared(sbase + (buf * MJ_SLAB + row) * MJ_SB + c * 16);
+        mkt_cp16(dst, src + (size_t)row * 512 + c * 16);
+      }
+      asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    int issued = 0;
+    for (; issued < nslab && issued < MJ_NBUF; ++issued) issue(issued);
+    // inputs x[0] = embed[anchor], x[j] = embed[jg[j-1]] (the guesses / previous outputs)
+    {
+      const long long tok0 = mj_ld_cg64(anchor_ptr);
+      long long g[4];
+#pragma unroll
+      for (int j = 0; j < 4; j++) g[j] = mj_ld_cg64(&jg[j]);
+      for (int r = warp; r < MJ_ND; r += 4) {
+        const long long tk = (r == 0) ? tok0 : g[r - 1];
+        const uint4 raw = reinterpret_cast<const uint4*>(MW1 + (size_t)tk * 256)[lane];
+        const float2 f0 = mkb_bf16x2(raw.x), f1 = mkb_bf16x2(raw.y);
+        const float2 f2 = mkb_bf16x2(raw.z), f3 = mkb_bf16x2(raw.w);
+        float* xd = xs[r] + lane * 8;
+        xd[0] = f0.x; xd[1] = f0.y; xd[2] = f1.x; xd[3] = f1.y;
+        xd[4] = f2.x; xd[5] = f2.y; xd[6] = f3.x; xd[7] = f3.y;
+      }
+    }
+    float bv[MJ_ND]; int bi[MJ_ND], nn[MJ_ND];
+#pragma unroll
+    for (int j = 0; j < MJ_ND; j++) { bv[j] = NEG_INF; bi[j] = 0; nn[j] = V; }
+    for (int done = 0; done < nslab; done++) {
+      if (done + MJ_NBUF <= nslab) asm volatile("cp.async.wait_group %0;" :: "n"(MJ_NBUF - 1) : "memory");
+      else asm volatile("cp.async.wait_group 0;" ::: "memory");
+      __syncthreads();
+      const int buf = done % MJ_NBUF, sl = slab_of(done);
+      const int r0 = r_lo + sl * MJ_SLAB, rows = min(MJ_SLAB, r_hi - r0);
+      const int row0 = tid;
+      if (row0 < rows) {
+        const int r = r0 + row0;
+        const unsigned char* srow = sbase + (buf * MJ_SLAB + row0) * MJ_SB;
+        float c[MJ_ND][8];
+#pragma unroll
+        for (int j = 0; j < MJ_ND; j++)
+#pragma unroll
+          for (int q = 0; q < 8; q++) c[j][q] = 0.f;
+#pragma unroll 4
+        for (int m = 0; m < 32; m++) {
+          const uint4 raw = *reinterpret_cast<const uint4*>(srow + m * 16);
+          const float2 f0 = mkb_bf16x2(raw.x), f1 = mkb_bf16x2(raw.y);
+          const float2 f2 = mkb_bf16x2(raw.z), f3 = mkb_bf16x2(raw.w);
+          const float w0 = f0.x, w1 = f0.y, w2 = f1.x, w3 = f1.y;
+          const float w4 = f2.x, w5 = f2.y, w6 = f3.x, w7 = f3.y;
+#pragma unroll
+          for (int j = 0; j < MJ_ND; j++) {
+            const float4* x4 = reinterpret_cast<const float4*>(xs[j]);
+            const float4 xa = x4[2 * m], xb = x4[2 * m + 1];
+            c[j][0] = fmaf(w0, xa.x, c[j][0]); c[j][1] = fmaf(w1, xa.y, c[j][1]);
+            c[j][2] = fmaf(w2, xa.z, c[j][2]); c[j][3] = fmaf(w3, xa.w, c[j][3]);
+            c[j][4] = fmaf(w4, xb.x, c[j][4]); c[j][5] = fmaf(w5, xb.y, c[j][5]);
+            c[j][6] = fmaf(w6, xb.z, c[j][6]); c[j][7] = fmaf(w7, xb.w, c[j][7]);
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < MJ_ND; j++) {
+          const float v = __fadd_rn(__fadd_rn(__fadd_rn(c[j][0], c[j][4]), __fadd_rn(c[j][2], c[j][6])),
+                                    __fadd_rn(__fadd_rn(c[j][1], c[j][5]), __fadd_rn(c[j][3], c[j][7])));
+          const float lgv = mj_pv_lg(lg, j, V, r, lg_f32);
+          const float s = __fadd_rn(v, lgv);
+          if (slog != nullptr) slog[(size_t)j * V + r] = s;
+          if (isnan(s)) nn[j] = min(nn[j], r);
+          if (pv_better(s, r, bv[j], bi[j])) { bv[j] = s; bi[j] = r; }
+        }
+      }
+      __syncthreads();
+      if (issued < nslab) { issue(issued); ++issued; }
+    }
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    reduce_block(bv, bi, nn);
+    const int is_last = mj_barrier_begin(bar, gridDim.x, gen, &s_last);
+    if (is_last) {
+      if (tid == 0) {
+        long long oldg[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) oldg[j] = mj_ld_cg64(&jg[j]);
+        bool conv = (pass == MJ_ND - 1);
+        for (int j = 0; j < MJ_ND; j++) {
+          const unsigned long long k = mj_ld_cg_u64(&key[j]);
+          const long long idx = (long long)(int)(0xFFFFFFFFu - (unsigned int)k);
+          mj_st_cg64(&dt[j], idx);
+          mj_st_cg_u64(&key[j], 0ULL);
+          if (j < 4) {
+            mj_st_cg64(&jg[j], idx);
+            if (idx != oldg[j]) conv = false;
+          }
+        }
+        mj_st_cg32(jconv, conv ? 1 : 0);
+        mj_barrier_release(bar);
+      }
+      __syncthreads();
+    }
+    ++gen;
+    __syncthreads();
+    if (mj_ld_cg32(jconv)) break;
+  }
+}
+
+// (DSV41_TAIL_TABLES_L2=1) Bring the pv_tail_fused3 small tables -- token_map (1.03 MB), mult/primes/offsets,
+// prefix/anchor/dt/plen, the two Engram shards' starts/w_bias/s_bias and the norm gamma g -- into L2 with an
+// evict_last policy while the Markov chain runs, so the tail's preload batch and token_map lookup hit L2 instead
+// of paying the cold HBM round trips after the 5 x 66 MB sweep evicts them. Every entry is a 256-byte chunk;
+// the load touches 16 bytes with the existing L2::cache_hint + L2::256B idiom (no stores to the tables; the one
+// sink word is a private 4-byte device tensor, never read). Read-only / cache-hint only: outputs bit-identical.
+__global__ __launch_bounds__(256) void pv_tail_prefetch(const unsigned long long* __restrict__ ent, int n,
+                                                        unsigned int* __restrict__ sink) {
+  uint64_t pol;
+  asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+  const int tid = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
+  unsigned int acc = 0;
+  for (int i = tid; i < n; i += stride) {
+    const unsigned long long p = ent[i];
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 "
+                 "{%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(pol) : "memory");
+    acc ^= v.x ^ v.y ^ v.z ^ v.w;
+  }
+  if (tid == 0) sink[0] = acc;
+}
+
 static int mk_tile_fused_init_one() {
   return (int)cudaFuncSetAttribute(mk_tile_fused, cudaFuncAttributeMaxDynamicSharedMemorySize, MKT_SMEM);
 }
@@ -1237,7 +2169,211 @@ int mk_tile_fused_bf16_launch(const void* A, const void* MW1, const void* idx, c
                               int V, int K, int blocks, int lg_f32, int rev, const void* stream) {
   mk_tile_fused_bf16<<<blocks, MKB_T, (size_t)MKB_SMEM, (cudaStream_t)stream>>>(
       (const __nv_bfloat16*)A, (const __nv_bfloat16*)MW1, (const int64_t*)idx, lg, (float*)slog,
-      (int64_t*)dt, (float*)mv, (unsigned long long*)key, (int*)ticket, V, K, lg_f32, rev);
+      (int64_t*)dt, (float*)mv, (unsigned long long*)key, (int*)ticket, V, K, lg_f32, rev, -1, 0,
+      nullptr, nullptr, 0);
+  return (int)cudaGetLastError();
+}
+
+int mk_tile_fused_bf16_pol_launch(const void* A, const void* MW1, const void* idx, const void* lg,
+                                  void* slog, void* dt, void* mv, void* key, void* ticket,
+                                  int V, int K, int blocks, int lg_f32, int rev, int pin_slabs,
+                                  const void* stream) {
+  mk_tile_fused_bf16<<<blocks, MKB_T, (size_t)MKB_SMEM, (cudaStream_t)stream>>>(
+      (const __nv_bfloat16*)A, (const __nv_bfloat16*)MW1, (const int64_t*)idx, lg, (float*)slog,
+      (int64_t*)dt, (float*)mv, (unsigned long long*)key, (int*)ticket, V, K, lg_f32, rev, pin_slabs, 0,
+      nullptr, nullptr, 0);
+  return (int)cudaGetLastError();
+}
+
+// (DSV41_MARKOV_HALF_TRAVERSE) two-phase half-vocabulary traversal (half_mode 1 or 2); see the kernel comment.
+int mk_tile_fused_bf16_half_launch(const void* A, const void* MW1, const void* idx, const void* lg,
+                                   void* slog, void* dt, void* mv, void* key, void* ticket,
+                                   int V, int K, int blocks, int lg_f32, int rev, int pin_slabs,
+                                   int half_mode, const void* stream) {
+  mk_tile_fused_bf16<<<blocks, MKB_T, (size_t)MKB_SMEM, (cudaStream_t)stream>>>(
+      (const __nv_bfloat16*)A, (const __nv_bfloat16*)MW1, (const int64_t*)idx, lg, (float*)slog,
+      (int64_t*)dt, (float*)mv, (unsigned long long*)key, (int*)ticket, V, K, lg_f32, rev, pin_slabs,
+      half_mode, nullptr, nullptr, 0);
+  return (int)cudaGetLastError();
+}
+
+// (DSV41_MARKOV_TCACHE) token-keyed exact product cache launcher: see mk_tile_fused_bf16's cache branch.
+int mk_tile_fused_bf16_tc_launch(const void* A, const void* MW1, const void* idx, const void* lg,
+                                 void* slog, void* dt, void* ycache, void* tags, void* key, void* ticket,
+                                 int V, int K, int blocks, int lg_f32, int rev, int pin_slabs,
+                                 int cache_slots, const void* stream) {
+  mk_tile_fused_bf16<<<blocks, MKB_T, (size_t)MKB_SMEM, (cudaStream_t)stream>>>(
+      (const __nv_bfloat16*)A, (const __nv_bfloat16*)MW1, (const int64_t*)idx, lg, (float*)slog,
+      (int64_t*)dt, nullptr, (unsigned long long*)key, (int*)ticket, V, K, lg_f32, rev, pin_slabs, 0,
+      (float*)ycache, (int64_t*)tags, cache_slots);
+  return (int)cudaGetLastError();
+}
+
+int pv_tail_prefetch_launch(const void* ent, int n, void* sink, const void* stream) {
+  int blocks = (n + 255) / 256;
+  if (blocks < 1) blocks = 1;
+  if (blocks > 132) blocks = 132;
+  pv_tail_prefetch<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+      (const unsigned long long*)ent, n, (unsigned int*)sink);
+  return (int)cudaGetLastError();
+}
+
+int mk_tile_fused_bf16_ilp_init(void) {
+  return (int)cudaFuncSetAttribute(mk_tile_fused_bf16_ilp, cudaFuncAttributeMaxDynamicSharedMemorySize, MKB2_SMEM);
+}
+
+int mk_tile_fused_bf16_ilp_launch(const void* A, const void* MW1, const void* idx, const void* lg,
+                                  void* slog, void* dt, void* mv, void* key, void* ticket,
+                                  int V, int K, int blocks, int lg_f32, int rev, const void* stream) {
+  mk_tile_fused_bf16_ilp<<<blocks, MKB2_T, (size_t)MKB2_SMEM, (cudaStream_t)stream>>>(
+      (const __nv_bfloat16*)A, (const __nv_bfloat16*)MW1, (const int64_t*)idx, lg, (float*)slog,
+      (int64_t*)dt, (float*)mv, (unsigned long long*)key, (int*)ticket, V, K, lg_f32, rev, -1, 0);
+  return (int)cudaGetLastError();
+}
+
+int mk_tile_fused_bf16_ilp_pol_launch(const void* A, const void* MW1, const void* idx, const void* lg,
+                                      void* slog, void* dt, void* mv, void* key, void* ticket,
+                                      int V, int K, int blocks, int lg_f32, int rev, int pin_slabs,
+                                      const void* stream) {
+  mk_tile_fused_bf16_ilp<<<blocks, MKB2_T, (size_t)MKB2_SMEM, (cudaStream_t)stream>>>(
+      (const __nv_bfloat16*)A, (const __nv_bfloat16*)MW1, (const int64_t*)idx, lg, (float*)slog,
+      (int64_t*)dt, (float*)mv, (unsigned long long*)key, (int*)ticket, V, K, lg_f32, rev, pin_slabs, 0);
+  return (int)cudaGetLastError();
+}
+
+// (DSV41_MARKOV_HALF_TRAVERSE) two-phase half-vocabulary traversal for the 2-CTA/SM ILP kernel.
+int mk_tile_fused_bf16_ilp_half_launch(const void* A, const void* MW1, const void* idx, const void* lg,
+                                       void* slog, void* dt, void* mv, void* key, void* ticket,
+                                       int V, int K, int blocks, int lg_f32, int rev, int pin_slabs,
+                                       int half_mode, const void* stream) {
+  mk_tile_fused_bf16_ilp<<<blocks, MKB2_T, (size_t)MKB2_SMEM, (cudaStream_t)stream>>>(
+      (const __nv_bfloat16*)A, (const __nv_bfloat16*)MW1, (const int64_t*)idx, lg, (float*)slog,
+      (int64_t*)dt, (float*)mv, (unsigned long long*)key, (int*)ticket, V, K, lg_f32, rev, pin_slabs,
+      half_mode);
+  return (int)cudaGetLastError();
+}
+
+static int mk_jacobi_bf16_init_one() {
+  return (int)cudaFuncSetAttribute(mk_jacobi_bf16, cudaFuncAttributeMaxDynamicSharedMemorySize, MJ_SMEM);
+}
+int mk_jacobi_bf16_init(void) { return mk_jacobi_bf16_init_one(); }
+int mk_jacobi_bf16_launch(const void* A, const void* MW1, const void* anchor, const void* lg,
+                          void* slog, void* dt, void* key, void* bar, void* jg, void* jconv,
+                          int V, int K, int blocks, int lg_f32, const void* stream) {
+  mk_jacobi_bf16<<<blocks, MJ_T, (size_t)MJ_SMEM, (cudaStream_t)stream>>>(
+      (const __nv_bfloat16*)A, (const __nv_bfloat16*)MW1, (const int64_t*)anchor, lg, (float*)slog,
+      (int64_t*)dt, (unsigned long long*)key, (int*)bar, (int64_t*)jg, (int*)jconv, V, K, lg_f32);
+  return (int)cudaGetLastError();
+}
+
+int pv_tail_fused2_launch(const void* emb, const void* g, float eps,
+                          const void* x, const void* zeros_R, const void* ax, const void* aR,
+                          int N, int HC, int count, void* ids_out,
+                          const void* anchor, const void* dt, int n_draft,
+                          const void* prefix, const void* plen,
+                          const void* token_map, const void* mult, const void* primes, const void* offsets,
+                          int64_t pad_id, int n, int layers, int heads, int cols,
+                          int i0, void* out0, const void* wb0, const void* sb0, const void* st0,
+                          int rows0, int P0,
+                          int i1, void* out1, const void* wb1, const void* sb1, const void* st1,
+                          int rows1, int P1, const void* stream) {
+  const int total = rows0 + rows1;
+  const int n_eng = (total + 15) / 16;
+  const int n_emb = count * HC;
+  const int blocks = n_eng + n_emb + count;
+  const float factor = (float)1 / (float)N;
+  pv_tail_fused2<<<blocks, 512, 0, (cudaStream_t)stream>>>(
+      (const __nv_bfloat16*)emb, (const float*)g, eps,
+      (__nv_bfloat16*)x, (__nv_bfloat16*)zeros_R, (__nv_bfloat16*)ax, (__nv_bfloat16*)aR,
+      N, HC, count, (int64_t*)ids_out,
+      (const int64_t*)anchor, (const int64_t*)dt, n_draft,
+      (const int64_t*)prefix, (const int64_t*)plen,
+      (const int64_t*)token_map, (const int64_t*)mult, (const int64_t*)primes, (const int64_t*)offsets,
+      pad_id, n, layers, heads, cols,
+      i0, (__nv_bfloat16*)out0, (const int64_t*)wb0, (const int64_t*)sb0, (const int64_t*)st0, rows0, P0,
+      i1, (__nv_bfloat16*)out1, (const int64_t*)wb1, (const int64_t*)sb1, (const int64_t*)st1, rows1, P1,
+      n_eng, n_emb, factor);
+  return (int)cudaGetLastError();
+}
+
+int pv_tail_fused3_g_launch(const void* emb, const void* g, float eps,
+                          const void* x, const void* zeros_R, const void* ax, const void* aR,
+                          int N, int HC, int count, void* ids_out,
+                          const void* anchor, const void* dt, int n_draft,
+                          const void* prefix, const void* plen,
+                          const void* token_map, const void* mult, const void* primes, const void* offsets,
+                          int64_t pad_id, int n, int layers, int heads, int cols,
+                          int i0, void* out0, const void* wb0, const void* sb0, const void* st0,
+                          int rows0, int P0,
+                          int i1, void* out1, const void* wb1, const void* sb1, const void* st1,
+                          int rows1, int P1, int tok_lo, int tok_hi, int eng_pack, const void* stream) {
+  const int ng = tok_hi - tok_lo;
+  const int n_eng0 = (count > 0) ? (rows0 / count) * ng : 0;
+  const int n_eng1 = (count > 0) ? (rows1 / count) * ng : 0;
+  const int n_eng_rows = n_eng0 + n_eng1;
+  const int ep = (eng_pack >= 2 && eng_pack <= 4) ? eng_pack : 1;
+  const int n_eng = (n_eng_rows + ep - 1) / ep;
+  const int n_emb = ng * HC;
+  const int blocks = n_eng + n_emb + ng;
+  const float factor = (float)1 / (float)N;
+  pv_tail_fused3<<<blocks, 512, 0, (cudaStream_t)stream>>>(
+      (const __nv_bfloat16*)emb, (const float*)g, eps,
+      (__nv_bfloat16*)x, (__nv_bfloat16*)zeros_R, (__nv_bfloat16*)ax, (__nv_bfloat16*)aR,
+      N, HC, count, (int64_t*)ids_out,
+      (const int64_t*)anchor, (const int64_t*)dt, n_draft,
+      (const int64_t*)prefix, (const int64_t*)plen,
+      (const int64_t*)token_map, (const int64_t*)mult, (const int64_t*)primes, (const int64_t*)offsets,
+      pad_id, n, layers, heads, cols,
+      i0, (__nv_bfloat16*)out0, (const int64_t*)wb0, (const int64_t*)sb0, (const int64_t*)st0, n_eng0, P0,
+      i1, (__nv_bfloat16*)out1, (const int64_t*)wb1, (const int64_t*)sb1, (const int64_t*)st1, n_eng1, P1,
+      n_eng, n_emb, factor, tok_lo, tok_hi, ep);
+  return (int)cudaGetLastError();
+}
+
+int pv_tail_fused3_launch(const void* emb, const void* g, float eps,
+                          const void* x, const void* zeros_R, const void* ax, const void* aR,
+                          int N, int HC, int count, void* ids_out,
+                          const void* anchor, const void* dt, int n_draft,
+                          const void* prefix, const void* plen,
+                          const void* token_map, const void* mult, const void* primes, const void* offsets,
+                          int64_t pad_id, int n, int layers, int heads, int cols,
+                          int i0, void* out0, const void* wb0, const void* sb0, const void* st0,
+                          int rows0, int P0,
+                          int i1, void* out1, const void* wb1, const void* sb1, const void* st1,
+                          int rows1, int P1, const void* stream) {
+  return pv_tail_fused3_g_launch(emb, g, eps, x, zeros_R, ax, aR, N, HC, count, ids_out,
+      anchor, dt, n_draft, prefix, plen, token_map, mult, primes, offsets, pad_id, n, layers, heads, cols,
+      i0, out0, wb0, sb0, st0, rows0, P0, i1, out1, wb1, sb1, st1, rows1, P1, 0, count, 1, stream);
+}
+
+// (DSV41_TAIL_ENG_PACK) full tail launch with runtime Engram-row packing.
+int pv_tail_fused3_pack_launch(const void* emb, const void* g, float eps,
+                          const void* x, const void* zeros_R, const void* ax, const void* aR,
+                          int N, int HC, int count, void* ids_out,
+                          const void* anchor, const void* dt, int n_draft,
+                          const void* prefix, const void* plen,
+                          const void* token_map, const void* mult, const void* primes, const void* offsets,
+                          int64_t pad_id, int n, int layers, int heads, int cols,
+                          int i0, void* out0, const void* wb0, const void* sb0, const void* st0,
+                          int rows0, int P0,
+                          int i1, void* out1, const void* wb1, const void* sb1, const void* st1,
+                          int rows1, int P1, int eng_pack, const void* stream) {
+  return pv_tail_fused3_g_launch(emb, g, eps, x, zeros_R, ax, aR, N, HC, count, ids_out,
+      anchor, dt, n_draft, prefix, plen, token_map, mult, primes, offsets, pad_id, n, layers, heads, cols,
+      i0, out0, wb0, sb0, st0, rows0, P0, i1, out1, wb1, sb1, st1, rows1, P1, 0, count, eng_pack, stream);
+}
+int pv_after_tail_fill_launch(const void* step_gen, int add_step,
+                              const void* f0, unsigned long long n0,
+                              const void* f1, unsigned long long n1,
+                              const void* f2, unsigned long long n2,
+                              const void* f3, unsigned long long n3,
+                              const void* stream) {
+  const unsigned long long total4 = (n0 >> 4) + (n1 >> 4) + (n2 >> 4) + (n3 >> 4);
+  unsigned long long want = (total4 + 255ULL) / 256ULL;
+  int blocks = (int)(want < 1ULL ? 1ULL : (want > 528ULL ? 528ULL : want));
+  pv_after_tail_fill<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+      (int*)step_gen, add_step,
+      (unsigned char*)f0, n0, (unsigned char*)f1, n1, (unsigned char*)f2, n2, (unsigned char*)f3, n3);
   return (int)cudaGetLastError();
 }
 
@@ -1460,6 +2596,10 @@ def build(verbose=False):
         open(sig, "w").write(want)
     lib = ctypes.CDLL(so)
     v, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    lib.mk_tile_fused_bf16_ilp_init.argtypes = []
+    lib.mk_tile_fused_bf16_ilp_init.restype = i
+    if lib.mk_tile_fused_bf16_ilp_init() != 0:
+        raise RuntimeError("preverify_fused: mk_tile_fused_bf16_ilp_init failed")
     lib.pv_amax_launch.argtypes = [v] * 8 + [i] * 4 + [v]
     lib.pv_amax_launch.restype = i
     lib.pv_rows_hash_launch.argtypes = [v] * 8 + [ctypes.c_int64] + [i] * 6 + [v, v, i, v]
@@ -1476,6 +2616,32 @@ def build(verbose=False):
                                          + [v] * 4 + [ctypes.c_int64, i, i, i, i]
                                          + [i, v, v, v, v, i, i] + [i, v, v, v, v, i, i] + [v])
     lib.pv_tail_fused_launch.restype = i
+    lib.pv_tail_fused2_launch.argtypes = lib.pv_tail_fused_launch.argtypes
+    lib.pv_tail_fused2_launch.restype = i
+    lib.pv_tail_fused3_launch.argtypes = lib.pv_tail_fused_launch.argtypes
+    lib.pv_tail_fused3_launch.restype = i
+    lib.pv_tail_fused3_g_launch.argtypes = list(lib.pv_tail_fused_launch.argtypes[:-1]) + [i, i, i, v]
+    lib.pv_tail_fused3_g_launch.restype = i
+    lib.pv_tail_fused3_pack_launch.argtypes = list(lib.pv_tail_fused_launch.argtypes[:-1]) + [i, v]
+    lib.pv_tail_fused3_pack_launch.restype = i
+    lib.pv_after_tail_fill_launch.argtypes = ([v, i] + [v, ctypes.c_uint64] * 4 + [v])
+    lib.pv_after_tail_fill_launch.restype = i
+    lib.mk_tile_fused_bf16_ilp_launch.argtypes = [v] * 9 + [i] * 5 + [v]
+    lib.mk_tile_fused_bf16_ilp_launch.restype = i
+    lib.mk_tile_fused_bf16_ilp_pol_launch.argtypes = [v] * 9 + [i] * 6 + [v]
+    lib.mk_tile_fused_bf16_ilp_pol_launch.restype = i
+    lib.mk_tile_fused_bf16_pol_launch.argtypes = [v] * 9 + [i] * 6 + [v]
+    lib.mk_tile_fused_bf16_pol_launch.restype = i
+    lib.mk_tile_fused_bf16_half_launch.argtypes = [v] * 9 + [i] * 7 + [v]
+    lib.mk_tile_fused_bf16_half_launch.restype = i
+    lib.mk_tile_fused_bf16_ilp_half_launch.argtypes = [v] * 9 + [i] * 7 + [v]
+    lib.mk_tile_fused_bf16_ilp_half_launch.restype = i
+    lib.mk_jacobi_bf16_launch.argtypes = [v] * 10 + [i] * 4 + [v]
+    lib.mk_jacobi_bf16_launch.restype = i
+    lib.mk_jacobi_bf16_init.argtypes = []
+    lib.mk_jacobi_bf16_init.restype = i
+    lib.pv_tail_prefetch_launch.argtypes = [v, i, v, v]
+    lib.pv_tail_prefetch_launch.restype = i
     lib.mk_step_launch.argtypes = [v] * 8 + [i] * 4 + [v]
     lib.mk_step_launch.restype = i
     lib.mk_exact_launch.argtypes = [v] * 8 + [i] * 4 + [v]
@@ -1494,12 +2660,16 @@ def build(verbose=False):
     lib.mk_tile_fused_bf16_init.restype = i
     lib.mk_tile_fused_bf16_launch.argtypes = [v] * 9 + [i] * 5 + [v]
     lib.mk_tile_fused_bf16_launch.restype = i
+    lib.mk_tile_fused_bf16_tc_launch.argtypes = [v] * 10 + [i] * 7 + [v]
+    lib.mk_tile_fused_bf16_tc_launch.restype = i
     if lib.mk_tile_init() != 0:
         raise RuntimeError("preverify_fused: mk_tile_init failed")
     if lib.mk_tile_fused_init() != 0:
         raise RuntimeError("preverify_fused: mk_tile_fused_init failed")
     if lib.mk_tile_fused_bf16_init() != 0:
         raise RuntimeError("preverify_fused: mk_tile_fused_bf16_init failed")
+    if lib.mk_jacobi_bf16_init() != 0:
+        raise RuntimeError("preverify_fused: mk_jacobi_bf16_init failed")
     _LIB = lib
     return lib
 
@@ -1529,10 +2699,13 @@ class PreVerifyFused:
         self.side1 = self.side2 = None
         self.fast2 = self.fast and os.environ.get("DSV41_SPEC_PREVERIFY_FAST2", "1") == "1"
         self.side3 = None
+        # DSV41_TAIL_SIDE3_FOLD (default 1): the pin_dt D2H copy rides side1 (which is already forked/joined
+        # by the existing wait_stream edges) instead of a third side stream; same copy, one less stream edge.
+        self.tail_side3_fold = self.fast2 and os.environ.get("DSV41_TAIL_SIDE3_FOLD", "1") == "1"
         if self.fast:
             self.side1 = torch.cuda.Stream(device=pre.dt.device)
             self.side2 = torch.cuda.Stream(device=pre.dt.device)
-            if self.fast2:
+            if self.fast2 and not self.tail_side3_fold:
                 self.side3 = torch.cuda.Stream(device=pre.dt.device)
             print("[preverify-fused] fast rest schedule (DSV41_SPEC_PREVERIFY_FAST=1): tables and draft-id copy "
                   "on side streams, Engram lookups parallel with the norm", flush=True)
@@ -1584,7 +2757,7 @@ class PreVerifyFused:
             self.mticket = torch.zeros(pre.n_draft, dtype=torch.int32, device=dev)
             # (DSV41_SPEC_MARKOV_BF16, default off for bring-up) mk_tile_fused_bf16: the same arithmetic on the
             # checkpoint's bf16 head (bit-identical to the fp32 kernel); DSV41_SPEC_MARKOV_PINGPONG alternates the
-            # slab order per step so steps 1..4 may reuse the 60 MiB L2; DSV41_SPEC_MARKOV_SLOG=0 skips slog;
+            # slab order per step so steps 1..4 may reuse the 50 MB H100 L2; DSV41_SPEC_MARKOV_SLOG=0 skips slog;
             # DSV41_SPEC_MARKOV_BLOCKS overrides the grid.
             if (self.markov_kernel == 3 and self.markov_tile and self.markov_fused
                     and os.environ.get("DSV41_SPEC_MARKOV_BF16", "0") == "1"):
@@ -1599,14 +2772,102 @@ class PreVerifyFused:
                         "mk_tile_fused_bf16 is written for a 256-wide markov embedding and V divisible by 4")
                     self.A_bf, self.X_bf = a_bf, x_bf
                     self.markov_bf16 = True
+                    self.markov_bf16_ilp = os.environ.get("DSV41_SPEC_MARKOV_BF16_ILP", "0") == "1"
                     self.pingpong = os.environ.get("DSV41_SPEC_MARKOV_PINGPONG", "0") == "1"
                     self.write_slog = os.environ.get("DSV41_SPEC_MARKOV_SLOG", "1") == "1"
                     _b = os.environ.get("DSV41_SPEC_MARKOV_BLOCKS")
                     if _b:
                         self.mk_blocks = max(1, int(_b))
+                    elif self.markov_bf16_ilp:
+                        # 64-row slabs, 128 threads: two CTAs per SM on the H100
+                        self.mk_blocks = max(1, min(-(-self.V // 64),
+                                                    2 * torch.cuda.get_device_properties(dev).multi_processor_count))
+                    # DSV41_MARKOV_L2_PIN_MB (default 43; 0/off disables): within-chain L2 eviction-policy
+                    # partition. The first pin_slabs logical slabs of every CTA's row range are loaded with
+                    # createpolicy L2::evict_last, the rest L2::evict_first, so ~43 MB of the 66.2 MB bf16 head
+                    # stays resident across Markov steps 1..4 while the cold remainder streams. Same loads/FMA
+                    # order -> bit-identical; DSP41 spec_blocks/selftest gate. -1 = original cp.async (no hint).
+                    self.mk_pin_slabs = -1
+                    _pms = os.environ.get("DSV41_MARKOV_L2_PIN_MB", "43").strip().lower()
+                    _pmb = 0.0 if _pms in ("", "0", "off", "none") else float(_pms)
+                    if _pmb > 0:
+                        _slab_rows = 64 if self.markov_bf16_ilp else 128
+                        _per_cta = int(_pmb * (1 << 20) / max(1, self.mk_blocks))
+                        self.mk_pin_slabs = max(0, _per_cta // (_slab_rows * 512))
+                    # DSV41_MARKOV_HALF_TRAVERSE (default 0; 1 = two-phase split L2 policy, 2 = all evict_last):
+                    # two-chunk-per-CTA half-vocabulary traversal; rev is then the step parity so the chunks
+                    # alternate and the second visited chunk of step j is the first of step j+1.  Bit-identical.
+                    self.markov_half = 0
+                    _hms = os.environ.get("DSV41_MARKOV_HALF_TRAVERSE", "0").strip().lower()
+                    if _hms not in ("", "0", "off", "none"):
+                        if self.V % 2:
+                            print("[preverify-fused] DSV41_MARKOV_HALF_TRAVERSE needs an even V; disabled",
+                                  flush=True)
+                        else:
+                            self.markov_half = 2 if _hms in ("2", "all", "all_last") else 1
+                    # DSV41_MARKOV_JACOBI (default 0): all five steps in one persistent kernel (batched-Jacobi
+                    # fixed point, at most five passes, exact; see mk_jacobi_bf16).  Requires n_draft == 5,
+                    # logits/slog [5][V] contiguous and bf16 weights; blocks default sm_count-4 (leaves 4 SMs
+                    # for the side-stream tables/prefetch while every CTA stays resident).
+                    self.markov_jacobi = False
+                    if os.environ.get("DSV41_MARKOV_JACOBI", "0") == "1":
+                        if pre.n_draft != 5 or self.V % 4 != 0 or self.K != 256:
+                            print("[preverify-fused] DSV41_MARKOV_JACOBI needs n_draft=5, V%4=0, K=256; disabled",
+                                  flush=True)
+                        elif not (pre.logits.is_contiguous() and pre.slog.is_contiguous()
+                                  and pre.logits.ndim == 2 and pre.logits.shape[0] >= 5
+                                  and pre.logits.shape[1] == self.V):
+                            print("[preverify-fused] DSV41_MARKOV_JACOBI needs contiguous logits [>=5][V] and slog [5][V]; disabled",
+                                  flush=True)
+                        else:
+                            _sm = torch.cuda.get_device_properties(dev).multi_processor_count
+                            _jb = int(os.environ.get("DSV41_MARKOV_JACOBI_BLOCKS", str(max(1, _sm - 4))) or 0)
+                            _jb = max(1, min(_jb, _sm))
+                            while _jb > 1 and (_jb - 1) * ((((self.V + _jb - 1) // _jb) + 3) & ~3) >= self.V:
+                                _jb -= 1
+                            self.mk_blocks = _jb
+                            self.jkey = torch.zeros(5, dtype=torch.uint64, device=dev)
+                            self.jbar = torch.zeros(2, dtype=torch.int32, device=dev)
+                            self.jg = torch.zeros(5, dtype=torch.int64, device=dev)
+                            self.jconv = torch.zeros(1, dtype=torch.int32, device=dev)
+                            self.markov_jacobi = True
+                    # (DSV41_MARKOV_TCACHE, default 0) token-keyed exact y(t)=W2*embed(t) cache: repeated
+                    # Markov previous tokens read a cached fp32 V-vector (1 MB) instead of the 66.2 MB bf16
+                    # head.  Bit-exact memoization; direct-mapped cache_slots entries.  Needs the plain
+                    # mk_tile_fused_bf16 path (not ILP/half/Jacobi).
+                    self.markov_tcache = False
+                    self.tcache_slots = 0
+                    _tc = os.environ.get("DSV41_MARKOV_TCACHE", "0").strip().lower()
+                    if _tc not in ("", "0", "off", "none"):
+                        if (self.markov_bf16 and not self.markov_bf16_ilp and not self.markov_jacobi
+                                and not int(getattr(self, "markov_half", 0))):
+                            try:
+                                _ts = int(os.environ.get("DSV41_MARKOV_TCACHE_SLOTS", "512"))
+                            except ValueError:
+                                _ts = 512
+                            if _tc not in ("1", "on", "true", "yes"):
+                                try:
+                                    _ts = int(_tc)
+                                except ValueError:
+                                    pass
+                            _ts = max(2, 1 << max(1, min(12, int(_ts).bit_length() - 1)))
+                            _bytes = _ts * self.V * 4
+                            self.tcache_slots = _ts
+                            self.tcache = torch.empty((_ts, self.V), dtype=torch.float32, device=dev)
+                            self.ttags = torch.full((_ts,), -1, dtype=torch.int64, device=dev)
+                            self.markov_tcache = True
+                            print("[preverify-fused] markov token cache on (DSV41_MARKOV_TCACHE=1): %d slots "
+                                  "(%.0f MiB) direct-mapped" % (_ts, _bytes / 2**20), flush=True)
+                        else:
+                            print("[preverify-fused] DSV41_MARKOV_TCACHE needs plain BF16 fused tile "
+                                  "(no ILP/HALF/JACOBI); disabled", flush=True)
                     print("[preverify-fused] markov product: bf16 fused tile kernel (exact order; "
-                          "DSV41_SPEC_MARKOV_BF16=1, pingpong=%d, slog=%d, blocks=%d)"
-                          % (int(self.pingpong), int(self.write_slog), self.mk_blocks), flush=True)
+                          "DSV41_SPEC_MARKOV_BF16=1, ilp=%d, pingpong=%d, slog=%d, blocks=%d, "
+                          "l2pin_slabs=%d / %.0f MiB, half=%d, jacobi=%d)"
+                          % (int(getattr(self, "markov_bf16_ilp", False)), int(self.pingpong),
+                             int(self.write_slog), self.mk_blocks, self.mk_pin_slabs, _pmb,
+                             int(getattr(self, "markov_half", 0)), int(getattr(self, "markov_jacobi", False))),
+                          flush=True)
                 else:
                     print("[preverify-fused] DSV41_SPEC_MARKOV_BF16=1 but the bf16 markov weights are absent; "
                           "keeping the fp32 kernel", flush=True)
@@ -1702,8 +2963,69 @@ class PreVerifyFused:
                 P1=int(shard1.starts.numel()),
             )
             self.tail_fused = True
-            print("[preverify-fused] tail fused kernel on (DSV41_SPEC_TAIL_FUSED=1): rows/hash + Engram gather "
-                  "+ embed broadcast + input norm in one launch (%d blocks)" % 0, flush=True)
+            # DSV41_TAIL_TABLES_L2 (default 1): prefetch the tail's small tables into L2 with evict_last while
+            # the Markov chain runs (launched on side1 right behind the verify tables; joined by the existing
+            # cur.wait_stream(side1)). The entries are 256-byte chunks of the read-only table tensors; the
+            # prefetch kernel only loads (and writes one private sink word), so the tail output is bit-identical.
+            self.pf_tab = None
+            if os.environ.get("DSV41_TAIL_TABLES_L2", "1") == "1":
+                # DSV41_TAIL_TABLES_L2_FULL (default 0): the 1.03 MB token_map is indexed by only the ~ntok
+                # (10) token ids of this block; pv_tail_fused3 now prefetches those lines from the actual
+                # anchor/dt tokens and overlaps them with its other table loads, so the bulk prefetch of the
+                # whole 129280-entry table is skipped (saves ~1.01 MB of Markov-bandwidth / L2 pressure).
+                # Set =1 to restore the opt23 full-table prefetch.
+                _items = []
+                if os.environ.get("DSV41_TAIL_TABLES_L2_FULL", "0") == "1":
+                    _items.append((h.token_map.data_ptr(), int(h.token_map.numel() * 8)))
+                _items += [(h.multipliers.data_ptr(), int(h.multipliers.numel() * 8)),
+                          (h.primes.data_ptr(), int(h.primes.numel() * 8)),
+                          (h.offsets.data_ptr(), int(h.offsets.numel() * 8)),
+                          (pre.prefix.data_ptr(), int(pre.prefix.numel() * 8)),
+                          (pre.plen.data_ptr(), int(pre.plen.numel() * 8)),
+                          (pre.anchor.data_ptr(), int(pre.anchor.numel() * 8)),
+                          (shard0.w_bias.data_ptr(), int(shard0.w_bias.numel() * 8)),
+                          (shard0.s_bias.data_ptr(), int(shard0.s_bias.numel() * 8)),
+                          (shard0.starts.data_ptr(), int(shard0.starts.numel() * 8)),
+                          (shard1.w_bias.data_ptr(), int(shard1.w_bias.numel() * 8)),
+                          (shard1.s_bias.data_ptr(), int(shard1.s_bias.numel() * 8)),
+                          (shard1.starts.data_ptr(), int(shard1.starts.numel() * 8)),
+                          (self.g.data_ptr(), int(self.g.numel() * 4))]
+                _ent = []
+                for _p0, _nb in _items:
+                    for _o in range(0, _nb, 256):
+                        _ent.append(_p0 + _o)
+                self.pf_tab = torch.tensor(_ent, dtype=torch.int64, device=dev)
+                self.pf_sink = torch.zeros(1, dtype=torch.int32, device=dev)
+                print("[preverify-fused] tail table L2 persistence: %d 256-byte chunks prefetched evict_last "
+                      "under the Markov chain (DSV41_TAIL_TABLES_L2=1, full_token_map=%s)"
+                      % (len(_ent), os.environ.get("DSV41_TAIL_TABLES_L2_FULL", "0")), flush=True)
+            # DSV41_TAIL_ENG_PACK (default 1; 2 or 4): pack that many Engram-row warps per block in
+            # pv_tail_fused3 (288 rows x 1 warp -> 144/72 blocks); each row's arithmetic is unchanged.
+            _tep = os.environ.get("DSV41_TAIL_ENG_PACK", "1").strip()
+            self.tail_eng_pack = int(_tep) if _tep in ("1", "2", "3", "4") else 1
+            self.tail_fused_v2 = (os.environ.get("DSV41_TAIL_FUSED_V2", "0") == "1"
+                                  and self.n - 1 <= 31)
+            self.tail_fused_v3 = (os.environ.get("DSV41_TAIL_FUSED_V3", "0") == "1"
+                                  and self.n >= 1 and self.n - 1 + self.count <= 31
+                                  and int(shard0.starts.numel()) <= 32
+                                  and int(shard1.starts.numel()) <= 32)
+            # DSV41_TAIL_PIPE (default 0): overlap pv_tail_fused3's per-token groups with the five sequential
+            # Markov steps on side2 (see _tail_pipe_group).  Requires tail_fused_v3, the five-launch bf16
+            # Markov path (not the single-launch Jacobi kernel) and count == n_draft + 1 with hcols rows
+            # equal to count*cols; groups write disjoint token slices and wait on captured events after each
+            # Markov step.  Disable with DSV41_TAIL_PIPE=0.
+            self.tail_pipe = False
+            if (self.tail_fused_v3 and self.markov_bf16 and not getattr(self, "markov_jacobi", False)
+                    and os.environ.get("DSV41_TAIL_PIPE", "0") == "1"
+                    and self.count == pre.n_draft + 1
+                    and int(self.hcols[i0].numel()) == self.count * self.cols
+                    and int(self.hcols[i1].numel()) == self.count * self.cols):
+                self.tp_ev = [torch.cuda.Event() for _ in range(pre.n_draft)]
+                self.tail_pipe = True
+            print("[preverify-fused] tail fused kernel on (DSV41_SPEC_TAIL_FUSED=1, v2=%d, v3=%d, pipe=%d): "
+                  "rows/hash + Engram gather + embed broadcast + input norm in one launch"
+                  % (int(getattr(self, "tail_fused_v2", False)), int(getattr(self, "tail_fused_v3", False)),
+                     int(getattr(self, "tail_pipe", False))), flush=True)
         self.launches = 0
 
     @staticmethod
@@ -1734,16 +3056,65 @@ class PreVerifyFused:
         blocks = -(-V // per)
         logits = pre.logits
         idx = pre.anchor                                  # step 0 reads the anchor's row
+        if getattr(self, "markov_jacobi", False):
+            _check(lib.mk_jacobi_bf16_launch(
+                self._p(self.A_bf), self._p(self.X_bf), self._p(pre.anchor), self._p(pre.logits),
+                self._p(pre.slog) if self.write_slog else ctypes.c_void_p(0),
+                self._p(pre.dt), self._p(self.jkey), self._p(self.jbar), self._p(self.jg),
+                self._p(self.jconv), V, K, self.mk_blocks, self.lg_f32, stream),
+                "markov jacobi bf16")
+            return
         for j in range(n_draft):
             if self.markov_fused:
                 if self.markov_bf16:
-                    rev = (j & 1) if self.pingpong else 0
-                    _check(lib.mk_tile_fused_bf16_launch(
-                        self._p(self.A_bf), self._p(self.X_bf), self._p(idx), self._p(logits[j]),
-                        self._p(pre.slog[j]) if self.write_slog else ctypes.c_void_p(0),
-                        self._p(pre.dt[j:j + 1]), ctypes.c_void_p(0), self._p(self.mkey[j:j + 1]),
-                        self._p(self.mticket[j:j + 1]), V, K, self.mk_blocks, self.lg_f32, rev, stream),
-                        "markov fused bf16")
+                    _half = int(getattr(self, "markov_half", 0))
+                    rev = (j & 1) if (self.pingpong or _half) else 0
+                    _ilp = getattr(self, "markov_bf16_ilp", False)
+                    if getattr(self, "markov_tcache", False):
+                        _check(lib.mk_tile_fused_bf16_tc_launch(
+                            self._p(self.A_bf), self._p(self.X_bf), self._p(idx), self._p(logits[j]),
+                            self._p(pre.slog[j]) if self.write_slog else ctypes.c_void_p(0),
+                            self._p(pre.dt[j:j + 1]), self._p(self.tcache), self._p(self.ttags),
+                            self._p(self.mkey[j:j + 1]), self._p(self.mticket[j:j + 1]),
+                            V, K, self.mk_blocks, self.lg_f32, rev,
+                            int(getattr(self, "mk_pin_slabs", -1)), int(self.tcache_slots), stream),
+                            "markov fused bf16 tcache")
+                        if getattr(self, "tail_pipe", False):
+                            _cur = torch.cuda.current_stream()
+                            self.tp_ev[j].record(_cur)
+                            self.side2.wait_event(self.tp_ev[j])
+                            if j + 1 < self.count:
+                                with torch.cuda.stream(self.side2):
+                                    self._tail_pipe_group(j + 1, self._p(torch.cuda.current_stream().cuda_stream))
+                        idx = pre.dt[j:j + 1]
+                        continue
+                    if _half:
+                        _hl = (lib.mk_tile_fused_bf16_ilp_half_launch if _ilp
+                               else lib.mk_tile_fused_bf16_half_launch)
+                        _check(_hl(
+                            self._p(self.A_bf), self._p(self.X_bf), self._p(idx), self._p(logits[j]),
+                            self._p(pre.slog[j]) if self.write_slog else ctypes.c_void_p(0),
+                            self._p(pre.dt[j:j + 1]), ctypes.c_void_p(0), self._p(self.mkey[j:j + 1]),
+                            self._p(self.mticket[j:j + 1]), V, K, self.mk_blocks, self.lg_f32, rev,
+                            int(getattr(self, "mk_pin_slabs", -1)), _half, stream),
+                            "markov fused bf16 ilp half" if _ilp else "markov fused bf16 half")
+                    else:
+                        _launch = (lib.mk_tile_fused_bf16_ilp_pol_launch if _ilp
+                                   else lib.mk_tile_fused_bf16_pol_launch)
+                        _check(_launch(
+                            self._p(self.A_bf), self._p(self.X_bf), self._p(idx), self._p(logits[j]),
+                            self._p(pre.slog[j]) if self.write_slog else ctypes.c_void_p(0),
+                            self._p(pre.dt[j:j + 1]), ctypes.c_void_p(0), self._p(self.mkey[j:j + 1]),
+                            self._p(self.mticket[j:j + 1]), V, K, self.mk_blocks, self.lg_f32, rev,
+                            int(getattr(self, "mk_pin_slabs", -1)), stream),
+                            "markov fused bf16 ilp" if _ilp else "markov fused bf16")
+                    if getattr(self, "tail_pipe", False):
+                        _cur = torch.cuda.current_stream()
+                        self.tp_ev[j].record(_cur)
+                        self.side2.wait_event(self.tp_ev[j])
+                        if j + 1 < self.count:
+                            with torch.cuda.stream(self.side2):
+                                self._tail_pipe_group(j + 1, self._p(torch.cuda.current_stream().cuda_stream))
                     idx = pre.dt[j:j + 1]
                     continue
                 _check(lib.mk_tile_fused_launch(
@@ -1852,6 +3223,20 @@ class PreVerifyFused:
         if pre.pin_dt is not None:
             pre.pin_dt.copy_(pre.dt, non_blocking=True)
 
+    def _tail_pipe_group(self, t, stream):
+        """DSV41_TAIL_PIPE: one token's slice of pv_tail_fused3 (same kernel, tok_lo=t, tok_hi=t+1)."""
+        tf = self.tf
+        _check(self.lib.pv_tail_fused3_g_launch(
+            tf["emb"], tf["g"], tf["eps"], tf["x"], tf["zeros_R"], tf["ax"], tf["aR"],
+            tf["N"], tf["HC"], tf["count"], tf["ids"],
+            tf["anchor"], tf["dt"], tf["n_draft"], tf["prefix"], tf["plen"],
+            tf["token_map"], tf["mult"], tf["primes"], tf["offsets"], tf["pad_id"],
+            tf["n"], tf["layers"], tf["heads"], tf["cols"],
+            tf["i0"], tf["out0"], tf["wb0"], tf["sb0"], tf["st0"], tf["rows0"], tf["P0"],
+            tf["i1"], tf["out1"], tf["wb1"], tf["sb1"], tf["st1"], tf["rows1"], tf["P1"],
+            int(t), int(t) + 1, int(getattr(self, "tail_eng_pack", 1)), stream),
+            "tail fused v3 group %d" % t)
+
     def _rest_fused_fast(self):
         """DSV41_SPEC_PREVERIFY_FAST: the same values as _rest_fused, with the independent work overlapped.
         side1: tables (started in launch() under the Markov chain), then lookup 0; side2: draft-id copy under
@@ -1865,25 +3250,40 @@ class PreVerifyFused:
         s3 = self.side3 if self.fast2 else None
         used2 = used3 = False
         if pre.pin_dt is not None:                     # dt is complete after the Markov chain on cur
-            side = s3 if s3 is not None else s2
+            side = s1 if getattr(self, "tail_side3_fold", False) else (s3 if s3 is not None else s2)
             side.wait_stream(cur)
             with torch.cuda.stream(side):
                 pre.pin_dt.copy_(pre.dt, non_blocking=True)
             if side is s3:
                 used3 = True
-            else:
+            elif side is s2:
                 used2 = True
         if getattr(self, "tail_fused", False):
+            if getattr(self, "tail_pipe", False):
+                cur.wait_stream(s2)
+                cur.wait_stream(s1)
+                if used2:
+                    cur.wait_stream(s2)
+                if used3:
+                    cur.wait_stream(s3)
+                return
             tf = self.tf
-            _check(self.lib.pv_tail_fused_launch(
+            _tail_args = (
                 tf["emb"], tf["g"], tf["eps"], tf["x"], tf["zeros_R"], tf["ax"], tf["aR"],
                 tf["N"], tf["HC"], tf["count"], tf["ids"],
                 tf["anchor"], tf["dt"], tf["n_draft"], tf["prefix"], tf["plen"],
                 tf["token_map"], tf["mult"], tf["primes"], tf["offsets"], tf["pad_id"],
                 tf["n"], tf["layers"], tf["heads"], tf["cols"],
                 tf["i0"], tf["out0"], tf["wb0"], tf["sb0"], tf["st0"], tf["rows0"], tf["P0"],
-                tf["i1"], tf["out1"], tf["wb1"], tf["sb1"], tf["st1"], tf["rows1"], tf["P1"],
-                stream), "tail fused")
+                tf["i1"], tf["out1"], tf["wb1"], tf["sb1"], tf["st1"], tf["rows1"], tf["P1"])
+            if getattr(self, "tail_fused_v3", False):
+                _check(self.lib.pv_tail_fused3_pack_launch(
+                    *_tail_args, int(getattr(self, "tail_eng_pack", 1)), stream), "tail fused v3")
+            else:
+                _tail_launch = (self.lib.pv_tail_fused2_launch if getattr(self, "tail_fused_v2", False)
+                                else self.lib.pv_tail_fused_launch)
+                _check(_tail_launch(*_tail_args, stream),
+                       "tail fused v2" if getattr(self, "tail_fused_v2", False) else "tail fused")
             cur.wait_stream(s1)
             if used2:
                 cur.wait_stream(s2)
@@ -1944,6 +3344,15 @@ class PreVerifyFused:
             self.side1.wait_stream(cur)
             with torch.cuda.stream(self.side1):
                 self.pre.prep.tables.run_dev(self.pre.pos_dev)
+                if getattr(self, "pf_tab", None) is not None:
+                    _st = self._p(torch.cuda.current_stream().cuda_stream)
+                    _check(self.lib.pv_tail_prefetch_launch(
+                        self._p(self.pf_tab), int(self.pf_tab.numel()), self._p(self.pf_sink), _st),
+                        "tail tables prefetch")
+            if getattr(self, "tail_pipe", False):
+                self.side2.wait_stream(cur)
+                with torch.cuda.stream(self.side2):
+                    self._tail_pipe_group(0, self._p(torch.cuda.current_stream().cuda_stream))
         if self.markov_kernel == 3:
             self._markov_pair()
         elif self.markov_kernel:
@@ -1960,6 +3369,53 @@ class PreVerifyFused:
         else:
             self._rest_torch()
         self.launches += 1
+
+
+class AfterTailFill:
+    """Descriptor plan for the captured after-tail: STEP_GEN += 1 (optional) and up to four uint8 buffers'
+    0xFF fill in one launch. The values are identical to STEP_GEN.add_(1) and each buffer's fill_(0xFF);
+    launching the plan inside the tail/after-tail graph replaces the three small launches and their gaps."""
+
+    def __init__(self, step_gen, fills, add_step=True):
+        import torch
+        self.lib = build()
+        v = ctypes.c_void_p
+        if not (isinstance(step_gen, torch.Tensor) and step_gen.dtype == torch.int32
+                and step_gen.is_contiguous() and step_gen.numel() >= 1):
+            raise ValueError("AfterTailFill: bad step_gen")
+        self.step_gen = step_gen
+        self.add_step = int(bool(add_step))
+        self._keep = []
+        fl = []
+        for t in fills:
+            if not isinstance(t, torch.Tensor):
+                raise ValueError("AfterTailFill: bad fill buffer")
+            if t.dtype != torch.uint8:
+                t = t.view(torch.uint8)
+            if not t.is_contiguous():
+                raise ValueError("AfterTailFill: non-contiguous fill buffer")
+            self._keep.append(t)
+            fl.append((v(t.data_ptr()), ctypes.c_uint64(int(t.numel()))))
+            if t.numel() > 0:
+                self._keep.append(t)
+        if len(fl) > 4:
+            raise ValueError("AfterTailFill: more than four fill buffers")
+        while len(fl) < 4:
+            fl.append((v(0), ctypes.c_uint64(0)))
+        self.fills = fl
+
+    def launch(self, stream=None):
+        import torch
+        if stream is None:
+            stream = torch.cuda.current_stream().cuda_stream
+        v = ctypes.c_void_p
+        args = [v(self.step_gen.data_ptr()), self.add_step]
+        for ptr, nb in self.fills:
+            args += [ptr, nb]
+        args.append(v(int(stream)))
+        rc = self.lib.pv_after_tail_fill_launch(*args)
+        if rc != 0:
+            raise RuntimeError("preverify_fused: after-tail fill failed with CUDA error %d" % rc)
 
 
 def graph_node_count(graph):
@@ -2062,6 +3518,7 @@ def _selftest():
     bad += _selftest_markov_exact(lib)
     bad += _selftest_markov_fused(lib)
     bad += _selftest_markov_fused_bf16(lib)
+    bad += _selftest_markov_jacobi(lib)
     return bad
 
 
@@ -2206,6 +3663,81 @@ def _selftest_markov_fused_bf16(lib):
             bad += not ok
             if not ok:
                 print("markov fused bf16 mismatch with %d blocks" % nb)
+        # (DSV41_MARKOV_L2_PIN_MB) the cache-policy launcher (pin_slabs 0/5) gives the same bits
+        for pin in (0, 5):
+            sp = torch.empty(V, device=dev); mp = torch.empty(V, device=dev)
+            dp = torch.zeros(1, dtype=torch.int64, device=dev); key.zero_(); ticket.zero_()
+            _check(lib.mk_tile_fused_bf16_pol_launch(
+                P(A.data_ptr()), P(MW1.data_ptr()), P(idx.data_ptr()), P(lg.data_ptr()), P(sp.data_ptr()),
+                P(dp.data_ptr()), P(mp.data_ptr()), P(key.data_ptr()), P(ticket.data_ptr()), V, K, blocks,
+                1 if lg.dtype == torch.float32 else 0, 1, pin, P(s)), "mk_tile_fused_bf16_pol", sync=True)
+            ok = (torch.equal(sp.view(torch.int32), s32.view(torch.int32))
+                  and torch.equal(mp.view(torch.int32), m32.view(torch.int32))
+                  and int(dp[0]) == int(d32[0]) and int(ticket[0]) == 0 and int(key[0]) == 0 and base_ok)
+            bad += not ok
+            if not ok:
+                print("markov fused bf16 pol pin=%d mismatch trial %d: slog words %d, mv %d, dt %d vs %d"
+                      % (pin, trial, int((sp.view(torch.int32) != s32.view(torch.int32)).sum()),
+                         int((mp.view(torch.int32) != m32.view(torch.int32)).sum()), int(dp[0]), int(d32[0])))
+        # (DSV41_MARKOV_HALF_TRAVERSE) the two-phase half-vocabulary traversal: same bits, both modes and revs
+        if trial < 2:
+            for hm in (1, 2):
+                for rv in (0, 1):
+                    sh = torch.empty(V, device=dev); mh = torch.empty(V, device=dev)
+                    dh = torch.zeros(1, dtype=torch.int64, device=dev); key.zero_(); ticket.zero_()
+                    _check(lib.mk_tile_fused_bf16_half_launch(
+                        P(A.data_ptr()), P(MW1.data_ptr()), P(idx.data_ptr()), P(lg.data_ptr()),
+                        P(sh.data_ptr()), P(dh.data_ptr()), P(mh.data_ptr()), P(key.data_ptr()),
+                        P(ticket.data_ptr()), V, K, blocks, 1 if lg.dtype == torch.float32 else 0, rv,
+                        0, hm, P(s)), "mk_tile_fused_bf16_half", sync=True)
+                    ok = (torch.equal(sh.view(torch.int32), s32.view(torch.int32))
+                          and torch.equal(mh.view(torch.int32), m32.view(torch.int32))
+                          and int(dh[0]) == int(d32[0]) and int(ticket[0]) == 0 and int(key[0]) == 0
+                          and base_ok)
+                    bad += not ok
+                    if not ok:
+                        print("markov fused bf16 half=%d rev=%d mismatch trial %d: slog %d, mv %d, dt %d vs %d"
+                              % (hm, rv, trial, int((sh.view(torch.int32) != s32.view(torch.int32)).sum()),
+                                 int((mh.view(torch.int32) != m32.view(torch.int32)).sum()),
+                                 int(dh[0]), int(d32[0])))
+        if os.environ.get("DSV41_SPEC_MARKOV_BF16_ILP", "0") == "1":
+            nb = max(1, min(-(-V // 64), 2 * torch.cuda.get_device_properties(dev).multi_processor_count))
+            for rev in (0, 1):
+                sb = torch.empty(V, device=dev); mb = torch.empty(V, device=dev)
+                db = torch.zeros(1, dtype=torch.int64, device=dev); key.zero_(); ticket.zero_()
+                _check(lib.mk_tile_fused_bf16_ilp_launch(
+                    P(A.data_ptr()), P(MW1.data_ptr()), P(idx.data_ptr()), P(lg.data_ptr()), P(sb.data_ptr()),
+                    P(db.data_ptr()), P(mb.data_ptr()), P(key.data_ptr()), P(ticket.data_ptr()), V, K, nb,
+                    1 if lg.dtype == torch.float32 else 0, rev, P(s)), "mk_tile_fused_bf16_ilp", sync=True)
+                ok = (torch.equal(sb.view(torch.int32), s32.view(torch.int32))
+                      and torch.equal(mb.view(torch.int32), m32.view(torch.int32))
+                      and int(db[0]) == int(d32[0]) and int(ticket[0]) == 0 and int(key[0]) == 0 and base_ok)
+                bad += not ok
+                if not ok:
+                    print("markov fused bf16 ilp mismatch trial %d rev %d: slog words %d, mv %d, dt %d vs %d, ticket %d key %d"
+                          % (trial, rev, int((sb.view(torch.int32) != s32.view(torch.int32)).sum()),
+                             int((mb.view(torch.int32) != m32.view(torch.int32)).sum()),
+                             int(db[0]), int(d32[0]), int(ticket[0]), int(key[0])))
+            if trial < 2:
+                for hm in (1, 2):
+                    for rv in (0, 1):
+                        sh = torch.empty(V, device=dev); mh = torch.empty(V, device=dev)
+                        dh = torch.zeros(1, dtype=torch.int64, device=dev); key.zero_(); ticket.zero_()
+                        _check(lib.mk_tile_fused_bf16_ilp_half_launch(
+                            P(A.data_ptr()), P(MW1.data_ptr()), P(idx.data_ptr()), P(lg.data_ptr()),
+                            P(sh.data_ptr()), P(dh.data_ptr()), P(mh.data_ptr()), P(key.data_ptr()),
+                            P(ticket.data_ptr()), V, K, nb, 1 if lg.dtype == torch.float32 else 0, rv,
+                            0, hm, P(s)), "mk_tile_fused_bf16_ilp_half", sync=True)
+                        ok = (torch.equal(sh.view(torch.int32), s32.view(torch.int32))
+                              and torch.equal(mh.view(torch.int32), m32.view(torch.int32))
+                              and int(dh[0]) == int(d32[0]) and int(ticket[0]) == 0 and int(key[0]) == 0
+                              and base_ok)
+                        bad += not ok
+                        if not ok:
+                            print("markov fused bf16 ilp half=%d rev=%d mismatch trial %d: slog %d, mv %d, dt %d vs %d"
+                                  % (hm, rv, trial, int((sh.view(torch.int32) != s32.view(torch.int32)).sum()),
+                                     int((mh.view(torch.int32) != m32.view(torch.int32)).sum()),
+                                     int(dh[0]), int(d32[0])))
     idx2 = torch.randint(0, MW1.shape[0], (1,), device=dev)
     mv_ref = torch.mv(A32, MW1_32[idx2[0]])
     base_lg = torch.randn(V, device=dev)
@@ -2244,6 +3776,83 @@ def _selftest_markov_fused_bf16(lib):
     print("markov fused bf16 kernel on the real head: %d mismatch(es) in 8 trials x 2 revs; edge cases %d of %d differ"
           % (bad, bad_edge, 2 * len(edge_cases)))
     return int(bad != 0 or bad_edge != 0)
+
+
+def _selftest_markov_jacobi(lib):
+    """mk_jacobi_bf16 (DSV41_MARKOV_JACOBI) against the sequential mk_tile_fused_bf16 chain: dt[0..4] and
+    slog[0..4] bit for bit, fp32 and bf16 logits, NaN and all -inf rows."""
+    import json
+    from safetensors import safe_open
+    torch.manual_seed(29)
+    dev = torch.device("cuda")
+    ckpt = _markov_ckpt()
+    idx_map = json.load(open(os.path.join(ckpt, "model.safetensors.index.json")))["weight_map"]
+    with safe_open(os.path.join(ckpt, idx_map["mtp.2.markov_head.head.weight"]), "pt") as h:
+        A = h.get_slice("mtp.2.markov_head.head.weight")[:].to(dev).contiguous()
+    with safe_open(os.path.join(ckpt, idx_map["mtp.2.markov_head.embed.weight"]), "pt") as h:
+        MW1 = h.get_slice("mtp.2.markov_head.embed.weight")[:].to(dev).contiguous()
+    assert A.dtype == torch.bfloat16 and MW1.dtype == torch.bfloat16, (A.dtype, MW1.dtype)
+    V, K = A.shape
+    ND = 5
+    sm = torch.cuda.get_device_properties(dev).multi_processor_count
+    nb = max(1, sm - 4)
+    while nb > 1 and (nb - 1) * ((((V + nb - 1) // nb) + 3) & ~3) >= V:
+        nb -= 1
+    Pp = lambda t: ctypes.c_void_p(t)
+    s = torch.cuda.current_stream().cuda_stream
+    key = torch.zeros(ND, dtype=torch.uint64, device=dev)
+    bar = torch.zeros(2, dtype=torch.int32, device=dev)
+    jg = torch.zeros(ND, dtype=torch.int64, device=dev)
+    jconv = torch.zeros(1, dtype=torch.int32, device=dev)
+
+    def seq_ref(anchor, lg, lg_f32):
+        dt = torch.zeros(ND, dtype=torch.int64, device=dev)
+        slog = torch.empty(ND, V, dtype=torch.float32, device=dev)
+        idx = anchor
+        for j in range(ND):
+            lrow = lg[j].contiguous()
+            key1 = torch.zeros(1, dtype=torch.uint64, device=dev)
+            t1 = torch.zeros(1, dtype=torch.int32, device=dev)
+            _check(lib.mk_tile_fused_bf16_launch(
+                Pp(A.data_ptr()), Pp(MW1.data_ptr()), Pp(idx.data_ptr()), Pp(lrow.data_ptr()),
+                Pp(slog[j].data_ptr()), Pp(dt[j:j + 1].data_ptr()), Pp(0), Pp(key1.data_ptr()),
+                Pp(t1.data_ptr()), V, K, nb, lg_f32, 0, Pp(s)), "jacobi ref step", sync=True)
+            idx = dt[j:j + 1]
+        return dt, slog
+
+    bad = 0
+    for trial in range(6):
+        anchor = torch.randint(0, V, (1,), dtype=torch.int64, device=dev)
+        lgf = (torch.randn(ND, V, device=dev) * 6.0).contiguous()
+        if trial == 0:
+            lgf[:] *= 0.0                 # all base logits equal: guesses tie, Markov bias drives every step
+        elif trial == 1:
+            lgf[:] *= 80.0                # large base logits: guesses mostly right -> early stop
+        elif trial == 2:
+            lgf[2, 50000] = float("nan")
+        elif trial == 3:
+            lgf[4, :] = float("-inf")     # all -inf: only the bias decides the last step
+        lg = lgf.bfloat16().contiguous() if trial % 2 else lgf
+        lg_f32 = 0 if trial % 2 else 1
+        ref_dt, ref_slog = seq_ref(anchor, lg, lg_f32)
+        dt = torch.zeros(ND, dtype=torch.int64, device=dev)
+        slog = torch.empty(ND, V, dtype=torch.float32, device=dev)
+        _check(lib.mk_jacobi_bf16_launch(
+            Pp(A.data_ptr()), Pp(MW1.data_ptr()), Pp(anchor.data_ptr()), Pp(lg.data_ptr()),
+            Pp(slog.data_ptr()), Pp(dt.data_ptr()), Pp(key.data_ptr()), Pp(bar.data_ptr()),
+            Pp(jg.data_ptr()), Pp(jconv.data_ptr()), V, K, nb, lg_f32, Pp(s)),
+            "mk_jacobi_bf16", sync=True)
+        same_dt = torch.equal(dt, ref_dt)
+        same_slog = torch.equal(slog.view(torch.int32), ref_slog.view(torch.int32))
+        ok = same_dt and same_slog and int(bar[0]) == 0 and bool((key == 0).all())
+        bad += not ok
+        if not ok:
+            print("markov jacobi mismatch trial %d: dt %s vs %s, slog words %d, bar %d, key %s"
+                  % (trial, dt.tolist(), ref_dt.tolist(),
+                     int((slog.view(torch.int32) != ref_slog.view(torch.int32)).sum()),
+                     int(bar[0]), key.tolist()))
+    print("markov jacobi persistent kernel on the real head: %d mismatch(es) in 6 trials" % bad)
+    return int(bad != 0)
 
 
 def _selftest_markov_exact(lib):

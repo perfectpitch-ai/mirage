@@ -17,6 +17,28 @@
 #ifndef GT_SLEEP_NS
 #define GT_SLEEP_NS 0
 #endif
+// (draft-attn-deep, GT_LATE_PREFETCH) while thread 0 waits for the activation's producer, the other
+// warps pull the weight stages the ring could not prefill (npre .. nst-1) into L2 with EVICT_LAST.
+// The activation's producer is a latency chain (sparse_attn on the draft attention stages): the
+// first npre stages are already in shared memory, and these fetches hide the rest of the weight's
+// HBM round trip behind that wait. Same boxes, same addresses, same arithmetic: a cache hint only.
+// Enabled for the draft attention builds (DSV41_DRAFT_FULL_CONTEXT=1); -DGT_LATE_PREFETCH=0 opts out
+// and -DGT_LATE_PREFETCH=1 opts in for other builds.
+#ifndef GT_LATE_PREFETCH
+#if defined(DSV41_DRAFT_FULL_CONTEXT) && DSV41_DRAFT_FULL_CONTEXT
+#define GT_LATE_PREFETCH 1
+#else
+#define GT_LATE_PREFETCH 0
+#endif
+#endif
+#if GT_LATE_PREFETCH
+__device__ __forceinline__ void gt_tma3_l2(void const *d, int c0, int c1, int c2,
+                                           uint64_t hint) {
+  asm volatile("cp.async.bulk.prefetch.tensor.3d.L2.global.tile.L2::cache_hint"
+               " [%0, {%1, %2, %3}], %4;" ::"l"((uint64_t)d),
+               "r"(c0), "r"(c1), "r"(c2), "l"(hint) : "memory");
+}
+#endif
 
 namespace static_mk {
 
@@ -298,7 +320,7 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
     }
   } else if (warp == 1 || warp == 6) {
 #if STATIC_HOPPER
-    int &gi = (warp == 1) ? gi0 : gi1;
+    int gi = (warp == 1) ? gi0 : gi1;
     if (wt >= ACC_STAGES) {
       if (lane == 0) {
         mbar_wait(rt.acc_empty0 + 8 * a,
@@ -307,30 +329,40 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
       }
       __syncwarp();
     }
-    issue_job<ROWS>(j,
-                    base,
-                    tb,
-                    warp == 1 ? 0 : 1,
-                    gi,
-                    a STAGE_STAMP_ARG((warp == 1 && stamp)
-                                          ? stamp + 1
-                                          : nullptr)); // stamp[1] landed
+    gi = issue_job<ROWS>(j,
+                         base,
+                         tb,
+                         warp == 1 ? 0 : 1,
+                         gi,
+                         a STAGE_STAMP_ARG((warp == 1 && stamp)
+                                               ? stamp + 1
+                                               : nullptr)); // stamp[1] landed
+    if (warp == 1) {
+      gi0 = gi;
+    } else {
+      gi1 = gi;
+    }
 #else
     if (lane == 0) {
-      int &gi = (warp == 1) ? gi0 : gi1;
+      int gi = (warp == 1) ? gi0 : gi1;
       if (wt >= ACC_STAGES) {
         mbar_wait(rt.acc_empty0 + 8 * a,
                   (acc_round(wt) - 1) &
                       1); // the stage's previous tile is drained
       }
-      issue_job<ROWS>(j,
-                      base,
-                      tb,
-                      warp == 1 ? 0 : 1,
-                      gi,
-                      a STAGE_STAMP_ARG((warp == 1 && stamp)
-                                            ? stamp + 1
-                                            : nullptr)); // stamp[1] landed
+      gi = issue_job<ROWS>(j,
+                           base,
+                           tb,
+                           warp == 1 ? 0 : 1,
+                           gi,
+                           a STAGE_STAMP_ARG((warp == 1 && stamp)
+                                                 ? stamp + 1
+                                                 : nullptr)); // stamp[1] landed
+      if (warp == 1) {
+        gi0 = gi;
+      } else {
+        gi1 = gi;
+      }
     }
 #endif
   } else if (warp >= 2 && warp <= 5) {
@@ -559,13 +591,14 @@ __device__ __forceinline__ void run_gemm_tile(
       auto const *pos = buf_at<int const>(g, slot_at<BUF_SLOTS, 1>());
       rope = buf_at<float2 const>(g, slot_at<BUF_SLOTS, 2>()) + size_t(*pos) * 32;
     }
+    int lgl = L.gl, lgi0 = L.gi0, lgi1 = L.gi1, lwt = L.wt;
     gemm_tile_task<ROWS, true, MX, MX_READY, SHARE_READY, MX_CLUSTER, MX_STAGED>(j,
                                L.base,
                                L.tb,
-                               L.gl,
-                               L.gi0,
-                               L.gi1,
-                               L.wt,
+                               lgl,
+                               lgi0,
+                               lgi1,
+                               lwt,
                                mode,
                                buf_at<void>(g, SELF::buf),
                                MX ? N : N / GPUS,
@@ -580,7 +613,7 @@ __device__ __forceinline__ void run_gemm_tile(
                                MX && !MX_STAGED ? buf_at<float>(g, MX_PARTS) : nullptr, SELF::y, rope,
                                SHARE_READY ? cnt_now(g) + ACT::counter : nullptr,
                                ACT::z, param_or<ACT, 5, 0>() == 0 ? K / 128 : 64);
-    L.wt++;
+    L.gl = lgl; L.gi0 = lgi0; L.gi1 = lgi1; L.wt = lwt + 1;
   } else {
     TileJob const j = make_bf16_tile(&maps.m[ROWS == 64 ? WMAP + 1 : WMAP],
                                      &maps.m[AMAP],
@@ -639,6 +672,15 @@ __device__ __forceinline__ void run_gemm_tile(
           prefill_acts(j, L.base, L.gl, npre);
         }
       }
+#if GT_LATE_PREFETCH
+      else if (npre < j.nst && (threadIdx.x & 31) == 0) {
+        // one lane a warp (warps 1..7): the remaining stages' weight boxes into L2
+        int const gw = (threadIdx.x >> 5) - 1; // 0..6
+        for (int s = npre + gw; s < j.nst; s += 7) {
+          gt_tma3_l2(j.wmap, 0, j.row0, (j.k0 + s) * 2, EVICT_LAST);
+        }
+      }
+#endif
       if (L.ring_relaid) {
         L.gl = L.gi0 = L.gi1 = 0;
         L.wt = 0;
@@ -659,13 +701,14 @@ __device__ __forceinline__ void run_gemm_tile(
     static_assert(!MX || (T == 1 && ROWS == 128 && SELF::counter >= 0));
     constexpr int MX_PARTS = slot_or<BUF_SLOTS, 0, -1>();
     static_assert(!MX || MX_PARTS >= 0);
+    int lgl = L.gl, lgi0 = L.gi0, lgi1 = L.gi1, lwt = L.wt;
     gemm_tile_task<ROWS, false, MX, MX_READY>(j,
                          L.base,
                          L.tb,
-                         L.gl,
-                         L.gi0,
-                         L.gi1,
-                         L.wt,
+                         lgl,
+                         lgi0,
+                         lgi1,
+                         lwt,
                          mode,
                          buf_at<void>(g, SELF::buf),
                          N,
@@ -678,7 +721,7 @@ __device__ __forceinline__ void run_gemm_tile(
                          npre STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2),
                          MX ? buf_at<float>(g, MX_PARTS) : nullptr,
                          SELF::y);
-    L.wt++;
+    L.gl = lgl; L.gi0 = lgi0; L.gi1 = lgi1; L.wt = lwt + 1;
   }
 #if GT_SLEEP_NS > 0
   // (13.ar.172) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every gemm_tile node on this SM. The

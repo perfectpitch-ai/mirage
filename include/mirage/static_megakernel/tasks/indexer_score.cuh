@@ -52,6 +52,15 @@
 #define IS_SCORE_FAST 1
 #endif
 
+// (H100 prep) IS_EPI_BF16X2 (default 1): the bf16 path's head-sum epilogue pairs positions
+// e=0/1 per head group with cvt.rn.relu.bf16x2.f32 + mul.rn.bf16x2 (sm_90), extracts the
+// two bf16 terms to fp32 with SHL/AND (add.rn.f32.bf16 is sm_100-only, not used here),
+// keeps the same four-head addition order and xor4/8/16 butterfly, and hoists the packed
+// weights out of the half loop.
+#ifndef IS_EPI_BF16X2
+#define IS_EPI_BF16X2 1
+#endif
+
 #ifndef IS_FUSED_TOPK
 #define IS_FUSED_TOPK 0
 #endif
@@ -178,6 +187,26 @@ __device__ __forceinline__ void
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+#if IS_EPI_BF16X2
+__device__ __forceinline__ uint32_t is_epi_wpack(float w) {
+  uint32_t r;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %1;" : "=r"(r) : "f"(w));
+  return r;
+}
+// u0/u1 += bf16(relu(bf16(a0))) * w2.lo / w2.hi: cvt.rn.relu.bf16x2.f32 packs a0
+// in low and a1 in high; mul.rn.bf16x2 rounds each product to bf16; the bf16->fp32
+// bit moves are exact and __fadd_rn keeps the scalar path's addition order. The
+// packed weight is exact whenever |bf16r(s)| >= 2^-120 (ws normal bf16).
+__device__ __forceinline__ void is_epi_term2(float a0, float a1, uint32_t w2,
+                                             float &u0, float &u1) {
+  uint32_t p, t;
+  asm("cvt.rn.relu.bf16x2.f32 %0, %1, %2;" : "=r"(p) : "f"(a1), "f"(a0));
+  asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(t) : "r"(p), "r"(w2));
+  u0 = __fadd_rn(u0, __uint_as_float(t << 16));
+  u1 = __fadd_rn(u1, __uint_as_float(t & 0xFFFF0000u));
+}
+#endif
+
 template <int H,
           int HD,
           int CAP,
@@ -214,22 +243,49 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
     unsigned char const *const kr =
         reinterpret_cast<unsigned char const *>(sm + IS_OFF_K);
     float *const ws = reinterpret_cast<float *>(sm + is_off_w(CH));
-    if constexpr (KNODE) { // index_k_post wrote token t's row this launch
-      if (tid == 0) {
-        cnt_wait(k_cnt + t, 1);
-#ifdef SA_SHARED_RING
-        // (rebuild 2026-12-10, 13.ar.276) A VERIFY'S ROWS ARE CONSECUTIVE POSITIONS OF ONE REQUEST: this row scores
-        // against the index K of EVERY position up to p_t, including the rows before it that index_k_post wrote in
-        // THIS launch. Wait for those too (the per-token counter above covers only this row).
-        for (int _tt = 0; _tt < t; ++_tt) cnt_wait(k_cnt + _tt, 1);
-#endif
-      }
-      __syncthreads();
-    }
     // the chunk's halves below n (inside CAP): their 2 pages each, whole, as
     // the framework lays them out (cp.async.cg: L2)
     int const nh =
         CH == 256 ? 1 : min(CH, min((n + 255) / 256 * 256, CAP) - k0) / 256;
+    // (Hopper IS_SCORE_FAST parity: the same exact page mask as the tcgen05 path
+    // below) a chunk's cp.async touches only pages pages[t][k0/128 ..]; wait only
+    // for the tokens whose row written by index_k_post this launch lies in one of
+    // those physical pages. Chunks over older pages (all but the last chunk) run
+    // while index_k_post / the compressor chain is still finishing. Same keys,
+    // same arithmetic: the waited counter is a strict superset of the pages read.
+    if constexpr (KNODE) {
+      uint64_t kmask = 0;
+      if ((tid & 31) == 0) {
+        int wpg[T];
+#pragma unroll
+        for (int tt = 0; tt < T; tt++) {
+          int const ptt = pos[tt];
+          wpg[tt] = ((ptt + 1) % R == 0 && ptt / R < CAP)
+                        ? pages[(size_t)tt * (CAP / IX_PAGE) + (ptt / R) / IX_PAGE]
+                        : -1;
+        }
+        int const *const pt0 = pages + (size_t)t * (CAP / IX_PAGE) + k0 / IX_PAGE;
+        for (int g = 0; g < 2 * nh; ++g) {
+          int const phys = pt0[g];
+#pragma unroll
+          for (int tt = 0; tt < T; tt++) {
+            if (wpg[tt] == phys) kmask |= (uint64_t)1 << tt;
+          }
+        }
+      }
+      uint32_t klo = (uint32_t)kmask, khi = (uint32_t)(kmask >> 32);
+      klo = __shfl_sync(0xffffffffu, klo, 0);
+      khi = __shfl_sync(0xffffffffu, khi, 0);
+      kmask = ((uint64_t)khi << 32) | klo;
+      if (kmask) {
+        if (tid == 0) {
+          for (int tt = 0; tt < T; ++tt) {
+            if ((kmask >> tt) & 1u) cnt_wait(k_cnt + tt, 1);
+          }
+        }
+        __syncthreads();
+      }
+    }
     {
       uint32_t const dst = su32(sm + IS_OFF_K);
       constexpr int PG16 = IX_PAGE * IX_ROW / 16; // a page's 16-B chunks
@@ -313,6 +369,11 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
     IS_MARK(2)
     uint32_t const qa =
         su32(qs) + ((l & 15) * IS_QLD + (l >> 4) * 8) * 2; // rows 0..15
+#if IS_EPI_BF16X2
+    // hoisted once per task instead of per half: ws rows g8, g8+8, 16+g8, 24+g8
+    uint32_t const pw0 = is_epi_wpack(ws[g8]), pw1 = is_epi_wpack(ws[g8 + 8]),
+                   pw2 = is_epi_wpack(ws[16 + g8]), pw3 = is_epi_wpack(ws[24 + g8]);
+#endif
 #pragma unroll 1
     for (int h = 0; h < CH / 256; h++) { // a half: 256 positions
       if (h > 0 && h >= nh) {
@@ -338,8 +399,23 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
 #if HOP_E2M1_PRMT
           uint32_t const sbits =
               (uint32_t)pg[IX_PAGE * IS_KROW + o * (HD / 32) + ks / 2];
-          uint32_t const b0 = fp4_bf16x2_bits(row[8 * ks + qd], sbits),
-                         b1 = fp4_bf16x2_bits(row[8 * ks + 4 + qd], sbits);
+          // merge the two e2m1 bytes into one 16-bit word (4 nibbles -> two bf16x2 words):
+          // 7 PRMT/ALU ops + 2 HMUL2 vs two per-byte decodes + sign fixes (bit-exact over all
+          // 65536 16-bit words; the b0/b1 register contents are identical to fp4_bf16x2_bits).
+          uint32_t const w = (uint32_t)row[8 * ks + qd] |
+                             ((uint32_t)row[8 * ks + 4 + qd] << 8);
+          uint32_t const sel = w & 0x7777u;
+          uint32_t hiw, low, sg;
+          asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hiw) : "r"(0x3F3F3F00u), "r"(0x40404040u), "r"(sel));
+          asm("prmt.b32 %0, %1, %2, %3;" : "=r"(low) : "r"(0xC0800000u), "r"(0xC0804000u), "r"(sel));
+          asm("prmt.b32 %0, %1, %2, %3;" : "=r"(sg) : "r"(0x80808080u), "r"(0x80808080u), "r"(w));
+          hiw |= (sg << 1) & 0x80808080u;
+          uint32_t w0, w1;
+          asm("prmt.b32 %0, %1, %2, %3;" : "=r"(w0) : "r"(low), "r"(hiw), "r"(0x5140u));
+          asm("prmt.b32 %0, %1, %2, %3;" : "=r"(w1) : "r"(low), "r"(hiw), "r"(0x7362u));
+          uint32_t const sc = hop_e8m0_bf16x2(sbits);
+          uint32_t const b0 = hop_bf16x2_mul(w0, sc),
+                         b1 = hop_bf16x2_mul(w1, sc);
 #else
           float const s = __uint_as_float(
               (uint32_t)pg[IX_PAGE * IS_KROW + o * (HD / 32) + ks / 2] << 23);
@@ -353,9 +429,26 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
       // thread: heads g8, g8 + 8, 16 + g8, 24 + g8 of positions 2 qd, 2 qd + 1
       // of each n8 tile; the head sum over the 8 lanes of a column (xor 4, 8,
       // 16)
+      float sum[4][2];
+#if IS_EPI_BF16X2
+#pragma unroll
+      for (int nt = 0; nt < 4; nt++) {
+        float u0 = 0.f, u1 = 0.f;
+        is_epi_term2(acc[0][nt][0], acc[0][nt][1], pw0, u0, u1);
+        is_epi_term2(acc[0][nt][2], acc[0][nt][3], pw1, u0, u1);
+        is_epi_term2(acc[1][nt][0], acc[1][nt][1], pw2, u0, u1);
+        is_epi_term2(acc[1][nt][2], acc[1][nt][3], pw3, u0, u1);
+#pragma unroll
+        for (int d = 4; d < 32; d <<= 1) {
+          u0 = __fadd_rn(u0, __shfl_xor_sync(0xffffffffu, u0, d));
+          u1 = __fadd_rn(u1, __shfl_xor_sync(0xffffffffu, u1, d));
+        }
+        sum[nt][0] = u0;
+        sum[nt][1] = u1;
+      }
+#else
       float const w0 = ws[g8], w1 = ws[g8 + 8], w2 = ws[16 + g8],
                   w3 = ws[24 + g8];
-      float sum[4][2];
 #pragma unroll
       for (int nt = 0; nt < 4; nt++) {
 #pragma unroll
@@ -375,6 +468,7 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
           sum[nt][e] = u;
         }
       }
+#endif
       if (g8 == 0) {
 #pragma unroll
         for (int nt = 0; nt < 4; nt++) {

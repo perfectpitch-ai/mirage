@@ -641,8 +641,8 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
 // each full stage and the completed tile, preserving the ring's arrive counts.
 // In both paths, copy h_q scales to TMEM alongside W2 scales.
 template <class RES>
-__device__ __forceinline__ void
-    issue_w2_job(uint32_t base, uint32_t tb, int iss, int &g, int a, int mh
+__device__ __forceinline__ int
+    issue_w2_job(uint32_t base, uint32_t tb, int iss, int g, int a, int mh, int tp
 #if SWIGLU_W2_SCALE_ONCE
                 ,
                 bool first_tile
@@ -659,7 +659,11 @@ __device__ __forceinline__ void
   int const lane = threadIdx.x & 31;
   float acc[4][4] = {};
   for (int s = 0; s < NST; s++, g++) {
-    bool const mine = (s & 1) == iss;
+    // rotate the stage parity on odd tiles: the trimmed W2 stage (1 K32) and
+    // the full stages alternate between the two issuers; the epilogue adds
+    // the two issuer partials (s0 + s1, commutative in IEEE), so the bits are
+    // identical to the fixed-parity split.
+    bool const mine = ((s & 1) ^ tp) == iss;
     int const st = g % SMAX;
     mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
     if (!mine) {
@@ -812,14 +816,15 @@ __device__ __forceinline__ void
     else tc_commit(rt.acc_full0 + 8 * a);
   }
 #endif
+  return g;
 }
 
 // Mega GEMM1 uses a single ordered accumulator (gemm1.cu's MMA warp).
 // Mirage's paired loaders still fill the shared ring; warp 6 witnesses each
 // full phase, so the existing two-arrival stage-reuse handshake is retained.
 template <class RES>
-__device__ __forceinline__ void issue_w13_ordered(
-    uint32_t base, uint32_t tb, int iss, int &g, int a STAGE_STAMP_PARAM) {
+__device__ __forceinline__ int issue_w13_ordered(
+    uint32_t base, uint32_t tb, int iss, int g, int a STAGE_STAMP_PARAM) {
 #if STATIC_HOPPER
   static_assert(!sizeof(RES), "issue_w13_ordered: not ported to STATIC_HOPPER (MEGA_ROUTE off)");
 #else
@@ -854,6 +859,7 @@ __device__ __forceinline__ void issue_w13_ordered(
     else mbar_arrive(rt.acc_full0 + 8 * a);
   }
 #endif
+  return g;
 }
 
 __device__ __forceinline__ int drain_ordered(uint32_t tb, int a,
@@ -1517,13 +1523,13 @@ __device__ __forceinline__ void run_dynamic(G const &g,
     // warp 6: iss1 mh0 (SMSP2), warp 3: iss1 mh1 (SMSP3).
     int const iss = warp_same<true>((warp == 1 || warp == 4) ? 0 : 1);
     int const mh = warp_same<true>((warp == 1 || warp == 6) ? 0 : 1);
-    int &gi = (iss == 0) ? gi0 : gi1;
 #else
     int const iss = warp_same<true>((warp == 1) ? 0 : 1);
     int const mh = 0;
-    int &gi = (warp == 1) ? gi0 : gi1;
 #endif
-    gi = warp_same<true>(gi);
+    // keep the ring stage counter in a register: binding an int& through a
+    // runtime select forced gi0/gi1 into local memory (LDL/STL per stage)
+    int gi = warp_same<true>((iss == 0) ? gi0 : gi1);
     uint32_t const tbu = (uint32_t)warp_same<true>((int)tb),
                    baseu = (uint32_t)warp_same<true>((int)base);
     int wtt0 = warp_same<true>(wt);
@@ -1559,12 +1565,12 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         unsigned long long const ws_t10_ = iss == 0 ? __ws[10] : 0; // wait-split: the landing waits before this issue call
 #endif
         if (e.kind == QE_W2) {
-          issue_w2_job<RES>(baseu, tbu, iss, gi, a, mh
+          gi = issue_w2_job<RES>(baseu, tbu, iss, gi, a, mh, wtt & 1
 #if SWIGLU_W2_SCALE_ONCE
-                            ,
-                            i == 0 // (second-stage scales once) the entry's first tile
+                                 ,
+                                 i == 0 // (second-stage scales once) the entry's first tile
 #endif
-                            WS_ARG(iss == 0 ? __ws : nullptr));
+                                 WS_ARG(iss == 0 ? __ws : nullptr));
 #ifdef WS_ON
           WS_SET(11, iss == 0, __ws[11] + gtime() - ws_t1_) // wait-split: issuer 0's second-stage issue calls (waits + MMAs)
           WS_AT(12, true) // wait-split: issuer 0's last second-stage issue call ended (absolute)
@@ -1574,13 +1580,13 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           }
 #endif
         } else if constexpr (RES::MEGA_ROUTE) {
-          issue_w13_ordered<RES>(baseu, tbu, iss, gi, a
-                                 STAGE_STAMP_ARG((iss == 0 && qn == 0) ? stamp
-                                                                      : nullptr));
+          gi = issue_w13_ordered<RES>(baseu, tbu, iss, gi, a
+                                      STAGE_STAMP_ARG((iss == 0 && qn == 0) ? stamp
+                                                                           : nullptr));
         } else {
           TileJob j;
           w13_job(e, j);
-          issue_job_warp<RES::PAD_SKIP, RES::PAD_M_MASK>(
+          gi = issue_job_warp<RES::PAD_SKIP, RES::PAD_M_MASK>(
                          j,
                          baseu,
                          tbu,
@@ -1596,6 +1602,11 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #endif
       }
       wtt0 += ntile;
+    }
+    if (iss == 0) {
+      gi0 = gi;
+    } else {
+      gi1 = gi;
     }
   } else if (warp == 7) { // second loader: the odd stages
     int chk7 = -1;
@@ -2106,9 +2117,13 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   // contains a barrier), so a per-thread "already re-laid" flag must not guard
   // it: a warp that skipped it kept the previous ring user's stage counter, and
   // the two loaders then armed one ring slot for different stages.
-  swiglu_moe::phase_switch<RES>(
-      buf_at<unsigned long long const>(g, PAIRS::buf), maps, L.base, L.tb, L.gl, L.gi0, L.gi1,
-      SWIGLU_SWITCH_MARKS);
+  {
+    int lgl = L.gl, lgi0 = L.gi0, lgi1 = L.gi1;
+    swiglu_moe::phase_switch<RES>(
+        buf_at<unsigned long long const>(g, PAIRS::buf), maps, L.base, L.tb, lgl, lgi0, lgi1,
+        SWIGLU_SWITCH_MARKS);
+    L.gl = lgl; L.gi0 = lgi0; L.gi1 = lgi1;
+  }
 #if STATIC_HOPPER
   L.wt = 0;
 #endif
@@ -2435,21 +2450,25 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
   }
   __syncthreads();
 #endif
-  swiglu_moe::run_dynamic<RES
+  {
+    int lgl = L.gl, lgi0 = L.gi0, lgi1 = L.gi1, lwt = L.wt;
+    swiglu_moe::run_dynamic<RES
 #if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
-                         , slot_at<BUF_SLOTS, 2>()
+                            , slot_at<BUF_SLOTS, 2>()
 #endif
-                         >(g,
+                            >(g,
                                maps,
                                buf_at<float>(g, SELF::buf),
                                L.base,
                                L.tb,
-                               L.gl,
-                               L.gi0,
-                               L.gi1,
-                               L.wt STAGE_STAMP_ARG(MOE_RD_STAMPS)
+                               lgl,
+                               lgi0,
+                               lgi1,
+                               lwt STAGE_STAMP_ARG(MOE_RD_STAMPS)
                                    MOE_OUT_ARGS
                                        W13_PROBE_ARG WS_ARG(L.stage_stamps + 2));
+    L.gl = lgl; L.gi0 = lgi0; L.gi1 = lgi1; L.wt = lwt;
+  }
 #undef MOE_RD_STAMPS
 #undef MOE_OUT_ARGS
   if (threadIdx.x == 0) {

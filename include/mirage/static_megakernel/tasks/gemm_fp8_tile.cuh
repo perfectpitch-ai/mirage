@@ -343,6 +343,16 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
   // parities x 2 M halves) run on the four SMSPs; the arithmetic of every row
   // (its K-chunk order, fmaf scales, two-parity accumulator sum) is unchanged.
   int const lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+  // ldmatrix fragment addresses (lane-constant row + swizzled 16-B chunk,
+  // XORed with k << 5 = the k-th 32-B pair of chunks in the 128-B row):
+  // jA = 0..3 selects the four 8x8 b16 matrices of A's m16 x K32 tile
+  // ({r0, r1} x {chunk kb, chunk kb + 16}); B's x2 uses jB = jA & 1.
+  int const jA = (lane >> 3) & 3, r8 = lane & 7;
+  uint32_t const aRow = (uint32_t)(((jA & 1) * 8 + r8) * 128);
+  uint32_t const aSwz = (uint32_t)(((jA >> 1) ^ r8) << 4);
+  int const jB = jA & 1;
+  uint32_t const bRow = (uint32_t)(r8 * 128);
+  uint32_t const bSwz = (uint32_t)((jB ^ r8) << 4);
   float acc[4][4] = {};
   for (int s = 0; s < j.nst; s++, g++) {
     int const st = g % SMAX;
@@ -380,24 +390,19 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
       }
 #pragma unroll
       for (int k = 0; k < 4; k++) {
-        int const kb = k * 32;
+        uint32_t const kw = (uint32_t)(k << 5);
         float const sb0 = __uint_as_float(((sb0w >> (8 * k)) & 255u) << 23);
         float const sb1 = __uint_as_float(((sb1w >> (8 * k)) & 255u) << 23);
-        uint32_t const b0 =
-            hop_ld_u32(hop_swz_addr(baddr, gid, kb + 4 * tig));
-        uint32_t const b1 =
-            hop_ld_u32(hop_swz_addr(baddr, gid, kb + 16 + 4 * tig));
-        HopF16B const bf = hop_cvt_b_e4m3(b0, b1);
+        uint32_t b[2];
+        hop_ldsm_x2(baddr + bRow + (bSwz ^ kw), b);
+        HopF16B const bf = hop_cvt_b_e4m3(b[0], b[1]);
+        uint32_t const aAddr = waddr + aRow + (aSwz ^ kw);
 #pragma unroll
         for (int m = 0; m < 4; m++) {
-          int const r0 = m * 16 + gid, r1 = r0 + 8;
           float const sa0 = __uint_as_float(((saw0[m] >> (8 * k)) & 255u) << 23);
           float const sa1 = __uint_as_float(((saw1[m] >> (8 * k)) & 255u) << 23);
-          uint32_t const a[4] = {
-              hop_ld_u32(hop_swz_addr(waddr, r0, kb + 4 * tig)),
-              hop_ld_u32(hop_swz_addr(waddr, r1, kb + 4 * tig)),
-              hop_ld_u32(hop_swz_addr(waddr, r0, kb + 16 + 4 * tig)),
-              hop_ld_u32(hop_swz_addr(waddr, r1, kb + 16 + 4 * tig))};
+          uint32_t a[4];
+          hop_ldsm_x4(aAddr + (uint32_t)(m * 2048), a);
           float tmp[4];
           hop_mma_e4m3_f16b(tmp, a, bf);
           acc[m][0] = fmaf(tmp[0], sa0 * sb0, acc[m][0]);
@@ -413,7 +418,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
       mbar_arrive(rt.empty0 + 8 * st); // `empty` count 2: one per issuer pair
     }
   }
-  hop_store_acc<4>(base, iss, a, acc, mh * 64);
+  hop_store_acc8<4>(base, iss, a, acc, mh * 64);
   __syncwarp();
   hop_fp8_pair_sync(iss);
   if (mh == 0 && lane == 0) {
@@ -672,7 +677,7 @@ __device__ __noinline__ int
     for (int rr = 0; rr < 2; rr++) {
       int const row = etid + rr * 64;
       float v[TW];
-      hop_read_acc_row(a, row, v);
+      hop_read_acc_row8(base, a, row, v);
 #ifdef DSV41_SA_QPOLL_DEBUG
       if (mode == COMBINE_SLOTS && row0 == 0 && threadIdx.x == 64 && rr == 0) {
         printf("[g13] sm %d store row %d t0..7: %08x %08x %08x %08x %08x %08x %08x %08x\n",
@@ -1025,7 +1030,8 @@ __device__ __noinline__ void
     int const kk = cg >> 4, jl = cg & 15, st = (g0 + (kk >> 1)) % SMAX;
     float y[8];
     if constexpr (SWIGLU_I != 0) {
-      static_assert(T == 1 && SWIGLU_I % 32 == 0 && SWIGLU_I <= KA);
+      static_assert((T == 1 || T == 6) && SWIGLU_I % 32 == 0 && SWIGLU_I <= KA,
+                    "shared fold swiglu: T = 1 or the T6 TP8 target");
       int const c = c0 + 8 * cg;
       if (c < SWIGLU_I) {
         float up[8];
@@ -1592,16 +1598,16 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
   constexpr bool XQ_PREV = !FUSED && ACT::counter < 0; // (the fused ACT: a GEMM in slots, no counter either)
   constexpr int SWIGLU_LIMIT_BITS = param_or0<PARAMS, 8>();
   constexpr bool SHARED_FOLD = SWIGLU_LIMIT_BITS != 0;
-  static_assert(!SHARED_FOLD || (FUSED && T == 1 && GPUS == 8 &&
+  static_assert(!SHARED_FOLD || (FUSED && (T == 1 || T == 6) && GPUS == 8 &&
                                 N == 5120 && SELF::y == 1 &&
                                 ((K == 512 && ACT::v[2] == 640) ||
                                  (K == 768 && ACT::v[2] == 1152))),
-                "shared fold: B=1 TP8 or TP4 shared GEMMs on eight GPUs");
+                "shared fold: B=1 or T=6 TP8 or TP4 shared GEMMs on eight GPUs");
 #ifndef STATIC_RESET_IN_KERNEL
   static_assert(!SHARED_FOLD, "shared fold expects the serving build (no hs_q debug buffer)");
 #endif
 #if !defined(DSV41_MOE_BALANCED_EP) || !DSV41_MOE_BALANCED_EP
-  static_assert(!SHARED_FOLD, "shared fold expects TP4xEP2 MoE");
+  static_assert(!SHARED_FOLD || T == 6, "shared fold expects TP4xEP2 MoE (T=1) or the T6 TP8 target");
 #endif
   // params[6] selects warp MXFP8. params[7] = 1 keeps the two-split
   // width-8 path; = 2 requires (N/64, 4, 1) and rank axes ((0, 2), (1, 4)).

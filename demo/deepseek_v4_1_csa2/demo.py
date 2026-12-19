@@ -71,7 +71,7 @@ from safetensors import safe_open
 from mirage.core import bfloat16, float32, uint8
 from mirage.mpk import compiler
 from mirage.mpk.static_harness import Harness
-from mirage.mpk.static_megakernel import MAX_BUFS, StaticMegakernel, ring_stages, zq_bytes
+from mirage.mpk.static_megakernel import MAX_BUFS, StaticMegakernel, hc_fn_valid_rows, ring_stages, zq_bytes
 
 try:
     from .weights import checkpoint_reader, download_layer, layer_tensors, model_config, variant_of   # as a package
@@ -344,7 +344,8 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         mb = getattr(mpk, "max_bufs", 24)
         mpk.max_bufs = 64
         mix = mpk.new_tensor(dims=(T, w["hc_fn_w"].shape[0]), dtype=float32, name="hc_mix")
-        mpk.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)
+        mpk.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix,
+                            weight_valid_rows=hc_fn_valid_rows(w["hc_fn_w"].shape[0]))
         coef = mpk.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
         mpk.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
         mpk.max_bufs = max(mb, len(mpk._bufs))
@@ -428,7 +429,8 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
                 mb = getattr(mpk, "max_bufs", 24)
                 mpk.max_bufs = 64
                 mix = mpk.new_tensor(dims=(T, w["hc_fn_w"].shape[0]), dtype=float32, name="hc_mix")
-                mpk.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix)
+                mpk.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix,
+                                    weight_valid_rows=hc_fn_valid_rows(w["hc_fn_w"].shape[0]))
                 coef = mpk.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
                 mpk.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
                 mpk.max_bufs = max(mb, len(mpk._bufs))
@@ -812,12 +814,56 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     # (DSV41_ENGRAM=2) Engram's kv tasks behind the nodes before sparse_attn, round robin over the SMs without a sparse_attn
     # task, ahead of the nodes after it: they run while sparse_attn's inputs and o_q are computed (wo_a / wo_b wait for o_q).
     # DSV41_EG_PLACE=wob: instead just ahead of each SM's first wo_b task (wo_a's weights load first; wo_b waits for oa_q)
-    eg_wob = os.environ.get("DSV41_EG_PLACE", "front") == "wob"
+    # DSV41_EG_PLACE=sparse: at the FRONT of the sparse_attn SMs (they poll wq_b until ~15 us) and the sends behind
+    # sparse_attn there; see the block below.
+    eg_mode = os.environ.get("DSV41_EG_PLACE", "front")
+    eg_wob = eg_mode == "wob"
     egq = [tk for tk in egt if names[tk[0]] == "eg_q"]   # (act_quant of the n-gram rows: always early)
-    for i, tk in enumerate(egq if eg_wob else egt):
-        lists[m + i % (sms - m)].append(tk)
+    if eg_mode == "sparse" and egt and m == n and n >= 32:
+        # (DSV41_EG_PLACE=sparse) Engram's kv chain reads only graph tensors (eg_emb, the wkv weights): run it at
+        # the head of the sparse_attn SMs, whose task polls wq_b until ~15 us, instead of behind the before-tasks
+        # of SMs m.. where it sat between wq_b and wo_a / wo_b / hc_coef on the critical path (~26 us on reuse
+        # layers). eg_kv (the sends) goes behind sparse_attn on the first SMs: the MoE gate reads it only after the
+        # next kernel's post, so it is hidden under the rest of this kernel. Same tasks, same arithmetic.
+        egk = [tk for tk in egt if names[tk[0]] == "eg_kv"]
+        egb = [tk for tk in egt if names[tk[0]] != "eg_kv"]
+        front = [[] for _ in range(n)]
+        for i, tk in enumerate(egb):   # node order on each SM: act_quant first, then the GEMM
+            front[i % n].append(tk)
+        for sm in range(n):
+            lists[sm] = front[sm] + lists[sm]
+        for i, tk in enumerate(egk):
+            lists[i % n].append(tk)
+    else:
+        for i, tk in enumerate(egq if eg_wob else egt):
+            lists[m + i % (sms - m)].append(tk)
     for i, tk in enumerate(rows):   # (DSV41_EG_ROWS=1) the lookup first on its SMs: it waits for nothing, the act_quant polls
         lists[sms - 1 - i].insert(0, tk)   # its rows from every GPU (the last SMs: no sparse_attn task)
+    # (T = 6 scheduling: one-wave score placement must run before the after-chain placement below, because the
+    # spread-after path appends after tasks to the sparse SMs and would hide them from the waiting test.)
+    score = next((n.graph_idx for n in nodes if n.name == "indexer_score"), None) \
+        if os.environ.get("DSV41_STATIC_INDEXER_ONE_WAVE", "0") == "1" else None
+    if score is not None:
+        waiting = [sm for sm in range(sms) if len(lists[sm]) == 1 and lists[sm][0][0] == sa]
+        second = []
+        for sm, lst in enumerate(lists):
+            hit = [k for k, tk in enumerate(lst) if tk[0] == score]
+            for k in reversed(hit[1:]):   # the later ones of an SM, in SM order
+                second.append((sm, k))
+        second = second[:len(waiting)]
+        moved = [lists[sm].pop(k) for sm, k in second]
+        for sm, tk in zip(waiting, moved):
+            lists[sm].insert(0, tk)
+    # DSV41_ATTN_SPREAD_AFTER=1 (measurement; opt6b follow-up): put the after-sparse chain (wo_a, wo_b, sum_store,
+    # hc_post) on distinct SMs spread over all CTA lists instead of the m..sms-1 round-robin, which leaves the sparse
+    # SMs idle after sparse_attn and puts a second wo_b wave on the first SMs of the pool. wo_a/wo_b go first to the
+    # non-sparse SMs (they can start before sparse_attn ends and prefetch their weights into L2 while it runs) and then
+    # to distinct sparse SMs (after sparse_attn; no second wave). hc_mix/hc_coef move onto the sparse SMs ahead of
+    # sparse_attn (no dependencies; they finish under the pre-sparse window), freeing the non-sparse SMs for prefetch.
+    spread = (os.environ.get("DSV41_ATTN_SPREAD_AFTER", "0") == "1" and T == 6 and sa is not None
+              and n >= 40 and os.environ.get("DSV41_EG_PLACE", "front") != "wob"
+              and not any(node.info.get("cluster_rank_axes") or compiler.wo_a_cluster_requested(node)
+                          for node in nodes))
     # mHC's coefficients between the nodes before sparse_attn and those after it, on the SMs that wait for o_q anyway
     # (the SMs after wo_a's tasks: they have nothing to do between the nodes before sparse_attn and wo_b)
     nwo = sum(1 for tk in after if names[tk[0]] in ("wo_a_part", "oa_q"))
@@ -829,7 +875,18 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     hc_light = hc == "min"
     off = (max(n, min(n + nwo, sms - len(mix) - len(coef))) if hc == "fit"
            else int(hc) if hc and not hc_light else n + nwo)
-    if not hc_light:
+    if spread:
+        # hc_mix/hc_coef on the sparse SMs, inserted just before their sparse_attn task (after any indexer_score
+        # one-wave task at the list head): no dependencies, they finish before sparse_attn can start.
+        early = {}
+        for i, tk in enumerate(mix):
+            early.setdefault(i % n, []).append(tk)
+        for i, tk in enumerate(coef):
+            early.setdefault((len(mix) + i) % n, []).append(tk)
+        for sm, tks in early.items():
+            j = next(k for k, t in enumerate(lists[sm]) if t[0] == sa)
+            lists[sm][j:j] = sorted(tks, key=lambda t: t[0])
+    elif not hc_light:
         for i, tk in enumerate(mix):
             lists[(off + i) % sms].append(tk)
         for i, tk in enumerate(coef):
@@ -857,23 +914,67 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     # whole plan at the narrowest slot's ceiling (STATIC_CLUSTER_CTAS overrides the budget for measurement).
     cluster_sms = min(sms, int(os.environ.get("STATIC_CLUSTER_CTAS", 120)))
     a_off, a_mod = (m, sms - m) if os.environ.get("TOPK_SM_EXCL") else (n, sms - n)
-    for i, tk in enumerate(tk for tk in after if tk not in hcp):
-        idx, pos = tk
-        if idx in cluster_nodes:
-            key, rank = compiler.cluster_group_rank(cluster_nodes[idx], pos)
-            if key not in placed_groups:
-                # Each node starts at an aligned CTA. Groups of the same node occupy distinct clusters.
-                base = cluster_bases.get(idx, ((n + i + 7) // 8) * 8)
-                if compiler.wo_a_cluster_requested(cluster_nodes[idx]) and base + 8 > cluster_sms:
-                    raise ValueError(f"wo_a group {key} needs eight CTA lists disjoint from attention")
-                placed_groups[key] = base % cluster_sms
-                cluster_bases[idx] = base + 8
-            lists[placed_groups[key] + rank].append(tk)
-        else:
-            # indexer_topk holds its own SM for the whole layer (it waits for every score chunk), so a node placed
-            # behind it waits for that hold. TOPK_SM_EXCL keeps the nodes after sparse_attn off its SMs: measured,
-            # L20s last gemm_tile was queued behind it and set the layer span at topk_end + 5 us.
-            lists[a_off + (i % a_mod)].append(tk)
+    if spread:
+        # wo_a/wo_b one wave: non-sparse SMs first (wo_a on 16, wo_b on the next non-sparse, then distinct sparse
+        # SMs after sparse_attn); then sum_store/hc_post on the remaining SMs, each hc_post token's parts on
+        # distinct SMs (concurrent group).
+        n_sparse = n
+        wo_pool = list(range(n_sparse, sms)) + list(range(n_sparse))
+        wo_i = 0
+        wo_kind = {}
+        after_cnt = [len(lists[sm]) for sm in range(sms)]
+        sum_sms = set()
+        hcp_sms = {}
+        hcp_all = set()
+        _sum_store_nodes = {n.graph_idx for n in nodes if n.name == "sum_store"}
+        for tk in (tk for tk in after if tk not in hcp):
+            idx, pos = tk
+            nm = names[idx]
+            is_pub_wob = idx in publishers or nm == "wo_b_part"
+            if idx not in cluster_nodes and (nm == "wo_a_part" or is_pub_wob):
+                while wo_i < len(wo_pool) and wo_pool[wo_i] in wo_kind:
+                    wo_i += 1
+                sm = wo_pool[wo_i]; wo_i += 1
+                wo_kind[sm] = "wo_b_part" if is_pub_wob else nm
+                lists[sm].append(tk); after_cnt[sm] += 1
+            else:
+                if nm == "streams_out":
+                    def _key(sm):
+                        return (1 if sm in hcp_all else 0, 1 if sm in sum_sms else 0,
+                                0 if sm >= n_sparse else 1, after_cnt[sm], sm)
+                    cand = sorted(range(sms), key=_key)
+                    tok = pos[1]
+                    used = hcp_sms.setdefault(tok, set())
+                    sm = next(s for s in cand if s not in used and s not in hcp_all)
+                    used.add(sm)
+                    hcp_all.add(sm)
+                else:
+                    def _key(sm):
+                        wk = wo_kind.get(sm)
+                        return (1 if sm in sum_sms else 0, 0 if wk is None or wk == "wo_a_part" else 1,
+                                0 if sm >= n_sparse else 1, after_cnt[sm], sm)
+                    sm = sorted(range(sms), key=_key)[0]
+                    if idx in _sum_store_nodes:
+                        sum_sms.add(sm)
+                lists[sm].append(tk); after_cnt[sm] += 1
+    else:
+        for i, tk in enumerate(tk for tk in after if tk not in hcp):
+            idx, pos = tk
+            if idx in cluster_nodes:
+                key, rank = compiler.cluster_group_rank(cluster_nodes[idx], pos)
+                if key not in placed_groups:
+                    # Each node starts at an aligned CTA. Groups of the same node occupy distinct clusters.
+                    base = cluster_bases.get(idx, ((n + i + 7) // 8) * 8)
+                    if compiler.wo_a_cluster_requested(cluster_nodes[idx]) and base + 8 > cluster_sms:
+                        raise ValueError(f"wo_a group {key} needs eight CTA lists disjoint from attention")
+                    placed_groups[key] = base % cluster_sms
+                    cluster_bases[idx] = base + 8
+                lists[placed_groups[key] + rank].append(tk)
+            else:
+                # indexer_topk holds its own SM for the whole layer (it waits for every score chunk), so a node placed
+                # behind it waits for that hold. TOPK_SM_EXCL keeps the nodes after sparse_attn off its SMs: measured,
+                # L20s last gemm_tile was queued behind it and set the layer span at topk_end + 5 us.
+                lists[a_off + (i % a_mod)].append(tk)
     if egt and eg_wob:
         wob = next(idx for idx, name in names.items() if idx in publishers or name == "wo_b_part")
         cand = [sm for sm in range(m, sms) if any(t[0] == wob for t in lists[sm])]
@@ -907,34 +1008,11 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
             _place(tk, _lightest(i))
         else:
             lists[(int(hcp_env) + i) % sms].append(tk)
-    if hc_light:
+    if hc_light and not spread:
         for i, tk in enumerate(mix):
             _place(tk, _lightest(len(hcp) + i))
         for i, tk in enumerate(coef):
             _place(tk, _lightest(len(hcp) + len(mix) + i))
-    # DSV41_STATIC_INDEXER_ONE_WAVE=1 (off unless set; the driver e2e_decode.py sets it): the indexer score tasks that sit behind another score task of their SM
-    # (the second wave: on the default TP8 T = 6 build 26 of the 102, on 26 SMs) move, one each, to the SMs whose list holds
-    # only sparse_attn's task, ahead of it, so that every score task runs in one wave and indexer_topk (it waits for all of
-    # them) starts about one score task earlier. Only the order on an SM's list changes: the same tasks and positions, inputs
-    # and arithmetic, so the outputs are bit-identical. A score task depends on the nodes before sparse_attn only (q_idx,
-    # wp_part, index_k, all on the SMs after sparse_attn's), and everything that waits for sparse_attn is behind its score
-    # task there, so no wait closes a circle (compile_plan's check_deadlock_free runs as for any plan). sparse_attn's task
-    # on these SMs starts about one score task later; its start (the window rows' L2 prefetch, the early window rounds, the
-    # dry pass) and its polls of the counters move with it. A layer without an indexer keeps today's lists.
-    if os.environ.get("DSV41_STATIC_INDEXER_ONE_WAVE", "0") == "1":
-        score = next((n.graph_idx for n in nodes if n.name == "indexer_score"), None)
-        if score is not None:
-            waiting = [sm for sm in range(sms) if len(lists[sm]) == 1 and lists[sm][0][0] == sa]
-            second = []
-            for sm, lst in enumerate(lists):
-                hit = [k for k, tk in enumerate(lst) if tk[0] == score]
-                for k in reversed(hit[1:]):   # the later ones of an SM, in SM order
-                    second.append((sm, k))
-            # No more tasks move than there are waiting SMs; at a longer context the rest stay on their SM.
-            second = second[:len(waiting)]
-            moved = [lists[sm].pop(k) for sm, k in second]
-            for sm, tk in zip(waiting, moved):
-                lists[sm].insert(0, tk)
     return {"grids": grids, "lists": [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]}
 
 

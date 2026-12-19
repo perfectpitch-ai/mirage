@@ -41,10 +41,16 @@ __device__ __forceinline__ int xq_exponent(float amax) {
 // v[0..3] x 2^-ex as e4m3 (exact before the rounding), v[0] in the low byte
 __device__ __forceinline__ uint32_t xq_pack4(float const *v, int ex) {
   float const sc = __uint_as_float((uint32_t)(127 - ex) << 23); // 2^-ex
-  return (uint32_t)cvt_e4m3_nv(v[0] * sc) |
-         ((uint32_t)cvt_e4m3_nv(v[1] * sc) << 8) |
-         ((uint32_t)cvt_e4m3_nv(v[2] * sc) << 16) |
-         ((uint32_t)cvt_e4m3_nv(v[3] * sc) << 24);
+  // cvt.rn.satfinite.e4m3x2.f32 d, hi, lo: two values per instruction (the
+  // same per-value rounding as cvt_e4m3_nv; low byte = second operand)
+  uint16_t p01, p23;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;"
+      : "=h"(p01)
+      : "f"(v[1] * sc), "f"(v[0] * sc));
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;"
+      : "=h"(p23)
+      : "f"(v[3] * sc), "f"(v[2] * sc));
+  return (uint32_t)p01 | ((uint32_t)p23 << 16);
 }
 // a 128-column block's 4 scale bytes, from the LANES lanes that hold it (lanes
 // LANES b .. LANES b + LANES - 1 of the warp, in column order; the first lane

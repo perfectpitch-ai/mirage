@@ -54,7 +54,8 @@ namespace static_mk {
 #endif
 #endif
 
-template <int KS, int HC, int H, int NMIX, int ITERS, int MIXN>
+template <int KS, int HC, int H, int NMIX, int ITERS, int MIXN,
+          bool RES_LATE = false>
 __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
                                              __nv_bfloat16 const *res,
                                              float const *hc_small,
@@ -87,11 +88,12 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
     base = hc_small[ci];
     scale = hc_small[NMIX + (lane < CB ? 2 : (lane < CB + HC ? 0 : 1))];
   }
-  // R[t]'s sum of squares, 80 values per thread (the official mean over HC H). HC_RES_LATE (a fused sublayer): it runs
-  // AFTER the mixes' poll below, because that poll is this task's only ordering point behind the producer of the
-  // residual. In a layer of its own the residual is a graph input and nothing can be stale; fused behind the sublayer
-  // that writes it (mHC's post: FINDINGS 12.50) an un-ordered read here takes whatever the previous launch left --
-  // measured: pre = 1e-6 (sigmoid saturated by rms ~ 0) while the mixes, whose GEMM does wait, were bit-identical.
+  // R[t]'s sum of squares, 80 values per thread (the official mean over HC H).
+  // RES_LATE (-DHC_RES_LATE, a fused sublayer): runs after the mixes' poll
+  // below. It is enabled only for a task whose residual is produced in this
+  // kernel (RES_CNT >= 0; run_hc_coef also waits that counter before the
+  // task). A graph-input residual (RES_CNT == -1) is ready: the early path
+  // below runs the sum of squares while the mixes' GEMM is still landing.
   auto res_ssq = [&] {
     float s = 0.f;
     unsigned char const *const rb = reinterpret_cast<unsigned char const *>(
@@ -136,25 +138,31 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
     }
     return s;
   };
-#ifndef HC_RES_LATE
-  float const ssq = res_ssq();
-#endif
+  float ssq_early = 0.f;
+  if constexpr (!RES_LATE) {
+    ssq_early = res_ssq();
+  }
   HC_MARK(1)
   // thread p = K part p / Q, float4 p % Q of the mixes: the row's bf16 part
   // of fn (rows 4 q ..) + the rest (rows NMIX + 4 q ..); the rows above NMIX
   // and the K parts past KS: nothing. A slot is re-armed by this one reader.
   float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f); // kept for the late re-poll below
   {
     int const pp = threadIdx.x / Q, q = threadIdx.x % Q;
     if (pp < KS && 4 * q < NMIX) {
       float const *const row = mix + ((size_t)pp * T + t) * MIXN;
       float const *const m0 = row + 4 * q, *const m1 = row + NMIX + 4 * q;
-      float4 v0 = ldf4_poll(m0), v1 = ldf4_poll(m1);
-      while (!validf4(v0)) {
-        v0 = ldf4_poll(m0);
-      }
-      while (!validf4(v1)) {
-        v1 = ldf4_poll(m1);
+      v0 = ldf4_poll(m0);
+      float4 v1 = ldf4_poll(m1);
+      // both words in flight: reload only the one(s) still 0xFF (same values)
+      while (!validf4(v0) || !validf4(v1)) {
+        if (!validf4(v0)) {
+          v0 = ldf4_poll(m0);
+        }
+        if (!validf4(v1)) {
+          v1 = ldf4_poll(m1);
+        }
       }
       a = f4_add(v0, v1);
       if constexpr (REARM) {
@@ -164,32 +172,33 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
     }
   }
   HC_MARK(2)
-#ifdef HC_RES_LATE
-  // (HC_RES_LATE) The mixes above have landed -- the threads whose columns carry the coefficients polled them, and the
-  // producer of the mixes counted its tasks, which it did after waiting for the producer of this task's residual. The
-  // sum of squares below is read by ALL the threads, and its reduction spreads every lane's value across the warp, so
-  // every thread has to reach that point: each one polls its own float4 of the same (K part, token) row first (the
-  // mixes are written whole, so any 16 B of the row says the producer is past it).
-  {
-    int const pp2 = threadIdx.x / Q, q2 = threadIdx.x % Q;
-    if (pp2 < KS) {
-      float const *const r2 = mix + ((size_t)pp2 * T + t) * MIXN + 4 * q2;
-      float4 v = ldf4_poll(r2);
-      while (!validf4(v)) {
-        v = ldf4_poll(r2);
+  if constexpr (RES_LATE) {
+    // (HC_RES_LATE) The mixes above have landed -- the threads whose columns carry the coefficients polled them, and the
+    // producer of the mixes counted its tasks, which it did after waiting for the producer of this task's residual. The
+    // sum of squares below is read by ALL the threads, and its reduction spreads every lane's value across the warp, so
+    // every thread has to reach that point: each one polls its own float4 of the same (K part, token) row first (the
+    // mixes are written whole, so any 16 B of the row says the producer is past it). Threads with 4 q < NMIX already
+    // observed m0 = r2 valid in the poll above, so they reuse v0 instead of polling the same word again.
+    {
+      int const pp2 = threadIdx.x / Q, q2 = threadIdx.x % Q;
+      if (pp2 < KS && !(4 * q2 < NMIX)) {
+        float const *const r2 = mix + ((size_t)pp2 * T + t) * MIXN + 4 * q2;
+        float4 v = ldf4_poll(r2);
+        while (!validf4(v)) {
+          v = ldf4_poll(r2);
+        }
+      }
+      asm volatile("fence.acq_rel.gpu;" ::: "memory");   // acquire: what that producer wrote is visible below
+      float const ssq = res_ssq();
+      if (lane == NMIX / 4) { // entry NMIX of the row: the warp's sum of squares
+        a.x += ssq;
       }
     }
-    asm volatile("fence.acq_rel.gpu;" ::: "memory");   // acquire: what that producer wrote is visible below
-    float const ssq = res_ssq();
+  } else {
     if (lane == NMIX / 4) { // entry NMIX of the row: the warp's sum of squares
-      a.x += ssq;
+      a.x += ssq_early;
     }
   }
-#else
-  if (lane == NMIX / 4) { // entry NMIX of the row: the warp's sum of squares
-    a.x += ssq;
-  }
-#endif
 #pragma unroll
   for (int o = Q; o < 32; o <<= 1) {
     a = f4_add(a, f4_shfl_xor(a, o));
@@ -200,7 +209,10 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
     reinterpret_cast<float4 *>(mix_s)[(threadIdx.x >> 5) * Q + lane] = a;
   }
   __syncthreads();
-  if (threadIdx.x < 32) {
+  // The reductions and the Sinkhorn run on every warp in uniform control flow
+  // (the same mix_s/coef_s lanes; only the stores are warp 0's): ptxas keeps
+  // the shuffles plain instead of a divergent-outline guard per shuffle.
+  {
     float m = 0.f;
 #pragma unroll
     for (int w = 0; w < 8; w++) {
@@ -209,16 +221,18 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
     float const rr =
         rsqrtf(__shfl_sync(0xffffffffu, m, NMIX) / (float)(HC * H) + rms_eps);
     float const z = __shfl_sync(0xffffffffu, m, ci) * rr * scale + base;
-    float const val = lane >= CB && lane < CB + HC ? hc_sigmoid(z) + hc_eps
-                                                   : (lane < NMIX ? z : 0.f);
-    coef_s[ci] = val;
+    if (threadIdx.x < 32) {
+      float const val = lane >= CB && lane < CB + HC ? hc_sigmoid(z) + hc_eps
+                                                     : (lane < NMIX ? z : 0.f);
+      coef_s[ci] = val;
+    }
   }
   __syncthreads();
   HC_MARK(3)
-  if (threadIdx.x < 32) {
+  {
     float const zv = coef_s[ci];
     float const c = hc_comb_post<HC, ITERS>(zv, lane, hc_eps, post_mult);
-    if (lane < NMIX) { // this lane's coefficient: its place in the row is ci
+    if (threadIdx.x < 32 && lane < NMIX) { // this lane's coefficient: its place in the row is ci
       float const val = lane >= CB && lane < CB + HC ? zv : c;
       coef[(size_t)t * HC_COEF + ci] = val;
       if (lane >= CB && lane < CB + HC) {
@@ -257,6 +271,10 @@ __device__ __forceinline__ void run_hc_coef(
                                             KernelLocals &L,
                                             StaticTask const &tk) {
   constexpr int HC = 4, K = MIX::v[1], NMIXA = HC * HC + 2 * HC;
+  // (FUSE) the residual streams (a.streams_out) are written in this kernel by the attention sublayer's
+  // post; PARAMS[4]/[5] carry its counter and task count when it is an in-kernel producer. Wait it
+  // directly before any residual read (the mix poll alone does not establish a release/acquire edge).
+  constexpr int RES_CNT = param_or<PARAMS, 4, -1>();
   // The input is a gemm_tile node's K parts in slots, laid out [split][T][N] (the epilogue's stride is N, the
   // weight's row count: 128, or 64 with DSV41_HC_FN64). This reader covers columns [0, 2 * NMIX) of a row:
   // mix + (split * T + t) * N + [0, 2*NMIX).
@@ -275,7 +293,20 @@ __device__ __forceinline__ void run_hc_coef(
     h_post = buf_at<float>(g, slot_at<BUF_SLOTS, 3>());
     h_comb = buf_at<float>(g, slot_at<BUF_SLOTS, 4>());
   }
-  hc_coef_task<MIX::y, HC, K / HC, HC * HC + 2 * HC, PARAMS::v[3], MIX::v[2]>(
+  if constexpr (RES_CNT >= 0) {
+    if (threadIdx.x == 0) cnt_wait(cnt_now(g) + RES_CNT, param_or<PARAMS, 5, 1>());
+    __syncthreads();
+  }
+#ifdef HC_RES_LATE
+  // Late sum of squares only when the residual has an in-kernel producer
+  // (an hc_post: RES_CNT >= 0); a graph-input residual (RES_CNT == -1) is
+  // ready and takes the early path, overlapping the mixes' GEMM.
+  constexpr bool RES_LATE = RES_CNT >= 0;
+#else
+  constexpr bool RES_LATE = false;
+#endif
+  hc_coef_task<MIX::y, HC, K / HC, HC * HC + 2 * HC, PARAMS::v[3], MIX::v[2],
+               RES_LATE>(
       buf_at<float const>(g, MIX::buf),
       buf_at<__nv_bfloat16 const>(g, slot_at<BUF_SLOTS, 2>()),
       buf_at<float const>(g, slot_at<BUF_SLOTS, 0>()),

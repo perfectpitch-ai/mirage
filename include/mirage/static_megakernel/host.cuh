@@ -18,7 +18,10 @@
 //       wblk8 <pieces> <box pieces> | mega_w2 <experts> <rows> <K> <box pieces> |
 //       sf <chunks> <box chunks> |
 //       act8 <K bytes> <rows> | act8kt <K bytes> <rows> <K tiles> |
-//       w8kt <K bytes> <rows> <K tiles>
+//       w8kt <K bytes> <rows> <K tiles> [<valid rows> <valid K tiles>]
+//       (the optional w8kt pair narrows the TMA global dims: rows at/after
+//       <valid rows> and K tiles at/after <valid K tiles> are OOB-zero-filled
+//       while the strides stay the tensor's full K bytes)
 // The node output buffers are allocated first, then the scratch buffers, then
 // the counters and the time stamps. Keep this order: the buffers' addresses
 // decide where they fall in L2, and a different order makes the layer slower.
@@ -267,14 +270,18 @@ static void
 // e4m3 [rows, Kb] as {128, rows, Kb / 128}; box {128, box_rows, nkt}: nkt K
 // tiles of box_rows rows (act8kt: TW rows, the width of a step's GEMM; T < 8:
 // the rows past the tensor's T are outside it and read as 0; w8kt: 128 rows of
-// an e4m3 weight)
+// an e4m3 weight). valid_rows/valid_ktiles (0: the tensor's full dims) narrow
+// the TMA global dims for OOB zero fill (the row stride stays Kb bytes).
 static void map_act8_kt(CUtensorMap *m,
                         void *base,
                         uint64_t Kb,
                         uint64_t rows,
                         uint32_t nkt,
-                        uint32_t box_rows = (uint32_t)TW) {
-  cuuint64_t gd[3] = {128, rows, Kb / 128};
+                        uint32_t box_rows = (uint32_t)TW,
+                        uint64_t valid_rows = 0,
+                        uint64_t valid_ktiles = 0) {
+  cuuint64_t gd[3] = {128, valid_rows ? valid_rows : rows,
+                      valid_ktiles ? valid_ktiles : Kb / 128};
   cuuint64_t gs[2] = {Kb, 128};
   cuuint32_t bd[3] = {128, box_rows, nkt}, es[3] = {1, 1, 1};
   MKS_CU(cuTensorMapEncodeTiled(m,
@@ -630,6 +637,8 @@ static void build_map(Maps &maps,
     map_act8_kt(&maps.m[i], p, u(2), u(3), (uint32_t)u(4));
   } else if (kind == "w8kt" && m.size() == 5) {
     map_act8_kt(&maps.m[i], p, u(2), u(3), (uint32_t)u(4), 128);
+  } else if (kind == "w8kt" && m.size() == 7) {
+    map_act8_kt(&maps.m[i], p, u(2), u(3), (uint32_t)u(4), 128, u(5), u(6));
   } else {
     fprintf(stderr,
             "static_host: map.%d: bad declaration (%s, %zu fields)\n",

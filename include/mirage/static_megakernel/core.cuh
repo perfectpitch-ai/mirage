@@ -397,30 +397,36 @@ __device__ __forceinline__ uint32_t bf16_lamport_sanitize(uint32_t x) {
 template <size_t RANK, bool W16W = false, bool LAMPORT = false>
 __device__ __forceinline__ void
     allreduce_land_bf16(G const &g, unsigned char const *row, int v, float *s) {
+  static_assert(GPUS <= 31, "allreduce_land_bf16: the pending mask is 32-bit");
   uint4 u[GPUS];
-  bool ok[GPUS] = {};
-  bool all;
-  do {
-    all = true;
+  // (pending mask, not bool ok[GPUS]: with 8 GPUs the predicate/byte packing of
+  // the array forced PRMT/SEL chains and local spills in the poll loop)
+  uint32_t pend = (1u << GPUS) - 1u;
+  while (pend) {
 #pragma unroll
     for (int r = 0; r < GPUS; r++) {
-      if (!ok[r]) {
+      if (pend & (1u << r)) {
         u[r] = ld16_poll(row + (size_t)r * RANK + (size_t)v * 16);
       }
     }
 #pragma unroll
     for (int r = 0; r < GPUS; r++) {
-      if (!ok[r]) {
+      if (pend & (1u << r)) {
+        bool ready;
         if constexpr (LAMPORT) {
-          ok[r] = bf16_lamport_ready(u[r].x) && bf16_lamport_ready(u[r].y) &&
+          ready = bf16_lamport_ready(u[r].x) && bf16_lamport_ready(u[r].y) &&
                   bf16_lamport_ready(u[r].z) && bf16_lamport_ready(u[r].w);
+        } else if constexpr (W16W) {
+          ready = valid16w(u[r]);
         } else {
-          ok[r] = W16W ? valid16w(u[r]) : valid16(u[r]);
+          ready = valid16(u[r]);
+        }
+        if (ready) {
+          pend &= ~(1u << r);
         }
       }
-      all = all && ok[r];
     }
-  } while (!all);
+  }
 #pragma unroll
   for (int k = 0; k < 8; k++) {
     s[k] = 0.f;
@@ -441,27 +447,25 @@ __device__ __forceinline__ void
 template <size_t RANK>
 __device__ __forceinline__ void
     allreduce_land_fp32(unsigned char const *row, int v, float *s) {
+  static_assert(GPUS <= 31, "allreduce_land_fp32: the pending mask is 32-bit");
 #pragma unroll
   for (int half = 0; half < 2; ++half) {
     uint4 u[GPUS];
-    bool ok[GPUS] = {};
-    bool all;
-    do {
-      all = true;
+    uint32_t pend = (1u << GPUS) - 1u;
+    while (pend) {
 #pragma unroll
       for (int r = 0; r < GPUS; ++r) {
-        if (!ok[r]) {
+        if (pend & (1u << r)) {
           u[r] = ld16_poll(row + (size_t)r * RANK + (size_t)(2 * v + half) * 16);
         }
       }
 #pragma unroll
       for (int r = 0; r < GPUS; ++r) {
-        if (!ok[r]) {
-          ok[r] = valid16(u[r]);
+        if ((pend & (1u << r)) && valid16(u[r])) {
+          pend &= ~(1u << r);
         }
-        all = all && ok[r];
       }
-    } while (!all);
+    }
     float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
     for (int r = 0; r < GPUS; ++r) {

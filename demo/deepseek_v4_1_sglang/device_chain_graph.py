@@ -23,9 +23,9 @@ from triton.language.extra import libdevice
 # evaluates ((prod * rsqrt(mean + eps)) * mn_w).bfloat16() in the same fp32
 # order; all outputs are bit-identical to the torch path.
 @triton.jit
-def _pc_epilogue_kernel(MEAN, PROD, MN_W, MX, XF, HIST, HCNT, KV_XF, KV_POS, POS_DEV,
+def _pc_epilogue_kernel(MEAN, PROD, MN_W, MX, XF, KV_XF, KV_POS, POS_DEV,
                         N: tl.constexpr, T: tl.constexpr, HID: tl.constexpr,
-                        BLOCK: tl.constexpr, HIST_ROWS: tl.constexpr, EPS: tl.constexpr,
+                        BLOCK: tl.constexpr, EPS: tl.constexpr,
                         KV_COPY: tl.constexpr):
     t = tl.program_id(0)
     b = tl.program_id(1)
@@ -45,9 +45,6 @@ def _pc_epilogue_kernel(MEAN, PROD, MN_W, MX, XF, HIST, HCNT, KV_XF, KV_POS, POS
             tl.store(KV_POS + t, p + rs)
     if t < N:
         tl.store(MX + t * HID + offs, y, mask=mask)
-        hc = tl.load(HCNT)
-        idx = ((hc + t) % HIST_ROWS).to(tl.int32)
-        tl.store(HIST + idx * HID + offs, y, mask=mask)
 
 
 class PostCommitFused:
@@ -96,9 +93,9 @@ class PostCommitFused:
                 and mean.numel() == n):
             raise ValueError("PostCommitFused: bad mean")
         _pc_epilogue_kernel[(self.T, self.HID // self.BLOCK)](
-            mean, prod, self.mn_w, self.mx, self.xf, self.hist, self.hcnt,
+            mean, prod, self.mn_w, self.mx, self.xf,
             self.kv_xf, self.kv_pos, self.pos_dev,
-            N=n, T=self.T, HID=self.HID, BLOCK=self.BLOCK, HIST_ROWS=self.hist_rows,
+            N=n, T=self.T, HID=self.HID, BLOCK=self.BLOCK,
             EPS=self.eps, KV_COPY=self.kv_copy, num_warps=self.NUM_WARPS)
 
 
@@ -321,7 +318,6 @@ class PostVerify:
             if side_wait is not None:
                 side_wait()
             self.pc_plan.launch(mx, mean, n)
-            self.hcnt += n
             return
         if side_wait is not None:
             side_wait()

@@ -89,9 +89,10 @@ def load():
     lib = ctypes.CDLL(path)
     lib.proj_launch.restype = ctypes.c_int
     lib.proj_launch.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
-    if hasattr(lib, "proj_launch_ws"):
-        lib.proj_launch_ws.restype = ctypes.c_int
-        lib.proj_launch_ws.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+    for _fn in ("proj_launch_ws", "proj_launch_ws64", "proj_launch_ws160"):
+        if hasattr(lib, _fn):
+            getattr(lib, _fn).restype = ctypes.c_int
+            getattr(lib, _fn).argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
     lib._path = path
     _lib = lib
     return lib
@@ -110,6 +111,14 @@ class ProjFp8:
         # (same arithmetic, same bits; falls back to proj_launch when not eligible).
         self.use_ws = (os.environ.get("DSV41_PROJ_FP8_WS", "0") == "1"
                        and hasattr(self.lib, "proj_launch_ws"))
+        # DSV41_PROJ_FP8_WS_NS: optional comma list of n values that use the WS kernel (e.g. "1,2,3,4,5"
+        # keeps the old split kernel for n=6 when it measures faster); default = all n.
+        _ns = os.environ.get("DSV41_PROJ_FP8_WS_NS", "").strip()
+        self.ws_ns = set(int(v) for v in _ns.split(",") if v.strip()) if _ns else None
+        # DSV41_PROJ_FP8_WS_NT64 / _NT160: wider-grid WS instantiations (same arithmetic/chunk order;
+        # NT=64 fits n=2..5 and n=1 at 640 CTAs in one wave; NT=160 is for n=6 at 320 CTAs, 1.24 balance).
+        self.ws_nt64 = os.environ.get("DSV41_PROJ_FP8_WS_NT64", "0") == "1"
+        self.ws_nt160 = os.environ.get("DSV41_PROJ_FP8_WS_NT160", "0") == "1"
         self.R, self.C = R, C
         self.w16 = w_u8.detach().to("cpu", non_blocking=False).view(R, C // 16, 16).permute(1, 0, 2).contiguous() \
             .view(-1).to(dev)                      # w16[(kt*R + j)*16 + k16] = W[j][16*kt + k16]
@@ -125,12 +134,26 @@ class ProjFp8:
         if q.stride(-1) != 1 or q.stride(0) != self.C or partial.stride(-1) != 1 or out.stride(-1) != 1:
             raise ValueError("proj_fp8: bad layout q %s partial %s out %s" %
                              (q.stride(), partial.stride(), out.stride()))
-        fn = self.lib.proj_launch_ws if self.use_ws else self.lib.proj_launch
-        rc = fn(q.data_ptr(), self.w16.data_ptr(), self.sp.data_ptr(), partial.data_ptr(),
-                out.data_ptr(), n, self.splits(n), self.R, self.C, NT, stream)
-        if self.use_ws and rc in (-3, -4):
+        use_ws = self.use_ws and (self.ws_ns is None or n in self.ws_ns)
+        S = self.splits(n)
+        if use_ws:
+            fn, nt = self.lib.proj_launch_ws, NT
+            if self.ws_nt64 and n != 6 and hasattr(self.lib, "proj_launch_ws64"):
+                fn, nt = self.lib.proj_launch_ws64, 64
+            elif self.ws_nt160 and n == 6 and hasattr(self.lib, "proj_launch_ws160"):
+                fn, nt = self.lib.proj_launch_ws160, 160
+            rc = fn(q.data_ptr(), self.w16.data_ptr(), self.sp.data_ptr(), partial.data_ptr(),
+                    out.data_ptr(), n, S, self.R, self.C, nt, stream)
+            if rc in (-3, -4):
+                fn, nt = self.lib.proj_launch_ws, NT
+                rc = fn(q.data_ptr(), self.w16.data_ptr(), self.sp.data_ptr(), partial.data_ptr(),
+                        out.data_ptr(), n, S, self.R, self.C, nt, stream)
+            if rc in (-3, -4) and n != 1:
+                rc = self.lib.proj_launch(q.data_ptr(), self.w16.data_ptr(), self.sp.data_ptr(), partial.data_ptr(),
+                                          out.data_ptr(), n, S, self.R, self.C, NT, stream)
+        else:
             rc = self.lib.proj_launch(q.data_ptr(), self.w16.data_ptr(), self.sp.data_ptr(), partial.data_ptr(),
-                                      out.data_ptr(), n, self.splits(n), self.R, self.C, NT, stream)
+                                      out.data_ptr(), n, S, self.R, self.C, NT, stream)
         if rc != 0:
             raise RuntimeError("proj_fp8 launch failed: %d" % rc)
 

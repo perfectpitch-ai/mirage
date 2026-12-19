@@ -81,70 +81,36 @@ __device__ __forceinline__ void
 #pragma unroll 1
   for (int pass = warm ? 1 : 0; pass < 2; pass++) { // pass 0: dry
     bool const real = pass == 1;
-    uint4 gmx[NX ? NJ : 1]; // (NX, task (0, t)) gamma, loaded before the waits
-    if constexpr (NX) {
-      if (i == 0) {
-#pragma unroll
-        for (int j = 0; j < NJ; j++) {
-          int const c8 = v + 256 * j;
-          if (c8 < V) {
-            gmx[j] = __ldg(reinterpret_cast<uint4 const *>(gam + 8 * c8));
-          }
-        }
-      }
-    }
     if (v == 0 && real) {
       cnt_wait(post_cnt, post_need); // acquire: R' of every token is stored
       STAGE_STAMP_AT(0) // timing build: the post seen complete
     }
     __syncthreads();
-    uint4 k[NJ], h[NJ], val[NJ];
-    float4 w0[NJ], w1[NJ];
-    uint32_t todo = 0; // bit j: key j (bit NJ + j: value j) still to land
-#pragma unroll
+    // Compact rolled passes: the gate runs once a launch on each of its 24 SMs after the post, so its
+    // code is fetched cold and the instruction-cache fetch is what sets its latency (engram_gate.cuh
+    // header note: 15 us for a 28-KB task); rolled j loops keep the same fp32 operations in the same
+    // j-then-e order with far fewer instruction lines, reloading R' / val from L1 for the output pass.
+    float ssh = 0.f, ssk = 0.f, d = 0.f;
+#pragma unroll 1
     for (int j = 0; j < NJ; j++) {
       int const c8 = v + 256 * j;
       if (c8 < V) {
-        k[j] = ld16_poll(at(set, i * H + 8 * c8));
-        val[j] = ld16_poll(at(set, HC * H + 8 * c8));
-        h[j] = *reinterpret_cast<uint4 const *>(Ri + 8 * c8);
-        w0[j] = *reinterpret_cast<float4 const *>(wi + 8 * c8);
-        w1[j] = *reinterpret_cast<float4 const *>(wi + 8 * c8 + 4);
-        todo |= (1u << j) | (1u << (NJ + j));
-      }
-    }
-    while (real && todo) { // (dry: the values as they are)
-#pragma unroll
-      for (int j = 0; j < NJ; j++) {
-        if ((todo >> j & 1u) && valid16(k[j])) {
-          todo &= ~(1u << j);
+        uint4 kk = ld16_poll(at(set, i * H + 8 * c8));
+        uint4 vv = ld16_poll(at(set, HC * H + 8 * c8));
+        if (real) {
+          while (!valid16(kk)) {
+            kk = ld16_poll(at(set, i * H + 8 * c8));
+          }
+          while (!valid16(vv)) {
+            vv = ld16_poll(at(set, HC * H + 8 * c8));
+          }
         }
-        if ((todo >> (NJ + j) & 1u) && valid16(val[j])) {
-          todo &= ~(1u << (NJ + j));
-        }
-      }
-#pragma unroll
-      for (int j = 0; j < NJ; j++) {
-        int const c8 = v + 256 * j;
-        if (todo >> j & 1u) {
-          k[j] = ld16_poll(at(set, i * H + 8 * c8));
-        }
-        if (todo >> (NJ + j) & 1u) {
-          val[j] = ld16_poll(at(set, HC * H + 8 * c8));
-        }
-      }
-    }
-    if (v == 0 && real) {
-      STAGE_STAMP_AT(1) // timing build: thread 0's kv landed
-    }
-    float ssh = 0.f, ssk = 0.f, d = 0.f;
-#pragma unroll
-    for (int j = 0; j < NJ; j++) {
-      if (v + 256 * j < V) {
-        __nv_bfloat16 const *hb = reinterpret_cast<__nv_bfloat16 const *>(&h[j]);
-        __nv_bfloat16 const *kb = reinterpret_cast<__nv_bfloat16 const *>(&k[j]);
-        float const w[8] = {w0[j].x, w0[j].y, w0[j].z, w0[j].w,
-                            w1[j].x, w1[j].y, w1[j].z, w1[j].w};
+        uint4 const hh = *reinterpret_cast<uint4 const *>(Ri + 8 * c8);
+        float4 const w0 = *reinterpret_cast<float4 const *>(wi + 8 * c8);
+        float4 const w1 = *reinterpret_cast<float4 const *>(wi + 8 * c8 + 4);
+        __nv_bfloat16 const *hb = reinterpret_cast<__nv_bfloat16 const *>(&hh);
+        __nv_bfloat16 const *kb = reinterpret_cast<__nv_bfloat16 const *>(&kk);
+        float const w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
 #pragma unroll
         for (int e = 0; e < 8; e++) {
           float const hf = __bfloat162float(hb[e]), kf = __bfloat162float(kb[e]);
@@ -153,6 +119,9 @@ __device__ __forceinline__ void
           d += hf * w[e] * kf; // (h w) key, as h * weight * key
         }
       }
+    }
+    if (v == 0 && real) {
+      STAGE_STAMP_AT(1) // timing build: thread 0's kv landed
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -178,13 +147,14 @@ __device__ __forceinline__ void
     float const dot = d * rstd * (float)(1.0 / sqrt((double)H));
     float const z = copysignf(sqrtf(fmaxf(fabsf(dot), clamp)), dot);
     float const gate = 1.f / (1.f + expf(-z));
-#pragma unroll
+#pragma unroll 1
     for (int j = 0; j < NJ; j++) {
       int const c8 = v + 256 * j;
       if (c8 < V) {
-        __nv_bfloat16 const *hb = reinterpret_cast<__nv_bfloat16 const *>(&h[j]);
-        __nv_bfloat16 const *vb =
-            reinterpret_cast<__nv_bfloat16 const *>(&val[j]);
+        uint4 const hh = *reinterpret_cast<uint4 const *>(Ri + 8 * c8);
+        uint4 const vv = ld16_poll(at(set, HC * H + 8 * c8));
+        __nv_bfloat16 const *hb = reinterpret_cast<__nv_bfloat16 const *>(&hh);
+        __nv_bfloat16 const *vb = reinterpret_cast<__nv_bfloat16 const *>(&vv);
         float a[8];
 #pragma unroll
         for (int e = 0; e < 8; e++) {
@@ -203,9 +173,7 @@ __device__ __forceinline__ void
     }
     __syncthreads(); // (every thread's value loads and R'' stores have landed)
     // (13.ar.36) ONE token-wide barrier, and one counter: the value's re-arm (TEN, serving build) and the R''
-    // the NX block reads both need all HC tasks of token t done reading AND done storing, so they share it. It is
-    // not inside `if constexpr (TEN)` because the NX block needs it on the exchange-region kv path too, and not
-    // inside `REARM` because it is about `out`, not about kv.
+    // the NX block reads both need all HC tasks of token t done reading AND done storing, so they share it.
     constexpr bool NX_SYNC = NX || (TEN && REARM);
     if constexpr (NX_SYNC) {
       if (real) {
@@ -222,21 +190,13 @@ __device__ __forceinline__ void
       if (REARM && real && i == 0) {
 #pragma unroll 1
         for (int c8 = v; c8 < V; c8 += 256) {
-          // (FINDINGS 12.59.9) generation `set`, the one the value was READ from (line 110/134), NOT 0: re-arming 0
-          // left the generation this launch actually consumed dirty, so the census showed the key region fully
-          // re-armed (line 200 does use `set`) and the value region still holding data.
           rearm16(at(set, HC * H + 8 * c8));
         }
       }
-    } else if (REARM && real && v < VQ) { // quarter i of the value; (12.59.13) the generation it was READ from
+    } else if (REARM && real && v < VQ) { // quarter i of the value
       rearm16(at(set, HC * H + 8 * (VQ * i + v)));
     }
-    if constexpr (NX) { // the next input (every HC task of token t stored
-                      // R'': the counter above, then the barrier)
-      // (the counter itself is checked in run_engram_gate, where the node type is in scope)
-      // (the dry pass too, without the store: its code then is in the
-      // instruction cache; R'' through L2 (ld.cg), not a line the dry pass
-      // left in L1)
+    if constexpr (NX) { // the next input (every HC task of token t stored R'')
       if (i == 0) {
         __shared__ float red_x[8];
         float p[HC];
@@ -244,9 +204,8 @@ __device__ __forceinline__ void
         for (int k = 0; k < HC; k++) {
           p[k] = pre[(size_t)t * HC + k];
         }
-        uint4 yb[NJ];
         float ss = 0.f;
-#pragma unroll
+#pragma unroll 1
         for (int j = 0; j < NJ; j++) {
           int const c8 = v + 256 * j;
           if (c8 < V) {
@@ -259,17 +218,17 @@ __device__ __forceinline__ void
             for (int k = 0; k < HC; k++) {
               uint4 const r = __ldcg(reinterpret_cast<uint4 const *>(
                   out + ((size_t)t * HC + k) * H + 8 * c8));
-              __nv_bfloat16 const *rb = reinterpret_cast<__nv_bfloat16 const *>(&r);
+              __nv_bfloat16 const *rb =
+                  reinterpret_cast<__nv_bfloat16 const *>(&r);
 #pragma unroll
               for (int e = 0; e < 8; e++) {
                 y[e] += p[k] * __bfloat162float(rb[e]);
               }
             }
-            __nv_bfloat16 *b = reinterpret_cast<__nv_bfloat16 *>(&yb[j]);
 #pragma unroll
             for (int e = 0; e < 8; e++) {
-              b[e] = __float2bfloat16(y[e]);
-              float const r = __bfloat162float(b[e]);
+              __nv_bfloat16 const b = __float2bfloat16(y[e]);
+              float const r = __bfloat162float(b);
               ss += r * r;
             }
           }
@@ -288,18 +247,36 @@ __device__ __forceinline__ void
           tot += red_x[q];
         }
         float const rn = rsqrtf(tot / (float)H + norm_eps);
-#pragma unroll
+#pragma unroll 1
         for (int j = 0; j < NJ; j++) {
           int const c8 = v + 256 * j;
           if (c8 < V) {
-            uint4 const gm = gmx[j];
-            __nv_bfloat16 const *gb = reinterpret_cast<__nv_bfloat16 const *>(&gm);
-            __nv_bfloat16 const *b = reinterpret_cast<__nv_bfloat16 const *>(&yb[j]);
+            float y[8];
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+              y[e] = 0.f;
+            }
+#pragma unroll
+            for (int k = 0; k < HC; k++) {
+              uint4 const r = __ldcg(reinterpret_cast<uint4 const *>(
+                  out + ((size_t)t * HC + k) * H + 8 * c8));
+              __nv_bfloat16 const *rb =
+                  reinterpret_cast<__nv_bfloat16 const *>(&r);
+#pragma unroll
+              for (int e = 0; e < 8; e++) {
+                y[e] += p[k] * __bfloat162float(rb[e]);
+              }
+            }
+            uint4 const gm = __ldg(reinterpret_cast<uint4 const *>(gam + 8 * c8));
+            __nv_bfloat16 const *gb =
+                reinterpret_cast<__nv_bfloat16 const *>(&gm);
             uint4 ou;
             __nv_bfloat16 *ob = reinterpret_cast<__nv_bfloat16 *>(&ou);
 #pragma unroll
             for (int e = 0; e < 8; e++) {
-              ob[e] = __float2bfloat16(__bfloat162float(b[e]) * rn * __bfloat162float(gb[e]));
+              __nv_bfloat16 const b = __float2bfloat16(y[e]);
+              ob[e] = __float2bfloat16(__bfloat162float(b) * rn *
+                                       __bfloat162float(gb[e]));
             }
             if (real) {
               *reinterpret_cast<uint4 *>(xo + (size_t)t * H + 8 * c8) = ou;
