@@ -407,3 +407,8 @@ Negative results in round 7:
   - repeat opt73b cached: mean **5.9081 ms** / median **5.8924 ms** / **742.0 tok/s**
   - vs opt62 mean 5.9416 / median 5.9393 / 737.5: ~−24..−33 us mean, ~−47..−53 us median, +3..5 tok/s.
   - Commit code+FINDINGS next.
+
+### Round 11 addendum: opt74 new best (5.8977 ms mean / 743.3 tok/s); opt75 HC_MIX_GRID negative
+
+- **opt74** (opt73 + env `DSV41_MOE_GATE_ROWS=64 DSV41_MOE_XQ_Y=2`, fresh cache r69): bit-exact full gates pass (spec/dumps identical), profile **mean 5.8977 / median 5.8973 ms / 743.3 tok/s**; vs opt73b (5.9081 / 5.8924 / 742.0) mean −10.4 us (median +4.9 us noise); vs opt62 5.9416/737.5 mean −43.9 us, +5.8 tok/s. Current fastest config (env-only on 9beefc9).
+- opt75 (opt74 + `DSV41_HC_MIX_GRID=2:32:1`): spec identical, but mean 5.9233 / median 5.9209 ms / 739.6 tok/s (+25.6 us vs opt74) → reject HC_MIX_GRID. Keep opt74 env.
