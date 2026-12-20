@@ -426,3 +426,8 @@ Negative results in round 7:
 - opt80 (opt74 + moe-sched-next `01_draft_moe_claim_tuning.patch` + `DSV41_SWIGLU_COARSE_DRAFT=4`, fresh r76): bit-exact, mean 5.9099 / median 5.8951 ms / 741.3 tok/s; slightly slower than opt74/77; reverted patch.
 - opt81 (opt74 + draft-next `04_draft_head_xq_y.patch` + `DSV41_DRAFT_HEAD_XQ_Y=2`, fresh r77): bit-exact, mean 5.9159 / median 5.9067 ms / 741.0 tok/s; slower; reverted patch.
 - **Current best config: opt77** (code commit `9beefc9` W13 split32 + env `DSV41_SWIGLU_COARSE_TAIL_TILES=132 DSV41_SWIGLU_W13_SPLIT32=1 DSV41_MOE_GATE_ROWS=64 SWIGLU_COARSE=4`; run-script `SWIGLU_COARSE=4`): opt77 mean 5.8954 / median 5.8804 ms / 743.4 tok/s, repeat opt77b mean 5.8982 / median 5.8901 / 743.1 tok/s; opt74 (coarse=5 default) comparable 5.8977 / 5.8973. Best code tree clean at 9beefc9.
+
+### Round 11d: opt77 80-block non-audit validation pass
+
+- opt77_s80 (opt77 env, SPEC=80 WARM=4, cached r72): emitted exactly **354 tokens** (same golden count/prefix), per-block log 5.92 ms; 80-block non-audit gate passed. Strict80 audit not yet rerun on final config.
+- 10 new agents launched 2026-12-20 (verify: vfy-attn10, vfy-moe10, vfy-sched10, vfy-host10; draft: drf-sched10, drf-head10, drf-kv10, drf-edge10; connections: conn-d2v10, conn-v2d10), read-only remote, local artifacts under agents/<name>/.
