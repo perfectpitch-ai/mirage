@@ -412,3 +412,11 @@ Negative results in round 7:
 
 - **opt74** (opt73 + env `DSV41_MOE_GATE_ROWS=64 DSV41_MOE_XQ_Y=2`, fresh cache r69): bit-exact full gates pass (spec/dumps identical), profile **mean 5.8977 / median 5.8973 ms / 743.3 tok/s**; vs opt73b (5.9081 / 5.8924 / 742.0) mean −10.4 us (median +4.9 us noise); vs opt62 5.9416/737.5 mean −43.9 us, +5.8 tok/s. Current fastest config (env-only on 9beefc9).
 - opt75 (opt74 + `DSV41_HC_MIX_GRID=2:32:1`): spec identical, but mean 5.9233 / median 5.9209 ms / 739.6 tok/s (+25.6 us vs opt74) → reject HC_MIX_GRID. Keep opt74 env.
+
+### Round 11b: opt76 negative; opt77/77b SWIGLU_COARSE=4 neutral-small; opt78/79 poll/adaptive negative
+
+- opt76 (opt73 + draft-next `all_opt56_fix.patch`, env `DSV41_DRAFT_TOPK_NE128=1 DSV41_SWIGLU_ADAPTIVE_CLAIM=1`, fixed provider hunk on opt73 dsv41_static_layer; fresh r71): bit-exact (spec + 8425 dumps) BUT mean **5.9624 / median 5.9688 ms / 735.2 tok/s** (+65 us vs opt74) — adaptive per-slot W2 claims supersede tail-tiles and are slower; reverted patch.
+- opt77 (`SWIGLU_COARSE=4` via run-script env + opt74 config, fresh r72): bit-exact, mean **5.8954 / median 5.8804 ms / 743.4 tok/s**; repeat opt77b cached: mean 5.8982 / median 5.8901 / 743.1 tok/s. Essentially tied with opt74 (5.8977/5.8973); keep as env option, no code change.
+- opt78/78b: `DSV41_ATTN_SPREAD_AFTER=1` + `EXTRA="-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSTATIC_POLL_ADAPTIVE=1"` (initial opt78 failed compile because EXTRA overrides default SA_SHARED_RING/KVP flags; fixed in 78b): bit-exact but mean **6.1445 / median 6.1337 ms / 713.4 tok/s** (+247 us), rejected.
+- opt79 (`STATIC_POLL_ADAPTIVE=1` alone with correct EXTRA, fresh r75): bit-exact, mean 5.9044 / median 5.9014 / 742.4 tok/s (slightly slower than opt74/77), reject.
+- Note: run script unconditionally sets `DSV41_MOE_XQ_Y=1` after env, so opt74's `DSV41_MOE_XQ_Y=2` was ignored; opt74 gain likely from `DSV41_MOE_GATE_ROWS=64` (draft gate 128→64 rows).
