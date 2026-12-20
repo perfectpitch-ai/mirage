@@ -420,3 +420,9 @@ Negative results in round 7:
 - opt78/78b: `DSV41_ATTN_SPREAD_AFTER=1` + `EXTRA="-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSTATIC_POLL_ADAPTIVE=1"` (initial opt78 failed compile because EXTRA overrides default SA_SHARED_RING/KVP flags; fixed in 78b): bit-exact but mean **6.1445 / median 6.1337 ms / 713.4 tok/s** (+247 us), rejected.
 - opt79 (`STATIC_POLL_ADAPTIVE=1` alone with correct EXTRA, fresh r75): bit-exact, mean 5.9044 / median 5.9014 / 742.4 tok/s (slightly slower than opt74/77), reject.
 - Note: run script unconditionally sets `DSV41_MOE_XQ_Y=1` after env, so opt74's `DSV41_MOE_XQ_Y=2` was ignored; opt74 gain likely from `DSV41_MOE_GATE_ROWS=64` (draft gate 128→64 rows).
+
+### Round 11c: opt80 draft-claim tuning and opt81 draft-head xq_y negative; final best config
+
+- opt80 (opt74 + moe-sched-next `01_draft_moe_claim_tuning.patch` + `DSV41_SWIGLU_COARSE_DRAFT=4`, fresh r76): bit-exact, mean 5.9099 / median 5.8951 ms / 741.3 tok/s; slightly slower than opt74/77; reverted patch.
+- opt81 (opt74 + draft-next `04_draft_head_xq_y.patch` + `DSV41_DRAFT_HEAD_XQ_Y=2`, fresh r77): bit-exact, mean 5.9159 / median 5.9067 ms / 741.0 tok/s; slower; reverted patch.
+- **Current best config: opt77** (code commit `9beefc9` W13 split32 + env `DSV41_SWIGLU_COARSE_TAIL_TILES=132 DSV41_SWIGLU_W13_SPLIT32=1 DSV41_MOE_GATE_ROWS=64 SWIGLU_COARSE=4`; run-script `SWIGLU_COARSE=4`): opt77 mean 5.8954 / median 5.8804 ms / 743.4 tok/s, repeat opt77b mean 5.8982 / median 5.8901 / 743.1 tok/s; opt74 (coarse=5 default) comparable 5.8977 / 5.8973. Best code tree clean at 9beefc9.
