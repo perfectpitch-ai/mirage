@@ -431,3 +431,23 @@ Negative results in round 7:
 
 - opt77_s80 (opt77 env, SPEC=80 WARM=4, cached r72): emitted exactly **354 tokens** (same golden count/prefix), per-block log 5.92 ms; 80-block non-audit gate passed. Strict80 audit not yet rerun on final config.
 - 10 new agents launched 2026-12-20 (verify: vfy-attn10, vfy-moe10, vfy-sched10, vfy-host10; draft: drf-sched10, drf-head10, drf-kv10, drf-edge10; connections: conn-d2v10, conn-v2d10), read-only remote, local artifacts under agents/<name>/.
+
+## 2026-12-20 round 12: 10-agent wave results; opt95 direct argmax NEW BEST 5.8859 ms / 744.5 tok/s
+
+- opt82 (vfy-attn10 SA_QCNT=1): bit-exact but 5.9585/5.9571 ms, +63 us, reject.
+- opt83 (SA_KW16=1): 5.8921/5.8890, neutral (~3 us mean, median worse), not committed.
+- opt84 (SA_KW16 + rows64 wq_a_part/iwq_b_part): 5.9521/5.9517, +57 us, reject.
+- opt85 (vfy-sched10 per-GPU HEFT patch + DSV41_SCHED_HEFT=1): 6.2101/6.1792, +315 us, reject.
+- opt86 (DSV41_TAIL_PIPE=1 env-only): 5.9176/5.9160, +22 us, reject.
+- opt87 (vfy-moe10 missing tmap prefetch patch): 5.9053/5.9091, +10 us, reject.
+- opt88 (drf-edge10 tail+verify merge patch): merged graph captures + PDL edge; emitted 228, bit-exact but elapsed 143.25 vs 142.59 ms (median 5.8910), negative; reject.
+- opt89 (drf-head10 head prefetch 32MB + MARKOV_NBUF=3 + HIT_VEC=1): 5.8927/5.8796, ~neutral/small; not isolated/committed.
+- opt90 (vfy-host10 DIRECT_ARGMAX + TAIL_SINGLESTREAM): 5.8961/5.8962, neutral; tail singlestream likely offsets argmax.
+- opt91 (conn-d2v10 Markov anchor precompute): 5.9252/5.9016, +29 us, reject.
+- opt92 (drf-kv10 writer reset early + rows64 + inline): 5.9040/5.9030, +9 us, reject.
+- opt93 (vfy-moe10 W2 D1 overlap): 5.9844/5.9798, +89 us, reject.
+- opt94 (env-only TAIL_TABLES_L2=1 + MARKOV_L2_PIN_MB=52 + TAIL_ENG_PACK=4): 5.8927/5.8929, ~neutral.
+- **opt95 ACCEPTED (NEW BEST)**: opt77 + vfy-host10 `verify_host_edges.patch` + env `DSV41_DIRECT_ARGMAX=1` (mapped-pinned argmax ids, drops 24B D2H; bit-exact):
+  - opt95: mean **5.8859** / median **5.8689** ms / **744.5 tok/s**
+  - repeat opt95b cached: mean **5.8859** / median **5.8786** ms / **744.5 tok/s**
+  - vs opt77 5.8954/5.8804/743.4: mean −9.5 us, median −2..12 us, +1.1 tok/s; bit-exact (spec + 8425 dumps identical). Commit patch next.

@@ -3003,8 +3003,9 @@ def _graph_kernel_name(lib, node) -> str:
     return name.value.decode("utf-8", "replace")
 
 
-def _check_argmax_graph_tail(edges, kind, name, layer_symbol, layers):
-    """Check the normal dependency path from the last layer to the pinned copy."""
+def _check_argmax_graph_tail(edges, kind, name, layer_symbol, layers, mapped=False):
+    """Check the normal dependency path from the last layer to the pinned copy (or the terminal
+    reduction kernel itself when DSV41_DIRECT_ARGMAX writes mapped pinned memory with no copy node)."""
     edges = list(edges)
     layer_nodes = {i for i in kind if kind[i] == 0 and name[i] == layer_symbol}
     if len(layer_nodes) != 2 * layers:
@@ -3029,17 +3030,25 @@ def _check_argmax_graph_tail(edges, kind, name, layer_symbol, layers):
         return found
     # CUDA graph node type 1 = memcpy. Require one terminal copy behind a
     # full-completion reduction path, with no reliance on a PDL trigger.
+    # With mapped=True the D2H copy node is gone: the reduction kernel itself is the
+    # full-completion leaf (it writes mapped pinned host memory).
     copies = []
-    for leaf in set(kind) - consumers:
-        if kind[leaf] != 1:
-            continue
-        reductions = [n for n in ancestors(leaf) if "argmax" in name[n].lower() or "reduce_kernel" in name[n]]
-        if any(final in ancestors(n) for n in reductions):
-            copies.append(leaf)
+    if mapped:
+        for leaf in set(kind) - consumers:
+            if kind[leaf] == 0 and ("argmax" in name[leaf].lower() or "reduce_kernel" in name[leaf].lower()):
+                if final in ancestors(leaf):
+                    copies.append(leaf)
+    else:
+        for leaf in set(kind) - consumers:
+            if kind[leaf] != 1:
+                continue
+            reductions = [n for n in ancestors(leaf) if "argmax" in name[n].lower() or "reduce_kernel" in name[n]]
+            if any(final in ancestors(n) for n in reductions):
+                copies.append(leaf)
     layer_pdl = sum(a in layer_nodes and b in layer_nodes and edge == _EDGE_T_PROG
                     for a,b,_,_,edge in edges)
     if len(copies) != 1 or layer_pdl != 2 * layers - 1:
-        raise RuntimeError(f"graph argmax: unexpected completion path or PDL count: {copies=} {layer_pdl=}")
+        raise RuntimeError(f"graph argmax: unexpected completion path or PDL count: {copies=} {layer_pdl=} mapped={mapped}")
 
 
 def _pdl_edges(g, *, cross_layer_edges=0, verify_argmax=False) -> None:
@@ -3120,7 +3129,8 @@ def _pdl_edges(g, *, cross_layer_edges=0, verify_argmax=False) -> None:
         if verify_argmax:
             _check_argmax_graph_tail(
                 ((idx[_ptr(fr[e])], idx[_ptr(to[e])], ed[e].from_port, ed[e].to_port, ed[e].type)
-                 for e in range(ne.value)), kind, name, mega, cross_layer_edges + 1)
+                 for e in range(ne.value)), kind, name, mega, cross_layer_edges + 1,
+                mapped=bool(globals().get("_DIRECT_ARGMAX", False)))
             if RANK == 0:
                 log("[graph-argmax] verified full-completion reduction/readback and original PDL edges")
         conv, seen, verbose = 0, 0, (GRAPH_PDL >= 3 and RANK == 0)
@@ -3629,6 +3639,8 @@ _EAGER_GRAPHS = os.environ.get("DSV41_SPEC_EAGER_GRAPHS", "3")   # default 3 (13
 _EAGER_GRAPHS_ON = _EAGER_GRAPHS != "0"
 _EAGER_ARGMAX = None      # (device int64 [rows], pinned int64 [rows]): the verify graph's tail fills both
 _EAGER_ARGMAX_PLAN = None  # DSV41_VERIFY_TAIL_FAST: Triton argmax plan (target_commit_gpu.ArgmaxPlan)
+_DIRECT_ARGMAX = False    # DSV41_DIRECT_ARGMAX=1: verify argmax ids also written straight to mapped pinned host memory
+_DIRECT_ARGMAX_DEV = 0    # device pointer of that mapped host buffer
 # "2" adds the two step resets with their rank rendezvous: the draft graph opens with its reset fill and
 # all-reduce, the verify graph with the step's entry barrier (an all-reduce of ones, the collective
 # torch's barrier performs), the target reset fill and its rendezvous. step() then skips its host barrier
@@ -3707,6 +3719,12 @@ def _pt_summary():
 # _eager3_post_verify (numpy view of the pinned position/k pair, cached main stream and event handles, once-only
 # tables_shared loop, inline replay of an existing per-n graph, numpy reads of the two pinned int lists).
 _POST_SIDE_LATE = os.environ.get("DSV41_POST_SIDE_LATE", "1") == "1"
+# DSV41_POST_EARLY_LAUNCH=1: replay the post-verify graph (and queue the early draft) right after the
+# verify synchronize inside _block_launch, using the pinned numpy argmax/draft views directly, before
+# the loop converts them to lists / rebuilds _bt and _STEP_LOGITS. Same k, same pin bytes, same graph
+# and stream order; the host bookkeeping that used to sit between the wake and cudaGraphLaunch now runs
+# under the replayed post graph. Disabled for audits, POSTN_DEV and HEAD_IN_POST.
+_POST_EARLY_LAUNCH = os.environ.get("DSV41_POST_EARLY_LAUNCH", "0") == "1"
 # DSV41_POST_SIDE_LATE_WAIT_MERGE (default 0): on the POST_SIDE_LATE path, skip the pre-post-graph
 # wait_event(RESET_SIDE_DRAFT_EVENT) and keep only the post-graph wait_event(RESET_SIDE_EVENT).
 # The side stream is FIFO: RESET_SIDE_EVENT is recorded after the target fill, which is queued after
@@ -3909,10 +3927,12 @@ def _eager_argmax_tail():
         _p = _EAGER_ARGMAX_PLAN
         if _p is None:
             from target_commit_gpu import ArgmaxPlan
-            _p = ArgmaxPlan(_gpu.shape[0], _logits.shape[1], _gpu)
+            _p = ArgmaxPlan(_gpu.shape[0], _logits.shape[1], _gpu,
+                            out_host_dev=_DIRECT_ARGMAX_DEV, direct=_DIRECT_ARGMAX)
             _EAGER_ARGMAX_PLAN = _p
         _p.launch(_logits)
-        _host.copy_(_gpu, non_blocking=True)
+        if not _DIRECT_ARGMAX:
+            _host.copy_(_gpu, non_blocking=True)
         return
     torch.argmax(_logits[:_gpu.shape[0]], dim=1, out=_gpu)
     _host.copy_(_gpu, non_blocking=True)
@@ -3962,11 +3982,25 @@ def capture_graph() -> None:
         _QD6_BUF = torch.empty(T, 3 * HID, dtype=torch.float32, device=dev)
     if _EAGER_GRAPHS_ON:
         # DSV41_SPEC_EAGER_GRAPHS: the verify rows' argmax + host copy as the graph's last nodes
-        global _EAGER_ARGMAX, _EAGER_BARRIER
+        global _EAGER_ARGMAX, _EAGER_BARRIER, _DIRECT_ARGMAX, _DIRECT_ARGMAX_DEV
         _EAGER_ARGMAX_PLAN = None
+        _DIRECT_ARGMAX = False
+        _DIRECT_ARGMAX_DEV = 0
         if os.environ.get("DSV41_VERIFY_TAIL_FAST", "1") == "1":
-            _EAGER_ARGMAX = (moe[-1].w["logits"], torch.empty(T, dtype=torch.int32, device=dev),
-                             torch.zeros(T, dtype=torch.int32, pin_memory=True))
+            _host32 = None
+            if os.environ.get("DSV41_DIRECT_ARGMAX", "0") == "1":
+                try:
+                    from target_commit_gpu import alloc_mapped_pinned
+                    _host32, _hdev = alloc_mapped_pinned(T, torch.int32)
+                    if _host32 is not None and _hdev:
+                        _host32.zero_()
+                        _DIRECT_ARGMAX = True
+                        _DIRECT_ARGMAX_DEV = int(_hdev)
+                except Exception:
+                    _host32 = None
+            if _host32 is None:
+                _host32 = torch.zeros(T, dtype=torch.int32, pin_memory=True)
+            _EAGER_ARGMAX = (moe[-1].w["logits"], torch.empty(T, dtype=torch.int32, device=dev), _host32)
         else:
             _EAGER_ARGMAX = (moe[-1].w["logits"], torch.empty(T, dtype=torch.int64, device=dev),
                              torch.zeros(T, dtype=torch.int64, pin_memory=True))
@@ -5907,6 +5941,8 @@ if _GEN_N > 0:
                             for _d in _post.drafts:
                                 _d.tables_shared = True
                             _post._ts_done = True
+                        if getattr(_post, "_pin_precopy", False):
+                            _post._pin_copy_host()
                         _g.replay()
                     else:
                         _post.run(_k + 1, _P, _k)
@@ -6049,6 +6085,21 @@ if _GEN_N > 0:
                     if _a is None:
                         _a = _EAGER_ARGMAX[2].numpy()
                         globals()["_EAGER_ARGMAX_NP"] = _a
+                    if (_POST_EARLY_LAUNCH and _EAGER3["on"] and not _EAGER3["audit"]
+                            and _SPEC_EARLY_DRAFT and not _HEAD_IN_POST["on"] and not _POSTN_DEV
+                            and _DEV_CHAIN and _EAGER_GRAPHS_DRAFT
+                            and globals().get("_DEV_CHAIN_OBJ") is not None):
+                        _vd_np0 = globals().get("_PIN_DT_NP")
+                        if _vd_np0 is None:
+                            _vd_np0 = _DEV_CHAIN_OBJ.pre.pin_dt.numpy()
+                            globals()["_PIN_DT_NP"] = _vd_np0
+                        # Snapshot the host views before the early draft launch can queue the next block's
+                        # tail/verify work (which overwrites pin_dt and later the argmax buffer).
+                        _a_list = _a.tolist()
+                        globals()["_EAGER3_PRE_VD"] = _vd_np0.tolist()
+                        _eager3_post_verify(_P, _a, _vd_np0, _DEV_CHAIN_ON)
+                        globals()["_EAGER3_POST_DONE"] = True
+                        return _a_list
                     return _a.tolist()
                 return [int(v) for v in _EAGER_ARGMAX[2].tolist()]   # the graph's tail filled the pinned copy
             # (fix 13.ar.288) DO NOT set _GEN_PENDING: step() then runs positions.add_(1) (the gen loop's own
@@ -7197,7 +7248,8 @@ if _GEN_N > 0:
                     if _vd_np is None:
                         _vd_np = _DEV_CHAIN_OBJ.pre.pin_dt.numpy()
                         globals()["_PIN_DT_NP"] = _vd_np
-                    _verified_draft = _vd_np.tolist()
+                    _vd_pre = globals().pop("_EAGER3_PRE_VD", None)
+                    _verified_draft = _vd_pre if _vd_pre is not None else _vd_np.tolist()
                 else:
                     _verified_draft = ((_DEV_CHAIN_OBJ.pre.pin_dt if _EAGER_GRAPHS_DRAFT
                                         else _DEV_CHAIN_OBJ.pre.dt).tolist()
@@ -7207,7 +7259,8 @@ if _GEN_N > 0:
                     # DSV41_SPEC_EAGER_GRAPHS=3: the post-verify graph, the draft reset and its rendezvous
                     # now; the bookkeeping below runs under them
                     _eager3_launched = True
-                    _eager3_post_verify(_P, _out, _verified_draft, _DEV_CHAIN_ON)
+                    if not globals().pop("_EAGER3_POST_DONE", False):
+                        _eager3_post_verify(_P, _out, _verified_draft, _DEV_CHAIN_ON)
                 if _STAMP_BLOCKS and _s in _STAMP_BLOCKS:
                     from mirage.mpk.static_harness import Harness as _TimingHarness
                     for _li in _STAMP_LAYERS:

@@ -1302,7 +1302,8 @@ __global__ __launch_bounds__(512, 3) void pv_tail_fused3(
     const int64_t* __restrict__ sb0, const int64_t* __restrict__ st0, int rows0, int P0,
     int i1, __nv_bfloat16* __restrict__ out1, const int64_t* __restrict__ wb1,
     const int64_t* __restrict__ sb1, const int64_t* __restrict__ st1, int rows1, int P1,
-    int n_eng_blocks, int n_embed_blocks, float factor, int tok_lo, int tok_hi, int eng_pack) {
+    int n_eng_blocks, int n_embed_blocks, float factor, int tok_lo, int tok_hi, int eng_pack,
+    long long* __restrict__ pin_dt_out) {
   __shared__ float shared[512];
   __shared__ float smean;
   // (DSV41_TAIL_ENG_PACK) one Engram row per warp for warps 0..eng_pack-1 (eng_pack <= 4): a block can
@@ -1311,6 +1312,13 @@ __global__ __launch_bounds__(512, 3) void pv_tail_fused3(
   __shared__ int64_t sh_tok[4][32], sh_st[4][32], sh_wb[4][32], sh_sb[4][32], sh_mult[4][32];
   __shared__ int64_t sh_sc[4][4];   // per-warp: plen, prime, offset
   const int tid = threadIdx.x, bid = blockIdx.x, lane = tid & 31, warp = tid >> 5;
+  if (pin_dt_out != nullptr && bid == 0 && tid == 0) {
+    // (DSV41_TAIL_SINGLESTREAM) host log copy of dt: n_draft int64 stores to mapped pinned memory
+    // instead of a 40 B D2H copy node on a side stream; read by the host only after graph sync.
+    for (int j = 0; j < n_draft; ++j)
+      *reinterpret_cast<volatile long long*>(pin_dt_out + j) = (long long)dt[j];
+    __threadfence_system();
+  }
   if (bid < n_eng_blocks) {
     if (warp >= eng_pack || warp >= 4) return;
     const int total_rows = rows0 + rows1;
@@ -2306,7 +2314,8 @@ int pv_tail_fused3_g_launch(const void* emb, const void* g, float eps,
                           int i0, void* out0, const void* wb0, const void* sb0, const void* st0,
                           int rows0, int P0,
                           int i1, void* out1, const void* wb1, const void* sb1, const void* st1,
-                          int rows1, int P1, int tok_lo, int tok_hi, int eng_pack, const void* stream) {
+                          int rows1, int P1, int tok_lo, int tok_hi, int eng_pack, const void* stream,
+                          void* pin_dt_out) {
   const int ng = tok_hi - tok_lo;
   const int n_eng0 = (count > 0) ? (rows0 / count) * ng : 0;
   const int n_eng1 = (count > 0) ? (rows1 / count) * ng : 0;
@@ -2326,7 +2335,7 @@ int pv_tail_fused3_g_launch(const void* emb, const void* g, float eps,
       pad_id, n, layers, heads, cols,
       i0, (__nv_bfloat16*)out0, (const int64_t*)wb0, (const int64_t*)sb0, (const int64_t*)st0, n_eng0, P0,
       i1, (__nv_bfloat16*)out1, (const int64_t*)wb1, (const int64_t*)sb1, (const int64_t*)st1, n_eng1, P1,
-      n_eng, n_emb, factor, tok_lo, tok_hi, ep);
+      n_eng, n_emb, factor, tok_lo, tok_hi, ep, (long long*)pin_dt_out);
   return (int)cudaGetLastError();
 }
 
@@ -2343,7 +2352,7 @@ int pv_tail_fused3_launch(const void* emb, const void* g, float eps,
                           int rows1, int P1, const void* stream) {
   return pv_tail_fused3_g_launch(emb, g, eps, x, zeros_R, ax, aR, N, HC, count, ids_out,
       anchor, dt, n_draft, prefix, plen, token_map, mult, primes, offsets, pad_id, n, layers, heads, cols,
-      i0, out0, wb0, sb0, st0, rows0, P0, i1, out1, wb1, sb1, st1, rows1, P1, 0, count, 1, stream);
+      i0, out0, wb0, sb0, st0, rows0, P0, i1, out1, wb1, sb1, st1, rows1, P1, 0, count, 1, stream, nullptr);
 }
 
 // (DSV41_TAIL_ENG_PACK) full tail launch with runtime Engram-row packing.
@@ -2360,7 +2369,24 @@ int pv_tail_fused3_pack_launch(const void* emb, const void* g, float eps,
                           int rows1, int P1, int eng_pack, const void* stream) {
   return pv_tail_fused3_g_launch(emb, g, eps, x, zeros_R, ax, aR, N, HC, count, ids_out,
       anchor, dt, n_draft, prefix, plen, token_map, mult, primes, offsets, pad_id, n, layers, heads, cols,
-      i0, out0, wb0, sb0, st0, rows0, P0, i1, out1, wb1, sb1, st1, rows1, P1, 0, count, eng_pack, stream);
+      i0, out0, wb0, sb0, st0, rows0, P0, i1, out1, wb1, sb1, st1, rows1, P1, 0, count, eng_pack, stream, nullptr);
+}
+// (DSV41_TAIL_SINGLESTREAM) full tail launch that also writes dt[0..n_draft-1] to mapped pinned memory.
+int pv_tail_fused3_pack_dt_launch(const void* emb, const void* g, float eps,
+                          const void* x, const void* zeros_R, const void* ax, const void* aR,
+                          int N, int HC, int count, void* ids_out,
+                          const void* anchor, const void* dt, int n_draft,
+                          const void* prefix, const void* plen,
+                          const void* token_map, const void* mult, const void* primes, const void* offsets,
+                          int64_t pad_id, int n, int layers, int heads, int cols,
+                          int i0, void* out0, const void* wb0, const void* sb0, const void* st0,
+                          int rows0, int P0,
+                          int i1, void* out1, const void* wb1, const void* sb1, const void* st1,
+                          int rows1, int P1, int eng_pack, const void* stream, void* pin_dt_out) {
+  return pv_tail_fused3_g_launch(emb, g, eps, x, zeros_R, ax, aR, N, HC, count, ids_out,
+      anchor, dt, n_draft, prefix, plen, token_map, mult, primes, offsets, pad_id, n, layers, heads, cols,
+      i0, out0, wb0, sb0, st0, rows0, P0, i1, out1, wb1, sb1, st1, rows1, P1, 0, count, eng_pack, stream,
+      pin_dt_out);
 }
 int pv_after_tail_fill_launch(const void* step_gen, int add_step,
                               const void* f0, unsigned long long n0,
@@ -2620,10 +2646,12 @@ def build(verbose=False):
     lib.pv_tail_fused2_launch.restype = i
     lib.pv_tail_fused3_launch.argtypes = lib.pv_tail_fused_launch.argtypes
     lib.pv_tail_fused3_launch.restype = i
-    lib.pv_tail_fused3_g_launch.argtypes = list(lib.pv_tail_fused_launch.argtypes[:-1]) + [i, i, i, v]
+    lib.pv_tail_fused3_g_launch.argtypes = list(lib.pv_tail_fused_launch.argtypes[:-1]) + [i, i, i, v, v]
     lib.pv_tail_fused3_g_launch.restype = i
     lib.pv_tail_fused3_pack_launch.argtypes = list(lib.pv_tail_fused_launch.argtypes[:-1]) + [i, v]
     lib.pv_tail_fused3_pack_launch.restype = i
+    lib.pv_tail_fused3_pack_dt_launch.argtypes = list(lib.pv_tail_fused_launch.argtypes[:-1]) + [i, v, v]
+    lib.pv_tail_fused3_pack_dt_launch.restype = i
     lib.pv_after_tail_fill_launch.argtypes = ([v, i] + [v, ctypes.c_uint64] * 4 + [v])
     lib.pv_after_tail_fill_launch.restype = i
     lib.mk_tile_fused_bf16_ilp_launch.argtypes = [v] * 9 + [i] * 5 + [v]
@@ -3026,6 +3054,40 @@ class PreVerifyFused:
                   "rows/hash + Engram gather + embed broadcast + input norm in one launch"
                   % (int(getattr(self, "tail_fused_v2", False)), int(getattr(self, "tail_fused_v3", False)),
                      int(getattr(self, "tail_pipe", False))), flush=True)
+        # DSV41_TAIL_SINGLESTREAM=1: keep the whole tail graph on one stream and drop the host D2H node.
+        # (a) the verify tables run in the draft-head graph (hidden under the post-verify graph);
+        # (b) pv_tail_fused3 writes the host dt copy straight into mapped pinned memory (no 40 B D2H).
+        # Needs the tail-fused-v3 + bf16 Markov path and no separate side-stream table prefetch.
+        self.tables_in_head = False
+        self.direct_pin = False
+        self.pin_dt_dev = 0
+        self.tail_singlestream = False
+        self._side1_used = False
+        if (os.environ.get("DSV41_TAIL_SINGLESTREAM", "0") == "1" and self.fast and self.fast2
+                and getattr(self, "tail_fused", False) and getattr(self, "tail_fused_v3", False)
+                and not getattr(self, "tail_pipe", False)
+                and self.markov_kernel == 3 and getattr(self, "markov_bf16", False)
+                and getattr(self, "markov_fused", False)
+                and getattr(self, "pf_tab", None) is None and hasattr(pre.prep, "tables")):
+            self.tables_in_head = os.environ.get("DSV41_TAIL_TABLES_IN_HEAD", "1") == "1"
+            if self.tables_in_head:
+                self.pre.tables_in_head = True
+            if self.tables_in_head and os.environ.get("DSV41_DIRECT_PIN_DT", "1") == "1":
+                try:
+                    from target_commit_gpu import alloc_mapped_pinned
+                    _pt, _pdp = alloc_mapped_pinned(pre.n_draft, torch.int64)
+                    if _pt is not None and _pdp:
+                        _pt.zero_()
+                        pre.pin_dt = _pt
+                        pre._direct_pin = True
+                        self.pin_dt_dev = int(_pdp)
+                        self.direct_pin = True
+                except Exception:
+                    self.direct_pin = False
+            self.tail_singlestream = bool(self.tables_in_head and self.direct_pin)
+            print("[preverify-fused] tail single-stream: tables_in_head=%d direct_pin_dt=%d "
+                  "tail_singlestream=%d" % (int(self.tables_in_head), int(self.direct_pin),
+                                             int(self.tail_singlestream)), flush=True)
         self.launches = 0
 
     @staticmethod
@@ -3194,7 +3256,7 @@ class PreVerifyFused:
                     pre.spec_eg.tables[layer].lookup(hashes[:, i].contiguous()).reshape(count, -1))
         pre.prep.pos.copy_(pre.pos_dev)
         pre.prep._launch()
-        if pre.pin_dt is not None:
+        if pre.pin_dt is not None and not getattr(pre, "_direct_pin", False):
             pre.pin_dt.copy_(pre.dt, non_blocking=True)
 
     def _rest_fused(self):
@@ -3220,7 +3282,7 @@ class PreVerifyFused:
             self._p(self.aR) if self.aR is not None else ctypes.c_void_p(0), self.N, self.HC, self.count,
             stream), "norm")
         pre.prep.tables.run_dev(pre.pos_dev)
-        if pre.pin_dt is not None:
+        if pre.pin_dt is not None and not getattr(pre, "_direct_pin", False):
             pre.pin_dt.copy_(pre.dt, non_blocking=True)
 
     def _tail_pipe_group(self, t, stream):
@@ -3234,7 +3296,7 @@ class PreVerifyFused:
             tf["n"], tf["layers"], tf["heads"], tf["cols"],
             tf["i0"], tf["out0"], tf["wb0"], tf["sb0"], tf["st0"], tf["rows0"], tf["P0"],
             tf["i1"], tf["out1"], tf["wb1"], tf["sb1"], tf["st1"], tf["rows1"], tf["P1"],
-            int(t), int(t) + 1, int(getattr(self, "tail_eng_pack", 1)), stream),
+            int(t), int(t) + 1, int(getattr(self, "tail_eng_pack", 1)), stream, ctypes.c_void_p(0)),
             "tail fused v3 group %d" % t)
 
     def _rest_fused_fast(self):
@@ -3248,13 +3310,17 @@ class PreVerifyFused:
         stream = self._p(cur.cuda_stream)
         s1, s2 = self.side1, self.side2
         s3 = self.side3 if self.fast2 else None
+        used1 = bool(getattr(self, "_side1_used", True))
         used2 = used3 = False
-        if pre.pin_dt is not None:                     # dt is complete after the Markov chain on cur
+        if pre.pin_dt is not None and not getattr(pre, "_direct_pin", False):
+            # dt is complete after the Markov chain on cur
             side = s1 if getattr(self, "tail_side3_fold", False) else (s3 if s3 is not None else s2)
             side.wait_stream(cur)
             with torch.cuda.stream(side):
                 pre.pin_dt.copy_(pre.dt, non_blocking=True)
-            if side is s3:
+            if side is s1:
+                used1 = True
+            elif side is s3:
                 used3 = True
             elif side is s2:
                 used2 = True
@@ -3277,14 +3343,20 @@ class PreVerifyFused:
                 tf["i0"], tf["out0"], tf["wb0"], tf["sb0"], tf["st0"], tf["rows0"], tf["P0"],
                 tf["i1"], tf["out1"], tf["wb1"], tf["sb1"], tf["st1"], tf["rows1"], tf["P1"])
             if getattr(self, "tail_fused_v3", False):
-                _check(self.lib.pv_tail_fused3_pack_launch(
-                    *_tail_args, int(getattr(self, "tail_eng_pack", 1)), stream), "tail fused v3")
+                if getattr(self, "direct_pin", False) and getattr(self, "pin_dt_dev", 0):
+                    _check(self.lib.pv_tail_fused3_pack_dt_launch(
+                        *_tail_args, int(getattr(self, "tail_eng_pack", 1)), stream,
+                        ctypes.c_void_p(int(self.pin_dt_dev))), "tail fused v3 dt")
+                else:
+                    _check(self.lib.pv_tail_fused3_pack_launch(
+                        *_tail_args, int(getattr(self, "tail_eng_pack", 1)), stream), "tail fused v3")
             else:
                 _tail_launch = (self.lib.pv_tail_fused2_launch if getattr(self, "tail_fused_v2", False)
                                 else self.lib.pv_tail_fused_launch)
                 _check(_tail_launch(*_tail_args, stream),
                        "tail fused v2" if getattr(self, "tail_fused_v2", False) else "tail fused")
-            cur.wait_stream(s1)
+            if used1:
+                cur.wait_stream(s1)
             if used2:
                 cur.wait_stream(s2)
             if used3:
@@ -3337,18 +3409,26 @@ class PreVerifyFused:
 
     def launch(self):
         """Replaces PreVerify._launch inside the tail graph."""
+        self._side1_used = False
         if self.fast:
             # verify tables depend only on pos_dev (written by the draft head graph): start them on side1
-            # after the stages queued on cur, so they run under the Markov chain
+            # after the stages queued on cur, so they run under the Markov chain. With
+            # DSV41_TAIL_SINGLESTREAM they run in the head graph instead, so side1 is not touched at all
+            # and the tail graph stays single-streamed.
+            _need_tab = not getattr(self, "tables_in_head", False)
+            _need_pf = getattr(self, "pf_tab", None) is not None
             cur = torch.cuda.current_stream()
-            self.side1.wait_stream(cur)
-            with torch.cuda.stream(self.side1):
-                self.pre.prep.tables.run_dev(self.pre.pos_dev)
-                if getattr(self, "pf_tab", None) is not None:
-                    _st = self._p(torch.cuda.current_stream().cuda_stream)
-                    _check(self.lib.pv_tail_prefetch_launch(
-                        self._p(self.pf_tab), int(self.pf_tab.numel()), self._p(self.pf_sink), _st),
-                        "tail tables prefetch")
+            if _need_tab or _need_pf:
+                self.side1.wait_stream(cur)
+                with torch.cuda.stream(self.side1):
+                    if _need_tab:
+                        self.pre.prep.tables.run_dev(self.pre.pos_dev)
+                    if _need_pf:
+                        _st = self._p(torch.cuda.current_stream().cuda_stream)
+                        _check(self.lib.pv_tail_prefetch_launch(
+                            self._p(self.pf_tab), int(self.pf_tab.numel()), self._p(self.pf_sink), _st),
+                            "tail tables prefetch")
+                self._side1_used = True
             if getattr(self, "tail_pipe", False):
                 self.side2.wait_stream(cur)
                 with torch.cuda.stream(self.side2):

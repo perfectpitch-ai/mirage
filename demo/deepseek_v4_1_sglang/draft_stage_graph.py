@@ -18,6 +18,7 @@ class DraftStageGraph:
         # DSV41_SPEC_EAGER_GRAPHS=2: reset() is captured as the graph's first nodes, so a replay does not
         # run it on the host first (the first, warm-up launch still does).
         self.graph_reset=False
+        self._ev_recorded=False   # DSV41_SKIP_E3_EV: whether _e3_ev was recorded for the last tail replay
         self.reset_owner=atts[0]
         # Full mode0 includes all exchange generations, unlike unsafe mode2.
         blob=b''.join(m.sk.reset_export(0) for m in [*atts,*moes])
@@ -177,13 +178,24 @@ class DraftStageGraph:
                 # DSV41_SPEC_EAGER_GRAPHS=3: the step barrier's stand-in, then the next step's generation bump
                 # and step reset (with its rank rendezvous) go on the stream right behind the draft graph,
                 # before the host waits; the wait is for the draft graph alone (an event recorded in front of
-                # them), so they run under the host's bookkeeping instead of after it
-                if getattr(self,"_e3_ev",None) is None:
-                    self._e3_ev=torch.cuda.Event()
-                self._e3_ev.record(torch.cuda.current_stream(self.device))
+                # them), so they run under the host's bookkeeping instead of after it.
+                # DSV41_SKIP_E3_EV=1: when wait=False and the steady path never awaits the event
+                # (DSV41_SPEC_SKIP_DRAFT_WAIT=1), do not put a dead event-record node between the tail graph
+                # and the next verify graph; wait_draft() falls back to a stream synchronize if ever called.
+                _skip_ev = (os.environ.get("DSV41_SKIP_E3_EV","0")=="1" and not wait and after_tail is not None)
+                if _skip_ev:
+                    self._ev_recorded=False
+                else:
+                    if getattr(self,"_e3_ev",None) is None:
+                        self._e3_ev=torch.cuda.Event()
+                    self._e3_ev.record(torch.cuda.current_stream(self.device))
+                    self._ev_recorded=True
                 after_tail()
                 if wait:
-                    self._e3_ev.synchronize()
+                    if self._ev_recorded:
+                        self._e3_ev.synchronize()
+                    else:
+                        torch.cuda.current_stream(self.device).synchronize()
             if _ev:
                 self._ev[1].record(); self._ev[1].synchronize()
                 self._ev[2].write('{"replay_ms": %.3f}\n' % self._ev[0].elapsed_time(self._ev[1])); self._ev[2].flush()
@@ -196,6 +208,9 @@ class DraftStageGraph:
 
     def wait_draft(self):
         """DSV41_SPEC_EAGER3_EARLY_DRAFT: the wait run() skipped (wait=False). Draft graph alone."""
+        if not getattr(self, "_ev_recorded", True):
+            torch.cuda.current_stream(self.device).synchronize()
+            return
         ev = getattr(self, "_e3_ev", None)
         if ev is not None:
             ev.synchronize()
@@ -231,7 +246,10 @@ class DraftHead:
         self.hist = torch.arange(self.W, dtype=torch.int64, device=dev)
         self.dloc = torch.arange(self.W, self.W + self.T, dtype=torch.int32, device=dev)
         self.drows = torch.arange(self.W, self.W + 5, dtype=torch.int32, device=dev).expand(self.T, -1)
-        self.pre.pin_dt = torch.zeros(self.pre.n_draft, dtype=torch.int64, pin_memory=True)
+        # PreVerifyFused may already have installed a mapped-pinned buffer (DSV41_TAIL_SINGLESTREAM);
+        # pv_tail_fused3 writes it directly, so keep it instead of replacing it.
+        if self.pre.pin_dt is None:
+            self.pre.pin_dt = torch.zeros(self.pre.n_draft, dtype=torch.int64, pin_memory=True)
 
     def set_host(self, P, anchor, hash_prefix, history_len):
         """Host only. The previous draft graph has completed (its replay is followed by a synchronize)."""
@@ -277,6 +295,11 @@ class DraftHead:
             self.pk.launch()
             if not _side_copy:
                 self.pre.prefix.copy_(self.pre.pin_prefix, non_blocking=True)
+            if getattr(self.pre, "tables_in_head", False):
+                # DSV41_TAIL_SINGLESTREAM: the verify tables depend only on prep.pos written above;
+                # run them in the head graph (hidden under the post-verify graph) instead of as a
+                # side-stream fork inside the tail graph.
+                self.pre.prep.tables.run_dev(self.pre.pos_dev)
             return
         T, W = self.T, self.W
         self.stage.copy_(self.pin, non_blocking=True)
@@ -299,3 +322,5 @@ class DraftHead:
         self.pre.anchor.copy_(self.stage[1:2])
         self.pre.prefix.copy_(self.pre.pin_prefix, non_blocking=True)
         self.pre.plen.copy_(self.stage[2:3])
+        if getattr(self.pre, "tables_in_head", False):
+            self.pre.prep.tables.run_dev(self.pre.pos_dev)

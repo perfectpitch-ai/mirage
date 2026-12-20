@@ -10,6 +10,95 @@ import triton
 import triton.language as tl
 
 
+# ----------------------------------------------------------------------------
+# Mapped pinned host memory for direct device stores (verify-tail argmax ids, draft dt),
+# and a raw pinned H2D async copy helper for the post-verify pin pair.
+# cudaHostAllocMapped + cudaHostGetDevicePointer gives a kernel a device pointer to host
+# memory; the host reads the same bytes through a torch CPU tensor/frombuffer view. The
+# host reads only after the owning stream/graph has been synchronized. Returns (None, 0)
+# on failure so callers keep the normal copy path.
+_MAPPED_KEEP = []
+_CUDART = None
+
+
+def _cudart():
+    global _CUDART
+    if _CUDART is not None:
+        return _CUDART or None
+    import ctypes, ctypes.util, glob
+    cands = [None]                      # already-loaded global symbols (torch links cudart)
+    try:
+        import torch as _t
+        _td = os.path.dirname(_t.__file__)
+        _sp = os.path.dirname(_td)
+        cands += glob.glob(os.path.join(_td, "lib", "libcudart*.so*"))
+        cands += glob.glob(os.path.join(_sp, "nvidia", "**", "libcudart.so*"), recursive=True)
+    except Exception:
+        pass
+    cands += [ctypes.util.find_library("cudart"), "libcudart.so", "libcudart.so.13",
+              "libcudart.so.12", "/usr/local/cuda/lib64/libcudart.so",
+              "/usr/local/cuda/lib64/libcudart.so.13", "/usr/local/cuda/lib64/libcudart.so.12"]
+    cands += glob.glob("/usr/local/cuda*/lib64/libcudart.so*")
+    for nm in cands:
+        try:
+            lib = ctypes.CDLL(nm) if nm else ctypes.CDLL(None)
+            if hasattr(lib, "cudaHostAlloc") and hasattr(lib, "cudaHostGetDevicePointer"):
+                lib.cudaHostAlloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint]
+                lib.cudaHostAlloc.restype = ctypes.c_int
+                lib.cudaHostGetDevicePointer.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint]
+                lib.cudaHostGetDevicePointer.restype = ctypes.c_int
+                _CUDART = lib
+                return lib
+        except OSError:
+            pass
+    _CUDART = False
+    return None
+
+
+def alloc_mapped_pinned(n, dtype=torch.int32):
+    """(host tensor view, device pointer int) over cudaHostAllocMapped memory; (None, 0) on failure."""
+    try:
+        lib = _cudart()
+        if not lib:
+            return None, 0
+        import ctypes
+        itemsize = torch.empty(0, dtype=dtype).element_size()
+        n = int(n)
+        nbytes = max(1, n) * itemsize
+        hp = ctypes.c_void_p()
+        rc = lib.cudaHostAlloc(ctypes.byref(hp), nbytes, 2)      # cudaHostAllocMapped
+        if rc != 0:
+            return None, 0
+        dp = ctypes.c_void_p()
+        rc = lib.cudaHostGetDevicePointer(ctypes.byref(dp), hp, 0)
+        if rc != 0:
+            return None, 0
+        ct = ctypes.c_int32 if dtype == torch.int32 else ctypes.c_int64
+        arr = (ct * n).from_address(hp.value)
+        view = memoryview(arr).cast("B")
+        t = torch.frombuffer(view, dtype=dtype, count=n)
+        _MAPPED_KEEP.append((arr, view, hp, dp, t))
+        return t, int(dp.value) if dp.value else int(hp.value)
+    except Exception:
+        return None, 0
+
+
+def h2d_async(dst_ptr, src_ptr, nbytes, stream):
+    """Raw cudaMemcpyAsync HostToDevice from pinned host memory; False if libcudart is unavailable."""
+    try:
+        lib = _cudart()
+        if not lib or not hasattr(lib, "cudaMemcpyAsync"):
+            return False
+        import ctypes
+        fn = lib.cudaMemcpyAsync
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        return fn(ctypes.c_void_p(int(dst_ptr)), ctypes.c_void_p(int(src_ptr)), int(nbytes), 1,
+                  ctypes.c_void_p(int(stream))) == 0
+    except Exception:
+        return False
+
+
 @triton.jit
 def _commit(WPTR,SPTR,SRATIO,POS,K,NW:tl.constexpr,NS:tl.constexpr,ROW:tl.constexpr=528,BLOCK:tl.constexpr=4096):
     entry=tl.program_id(0)
@@ -456,7 +545,8 @@ def _qv_argmax_part(LOGITS, PVAL, PIDX, PNAN, T: tl.constexpr, VOCAB: tl.constex
 
 
 @triton.jit
-def _qv_argmax_reduce(PVAL, PIDX, PNAN, OUT, T: tl.constexpr, NCH: tl.constexpr, NPAD: tl.constexpr):
+def _qv_argmax_reduce(PVAL, PIDX, PNAN, OUT, OUT_HOST_PTR, T: tl.constexpr, NCH: tl.constexpr,
+                      NPAD: tl.constexpr, DIRECT: tl.constexpr):
     t = tl.program_id(0)
     offs = tl.arange(0, NPAD)
     mask = offs < NCH
@@ -468,14 +558,20 @@ def _qv_argmax_reduce(PVAL, PIDX, PNAN, OUT, T: tl.constexpr, NCH: tl.constexpr,
     vsafe = tl.where(pnan != 0, -float("inf"), pval)
     maxv = tl.max(tl.where(mask, vsafe, -float("inf")), axis=0)
     first_idx = tl.min(tl.where(mask & (pnan == 0) & (vsafe == maxv), pidx, 0x7fffffff), axis=0)
-    tl.store(OUT + t, tl.where(any_nan != 0, nan_idx, first_idx))
+    val = tl.where(any_nan != 0, nan_idx, first_idx)
+    tl.store(OUT + t, val)
+    if DIRECT:
+        # DSV41_DIRECT_ARGMAX: also write the id straight into mapped pinned host memory
+        # (no 24 B D2H memcpy node at the end of the verify graph).
+        oh = tl.load(OUT_HOST_PTR).to(tl.pointer_type(tl.int32))
+        tl.store(oh + t, val)
 
 
 class ArgmaxPlan:
     BLOCK = 2048
     NUM_WARPS = 4
 
-    def __init__(self, rows, vocab, out_ids, block=None):
+    def __init__(self, rows, vocab, out_ids, block=None, out_host_dev=0, direct=False):
         if not (isinstance(out_ids, torch.Tensor) and out_ids.dtype == torch.int32
                 and out_ids.is_contiguous() and tuple(out_ids.shape) == (int(rows),)):
             raise ValueError("ArgmaxPlan: bad out_ids")
@@ -489,6 +585,12 @@ class ArgmaxPlan:
         self.pidx = torch.empty(self.rows * self.nch, dtype=torch.int32, device=dev)
         self.pnan = torch.empty(self.rows * self.nch, dtype=torch.int32, device=dev)
         self.out = out_ids
+        self.direct = bool(direct and int(out_host_dev or 0) != 0)
+        # Device int64 scalar holding the mapped-pinned device address (none when not direct).
+        if self.direct:
+            self.out_host_ptr = torch.tensor([int(out_host_dev)], dtype=torch.int64, device=dev)
+        else:
+            self.out_host_ptr = out_ids
 
     def launch(self, logits):
         if not (logits.dtype == torch.float32 and logits.is_contiguous()
@@ -498,8 +600,8 @@ class ArgmaxPlan:
             logits, self.pval, self.pidx, self.pnan,
             T=self.rows, VOCAB=self.vocab, BLOCK=self.block, NCH=self.nch, num_warps=self.warps)
         _qv_argmax_reduce[(self.rows,)](
-            self.pval, self.pidx, self.pnan, self.out,
-            T=self.rows, NCH=self.nch, NPAD=self.npad, num_warps=1)
+            self.pval, self.pidx, self.pnan, self.out, self.out_host_ptr,
+            T=self.rows, NCH=self.nch, NPAD=self.npad, DIRECT=self.direct, num_warps=1)
 
 
 # ----------------------------------------------------------------------------

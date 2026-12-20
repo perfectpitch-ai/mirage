@@ -240,6 +240,12 @@ class PostVerify:
             # DSV41_SPEC_EAGER_GRAPHS (pinned=True): position and k reach the graph through one pinned pair that
             # the graph copies to the device, instead of two host launches before every replay.
             self.pin = torch.zeros(2, dtype=torch.int32, pin_memory=True) if pinned else None
+        # DSV41_POST_PIN_PRECOPY=1: the pinned [P, k] pair is copied to the device on the current stream
+        # right before the post graph replay (outside the graph) instead of as the graph's first H2D
+        # memcpy node. Same 8 bytes, same stream order (before all graph kernels), one less graph node
+        # and no memcpy-node launch/join latency inside the graph.
+        self._pin_precopy = (os.environ.get("DSV41_POST_PIN_PRECOPY", "0") == "1"
+                             and self.pin is not None and not self.keep_graph)
         self.hist = torch.empty(256, w_proj.shape[0], dtype=torch.bfloat16, device=dev)
         self.hcnt = torch.zeros(1, dtype=torch.int64, device=dev)
         self.graphs = {}
@@ -368,7 +374,7 @@ class PostVerify:
             side = self.tbl_stream
             side.wait_stream(cur)
             with torch.cuda.stream(side):
-                if self.pin is not None:
+                if self.pin is not None and not self._pin_precopy:
                     self.pin_dev.copy_(self.pin, non_blocking=True)
                 self._fill_tables_commit(n)
             if not self.precomputed:
@@ -377,7 +383,7 @@ class PostVerify:
             self._run_writers()
             return
         if not self.side_on:
-            if self.pin is not None:
+            if self.pin is not None and not self._pin_precopy:
                 self.pin_dev.copy_(self.pin, non_blocking=True)
             if not self.precomputed:
                 self._fill_qd6()
@@ -390,7 +396,7 @@ class PostVerify:
         side = self.side_stream
         side.wait_stream(cur)
         with torch.cuda.stream(side):
-            if self.pin is not None:
+            if self.pin is not None and not self._pin_precopy:
                 self.pin_dev.copy_(self.pin, non_blocking=True)
             self._fill_tables_commit(n)
         if not self.precomputed:
@@ -398,6 +404,22 @@ class PostVerify:
         self._project_rows(n)
         cur.wait_stream(side)
         self._run_writers()
+
+    def _pin_copy_host(self):
+        """DSV41_POST_PIN_PRECOPY=1: copy the pinned [P, k] pair to pos_dev/k_dev on the current
+        stream before the post graph's eager launches or replay. Same values and ordering (before
+        every graph kernel) as the graph's former first H2D memcpy node."""
+        if not getattr(self, "_pin_precopy", False) or self.pin is None:
+            return
+        try:
+            from target_commit_gpu import h2d_async
+            _st = torch.cuda.current_stream(self.pos.device).cuda_stream
+            if h2d_async(self.pin_dev.data_ptr(), self.pin.data_ptr(),
+                         self.pin.numel() * self.pin.element_size(), _st):
+                return
+        except Exception:
+            pass
+        self.pin_dev.copy_(self.pin, non_blocking=True)
 
     def run(self, n, position, k):
         """n accepted rows (k+1) at `position`. Returns True when the work was
@@ -413,6 +435,8 @@ class PostVerify:
             d.tables_shared = True
         graph = self.graphs.get(n)
         if graph is None:
+            if self._pin_precopy:
+                self._pin_copy_host()
             self._launch(n)               # this block's real work, and the capture warm-up
             torch.cuda.synchronize(self.pos.device)
             graph = torch.cuda.CUDAGraph(keep_graph=True) if self.keep_graph else torch.cuda.CUDAGraph()
@@ -420,5 +444,7 @@ class PostVerify:
                 self._launch(n)
             self.graphs[n] = graph
             return True
+        if self._pin_precopy:
+            self._pin_copy_host()
         graph.replay()
         return False
