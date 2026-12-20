@@ -451,3 +451,14 @@ Negative results in round 7:
   - opt95: mean **5.8859** / median **5.8689** ms / **744.5 tok/s**
   - repeat opt95b cached: mean **5.8859** / median **5.8786** ms / **744.5 tok/s**
   - vs opt77 5.8954/5.8804/743.4: mean −9.5 us, median −2..12 us, +1.1 tok/s; bit-exact (spec + 8425 dumps identical). Commit patch next.
+
+### Round 12 addendum: opt96-99 — **opt99/99b STATIC_PREFETCH_MB=10 NEW BEST 5.842 ms mean / 750.1 tok/s**
+
+- opt96 (opt95 + POST_EARLY_LAUNCH=1 SKIP_E3_EV=1): 5.8934/5.8902 ms, slower, reject.
+- opt97 (opt95 + POST_PIN_PRECOPY=1): 5.8841/5.8795 ms, ~neutral tiny, not added.
+- opt98b/98c (opt95 + drf-sched10 draft patches + WQB_NO_WAFTER=1 + DRAFT_HEAD_PREFETCH_MB=8): 5.8770/5.8785 and 5.8893/5.8709 ms; ~neutral vs opt95, not committed.
+- **opt99/99b ACCEPTED (NEW BEST)**: opt95 + env `DSV41_STATIC_PREFETCH_MB=10` (with LATE=1; fresh cache r88). Under TP_SHARD each GPU owns only 1/8 of hc_fn_w, so dropping the 1.97MB hc_fn_w prefetch range removes dead prefetch/L2 pollution while keeping full wo_a/wo_b.
+  - opt99: mean **5.8481** / median **5.8368** ms / **749.5 tok/s**
+  - repeat opt99b cached: mean **5.8419** / median **5.8376** ms / **750.1 tok/s**
+  - bit-exact full gates pass (spec + 8425 dumps identical)
+  - vs opt95 (5.8859/744.5): mean −37.8..−44.0 us, +5.6 tok/s; vs opt62 (5.9416/737.5): mean ~−100 us, +12.6 tok/s.
