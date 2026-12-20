@@ -1145,6 +1145,19 @@ __device__ __forceinline__ uint2 hop_ld_u64(uint32_t addr) {
 #if HOP_MOE_TRIM && !HOP_MOE_WPACK
 #error "HOP_MOE_TRIM requires HOP_MOE_WPACK=1"
 #endif
+// (32-feature W13 split) SWIGLU_W13_SPLIT32: HOP_MOE_TRIM stores each 64-feature
+// W13 piece as its two 4 KB 32-feature halves (features 0..31, 32..63); read
+// them as two 32-feature items with the existing 4 KB wblkt boxes and the
+// masked hop_mx_gemm_v2<..., PAD_M_MASK, 0>. 0 (default): off; 1: adaptive
+// (the swiglu queue's predicate); 2: forced when HOP_MOE_TRIM/STATIC_HOPPER
+// allow it. SWIGLU_W13_SPLIT32_STATIC: 0 (default) claims split W13 items from
+// the existing W13 ticket; 1 assigns them statically by CTA rank.
+#ifndef SWIGLU_W13_SPLIT32
+#define SWIGLU_W13_SPLIT32 0
+#endif
+#ifndef SWIGLU_W13_SPLIT32_STATIC
+#define SWIGLU_W13_SPLIT32_STATIC 0
+#endif
 template <int MT>
 __device__ __forceinline__ void hop_mx_gemm(float (&acc)[MT][4], uint32_t waddr,
                                             uint32_t sfa_chunk, uint32_t baddr,
@@ -1515,6 +1528,9 @@ struct TileJob {
   int natoms;        // kind 1: weight pieces of the job
   int trim_last = 0; // (DSV41_SWIGLU_I_TRUE) W13 item whose padded rows are skipped
 #if HOP_MOE_TRIM
+#if SWIGLU_W13_SPLIT32
+  int wsub = -1; // >= 0: 32-feature sub-piece (4 KB box at row wsub*64 of the piece)
+#endif
   CUtensorMap const *wtrim = nullptr, *wtrim2 = nullptr; // trimmed W13 maps (4 KB pieces)
 #endif
   CUtensorMap const *wmap2;  // kind 1: the weight, two pieces per box
@@ -1576,7 +1592,14 @@ __device__ __forceinline__ void load_job(TileJob const &j,
       int const na = (j.natoms - 2 * s < 2) ? j.natoms - 2 * s
                                             : 2; // weight pieces in this stage
 #if HOP_MOE_TRIM
+#if SWIGLU_W13_SPLIT32
+      bool const wsplit = j.wsub >= 0;
+      bool const wtrim = (wsplit || j.trim_last) && j.wtrim != nullptr;
+      int const wrow = wsplit ? j.wsub * 64 : 0; // box row coordinate of the 4 KB half
+#else
       bool const wtrim = j.trim_last && j.wtrim != nullptr;
+      int const wrow = 0;
+#endif
       int const pbytes = wtrim ? 4096 : PIECE_BYTES;
       CUtensorMap const *const wmI =
           wtrim ? j.wtrim : (na == 2 ? j.wmap2 : j.wmap);
@@ -1584,13 +1607,14 @@ __device__ __forceinline__ void load_job(TileJob const &j,
           wtrim ? j.wtrim2 : j.wmap2;
 #else
       int const pbytes = PIECE_BYTES;
+      int const wrow = 0;
       CUtensorMap const *const wmI = na == 2 ? j.wmap2 : j.wmap;
 #endif
       mbar_expect(full, na * (pbytes + (WSF ? SF_CHUNK : 0) + TW * 128));
       uint32_t const sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK;
       if (na == 2) {
 #if HOP_MOE_TRIM
-        tma3(wm2, full, dst, 0, 0, j.tile0 + 2 * s, EVICT_FIRST);
+        tma3(wm2, full, dst, 0, wrow, j.tile0 + 2 * s, EVICT_FIRST);
 #else
         tma3(j.wmap2, full, dst, 0, 0, j.tile0 + 2 * s, EVICT_FIRST);
 #endif
@@ -1598,7 +1622,7 @@ __device__ __forceinline__ void load_job(TileJob const &j,
           tma3(j.sfmap2, full, sf_dst, 0, 0, j.chunk0 + 2 * s, EVICT_FIRST);
         }
       } else {
-        tma3(wmI, full, dst, 0, 0, j.tile0 + 2 * s, EVICT_FIRST);
+        tma3(wmI, full, dst, 0, wrow, j.tile0 + 2 * s, EVICT_FIRST);
         if constexpr (WSF) {
           tma3(j.sfmap, full, sf_dst, 0, 0, j.chunk0 + 2 * s, EVICT_FIRST);
         }
@@ -1864,8 +1888,28 @@ __device__ __forceinline__ int
       uint32_t const sfb = base + HOP_ZQ_OFF + (j.k0 + atom) * SF_CHUNK;
 #if HOP_MOE_TRIM
       // compact layout: W13 m-order [gate0,up0,gate1,up1,...]; the M half is
-      // mh*1024 and each m tile is 2048 B; the trimmed last item's piece is
-      // 4096 B (4 valid m tiles) instead of 8192 B.
+      // mh*1024 and each m tile is 2048 B. A 32-feature sub-item (j.wsub >= 0)
+      // is the 4 KB half of the piece at row wsub*64: at*4096 in the stage,
+      // same mh*1024/m*2048 fragment addressing, and its scale rows are the
+      // chunk row blocks mh + 2*wsub (sfa + 4*wsub); the trimmed last item is
+      // the same 4 KB layout with wsub=0.
+#if SWIGLU_W13_SPLIT32
+      bool const split = j.wsub >= 0;
+      bool const use32 = split || j.trim_last;
+      uint32_t const waddr = base + st * FSTAGE +
+                             (uint32_t)(at * (use32 ? 4096u : 8192u)) +
+                             (uint32_t)(mh * 1024);
+      uint32_t const sfa_j = sfa + (uint32_t)(split ? j.wsub * 4 : 0);
+      if constexpr (TRIM) {
+        if (use32) {
+          hop_mx_gemm_v2<4, 4, (uint32_t)TRIM_M_MASK, 0>(acc, waddr, sfa_j, baddr, sfb);
+        } else {
+          hop_mx_gemm_v2<4, 4, 0xFu, 0>(acc, waddr, sfa_j, baddr, sfb);
+        }
+      } else {
+        hop_mx_gemm_v2<4, 4, 0xFu, 0>(acc, waddr, sfa_j, baddr, sfb);
+      }
+#else
       uint32_t const waddr = base + st * FSTAGE +
                              (uint32_t)(j.trim_last ? at * 4096u : at * 8192u) +
                              (uint32_t)(mh * 1024);
@@ -1878,6 +1922,7 @@ __device__ __forceinline__ int
       } else {
         hop_mx_gemm_v2<4, 4, 0xFu, 0>(acc, waddr, sfa, baddr, sfb);
       }
+#endif
 #else
       uint32_t const waddr = base + st * FSTAGE + (uint32_t)at * 8192u +
                              (uint32_t)(mh * 4096); // packed MXFP4 piece, M half

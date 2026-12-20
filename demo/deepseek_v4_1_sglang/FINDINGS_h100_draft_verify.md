@@ -397,3 +397,13 @@ Negative results in round 7:
   - `04_draft_head_xq_y.patch` (env `DSV41_DRAFT_HEAD_XQ_Y=2/5/10`, bit-exact split of draft moe2 head hx_q act_quant columns, expected 0..−2 us/block)
   - NOTES.md with fresh env-only bit-exact recommendations: `DSV41_MOE_GATE_ROWS=64` (draft gate 128→64 rows, −2..−5 us/block), `DSV41_HC_MIX_GRID=2:32:1` (0..−12 us/block), `DSV41_MOE_XQ_Y=2`; draft nsys timeline: writer 14.9us + reset 1.9us; 6-stage chain ~390us (attn 59-70, moe0 76-83, attn1 68, moe1 78-80, attn2 68, moe2 125-126); markov 6us cache hits / 28-40us misses; pv_tail 9-12us.
   - NOT yet GPU tested; next session apply combined/test fixes first.
+
+## 2026-12-20 round 11: opt71/72 negative; **opt73 W13 split32 NEW BEST 5.9081 ms / 742.0 tok/s**
+
+- opt71 (opt62 + struct-next `struct_next_tp_qkv_shard.patch`, `DSV41_TP_SHARD_QKV=1`, fresh r66): bit-exact (spec + 8425 dumps same), but **mean 7.1044 / median 7.1008 ms / 617.4 tok/s** (+1.16 ms regression) — cross-rank gather/poll waits dominate; reverted.
+- opt72 (opt62 + attn-next `01_pdl_prefill_first.patch`, `DSV41_PDL_PREFILL_FIRST=1`, fresh r67): bit-exact, but mean 6.0825 / median 6.0835 / 720.7 tok/s (+141 us); reverted.
+- **opt73 ACCEPTED (NEW BEST)**: opt62 + w13-claim-next `01_w13_split32_rebased.patch` + env `DSV41_SWIGLU_W13_SPLIT32=1` (fresh cache r68): bit-exact full gates passed (`spec_blocks`/`spec_output_ids` True, 8425 dump md5 identical).
+  - opt73: mean **5.9173 ms** / median **5.8862 ms** / **740.6 tok/s** (per-block log 5.92)
+  - repeat opt73b cached: mean **5.9081 ms** / median **5.8924 ms** / **742.0 tok/s**
+  - vs opt62 mean 5.9416 / median 5.9393 / 737.5: ~−24..−33 us mean, ~−47..−53 us median, +3..5 tok/s.
+  - Commit code+FINDINGS next.

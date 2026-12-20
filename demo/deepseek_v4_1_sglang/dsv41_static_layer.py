@@ -1456,6 +1456,16 @@ class StaticMoE(MhcMixin):
         # W2 tiles are claimed one tile at a time; bit-identical, 0/absent = shipped coarse entries.
         if os.environ.get("DSV41_SWIGLU_COARSE_TAIL_TILES", "0") not in ("", "0"):
             flags.append(f"-DSWIGLU_COARSE_TAIL_TILES={int(os.environ['DSV41_SWIGLU_COARSE_TAIL_TILES'])}")
+        # (w13_split32) 32-feature W13 claim granularity (tasks/swiglu_moe_experts.cuh SWIGLU_W13_SPLIT32 and
+        # runtime.cuh): DSV41_SWIGLU_W13_SPLIT32=1 enables the adaptive split (2 forces it on when the layout
+        # allows); DSV41_SWIGLU_W13_SPLIT32_STATIC=1 assigns the split W13 items statically by CTA rank instead
+        # of the W13 ticket. Same features, tiles and arithmetic: bit-identical.
+        _w13s = os.environ.get("DSV41_SWIGLU_W13_SPLIT32", "0")
+        if _w13s not in ("", "0"):
+            flags.append(f"-DSWIGLU_W13_SPLIT32={int(_w13s)}")
+        _w13st = os.environ.get("DSV41_SWIGLU_W13_SPLIT32_STATIC", "0")
+        if _w13st not in ("", "0"):
+            flags.append(f"-DSWIGLU_W13_SPLIT32_STATIC={int(_w13st)}")
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the
         # kernel always runs its TP start barrier). The serving build resets only 3 buffers per launch and leaves the
         # 7 by_reader ones to their readers, so whatever the harness wrote into them is consumed once.

@@ -67,6 +67,22 @@
 #define SWIGLU_COARSE_TAIL_TILES 0
 #endif
 
+#ifndef SWIGLU_W13_SPLIT32
+// (w13_split32) 32-feature W13 claim granularity: HOP_MOE_TRIM already stores
+// each 64-feature W13 piece as its two 4 KB 32-feature halves; read them as
+// separate items (MT13_SPLIT per expert). 0 = off (default), 1 = adaptive
+// (9*n_live <= grid or 5*n_live > grid), 2 = forced on when the layout allows.
+// Same feature rows, weights, scales, K order and epilogue arithmetic; only
+// the item granularity and which CTA serves each item change: bit-identical.
+#define SWIGLU_W13_SPLIT32 0
+#endif
+#ifndef SWIGLU_W13_SPLIT32_STATIC
+// 0 (default): split W13 items come from the existing W13 ticket (stage1
+// spread), like the 64-feature items; 1: assign them statically by CTA rank
+// (no W13 atomic, balanced contiguous blocks). Same items, same arithmetic.
+#define SWIGLU_W13_SPLIT32_STATIC 0
+#endif
+
 // (13.ar.186) the marks phase_switch hands back to the phase print. Defined here rather than beside the other
 // timing macros because the call site reads it, and a macro defined below its use is an error in this ebuild.
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
@@ -353,6 +369,13 @@ struct Slots : ExpertSlots<HQ_,
                 "K32-aligned remainder in the last W13 item");
   static_assert(!PAD_SKIP || (I_TRUE > ((I_ + 127) / 128 - 1) * 128),
                 "swiglu_moe_experts: DSV41_SWIGLU_I_TRUE must not empty a W2 K atom");
+#if HOP_MOE_TRIM && SWIGLU_W13_SPLIT32
+  // (32-feature W13 split) items per expert when the 64-feature pieces are
+  // read as their two 4 KB 32-feature halves (HOP_MOE_TRIM layout/maps).
+  static constexpr int MT13_SPLIT = (I_TRUE + 31) / 32;
+  static_assert(!PAD_SKIP || MT13_SPLIT == 2 * MT13 - 1,
+                "swiglu_moe_experts: W13 split32 needs the 32-feature padded last item");
+#endif
 #if HOP_MOE_TRIM
   static constexpr int W13_TRIM_ROWS = I_TRUE - (MT13 - 1) * 64;
   static constexpr int W2_TRIM_CHUNKS = (I_TRUE - (((I_ + 127) / 128) - 1) * 128) / 32;
@@ -568,7 +591,8 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
                                             int slot,
                                             int ex,
                                             int ot,
-                                            int &chk WS_PARAM) {
+                                            int &chk,
+                                            int nchq WS_PARAM) {
   constexpr int KT2 = RES::KT2, NST = RES::NST2;
   constexpr bool PIPE = RES::MEGA_GEMM2_PIPE;
   constexpr bool WEIGHTS = !PIPE || LOADER == 0;
@@ -621,7 +645,7 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
 #ifdef WS_ON
           unsigned long long const ws_t_ = __ws ? gtime() : 0; // wait-split: the slot's rows (h_q) counted
 #endif
-          cnt_wait(g.cnt + RES::CHQ + slot, RES::MT13);
+          cnt_wait(g.cnt + RES::CHQ + slot, nchq);
 #ifdef WS_ON
           WS_SET(0, true, __ws[0] + gtime() - ws_t_)
 #endif
@@ -1092,9 +1116,15 @@ __device__ __forceinline__ void tma_prefetch3(void const *d, int c0, int c1, int
 // the weights and scale chunks of a W13 item's stages s >= SMAX (the loaders arm the first SMAX stages of an item at
 // once): load_job's maps and coordinates for a kind 1 job (runtime.cuh). One stage a thread.
 template <class RES>
-__device__ __forceinline__ void prefetch_w13_weights(Maps const &maps, int ex, int mt) {
+__device__ __forceinline__ void prefetch_w13_weights(Maps const &maps, int ex, int mt, bool split) {
   constexpr int KT_LAT = RES::KT_LAT;
-  int const tile0 = ex * (RES::MT13 * KT_LAT) + mt * KT_LAT;
+#if HOP_MOE_TRIM && SWIGLU_W13_SPLIT32
+  int const phys = split ? (mt >> 1) : mt, sub = split ? (mt & 1) : 0;
+#else
+  int const phys = mt, sub = 0;
+  (void)split;
+#endif
+  int const tile0 = ex * (RES::MT13 * KT_LAT) + phys * KT_LAT;
 #if STATIC_HOPPER
   // Hopper's epilogue is warps 2 and 5 (64 threads): compact index 0..63
   int const pe = ((threadIdx.x >> 5) == 2 ? (int)(threadIdx.x & 31)
@@ -1109,7 +1139,13 @@ __device__ __forceinline__ void prefetch_w13_weights(Maps const &maps, int ex, i
       continue;
     }
     int const na = min(2, KT_LAT - 2 * s);
+#if HOP_MOE_TRIM && SWIGLU_W13_SPLIT32
+    tma_prefetch3(&maps.m[na == 2 ? (split ? RES::W13TX2 : RES::W13X2)
+                                  : (split ? RES::W13T : RES::W13)],
+                  0, sub * 64, tile0 + 2 * s);
+#else
     tma_prefetch3(&maps.m[na == 2 ? RES::W13X2 : RES::W13], 0, 0, tile0 + 2 * s);
+#endif
     tma_prefetch3(&maps.m[na == 2 ? RES::W13SFX2 : RES::W13SF], 0, 0, tile0 + 2 * s);
   }
 }
@@ -1179,7 +1215,30 @@ __device__ __forceinline__ void run_dynamic(G const &g,
   // the queue (moe_experts.cuh): W13 items, then W2 tiles n2 = slots x OT2 in
   // 2-tile entries, the last t1 = min(the tiles after the first ~4/5 of the
   // slots, NSM) in 1-tile entries
-  int const n_live = s_ints[1], n13 = n_live * MT13, n2 = n_live * OT2;
+  int const n_live = s_ints[1];
+#if HOP_MOE_TRIM && SWIGLU_W13_SPLIT32
+  // (32-feature W13 split) HOP_MOE_TRIM's compact layout stores each 64-feature
+  // W13 piece as its two 32-feature halves in the two 4 KB row halves; read as
+  // 32-feature items (MT13_SPLIT per expert, 4 issuer warps at MT = 2 each)
+  // when that shortens the per-CTA W13 critical path: n_live*MT13_SPLIT <= the
+  // grid (one split item a CTA) or n_live*MT13 > the grid (the 64-feature items
+  // need two a CTA). In between (one 64-feature item a CTA) the 64-feature item
+  // is the shorter path and the split is off. Uniform across the CTA (s_ints[1]).
+  bool const split =
+      (STATIC_HOPPER != 0) && (SWIGLU_STAGE1_SPREAD != 0) &&
+      (SWIGLU_STAGE2_TICKET != 0) && !RES::MEGA_ROUTE && RES::PAD_SKIP &&
+#if SWIGLU_W13_SPLIT32 >= 2
+      true;
+#else
+      (n_live * RES::MT13_SPLIT <= (int)gridDim.x ||
+       n_live * MT13 > (int)gridDim.x);
+#endif
+  int const mt_items = split ? RES::MT13_SPLIT : MT13;
+#else
+  constexpr bool split = false;
+  constexpr int mt_items = MT13;
+#endif
+  int const n13 = n_live * mt_items, n2 = n_live * OT2;
 #if defined(STATIC_SWIGLU_FINE) && STATIC_SWIGLU_FINE
   // (DSV41) Every W2 entry carries ONE output tile: the tail's scheduling
   // quantum drops from 2 tiles (~2 x 19 us) to 1 (~19 us). The set of tiles
@@ -1296,8 +1355,8 @@ __device__ __forceinline__ void run_dynamic(G const &g,
   auto entry_of = [&](int idx, QueueEntry &e) {
     if (idx < n13) {
       e.kind = QE_W13;
-      e.a = idx / MT13;
-      e.b = idx % MT13;
+      e.a = idx / mt_items;
+      e.b = idx % mt_items;
       return;
     }
     if constexpr (RES::MEGA_ROUTE) {
@@ -1353,12 +1412,23 @@ __device__ __forceinline__ void run_dynamic(G const &g,
     j.sfmap2 = &maps.m[RES::W13SFX2];
     j.amap = &maps.m[RES::ZQ];
     j.amap2 = &maps.m[RES::ZQ_KT];
-    j.tile0 = j.chunk0 = ex * (MT13 * KT_LAT) + e.b * KT_LAT;
-    j.trim_last = (RES::PAD_SKIP && e.b == MT13 - 1) ? 1 : 0;
-#if HOP_MOE_TRIM
-    j.wtrim = &maps.m[RES::W13T];
-    j.wtrim2 = &maps.m[RES::W13TX2];
+#if HOP_MOE_TRIM && SWIGLU_W13_SPLIT32
+    if (split) {
+      int const phys = e.b >> 1, sub = e.b & 1;
+      j.tile0 = j.chunk0 = ex * (MT13 * KT_LAT) + phys * KT_LAT;
+      j.wsub = sub;
+      j.wtrim = &maps.m[RES::W13T];
+      j.wtrim2 = &maps.m[RES::W13TX2];
+    } else
 #endif
+    {
+      j.tile0 = j.chunk0 = ex * (MT13 * KT_LAT) + e.b * KT_LAT;
+      j.trim_last = (RES::PAD_SKIP && e.b == MT13 - 1) ? 1 : 0;
+#if HOP_MOE_TRIM
+      j.wtrim = &maps.m[RES::W13T];
+      j.wtrim2 = &maps.m[RES::W13TX2];
+#endif
+    }
   };
   if (warp == 0) {
     if (lane == 0) {
@@ -1419,7 +1489,26 @@ __device__ __forceinline__ void run_dynamic(G const &g,
       // [idx2_lo, idx2_hi). The claim is warp 0 lane 0's (this thread), a relaxed atomic on the node's W2NEXT word.
       int idx2 = idx2_lo;
       bool w13_open = served; // a CTA past the cap (or skipped) serves nothing and makes no claim
+#if SWIGLU_W13_SPLIT32 && SWIGLU_W13_SPLIT32_STATIC
+      // (32-feature W13 split, static assignment) the split W13 entries are
+      // assigned statically to the CTAs, rank order: balanced (each CTA
+      // floor/ceil n13/ncta_s items), deterministic, no atomic claim; the W2
+      // entries still come from the stage-2 ticket. The W13 ticket path below
+      // is used when SWIGLU_W13_SPLIT32_STATIC=0.
+      int const i13_lo = split ? (served ? (int)((long long)rank * n13 / ncta_s) : n13) : 0;
+      int const i13_hi = split ? (served ? (int)((long long)(rank + 1) * n13 / ncta_s) : n13) : 0;
+      int i13 = i13_lo;
+#endif
       auto take = [&](QueueEntry &o) {
+#if SWIGLU_W13_SPLIT32 && SWIGLU_W13_SPLIT32_STATIC
+        if (split) {
+          if (i13 < i13_hi) {
+            entry_of(i13, o);
+            i13++;
+            return;
+          }
+        } else
+#endif
         if (w13_open) {
           int const i = (int)atom_inc_lane0(g.cnt + RES::W2NEXT);
           if (i < n13) {
@@ -1499,7 +1588,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #ifdef WS_ON
             unsigned long long const ws_t_ = __ws ? gtime() : 0; // wait-split: a second-stage load (both waits + its issues)
 #endif
-            load_w2_job<RES, 0>(maps, g, base, gl, slot, ex, ot0 + i, chk WS_ARG(__ws + 24));
+            load_w2_job<RES, 0>(maps, g, base, gl, slot, ex, ot0 + i, chk, mt_items WS_ARG(__ws + 24));
 #ifdef WS_ON
             WS_SET(26, true, __ws[26] + gtime() - ws_t_)
 #endif
@@ -1648,7 +1737,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         int const slot = e.a / OT2, ex = eid_s[slot], ot0 = e.a - slot * OT2;
         for (int i = 0; i < e.b; i++) {
           if (lane == 0) {
-            load_w2_job<RES, 1>(maps, g, base, gl, slot, ex, ot0 + i, chk7 WS_ARG(__ws + 8));
+            load_w2_job<RES, 1>(maps, g, base, gl, slot, ex, ot0 + i, chk7, mt_items WS_ARG(__ws + 8));
           } else {
             gl += RES::NST2;
           }
@@ -1792,7 +1881,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         wtt0 += e.b;
       } else { // W13: rows 0..63 gate, 64..127 up of features [64 m, 64 m + 64)
 #if SWIGLU_W_L2_PREFETCH
-        prefetch_w13_weights<RES>(maps, eid_s[e.a], e.b); // (expert L2 prefetch)
+        prefetch_w13_weights<RES>(maps, eid_s[e.a], e.b, split); // (expert L2 prefetch)
 #endif
         int const slot = e.a, mt = e.b,
                   a = ACC_STAGES == 4 ? (wtt0 & 3) : acc_slot(wtt0),
@@ -1801,16 +1890,19 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #if STATIC_HOPPER
         static_assert(!RES::MEGA_ROUTE && !RES::MEGA_W13_PACK,
                       "Hopper swiglu epilogue: packed/ordered W13 is not ported");
+        bool const active = !split || etid < 32; // split: only warp 2 (features 0..31 of the 32-feature item)
         hop_wait_acc_full(a, par);
+        if (active) {
 #pragma unroll 1
-        for (int rr = 0; rr < 2; rr++) {
-          int const r = etid + rr * 64;
-          hop_read_acc_row(a, r, v); // v[t >= T] = 0 (drain_acc/hop_read_acc_row)
-          uint32_t const p =
-              base + Smem<RES>::OFF_ACC +
-              (uint32_t)(r * Smem<RES>::ACC_LD * 4);
-          hop_st_f4(p, v[0], v[1], v[2], v[3]);
-          hop_st_f4(p + 16u, v[4], v[5], v[6], v[7]);
+          for (int rr = 0; rr < 2; rr++) {
+            int const r = etid + rr * 64;
+            hop_read_acc_row(a, r, v); // v[t >= T] = 0 (drain_acc/hop_read_acc_row)
+            uint32_t const p =
+                base + Smem<RES>::OFF_ACC +
+                (uint32_t)(r * Smem<RES>::ACC_LD * 4);
+            hop_st_f4(p, v[0], v[1], v[2], v[3]);
+            hop_st_f4(p + 16u, v[4], v[5], v[6], v[7]);
+          }
         }
         hop_arrive_acc_empty2(a);
         int const physical_row = etid; // 0..63: this thread's gate row / feature
@@ -1845,8 +1937,9 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         // every thread's h_q / scale global stores before thread 64's release.
         // Quantization keeps contiguous feature groups across warp lanes.
         int const row = physical_row;
-        if (row < 64) { // a warp's 32 lanes: one 32-feature group of h
-          int const f = mt * 64 + row, kt2 = f >> 7, kb = (f >> 5) & 3;
+        bool const qactive = row < 64 && (!split || row < 32);
+        if (qactive) { // a warp's 32 lanes: one 32-feature group of h
+          int const f = mt * (split ? 32 : 64) + row, kt2 = f >> 7, kb = (f >> 5) & 3;
           // 8 tokens at a time (the registers of 8; T = 8: once, t0 = 0)
           auto quant8 = [&](int t0) {
 #if STATIC_HOPPER
@@ -1942,6 +2035,20 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                                  (tt % 32) * 16 + 4 * (tt / 32) + kb] =
                     (uint8_t)sf;
               }
+#if HOP_MOE_TRIM && SWIGLU_W13_SPLIT32
+              if (split && mt == RES::MT13_SPLIT - 1) {
+                // (32-feature split) the zero-padded half of the old last 64-feature item (features I_TRUE..I-1): the same
+                // 0 bytes and scale xq_exponent(0)+127 the 64-feature epilogue wrote, so h_q / h_q_scales are byte-equal.
+                int const fp = f + 32, kt2p = fp >> 7, kbp = (fp >> 5) & 3;
+                buf_at<uint8_t>(g, RES::HQ)[((size_t)slot * TW + tt) * IRP + fp] = 0;
+                if (lane == 0) {
+                  buf_at<uint8_t>(
+                      g, RES::HSF)[((size_t)slot * KT2 + kt2p) * SF_CHUNK +
+                                   (tt % 32) * 16 + 4 * (tt / 32) + kbp] =
+                      (uint8_t)(xq_exponent(0.0f) + 127);
+                }
+              }
+#endif
             }
 #else
             float h[8], am[8];
