@@ -462,3 +462,9 @@ Negative results in round 7:
   - repeat opt99b cached: mean **5.8419** / median **5.8376** ms / **750.1 tok/s**
   - bit-exact full gates pass (spec + 8425 dumps identical)
   - vs opt95 (5.8859/744.5): mean −37.8..−44.0 us, +5.6 tok/s; vs opt62 (5.9416/737.5): mean ~−100 us, +12.6 tok/s.
+
+### Round 12 addendum 2: opt100/101 negative/neutral; final best opt99 config
+
+- opt100 (opt99 + `DSV41_MOE_STATIC_FLAGS="-DSUM_STORE_PREPOLL=1"`, fresh r89): bit-exact, mean 5.8572 / median 5.8482 ms / 748.2 tok/s; slower than opt99, reject.
+- opt101 (opt99 + drf-sched10 `03_draft_prefetch.patch`, `DSV41_DRAFT_ATTN_PREFETCH_WKV=1`, fresh r90): bit-exact, mean 5.8450 / median 5.8365 / 749.8 tok/s; tied with opt99 within noise, patch reverted.
+- **Final best config: opt99/99b = code `0ac314a` + env `DSV41_DIRECT_ARGMAX=1 DSV41_STATIC_PREFETCH_MB=10`** (plus opt77 env: `SWIGLU_COARSE=4 DSV41_SWIGLU_COARSE_TAIL_TILES=132 DSV41_SWIGLU_W13_SPLIT32=1 DSV41_MOE_GATE_ROWS=64`), profile mean 5.8419–5.8481 ms / median 5.8368–5.8376 ms / 749.5–750.1 tok/s, bit-exact full gates + 80-block non-audit passed (opt77_s80). Code tree clean at 0ac314a.
