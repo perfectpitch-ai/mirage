@@ -468,3 +468,5 @@ Negative results in round 7:
 - opt100 (opt99 + `DSV41_MOE_STATIC_FLAGS="-DSUM_STORE_PREPOLL=1"`, fresh r89): bit-exact, mean 5.8572 / median 5.8482 ms / 748.2 tok/s; slower than opt99, reject.
 - opt101 (opt99 + drf-sched10 `03_draft_prefetch.patch`, `DSV41_DRAFT_ATTN_PREFETCH_WKV=1`, fresh r90): bit-exact, mean 5.8450 / median 5.8365 / 749.8 tok/s; tied with opt99 within noise, patch reverted.
 - **Final best config: opt99/99b = code `0ac314a` + env `DSV41_DIRECT_ARGMAX=1 DSV41_STATIC_PREFETCH_MB=10`** (plus opt77 env: `SWIGLU_COARSE=4 DSV41_SWIGLU_COARSE_TAIL_TILES=132 DSV41_SWIGLU_W13_SPLIT32=1 DSV41_MOE_GATE_ROWS=64`), profile mean 5.8419–5.8481 ms / median 5.8368–5.8376 ms / 749.5–750.1 tok/s, bit-exact full gates + 80-block non-audit passed (opt77_s80). Code tree clean at 0ac314a.
+
+- opt99_s80 (final opt99 env, SPEC=80 WARM=4 cached r88): emitted exactly **354 tokens** with long-sequence prefix matching opt62/opt77; per-block log **5.87 ms**; 80-block non-audit validation passed. Strict80 audit not rerun on final config yet.
