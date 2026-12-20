@@ -470,3 +470,22 @@ Negative results in round 7:
 - **Final best config: opt99/99b = code `0ac314a` + env `DSV41_DIRECT_ARGMAX=1 DSV41_STATIC_PREFETCH_MB=10`** (plus opt77 env: `SWIGLU_COARSE=4 DSV41_SWIGLU_COARSE_TAIL_TILES=132 DSV41_SWIGLU_W13_SPLIT32=1 DSV41_MOE_GATE_ROWS=64`), profile mean 5.8419–5.8481 ms / median 5.8368–5.8376 ms / 749.5–750.1 tok/s, bit-exact full gates + 80-block non-audit passed (opt77_s80). Code tree clean at 0ac314a.
 
 - opt99_s80 (final opt99 env, SPEC=80 WARM=4 cached r88): emitted exactly **354 tokens** with long-sequence prefix matching opt62/opt77; per-block log **5.87 ms**; 80-block non-audit validation passed. Strict80 audit not rerun on final config yet.
+
+## 2026-12-20/21 round 13: opt112/112b W13 SPLIT32=2 forced — BIG WIN mean 5.636 ms / 777.7 tok/s
+
+- Negative follow-ups (all reverted/not committed, bit-exact unless noted):
+  - opt104 MoE hc_mix TP8 shard (`DSV41_TP_SHARD_MOE=1`): 5.8801/5.8607 ms (+32-38us).
+  - opt105/105b verify spin-wait + post hot-launch / spin-wait alone: 5.8517 / 5.8618 ms.
+  - opt106 `INDEXER_CHUNKS=10`: attn20 dynamic smem static_assert compile fail.
+  - opt107 attn-deep10 candidate-mask-aware indexer_topk (after fixing CANDI static_assert slot/IT_CSRC_SPLIT compile guards): bit-exact but 5.8630/5.8691 ms.
+  - opt108 moe-deep10 MoE router gate TP8 shard (`DSV41_MOE_GATE_SHARD=1`, after constexpr exchange_offset fix): bit-exact but 5.9576/5.9599 ms.
+  - opt109 drf-fuse10 tail-verify default-edge merge: bit-exact but median 5.8669, elapsed 142.1ms (~+33us), first block timing artifact.
+  - opt110 host-next10 reset split late: hung at block 2 (killed), reverted.
+  - opt111 drf-head-next10 isolated direct-bf16: bit-exact but 5.8732/5.8716 ms.
+- **opt112 / opt112b ACCEPTED — NEW BEST**: opt99 config with `DSV41_SWIGLU_W13_SPLIT32=2` (force split32 for all layers/draft) instead of adaptive `=1`:
+  - opt112: mean **5.6370** / median **5.6381** ms / **777.3 tok/s**, elapsed 0.1364s
+  - repeat opt112b cached (r98): mean **5.6339** / median **5.6380** ms / **777.7 tok/s**, elapsed 0.1363s
+  - bit-exact full gates pass: spec_blocks/output_ids True, 8425 dump md5 identical.
+  - vs opt99 (5.8419-5.8481 ms / 750.1 tok/s): **mean −205..−214 us, +27 tok/s**; vs opt62 (5.9416/737.5): **−308 us, +40 tok/s**.
+  - Why: adaptive predicate (u<=14 or u>=27) left real target/draft MoE layers in the 15..26 band unsplit; forcing split32 all layers balances W13 work/claims.
+  - Best code remains clean 0ac314a + env: SWIGLU_COARSE=4, W13_SPLIT32=2, tail=132, MOE_GATE_ROWS=64, DIRECT_ARGMAX=1, STATIC_PREFETCH_MB=10 (+ base opt62 env).
