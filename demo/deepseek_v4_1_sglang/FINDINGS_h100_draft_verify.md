@@ -705,3 +705,6 @@ Negative results in round 7:
   - opt185b repeat cached: bit-exact spec + 8425 dumps, mean **5.3365** / median **5.3262** / **820.4 tok/s**, elapsed 0.1292s
   - vs opt182/182b avg 5.3438 mean / 5.3287 median, 819.7 tok/s: mean avg −14.2 us, median avg −2.7 us, +1.7 tok/s; vs opt62 5.9416/737.5: −606 us, +83.6 tok/s.
 - Best env now opt185: opt159 small arms + tilemajor W8/BF16 + indexer prelude schedule + `INDEXER_Q_SPLIT=8` + EXTRA ALL_LOADS=1, MB=0.
+
+- opt186 (vfy-moe17 `03_hop_moe_hsf_compact_v2.patch` after fixing SB_STEP placement and 128-B TMA slots, `DSV41_HOP_MOE_HSF_COMPACT=1` on opt185): bit-exact spec, 5.3394 / 5.3319 / 820.3; slightly slower than opt185 avg 5.3296/5.3260, not adopted.
+- opt185_s80 (final opt185 config, SPEC=80 cached r146): emitted **354 tokens**, 355-entry output ids identical to opt132_s80; per-block log **5.33 ms**; 80-block non-audit validation passed. Tree clean at 64dcc1b.
