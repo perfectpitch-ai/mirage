@@ -503,3 +503,13 @@ Negative results in round 7:
 - opt116 (opt112 config + `DSV41_STATIC_PLAN_REBALANCE=after`, fresh cache r102): bit-exact (spec + 8425 dumps), mean **5.6292** / median **5.6331** / 778.0 tok/s; repeat opt116b cached: mean **5.6326** / median **5.6341** / 777.9 tok/s. Small repeatable improvement (~3–5 us vs opt112b 5.6339/5.6380); keep (env default off, no effect unless enabled).
 
 - opt116_s80 (opt116 final config, SPEC=80 WARM=4 cached r102): emitted exactly **354 tokens** with matching long prefix; per-block log **5.65 ms**; 80-block non-audit validation passed.
+
+### Round 13 addendum 3: opt117 negative; opt118 noise; **opt119/119b NEW BEST 5.610 ms / 780.5 tok/s**
+
+- opt117 (`DSV41_MARKOV_JACOBI=1`): bit-exact but mean 5.7799 / median 5.8108 ms / 757.4 tok/s; reject.
+- opt118 (`EXTRA="-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSA_FP4_RAW_PIPE=1"`, fresh r103): first run 5.6159/5.6182 / 780.1 tok/s, but repeat opt118b 5.6383/5.6318 / 777.1; not reproducible, not adopted.
+- **opt119/119b ACCEPTED (NEW BEST)**: opt116 config + `EXTRA="-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSA_NO_PF_WIN=1 -DSA_NO_PF_CK=1"` (drops sparse window/compressed L2 prefetch hints; fresh cache r104):
+  - opt119: mean **5.6177** / median **5.6275** ms / **780.2 tok/s**
+  - repeat opt119b cached: mean **5.6101** / median **5.6127** ms / **780.5 tok/s**, elapsed 0.1358s
+  - bit-exact full gates pass (spec + 8425 dumps identical)
+  - vs opt116 (5.6292–5.6326 / 778.0): mean −12..−22 us, +2.5 tok/s; vs opt62 (5.9416/737.5): −331 us, +43 tok/s.
