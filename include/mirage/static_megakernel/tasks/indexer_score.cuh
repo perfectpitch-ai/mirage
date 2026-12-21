@@ -61,6 +61,16 @@
 #define IS_EPI_BF16X2 1
 #endif
 
+// (vfy-attn-score-kernel30) IS_CAND_HOIST (default 0): CAND layers (Reindex)
+// load the four blocks' candidate bytes once, as one 4-byte relaxed load,
+// at the top of the half (before the 8-step ks loop) instead of four serial
+// LDG.E.U8 inside the epilogue store branch.  kk/8 = (k1 >> 3) + 4 w + nt is
+// 4-byte aligned (CAP % 32 == 0) and in bounds for the row [T][CAP / 8].  Same
+// bytes, same condition, same -inf store: bit-exact.
+#ifndef IS_CAND_HOIST
+#define IS_CAND_HOIST 0
+#endif
+
 #ifndef IS_FUSED_TOPK
 #define IS_FUSED_TOPK 0
 #endif
@@ -480,6 +490,19 @@ __device__ IS_TASK_INLINE void indexer_score_task(__nv_bfloat16 const *q,
 #endif
 #endif
       int const k1 = k0 + 256 * h;
+#if IS_CAND_HOIST
+      uint32_t candw = 0x01010101u;
+      if constexpr (CAND && (CAP % 32) == 0) {
+        if (g8 == 0) {
+          int const cb0 = (k1 >> 3) + 4 * w; // block of nt 0; nt 1..3 follow
+          // CAND_HOIST: 4-byte load issued before the ks loop (the mma asm is
+          // volatile, so the scheduler keeps it above the first HMMA).
+          asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+                       : "=r"(candw)
+                       : "l"(cand + (size_t)t * (CAP / 8) + cb0));
+        }
+      }
+#endif
 #if HOP_E2M1_PRMT
       // (vopt-attn2) PRMT table constants materialized once per half instead
       // of copied from UR per nt/ks.  (sass-next13) A volatile mov of a
@@ -586,9 +609,19 @@ __device__ IS_TASK_INLINE void indexer_score_task(__nv_bfloat16 const *q,
           if (kk < n) {
             __nv_bfloat162 v = __floats2bfloat162_rn(sum[nt][0], sum[nt][1]);
             if constexpr (CAND) {
+#if IS_CAND_HOIST
+              if constexpr ((CAP % 32) == 0) {
+                if (((candw >> (8 * nt)) & 0xFFu) == 0) {
+                  v = __floats2bfloat162_rn(-INFINITY, -INFINITY);
+                }
+              } else if (cand[(size_t)t * (CAP / 8) + kk / 8] == 0) {
+                v = __floats2bfloat162_rn(-INFINITY, -INFINITY);
+              }
+#else
               if (cand[(size_t)t * (CAP / 8) + kk / 8] == 0) {
                 v = __floats2bfloat162_rn(-INFINITY, -INFINITY);
               }
+#endif
             }
             *reinterpret_cast<__nv_bfloat162 *>(out + (size_t)t * CAP + kk) = v;
           }

@@ -723,3 +723,15 @@ Negative results in round 7:
   - opt194b repeat cached: bit-exact spec + 8425 dumps, mean **5.2940** / median **5.2992** / **827.2 tok/s**, elapsed 0.1281s
   - vs opt185/185b avg 5.3296 mean / 5.3260 median, 821.5 tok/s: mean avg −23.4 us, median avg −24.4 us, +3.8 tok/s; vs opt62 5.9416/737.5: −636 us, +88 tok/s.
 - Remaining round19 candidates in agent queue (not yet tested): MOE_ROWS_POLL env; reset split/small-grid fill; moe-sync CTAPRO_HOIST/PDL_WAIT_LATCH/SWIGLU_FENCE_TRIM/SINGLE_TICKET; sched-pdl PDL_SAFE_FUSED_HC/PDL_WAIT_ONCE; sparse SA_STAGE_COALESCE/PV_FAST/DRY_TAIL_CLEAN; score topk warp hist/cand hoist; sass IT_SEL_SLIM/IS_LDS64; vfy-moe-routed v2; wscale16 fixed; attn ring5 fixed; W13 scale half; 2-CTA topk; indexer chain/QNORM_DEFER/Engram offload schedules; etc.
+
+### Round 19 addendum: opt195-199 — score/topk warp histogram + cand hoist NEW BEST 5.291-5.298 ms / 827-828 tok/s
+
+- opt195 (`DSV41_MOE_STATIC_FLAGS=-DMOE_ROWS_POLL` on opt185): bit-exact, 5.3545/5.3642/817.9; slower, rejected.
+- opt196 (moe-sync patches `CTAPRO_HOIST=1 SWIGLU_FENCE_TRIM=1 SWIGLU_SINGLE_TICKET=1` + `PDL_WAIT_LATCH=1` on opt194): bit-exact, 5.3109/5.3160/825.1; tied with opt194, not adopted as bundle.
+- opt197 (`DSV41_RESET_FILL_GRID=96` on opt194): bit-exact, 5.3318/5.3304/821.3; slower, rejected.
+- opt198 (sparse attention patch `SA_STAGE_COALESCE=1 SA_PV_FAST=1 SA_DRY_TAIL_CLEAN=1` on opt194): bit-exact, 5.3202/5.3226/823.5; neutral/slightly slower, not adopted.
+- **opt199/199c ACCEPTED (NEW BEST)**: vfy-attn-score-kernel30 `01-indexer-topk-warp-hist.patch` + `02-indexer-score-cand-hoist.patch` (`IT_DUMMY_WARP=1 IT_WARP_HIST=1 IS_CAND_HOIST=1` on opt194 config; fresh cache r156):
+  - opt199b: bit-exact spec + 8425 dumps, mean **5.2979** / median **5.2898** / **826.8 tok/s**, elapsed 0.1282s
+  - opt199c repeat cached: bit-exact spec + 8425 dumps, mean **5.2909** / median **5.2852** / **827.9 tok/s**, elapsed 0.1280s
+  - vs opt194/194b avg 5.3062 mean / 5.3016 median, 825.3 tok/s: mean avg −11.8 us, median avg −14.1 us, +2.1 tok/s; vs opt62 5.9416/737.5: −643 µs, +89.4 tok/s.
+- Round19 agents all 30 returned. Other ready not yet tested: reset split post fill, post-dyn single dynamic post graph, W13 scale half, 2-CTA topk, indexer chain / QNORM_DEFER / Engram offload schedules, PDL safe fused+hc/wait once, Markov fast2, draft writer in tail, precompute proj during verify tail, etc.

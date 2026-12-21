@@ -184,13 +184,41 @@ constexpr int IT_KEY_PINF = 0xFFFF; // above every bf16 key (a forced block)
 #define IT_FILL_PIPE 1
 #endif
 
+// (vfy-attn-score-kernel30) IT_DUMMY_WARP (default 0): the low-byte pass gives
+// each warp its own dummy word (hist[256 + warp]) instead of the single
+// hist[256], so the 8 warps' non-matching keys (all but the ~22/159 keys of
+// the prefix bin on L20/L24) no longer serialize on one shared-atomic address.
+// hist[256..257] are overwritten by the bin-selection lane before they are
+// read; hist[258..259] are padding; hist[260..263] are red[0..3], which
+// it_compact's it_scan2 writes before reading.  Histograms are integers: the
+// selected threshold and counts are identical.
+#ifndef IT_DUMMY_WARP
+#define IT_DUMMY_WARP 0
+#endif
+// (vfy-attn-score-kernel30) IT_WARP_HIST (default 0): per-warp private 256-bin
+// histograms for both radix passes.  Eight slabs of 265 ints (bins 0..255,
+// dummy 256, spare 257..264) live at the old hist offset; it_hist_off shifts
+// past them so hist/red/sel/mask keep their relative layout.  265 mod 32 = 9
+// puts the same bin of the 8 warps on 8 distinct banks.  Each pass clears the
+// slabs and reduces them into hist[0..255] (7 shared loads + 7 adds a thread).
+// Exact: the histogram is an integer sum independent of the adding warp; the
+// dummy bins are never read.
+#ifndef IT_WARP_HIST
+#define IT_WARP_HIST 0
+#endif
+
 // one 32-bit word per 32 positions, per thread: a thread owns whole words, so no atomics
 __host__ __device__ constexpr int it_mask_words(int cap) {
   return 256 * (((cap + 255) / 256 + 31) / 32);
 }
+__host__ __device__ constexpr int it_whist_ints() { return 8 * 265; }
 
 __host__ __device__ constexpr int it_hist_off(int cap) {
+#if IT_WARP_HIST
+  return ((cap + cap / 8) * 2 + 15) / 16 * 16 + it_whist_ints() * 4;
+#else
   return ((cap + cap / 8) * 2 + 15) / 16 * 16;
+#endif
 }
 __host__ __device__ constexpr int it_smem(int cap, int ktop) {
   return it_hist_off(cap) + (260 + 16 + ktop) * 4 + it_mask_words(cap) * 4;
@@ -569,7 +597,15 @@ __device__ __forceinline__ void it_hist_add_low(uint32_t hbase, uint32_t key,
   // (hist[256] is overwritten by the bin-selection lane before it is read); an
   // unconditional red.shared.add keeps ptxas from branching (BSSY/BRA/BSYNC)
   // around the warp-aggregated ATOMS.POPC.INC.32.
+#if IT_WARP_HIST
   uint32_t const idx = (key >> 8) == prefix ? (key & 0xFFu) : 256u;
+#elif IT_DUMMY_WARP
+  uint32_t const idx = (key >> 8) == prefix
+                           ? (key & 0xFFu)
+                           : (256u + (uint32_t)(threadIdx.x >> 5));
+#else
+  uint32_t const idx = (key >> 8) == prefix ? (key & 0xFFu) : 256u;
+#endif
   uint32_t const addr = hbase + (idx << 2);
   asm volatile("red.shared.add.u32 [%0], 1;" ::"r"(addr) : "memory");
 }
@@ -584,14 +620,32 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
                                           uint32_t &tk,
                                           int &gt STAGE_STAMP_PARAM) {
   int const tid = threadIdx.x, w = tid >> 5, l = tid & 31;
+#if IT_WARP_HIST
+  int *const whist = hist - it_whist_ints(); // the 8 slabs sit just before hist
+  int *const hbins = whist + w * 265; // this warp's bins (and dummy at 256)
+#else
+  int *const hbins = hist;
+#endif
   uint32_t prefix = 0;
   int need = k;
   gt = 0;
 #pragma unroll 1
   for (int pass = 0; pass < 2; pass++) {
     hist[tid] = 0; // 256 threads, 256 bins
+#if IT_WARP_HIST
+    { // clear the 8 slabs: 530 uint4 with 256 threads (3 predicated stores)
+      uint4 *const wz = reinterpret_cast<uint4 *>(whist);
+#pragma unroll
+      for (int kz = 0; kz < (it_whist_ints() / 4 + 255) / 256; kz++) {
+        int const i = tid + 256 * kz;
+        if (i < it_whist_ints() / 4) {
+          wz[i] = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+    }
+#endif
     __syncthreads();
-    uint32_t const hbase = su32(hist);
+    uint32_t const hbase = su32(hbins);
     (void)hbase;
     // (vopt-attn2) hoist the pass branch outside the scan loops so ptxas
     // specializes pass 0 and pass 1 (with the pass test inside the key loop the
@@ -607,11 +661,11 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
 #pragma unroll
           for (int j = 0; j < 8; j++) {
             uint32_t const key = (wv[j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
-            atomicAdd(&hist[key >> 8], 1);
+            atomicAdd(&hbins[key >> 8], 1);
           }
         }
         for (int i = 8 * nw + tid; i < n; i += 256) {
-          atomicAdd(&hist[keys[i] >> 8], 1);
+          atomicAdd(&hbins[keys[i] >> 8], 1);
         }
       } else {
 #pragma unroll 1
@@ -625,7 +679,7 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
             it_hist_add_low(hbase, key, prefix);
 #else
             if ((key >> 8) == prefix) {
-              atomicAdd(&hist[key & 0xFFu], 1);
+              atomicAdd(&hbins[key & 0xFFu], 1);
             }
 #endif
           }
@@ -636,7 +690,7 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
           it_hist_add_low(hbase, key, prefix);
 #else
           if ((key >> 8) == prefix) {
-            atomicAdd(&hist[key & 0xFFu], 1);
+            atomicAdd(&hbins[key & 0xFFu], 1);
           }
 #endif
         }
@@ -644,7 +698,7 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
     } else {
       if (pass == 0) {
         for (int i = tid; i < n; i += 256) {
-          atomicAdd(&hist[keys[i] >> 8], 1);
+          atomicAdd(&hbins[keys[i] >> 8], 1);
         }
       } else {
         for (int i = tid; i < n; i += 256) {
@@ -653,13 +707,24 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
           it_hist_add_low(hbase, key, prefix);
 #else
           if ((key >> 8) == prefix) {
-            atomicAdd(&hist[key & 0xFFu], 1);
+            atomicAdd(&hbins[key & 0xFFu], 1);
           }
 #endif
         }
       }
     }
     __syncthreads();
+#if IT_WARP_HIST
+    { // reduce the 8 warp slabs into hist[0..255]
+      int s = whist[tid];
+#pragma unroll
+      for (int ww = 1; ww < 8; ww++) {
+        s += whist[ww * 265 + tid];
+      }
+      hist[tid] = s;
+    }
+    __syncthreads();
+#endif
     if (w == 0) { // lane l: bins 255 - 8 l .. 248 - 8 l, from the top
       int cnt[8], s = 0;
 #pragma unroll
