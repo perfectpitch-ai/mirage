@@ -566,3 +566,12 @@ Negative results in round 7:
 - opt133 (opt132 + `-DSA_HEAD_MAX_POLL=1` in EXTRA, fresh r114): bit-exact but mean 5.5510 / median 5.5528 / 789.4 tok/s; slower than opt132b, rejected.
 - opt132_s80 (final opt132 config, SPEC=80 cached r113): emitted **354 tokens** with matching long prefix; per-block log **5.53 ms**; 80-block non-audit validation passed.
 - Final best remains **opt132/132b**: code 24334e0 + env with `EXTRA="-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSA_NO_PF_WIN=1 -DSA_NO_PF_CK=1 -DFP8_FUSED_ACT_PF=0 -DGT_LATE_PREFETCH=0 -DFP8_WEIGHT_L2_PREFETCH=0"`; mean 5.5018–5.5215 ms / median 5.5099–5.5103 / 793.6–796.1 tok/s, bit-exact.
+
+## 2026-12-21 round 15 addendum 2: opt134 STATIC_PREFETCH_MB=9 — NEW BEST 5.487 ms / 798.5 tok/s
+
+- opt134 (opt132 config + `DSV41_STATIC_PREFETCH_MB=9`, fresh cache r115): prefetch list drops from 9.3 MB / 4 ranges (MB=10) to **8.1 MB / 3 ranges** — removes the 4th late-prefetch range (dead/redundant under TP_SHARD, extra L2/bandwidth contention).
+  - opt134: bit-exact (spec + 8425 dump md5 all OK), mean **5.4868** / median **5.4794** ms / **798.5 tok/s**, elapsed 0.1328s, tokens 106
+  - repeat opt134b cached (r115): bit-exact (spec + 8425 dump md5 all OK), mean **5.4981** / median **5.4918** ms / **796.9 tok/s**, elapsed 0.1330s
+  - vs opt132/132b (5.5018–5.5215 / 793.6–796.1): mean −4..−24 us, median −17..−30 us, +1..+3 tok/s.
+- opt134_s80 (final opt134 config, SPEC=80 WARM=4 cached r115): emitted **354 tokens** (355-entry output ids list identical to opt132_s80), per-block log **5.48 ms**; 80-block non-audit validation passed.
+- **Final best: opt134/134b** — code 24334e0 + env `DSV41_STATIC_PREFETCH_MB=9` (rest same as opt132, EXTRA `-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSA_NO_PF_WIN=1 -DSA_NO_PF_CK=1 -DFP8_FUSED_ACT_PF=0 -DGT_LATE_PREFETCH=0 -DFP8_WEIGHT_L2_PREFETCH=0`); mean 5.4868–5.4981 ms / median 5.4794–5.4918 / 796.9–798.5 tok/s, bit-exact.
