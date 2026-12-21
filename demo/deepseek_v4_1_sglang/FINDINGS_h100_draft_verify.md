@@ -619,3 +619,21 @@ Negative results in round 7:
 
 - lastlayer-next: `lastlayer_head_tail.patch` (target head bounded L2 prefetch `DSV41_HEAD_L2_PREFETCH=1 DSV41_GT_L2_PREFETCH_N=8`, expected 3-9 us; `DSV41_QD_TAIL_OVERLAP=1` ~2 us) + `lastlayer_head_argmax.patch` (`DSV41_HEAD_ARGMAX=1` fused gather_f32 argmax + HEAD_GQ=22, removes `_qv_argmax_part/_reduce` ~5.5 us, adjusts logits_am buffer reset to keep 8425 dump gate unchanged).
 - sync-post-next: `01_reset_active_draft.patch` (`DSV41_RESET_ACTIVE_DRAFT=1`, trims draft reset exchange to active set, expected 3.5-5 us); `02_writer_wkv_rows64.patch` (`DSV41_DRAFT_KV_WRITER_WKV_ROWS64=1`, expected 3-5 us); `03_verify_tail_overlap.patch` (`DSV41_VERIFY_TAIL_OVERLAP=1`, ~1.5-2 us); env-only `DSV41_SKIP_E3_EV=1` and `DSV41_PV_WRITER_RESET_EARLY=1` follow-ups.
+
+### Round 16 addendum: next13/next14/next15 agent patch tests (opt146-158)
+
+- opt146/146b/146c (lastlayer+syncpost all arms: HEAD_ARGMAX+GQ20 after fixing head_gq int in weight dict and GQ=20 divisibility, QD overlap, HEAD_L2 prefetch, RESET_ACTIVE_DRAFT, WRITER_WKV_ROWS64): first GQ=22 failed (129280 not divisible by 22); fixed run bit-exact but mean 5.4741 / median 5.4674 / 800.1 tok/s — slower, rejected bundle.
+- opt147 (same bundle minus HEAD_ARGMAX): 5.4513 / 5.4620 ms; neutral/slightly worse.
+- opt148 (RESET_ACTIVE_DRAFT=1 alone): 5.4427 / 5.4495 / 805.0; ~−3 us vs MB0 (tiny).
+- opt149 (DRAFT_KV_WRITER_WKV_ROWS64=1 alone): 5.4427 / 5.4499 / 804.9; ~−3 us.
+- opt150 (HEAD_L2_PREFETCH=1 N=8 alone): 5.4476 / 5.4460 / 804.0; neutral/worse; reject.
+- opt151 (reset_draft + writer_rows64 combo): 5.4590 / 5.4523 / 802.6; noise/tied.
+- opt152 (`-DIT_FULL_HIST=1` + compressor pair wait + CSRC direct bkeys): 5.6464 / 5.6457 / 776.1; +200 us much worse; IT_FULL_HIST rejected (H100).
+- **opt153/153b ACCEPTED (NEW BEST)**: compressor R=2 pair wait (`02_compressor_r2_pair_wait.patch`) + CSRC direct block keys (`03_csrc_direct_bkeys.patch`), no IT_FULL_HIST, MB=0:
+  - opt153: bit-exact spec+8425 dumps, mean **5.4354** / median **5.4263** / **805.9 tok/s**
+  - opt153b repeat cached r129: bit-exact spec+8425 dumps, mean **5.4201** / median **5.4225** / **808.3 tok/s**, elapsed 0.1311s
+  - vs opt145/145b MB=0 5.4457–5.4460 / 804.4: mean −10..−25 us, median −19..−34 us, +1.5..+3.9 tok/s; vs opt62 5.9416/737.5: −520 us, +70 tok/s.
+- opt154 (`DSV41_STATIC_PLAN_REBALANCE_PRE=1` plan_rebalance_pre patch): 5.4903 / 5.4842 / 797.9; +60 us worse; patch reverted.
+- opt155 (`DSV41_ATTN_RING=5` patch): launch failed `cudaFuncSetAttribute MaxDynamicSharedMemorySize invalid argument`; rejected/reverted.
+- opt156 (TAIL_PREFETCH=1 l0a MB16 + PV_WRITER_RESET_EARLY=1): 5.4221 / 5.4246 / 807.8; tied with opt153.
+- opt157/157b (moe micro: MOE_CNT_SHARDS=4 + HOP_MX_MASK_SCALE_SKIP=1 after fixing wrong first hunk in hop_mx_gemm -> hop_mx_gemm_v2): 5.4378 / 5.4428 / 804.6; no gain; patch not adopted.
