@@ -513,3 +513,10 @@ Negative results in round 7:
   - repeat opt119b cached: mean **5.6101** / median **5.6127** ms / **780.5 tok/s**, elapsed 0.1358s
   - bit-exact full gates pass (spec + 8425 dumps identical)
   - vs opt116 (5.6292–5.6326 / 778.0): mean −12..−22 us, +2.5 tok/s; vs opt62 (5.9416/737.5): −331 us, +43 tok/s.
+
+### Round 13 addendum 4: opt120/121 and opt119 80-block validation
+
+- opt120 (w13-next10 patch01 + `DSV41_SWIGLU_W13_SPLIT32_STATIC=2` with opt119 config, fresh r105): bit-exact but mean 5.6456 / median 5.6527 / 776.1 tok/s; static strided W13 assignment worse than ticket; patch reverted.
+- opt121 (opt119 + `DSV41_MARKOV_TCACHE_SLOTS=1024 DSV41_TAIL_ENG_PACK=4`, cached r104): bit-exact, mean 5.6120 / median 5.6193 / 780.7 tok/s; tied with opt119 (noise), not adopted.
+- opt119_s80 (final opt119 config, SPEC=80 cached r104): emitted **354 tokens**, per-block log **5.63 ms**; 80-block non-audit validation passed.
+- Final best remains **opt119/119b**: mean 5.6101–5.6177 / median 5.6127–5.6275 ms / 780.2–780.5 tok/s, bit-exact.
