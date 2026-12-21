@@ -824,6 +824,12 @@ def set_launch_stream() -> None:
     _STREAM[0] = torch.cuda.current_stream().cuda_stream
 
 
+def _wsf16_flag(flags: list) -> None:
+    """(DSV41_WSCALE16) the weight-scale TMA map sf16 and the matching kernel reader (gemm_fp8_tile.cuh)."""
+    if os.environ.get("DSV41_WSCALE16", "0") == "1" and "-DDSV41_WSCALE16=1" not in flags:
+        flags.append("-DDSV41_WSCALE16=1")
+
+
 def tpb_flag(flags: list, tp: int, pdl: bool, what: str) -> None:
     """Legacy TP-barrier hook kept for call-site compatibility.
 
@@ -903,6 +909,7 @@ class StaticAttn(MhcMixin):
         out = os.path.join(out_root, f"rank{rank}", f"attn{layer}" + (f"_t{T}" if T != 8 else ""))   # (each T its own: its .so)
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
         flags += _struct_fusion_flags()
+        _wsf16_flag(flags)
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the
         # kernel always runs its TP start barrier). The serving build resets only 3 buffers per launch and leaves the
         # 7 by_reader ones to their readers, so whatever the harness wrote into them is consumed once.
@@ -1238,6 +1245,7 @@ class StaticAttnTail(MhcMixin):
             w["gamma_next"] = sa_w["gamma_next"]
         out = os.path.join(out_root, f"rank{rank}", f"attn_tail{layer}" + (f"_t{T}" if T != 8 else ""))
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
+        _wsf16_flag(flags)
         if os.environ.get("DSV41_STATIC_SERVING", "1") != "0":
             flags.insert(0, "-DSTATIC_RESET_IN_KERNEL")
             tpb_flag(flags, tp, pdl, "the attn_tail build")
@@ -1285,6 +1293,7 @@ class StaticAttnPost(MhcMixin):
             w["gamma_next"] = sa_w["gamma_next"]
         out = os.path.join(out_root, f"rank{rank}", f"attn_post{layer}" + (f"_t{T}" if T != 8 else ""))
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
+        _wsf16_flag(flags)
         if os.environ.get("DSV41_STATIC_SERVING", "1") != "0":
             flags.insert(0, "-DSTATIC_RESET_IN_KERNEL")
             tpb_flag(flags, tp, pdl, "the attn_post build")
@@ -1382,6 +1391,7 @@ class StaticMoE(MhcMixin):
         out = os.path.join(out_root, f"rank{rank}", f"moe{layer}" + (f"_t{T}" if T != 8 else ""))
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split() + os.environ.get("DSV41_MOE_STATIC_FLAGS", "").split()
         flags += _struct_fusion_flags()
+        _wsf16_flag(flags)
         if balanced_ep is False:   # (13.ar.333) the draft stages: the plain TP8 MoE, no top-6 EP kernel
             flags = [f for f in flags if f.split("=", 1)[0] != "-DDSV41_MOE_BALANCED_EP"]
         # (native_expert_tail) DSV41_STATIC_EXPERT_TWO_RANGE=1: the expert node's W2 entries cut evenly over every CTA
@@ -2326,6 +2336,7 @@ class StaticFusedLayer:
             print(f"[fuse] L{self.layer}: {len(decl)} buffers; FRESH (not the two layers'): {sorted(fresh)}", flush=True)
         # ---- compile and load ------------------------------------------------------------------------------------
         flags = ["-DSTATIC_RESET_IN_KERNEL"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
+        _wsf16_flag(flags)
         tpb_flag(flags, tp, self.pdl, f"the fused L{self.layer} build")
         # PDL: the sublayer flags carry STATIC_PDL_TRIGGER=1, which the loop below drops; without this
         # define config.cuh defaults to PDL_TRIGGER=2 (fires only in a residual_add task, absent here),
@@ -2568,6 +2579,7 @@ class StaticFusedPostMoE:
         assert not missing, f"postmoe L{self.layer}: missing buffers {missing}"
         self.bufs = [fresh]
         flags = ["-DSTATIC_RESET_IN_KERNEL", "-DHC_RES_LATE", "-DGEMM_ACT_PROXY_FENCE"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
+        _wsf16_flag(flags)
         tpb_flag(flags, tp, self.pdl, f"the postmoe L{self.layer} build")
         for extra in post.flags + sm.flags:
             if extra not in flags and not extra.startswith("-DSTATIC_PDL_TRIGGER"):
@@ -2647,6 +2659,7 @@ class StaticHead:
         self.w = head_demo.head_tensors(reader(ckpt), tp, rank, dev)
         flags = ["-DSTATIC_RESET_IN_KERNEL", f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + \
             [f for f in os.environ.get("DSV41_STATIC_FLAGS", "").split() if f.startswith("-DSTATIC_")]
+        _wsf16_flag(flags)
         # Head path note: consumes the last MoE output and keeps the same ordering bound as other serving
         # builds (tpb_flag's docstring has the reasoning and the PDL refusal).
         tpb_flag(flags, tp, pdl, "the head build")

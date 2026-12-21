@@ -1010,7 +1010,10 @@ class StaticMegakernel(PersistentKernel):
                 vrows = N if weight_valid_rows is None else int(weight_valid_rows)
                 vkt = (K // 128) if weight_valid_k is None else int(weight_valid_k) // 128
                 wmap = self._map(wkind, ("t", weight), (K, N, 2, vrows, vkt))
-            map_slots = [wmap, self._map("sf", ("t", weight_scales), ((N // 128) * (K // 128), 2))]
+            wsf_kind = "sf16" if os.environ.get("DSV41_WSCALE16", "0") == "1" else "sf"
+            if wsf_kind == "sf16" and warp_mxfp8:
+                raise ValueError("gemm_fp8_tile_layer: DSV41_WSCALE16 excludes warp_mxfp8")
+            map_slots = [wmap, self._map(wsf_kind, ("t", weight_scales), ((N // 128) * (K // 128), 2))]
             if not fused:
                 map_slots += [self._map("act8kt", ("t", input), (KA, T, 2)), self._map("sf", ("b", p.info["buf"], T * KA), (KA // 128, 2))]
         # the scales: grid x cuts their row blocks; grid y not (its unit of 256 columns does not cut K / 128 chunks), and as a

@@ -762,3 +762,15 @@ Negative results in round 7:
 - Adopted: opt194 post-proj CB=2 + reset-skip-verify (cf3f590); opt199 topk warp hist + score cand hoist (b854f9f); opt203 2-CTA topk smem histograms (c3f6017).
 - Best: mean 5.2859–5.2917 ms / median 5.2796–5.2876 ms / 827.7–828.3 tok/s; bit-exact spec + 8425 dumps + 80-block; vs opt185 avg 5.3296 / 821.5 tok/s: ~−40 µs / +6.5 tok/s; vs opt62 5.9416/737.5: ~−650 µs / +90 tok/s.
 - Other agent-strong but unverified/needs merge work: proj precompute during verify tail (35–60us model), FP8 six-issuer (hung), post-dyn single graph, W13 scale half, reset split post, indexer_q epilogue fusion, module code sharing.
+
+### Round 20: opt216 fixed WSCALE16 — BIG WIN 5.202 ms / 841.5 tok/s
+
+- opt212 (post_dyn_rebased single dynamic post graph on opt203): bit-exact spec, 5.2949/5.2846/827.2; tied/no gain vs opt203, not adopted.
+- opt213 (`PROJ_FP8_CB=4`): bit-exact spec, 5.3163/5.3232/824.0; slower, rejected.
+- opt214 (`PROJ_FP8_TM=1` projection tile-major): bit-exact spec, 5.2895/5.2933/827.8; tied, not adopted.
+- opt215 (fix-ring5-draft20 corrected attention ring=5 smem/mirror patch): bit-exact spec, 5.3162/5.3168/824.0; slower, rejected.
+- **opt216/216b ACCEPTED (BIG NEW BEST)**: fix-wscale-w13half20 `01_wscale16_fixed.patch` (`DSV41_WSCALE16=1`: e4m3 weight-scale 16-B prefix TMA map sf16, 128-B stage stride fix; fresh cache r162):
+  - opt216: bit-exact spec + 8425 dump md5, mean **5.2036** / median **5.2084** / **841.8 tok/s**, elapsed 0.1259s
+  - opt216b repeat cached: bit-exact spec + 8425 dump md5, mean **5.2016** / median **5.1927** / **841.3 tok/s**, elapsed 0.1260s
+  - vs opt203/203b avg 5.2888 mean / 5.2836 median, 828.0 tok/s: mean avg **−86.2 us**, median avg **−83.0 us**, **+13.5 tok/s**; vs opt62 5.9416/737.5: −739 us, +104 tok/s.
+  - Removes ~51.8 MB/block weight-scale TMA bytes (16-B line read instead of replicated 512-B chunks).

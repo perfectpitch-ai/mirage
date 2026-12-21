@@ -285,6 +285,27 @@ static void map_mega_w2(CUtensorMap *m,
                                 l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_L2_256B),
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
+// (DSV41_WSCALE16) e4m3 weight scale chunks: w8_scale_chunks repeats one
+// 16-B line 32 times per 512-B chunk; the first 16 B of each chunk are that
+// line (blocks 0..3, j 0..3), read as a {16, 1, bc} box (bc chunks spaced
+// 512 B in global, bc * 16 B contiguous in shared memory).
+static void map_sf16(CUtensorMap *m, void *base, uint64_t nchunks, uint32_t bc = 1) {
+  cuuint64_t gd[3] = {16, 1, nchunks};
+  cuuint64_t gs[2] = {16, 512};
+  cuuint32_t bd[3] = {16, 1, bc}, es[3] = {1, 1, 1};
+  MKS_CU(cuTensorMapEncodeTiled(m,
+                                CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                3,
+                                base,
+                                gd,
+                                gs,
+                                bd,
+                                es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_NONE,
+                                l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_NONE),
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
 // scale chunks of 512 B; box = bc chunks
 static void
     map_sf(CUtensorMap *m, void *base, uint64_t nchunks, uint32_t bc = 1) {
@@ -701,6 +722,8 @@ static void build_map(Maps &maps,
     map_mega_w2(&maps.m[i], p, u(2), u(3), u(4), (uint32_t)u(5));
   } else if (kind == "sf" && m.size() == 4) {
     map_sf(&maps.m[i], p, u(2), (uint32_t)u(3));
+  } else if (kind == "sf16" && m.size() == 4) {
+    map_sf16(&maps.m[i], p, u(2), (uint32_t)u(3));
   } else if (kind == "act8" && m.size() == 4) {
     map_act8(&maps.m[i], p, u(2), u(3));
   } else if (kind == "act8kt" && m.size() == 5) {

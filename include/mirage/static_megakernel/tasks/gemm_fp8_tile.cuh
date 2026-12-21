@@ -31,8 +31,34 @@
 #ifndef FP8_PREFETCH_HINT_FIRST
 #define FP8_PREFETCH_HINT_FIRST 0
 #endif
+// (DSV41_WSCALE16) the e4m3 weight-scale chunks are read through the sf16 map
+// (host.cuh: 16 B per chunk, the first identical line of w8_scale_chunks): one
+// stage's 2 chunks are a 32-B TMA box, staged 16 B apart inside a 128-B-aligned
+// stage slot (cp.async.bulk.tensor requires a 128-B aligned shared destination;
+// the original 16-B chunk / 32-B stage stride faulted with
+// cudaErrorMisalignedAddress). The issuer reads the 4 row-block words at
+// sfa + 4*(r>>5) (the same bytes, MMA and arithmetic; bit-exact).
+#ifndef DSV41_WSCALE16
+#define DSV41_WSCALE16 0
+#endif
+#if DSV41_WSCALE16 && !STATIC_HOPPER
+#error "DSV41_WSCALE16 requires STATIC_HOPPER"
+#endif
 
 namespace static_mk {
+
+// bytes per weight scale chunk in the map box / transaction count
+constexpr int FP8_WSF_B = DSV41_WSCALE16 ? 16 : SF_CHUNK;
+// a stage's weight-scale slot in shared memory (the TMA destination stride):
+// 128 B alignment for the 32-B WSCALE16 box, the historical 2 chunks otherwise
+constexpr int FP8_WSF_STAGE = DSV41_WSCALE16 ? 128 : 2 * SF_CHUNK;
+// byte stride of a chunk's row line inside a staged scale chunk (WSCALE16: one
+// 16-B line, so all 32 lines of the original chunk are that one line)
+constexpr int FP8_WSF_LINE = DSV41_WSCALE16 ? 0 : 16;
+static_assert(FP8_WSF_STAGE >= 2 * FP8_WSF_B && FP8_WSF_STAGE <= 2 * SF_CHUNK &&
+                  FP8_WSF_STAGE % 128 == 0 && OFF_WSF % 128 == 0,
+              "gemm_fp8_tile: the weight-scale slots fit the ring region and are "
+              "128-B aligned for TMA");
 
 // A stage (ring slot st, its 2 K tiles at = 0, 1):
 //   base + st FSTAGE + 16 KB at            the weight tile: 128 rows x 128 B
@@ -49,19 +75,19 @@ namespace static_mk {
 constexpr int OFF_XSF = RING_BYTES; // SMAX x 2 activation scale chunks
 constexpr int FP8_SMEM = OFF_XSF + SMAX * 2 * SF_CHUNK;
 constexpr uint32_t FP8_STAGE_TX =
-    2 * (16384 + SF_CHUNK + TW * 128 + SF_CHUNK); // the bytes of one stage
+    2 * (16384 + FP8_WSF_B + TW * 128 + SF_CHUNK); // the bytes of one stage
 constexpr uint32_t FP8_W_TX =
-    2 * (16384 + SF_CHUNK); // a stage's weight bytes alone (x_q made in the
+    2 * (16384 + FP8_WSF_B); // a stage's weight bytes alone (x_q made in the
                             // task: fused act_quant, fp8_fused_act)
 // (attn-proj rows64) the same counts for a ROWS-row weight tile: the weight
 // box is {128 B, ROWS, 2 K tiles}; the scale and activation boxes do not change
 template <int ROWS_>
 __host__ __device__ constexpr uint32_t fp8_stage_tx() {
-  return 2 * ((uint32_t)ROWS_ * 128u + SF_CHUNK + TW * 128u + SF_CHUNK);
+  return 2 * ((uint32_t)ROWS_ * 128u + FP8_WSF_B + TW * 128u + SF_CHUNK);
 }
 template <int ROWS_>
 __host__ __device__ constexpr uint32_t fp8_w_tx() {
-  return 2 * ((uint32_t)ROWS_ * 128u + SF_CHUNK);
+  return 2 * ((uint32_t)ROWS_ * 128u + FP8_WSF_B);
 }
 constexpr int TM_WSF = TM_W13_SF, TM_XSF = TM_WSF + 4 * 2 * SMAX; // (T = 64: 256)
 static_assert(TM_XSF == TM_WSF + 4 * 2 * SMAX && TM_XSF + 4 * 2 * SMAX <= 512 &&
@@ -236,7 +262,7 @@ __device__ __forceinline__ void
     tma3(j.wmap, full, base + st_ * FSTAGE, 0, j.row0, kt, EVICT_FIRST);
     tma3(j.wsf,
          full,
-         base + OFF_WSF + st_ * 2 * SF_CHUNK,
+         base + OFF_WSF + st_ * FP8_WSF_STAGE,
          0,
          0,
          j.rb128 * j.ktall + kt,
@@ -429,7 +455,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
           (uint32_t)(mh * (ROWS / 2) * 128);
       uint32_t const baddr = base + st * FSTAGE + W_STAGE + at * (TW * 128u);
       uint32_t const sfa =
-          base + OFF_WSF + c * SF_CHUNK +
+          base + OFF_WSF + st * FP8_WSF_STAGE + at * FP8_WSF_B +
           (uint32_t)(4 * (sh * (ROWS / 32) + mh * (ROWS / 64)));
       uint32_t const sfb = base + OFF_XSF + c * SF_CHUNK;
       // the thread's two output columns (tokens) 2 tig, 2 tig + 1: their 4
@@ -437,13 +463,13 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
       uint32_t const sb0w = hop_ld_u32(sfb + 16u * (2 * tig));
       uint32_t const sb1w = hop_ld_u32(sfb + 16u * (2 * tig + 1));
       // the thread's weight rows per m tile: r0 = m 16 + gid, r1 = r0 + 8, and
-      // their 4 scale bytes (byte 16 (r % 32) + 4 (r / 32) + j)
+      // their 4 scale bytes (byte FP8_WSF_LINE (r % 32) + 4 (r / 32) + j)
       uint32_t saw0[MT], saw1[MT];
 #pragma unroll
       for (int m = 0; m < MT; m++) {
         int const r0 = m * 16 + gid, r1 = r0 + 8;
-        saw0[m] = hop_ld_u32(sfa + 16u * (r0 & 31) + 4u * (r0 >> 5));
-        saw1[m] = hop_ld_u32(sfa + 16u * (r1 & 31) + 4u * (r1 >> 5));
+        saw0[m] = hop_ld_u32(sfa + (uint32_t)FP8_WSF_LINE * (r0 & 31) + 4u * (r0 >> 5));
+        saw1[m] = hop_ld_u32(sfa + (uint32_t)FP8_WSF_LINE * (r1 & 31) + 4u * (r1 >> 5));
       }
 #pragma unroll
       for (int k = 0; k < 4; k++) {
