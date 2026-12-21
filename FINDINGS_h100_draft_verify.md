@@ -520,3 +520,14 @@ Negative results in round 7:
 - opt121 (opt119 + `DSV41_MARKOV_TCACHE_SLOTS=1024 DSV41_TAIL_ENG_PACK=4`, cached r104): bit-exact, mean 5.6120 / median 5.6193 / 780.7 tok/s; tied with opt119 (noise), not adopted.
 - opt119_s80 (final opt119 config, SPEC=80 cached r104): emitted **354 tokens**, per-block log **5.63 ms**; 80-block non-audit validation passed.
 - Final best remains **opt119/119b**: mean 5.6101–5.6177 / median 5.6127–5.6275 ms / 780.2–780.5 tok/s, bit-exact.
+
+## 2026-12-21 round 14: opt122 fused-act prefetch disable + opt123 PRMT GPR constants — NEW BEST 5.5951 ms / 783.0 tok/s
+
+- Applied attn-pf-next13 `01_gemm_fp8_fused_act_prefetch_controls.patch`: env `EXTRA` adds `-DFP8_FUSED_ACT_PF=0` (disables redundant fused wo_b pre-touch/per-unit prefetch loops; bit-exact).
+- opt122: bit-exact, mean 5.6075 / median 5.6059 / 781.1 tok/s; repeat opt122b cached: mean 5.5997 / median 5.6076 / 782.3 tok/s.
+- Applied sass-next13 `01-prmt-const-force-gpr.patch` (sparse_attn/indexer_score PRMT table constants forced into GPRs via opaque tid>>31 zero, bit-exact).
+- **opt123/123b ACCEPTED (NEW BEST)**:
+  - opt123: bit-exact, mean **5.5965** / median 5.6030 ms / 782.9 tok/s
+  - repeat opt123b cached: mean **5.5951** / median **5.6002** ms / **783.0 tok/s**, elapsed 0.1354s
+  - spec/output_ids/8425 dumps identical.
+  - vs opt119 (5.6101–5.6177 / 780.5): mean ~−15..−22 us, +2.5 tok/s; vs opt62 (5.9416/737.5): −346 us, +45.5 tok/s.

@@ -139,6 +139,20 @@ __device__ __forceinline__ void ldf8_poll32(float const *p, float4 &a, float4 &b
 // one round per unit, so the quantized x_q is ready one memory round trip sooner after the K parts landed
 #define FP8_FUSED_ACT_ALL_LOADS 0
 #endif
+// (attn-pf-next13) FP8_FUSED_ACT_PF bitmask: bit 0 keeps the pre-touch loop
+// in run_gemm_fp8_tile (warps 1..7, before named barrier 6); bit 1 keeps the
+// per-unit prefetch.global.L2 inside fp8_fused_act (T > 1). 3 (default)
+// reproduces the existing build; 0 removes both hint loops. Cache hints only:
+// the loaded values, polling, quantization, stores and MMA inputs are unchanged.
+// FP8_FUSED_ACT_PF_LINE=1 coalesces either loop to one prefetch per 128-B L2
+// line (four 32-B units share one request, and the duplicate sp+4 hint in the
+// same line is dropped).
+#ifndef FP8_FUSED_ACT_PF
+#define FP8_FUSED_ACT_PF 3
+#endif
+#ifndef FP8_FUSED_ACT_PF_LINE
+#define FP8_FUSED_ACT_PF_LINE 0
+#endif
 // loader (warp 0, lane 0): arm the job's stages. The weight tiles do not
 // depend on x_q (loads that need no producer go before the wait): the
 // first min(nst, SMAX) stages' weight tiles and their scale chunks are issued
@@ -988,19 +1002,25 @@ __device__ __noinline__ void
       okl[q][p] = false;
     }
   }
+#if (FP8_FUSED_ACT_PF & 2)
 #pragma unroll
   for (int q = 0; q < NUN; q++) {
     int const u = i + 256 * q;
     if (u < 32 * nst * T) {
-      int const t = u / g8, cg = u - t * g8;
-      float const *const src = part + (size_t)t * KA + c0 + 8 * cg;
+      if (!FP8_FUSED_ACT_PF_LINE || (u & 3) == 0) {
+        int const t = u / g8, cg = u - t * g8;
+        float const *const src = part + (size_t)t * KA + c0 + 8 * cg;
 #pragma unroll
-      for (int p = 0; p < P; p++) {
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(src + (size_t)p * p_stride_l) : "memory");
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(src + (size_t)p * p_stride_l + 4) : "memory");
+        for (int p = 0; p < P; p++) {
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(src + (size_t)p * p_stride_l) : "memory");
+#if !FP8_FUSED_ACT_PF_LINE
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(src + (size_t)p * p_stride_l + 4) : "memory");
+#endif
+        }
       }
     }
   }
+#endif
   bool alll;
   do {
     alll = true;
@@ -1092,14 +1112,20 @@ __device__ __noinline__ void
     // Pull the P K-part lines into L2 before the 0xFF poll (wo_b fused act on the
     // critical SM: ~67 us/tile; the parts live in HBM until the first hit).
     size_t const p_stride = (size_t)(T == 1 ? KA : T * KA);
+#if (FP8_FUSED_ACT_PF & 2)
     if constexpr (T != 1) {
+      if (!FP8_FUSED_ACT_PF_LINE || (cg & 3) == 0) {
 #pragma unroll
-      for (int p = 0; p < P; p++) {
-        float const *const sp = src + (size_t)p * p_stride;
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(sp) : "memory");
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(sp + 4) : "memory");
+        for (int p = 0; p < P; p++) {
+          float const *const sp = src + (size_t)p * p_stride;
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(sp) : "memory");
+#if !FP8_FUSED_ACT_PF_LINE
+          asm volatile("prefetch.global.L2 [%0];" ::"l"(sp + 4) : "memory");
+#endif
+        }
       }
     }
+#endif
     float4 v[P][2];
     bool all;
     if constexpr (T == 1) {
@@ -1874,18 +1900,22 @@ __device__ GF8_RUN_INLINE void run_gemm_fp8_tile(Maps const &maps,
     if (warp == 0) {
       task(); // loader only: weight TMAs (act_cnt nullptr)
     } else if constexpr (!SHARED_FOLD) {
+#if (FP8_FUSED_ACT_PF & 1)
       // Touch the first units of each K part so fused_act's poll hits L2.
       float const *const part = buf_at<float const>(g, ACT::buf);
       int const g8 = 32 * j.nst;
       for (int u = threadIdx.x; u < 32 * j.nst * T; u += 256) {
-        int const t = u / g8, cg = u - t * g8;
-        float const *const src = part + (size_t)t * K + j.kt0 * 128 + 8 * cg;
+        if (!FP8_FUSED_ACT_PF_LINE || (u & 3) == 0) {
+          int const t = u / g8, cg = u - t * g8;
+          float const *const src = part + (size_t)t * K + j.kt0 * 128 + 8 * cg;
 #pragma unroll
-        for (int p = 0; p < ACT::y; p++) {
-          asm volatile("prefetch.global.L2 [%0];" ::"l"(src + (size_t)p * T * K)
-                       : "memory");
+          for (int p = 0; p < ACT::y; p++) {
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(src + (size_t)p * T * K)
+                         : "memory");
+          }
         }
       }
+#endif
     }
     asm volatile("bar.sync 6, 256;" ::: "memory");
 #ifdef WS_ON

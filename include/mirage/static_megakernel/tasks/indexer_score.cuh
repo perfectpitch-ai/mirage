@@ -480,12 +480,19 @@ __device__ IS_TASK_INLINE void indexer_score_task(__nv_bfloat16 const *q,
 #endif
       int const k1 = k0 + 256 * h;
 #if HOP_E2M1_PRMT
-      // (vopt-attn2) PRMT table constants materialized in registers once per
-      // half instead of copied from UR per nt/ks (24 IMAD.U32 per 2 ks).
+      // (vopt-attn2) PRMT table constants materialized once per half instead
+      // of copied from UR per nt/ks.  (sass-next13) A volatile mov of a
+      // constant is still promoted to a uniform register by ptxas (UR8/UR9/
+      // UR10) and copied back with IMAD.U32 before each PRMT [opt119 SASS:
+      // 24 IMAD.U32 + 3 UMOV per 2-ks body, 0x263c0..0x26eff in attn2]; the
+      // per-thread zero (threadIdx.x < 2^31) keeps them in normal GPRs,
+      // bit-exact because (threadIdx.x >> 31) == 0 for every thread.
+      uint32_t prmt_z;
+      asm volatile("shr.u32 %0, %1, 31;" : "=r"(prmt_z) : "r"((uint32_t)threadIdx.x));
       uint32_t c_hi, c_lo, c_sg;
-      asm volatile("mov.u32 %0, 0x3f3f3f00;" : "=r"(c_hi));
-      asm volatile("mov.u32 %0, 0xc0800000;" : "=r"(c_lo));
-      asm volatile("mov.u32 %0, 0x80808080;" : "=r"(c_sg));
+      asm volatile("or.b32 %0, %1, 0x3f3f3f00;" : "=r"(c_hi) : "r"(prmt_z));
+      asm volatile("or.b32 %0, %1, 0xc0800000;" : "=r"(c_lo) : "r"(prmt_z));
+      asm volatile("or.b32 %0, %1, 0x80808080;" : "=r"(c_sg) : "r"(prmt_z));
 #endif
       float acc[2][4][4] = {};
 #pragma unroll 2

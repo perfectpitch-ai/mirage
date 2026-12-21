@@ -1083,14 +1083,22 @@ __device__ __forceinline__ void sa_stage_rows(unsigned char const *ccache,
 // pick them), then each half's bits >> 3 (f16's 5 exponent bits into bf16's
 // 8: the value x 2^(15 - 127); 0 stays 0)
 // (attn-sass) the three PRMT table operands ptxas cannot fold into the PRMT
-// immediate are materialized once per loop in GPRs (volatile mov) instead of
-// being copied from uniform registers with an IMAD.U32 before every use (48
-// copies per 4-row sa_dequant_rows iteration at opt33).
+// immediate are materialized once per loop in GPRs instead of being copied
+// from uniform registers with an IMAD.U32 before every use.  (sass-next13)
+// A volatile mov of a constant is still promoted to a uniform register by
+// ptxas (UR10/UR11/UR12) and then copied back with IMAD.U32 before each PRMT
+// (PRMT has no UR source operand): opt119 SASS still has 45 IMAD.U32 copies
+// plus 3 UMOV per 4-row sa_dequant_rows iteration (0x1f7d0..0x20840 in
+// attn2).  Deriving the value from a per-thread zero (threadIdx.x < 2^31, so
+// threadIdx.x >> 31 is 0 for every thread) makes it non-uniform to ptxas:
+// the constants stay in one GPR each across the loop, bit-exact (x | 0 == x).
 __device__ __forceinline__ void sa_e2m1x8_consts(uint32_t &c_hi, uint32_t &c_lo,
                                                  uint32_t &c_sg) {
-  asm volatile("mov.u32 %0, 0x07070700;" : "=r"(c_hi));
-  asm volatile("mov.u32 %0, 0xc0800000;" : "=r"(c_lo));
-  asm volatile("mov.u32 %0, 0x80808080;" : "=r"(c_sg));
+  uint32_t prmt_z;
+  asm volatile("shr.u32 %0, %1, 31;" : "=r"(prmt_z) : "r"((uint32_t)threadIdx.x));
+  asm volatile("or.b32 %0, %1, 0x07070700;" : "=r"(c_hi) : "r"(prmt_z));
+  asm volatile("or.b32 %0, %1, 0xc0800000;" : "=r"(c_lo) : "r"(prmt_z));
+  asm volatile("or.b32 %0, %1, 0x80808080;" : "=r"(c_sg) : "r"(prmt_z));
 }
 __device__ __forceinline__ void sa_e2m1x8_bf16(uint32_t d, uint32_t (&o)[4],
                                                uint32_t c_hi, uint32_t c_lo,
