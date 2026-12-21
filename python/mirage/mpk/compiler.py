@@ -496,6 +496,12 @@ def compile_plan(pk, plan: dict, out_dir: str, validate_grids: bool = True) -> T
         if os.environ.get("DSV41_STATIC_PLAN_REBALANCE", "") == "after" and cluster_size == 1:
             from .plan_rebalance import rebalance_after
             lists = rebalance_after(tasks, nodes, lists, num_sms, concurrent_groups(tasks, nodes))
+        if os.environ.get("DSV41_STATIC_PLAN_PRELUDE_EXTRACT", "0") == "1" and cluster_size == 1:
+            from .plan_rebalance import extract_prelude
+            lists = extract_prelude(tasks, nodes, lists, num_sms, concurrent_groups(tasks, nodes))
+        if os.environ.get("DSV41_STATIC_PLAN_SCORE_BEFORE_WQB", "0") == "1" and cluster_size == 1:
+            from .plan_rebalance import score_before_wqb
+            lists = score_before_wqb(tasks, nodes, lists, num_sms, concurrent_groups(tasks, nodes))
         longest = max(len(sm_list) for sm_list in lists)
         if longest > max_tasks:
             raise ValueError(f"GPU {gpu}: an SM has {longest} tasks, at most {max_tasks}")

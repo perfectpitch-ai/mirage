@@ -658,3 +658,19 @@ Negative results in round 7:
   - opt163b repeat cached: bit-exact spec + 8425 dumps, mean **5.4108** / median **5.4063** / **809.6 tok/s**, elapsed 0.1309s
   - vs opt159 (5.4172 / 5.4243 / 808.8): mean avg −14.6 us, median avg −22 us, +2.2 tok/s; vs opt62 5.9416/737.5: −539 us, +74.5 tok/s.
 - Agent wave (10 agents) returned additional candidates not yet tested: MoE scale padding trim (`vfy-moe17/patches/01_hop_moe_scale_trim.patch`, est ~70-100us/block), hc_coef slack relocation (`vfy-sched17/patches/01_relocate_hc_coef_slack.patch`, est 60-90us), safe-first schedule rebalance (`vfy-attn-dense17/patches/01_plan_rebalance_safe_first.patch`, est 80-150us model), indexer prelude extract (`vfy-attn-index17/patches/01_plan_indexer_prelude.patch`, est 25-60us), proj WS opts/reset-fill stores/post-proj fusion (conn-post17), post prefetch writer/draft0 + draft adaptive W13 split (drf-stage17). Test order by expected gain.
+
+### Round 17 addendum: opt164-172 agent patch tests — opt172 indexer prelude schedule NEW BEST 5.378 ms / 814 tok/s
+
+- opt164 (`DSV41_STATIC_PLAN_REBALANCE=safe`, vfy-attn-dense17 safe-first/event-driven schedule): bit-exact, 5.6967 / 5.6813 / 769.0; +290 us worse, rejected.
+- opt165 (vfy-moe17 scale trim v1): compiled but runtime `cudaErrorMisalignedAddress` (W2 compact scale byte-addressed via unaligned LDS.32; agent fixed in v2 with hop_ld_u8).
+- opt166 (`DSV41_STATIC_PLAN_HCCOEF=1`, relocate hc_coef into sparse_attn->sum_store slack): bit-exact, 5.4289 / 5.4280 / 806.3; +26 us vs opt163 avg, rejected.
+- opt167/167b (conn-post17 proj WS pipe+ldcs+fence1, reset fill store cs, post-proj fusion; fixed missing `import torch` in proj_fp8.py): bit-exact, 5.4184 / 5.4139 / 808.3; no stable gain vs opt163, not adopted.
+- opt168/168b (corrected `HOP_MOE_SCALE_TRIM=1` v2): bit-exact spec + 8425 dumps (opt168), 5.3935 / 5.4183 avg 5.4059, tied/noise vs opt163 5.4026; not adopted.
+- opt169 (sass17 `ADD_PARTS_PEND_MASK=1 -DSA_TAIL_COPY_FAST=1`): bit-exact, 5.4263 / 5.4262 / 807.2; no gain, not adopted.
+- opt170 (drf-stage17 `POST_PREFETCH=1 WRITER=1 DRAFT0_MB=16` + `SWIGLU_W13_SPLIT32_DRAFT=1`): bit-exact, 5.4074 / 5.4195 / 810.2; tied/no gain vs opt163, not adopted.
+- opt171 (`DSV41_TMA_L2_PROMO=256` env-only on opt163 build): bit-exact, 5.4067 / 5.4129 / 810.4; neutral/no stable gain.
+- **opt172/172b ACCEPTED (NEW BEST)**: vfy-attn-index17 `01_plan_indexer_prelude.patch` (`DSV41_STATIC_PLAN_PRELUDE_EXTRACT=1 DSV41_STATIC_PLAN_SCORE_BEFORE_WQB=1`), schedule-only indexer-layer passes; fresh schedule keys in cache r134.
+  - opt172: bit-exact spec + 8425 dumps, mean **5.3732** / median **5.3870** / **815.2 tok/s**, elapsed 0.1300s
+  - opt172b repeat cached: bit-exact spec + 8425 dumps, mean **5.3834** / median **5.3888** / **813.5 tok/s**, elapsed 0.1303s
+  - vs opt163/163b avg 5.4026 mean / 5.4020 median, 810.8 tok/s: mean avg −24.3 us, median avg −14.1 us, +2.7 tok/s; vs opt62 5.9416/737.5: −563 us, +76.7 tok/s.
+- Best env now opt172: opt163 env (`MB=0`, `W8_TILEMAJOR=1 BF16_TILEMAJOR=1`, opt159 small arms) + `DSV41_STATIC_PLAN_PRELUDE_EXTRACT=1 DSV41_STATIC_PLAN_SCORE_BEFORE_WQB=1`, code commit next.
