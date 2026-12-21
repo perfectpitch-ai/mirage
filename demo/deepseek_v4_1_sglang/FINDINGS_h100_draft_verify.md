@@ -575,3 +575,19 @@ Negative results in round 7:
   - vs opt132/132b (5.5018–5.5215 / 793.6–796.1): mean −4..−24 us, median −17..−30 us, +1..+3 tok/s.
 - opt134_s80 (final opt134 config, SPEC=80 WARM=4 cached r115): emitted **354 tokens** (355-entry output ids list identical to opt132_s80), per-block log **5.48 ms**; 80-block non-audit validation passed.
 - **Final best: opt134/134b** — code 24334e0 + env `DSV41_STATIC_PREFETCH_MB=9` (rest same as opt132, EXTRA `-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSA_NO_PF_WIN=1 -DSA_NO_PF_CK=1 -DFP8_FUSED_ACT_PF=0 -DGT_LATE_PREFETCH=0 -DFP8_WEIGHT_L2_PREFETCH=0`); mean 5.4868–5.4981 ms / median 5.4794–5.4918 / 796.9–798.5 tok/s, bit-exact.
+
+## 2026-12-21 round 15 addendum 3: static prefetch MB sweep opt135-137 — MB=6/7/8 plateau ~5.47-5.48 ms / 800-802 tok/s
+
+| run | MB | attn prefetch list | mean ms | median ms | tok/s | bit-exact |
+|---|---|---|---|---|---|---|
+| opt134 | 9 | 8.1 MB / 3 ranges | 5.4868 | 5.4794 | 798.5 | yes (spec+8425 dumps) |
+| opt134b | 9 | 8.1 MB / 3 ranges | 5.4981 | 5.4918 | 796.9 | yes |
+| opt135 | 8 | 7.1 MB / 3 ranges | 5.4718 | 5.4831 | 800.6 | yes (spec+8425 dumps) |
+| opt135b | 8 | 7.1 MB / 3 ranges | 5.4842 | 5.4823 | 798.9 | yes |
+| opt136 | 7 | 6.1 MB / 3 ranges | 5.4633 | 5.4661 | 801.6 | yes (spec+8425 dumps) |
+| opt136b | 7 | 6.1 MB / 3 ranges | 5.4966 | 5.4806 | 796.9 | yes |
+| opt137 | 6 | 5.1 MB / 3 ranges | 5.4712 | 5.4823 | 800.7 | yes (spec+8425 dumps) |
+| opt137b | 6 | 5.1 MB / 3 ranges | 5.4642 | 5.4744 | 801.6 | yes |
+
+- MoE layers list 6.0 MB / 1 range and stay full at MB>=6; attention layers list 3 ranges truncated by budget (MB=7→6.1, MB=6→5.1). Lowering MB from 10→6 removes ~3 MB of late attention prefetch; MB 6/7/8 all ~5.47-5.48 ms mean, clearly better than MB=9/10 (~5.49-5.51) by ~15-35 us. Below MB=6 would truncate the MoE front 6.0 MB range, not tested.
+- **Best now opt137/137b-ish MB=6** (or MB=7 within noise): code 24334e0 + env `DSV41_STATIC_PREFETCH_MB=6`, same EXTRA as opt132; mean 5.4642-5.4712 ms / median 5.4744-5.4823 / 800.7-801.6 tok/s, bit-exact spec + 8425 dumps.
