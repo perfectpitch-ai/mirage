@@ -674,3 +674,5 @@ Negative results in round 7:
   - opt172b repeat cached: bit-exact spec + 8425 dumps, mean **5.3834** / median **5.3888** / **813.5 tok/s**, elapsed 0.1303s
   - vs opt163/163b avg 5.4026 mean / 5.4020 median, 810.8 tok/s: mean avg −24.3 us, median avg −14.1 us, +2.7 tok/s; vs opt62 5.9416/737.5: −563 us, +76.7 tok/s.
 - Best env now opt172: opt163 env (`MB=0`, `W8_TILEMAJOR=1 BF16_TILEMAJOR=1`, opt159 small arms) + `DSV41_STATIC_PLAN_PRELUDE_EXTRACT=1 DSV41_STATIC_PLAN_SCORE_BEFORE_WQB=1`, code commit next.
+
+- opt172_s80 (final opt172 config, SPEC=80 cached r134): emitted **354 tokens**, 355-entry output ids identical to opt132_s80; per-block log **5.36 ms**; 80-block non-audit validation passed. Tree clean at d7c2d1d (code + FINDINGS).
