@@ -21,6 +21,17 @@
 #include "act_quant.cuh" // xq_exponent, xq_pack4 (fused act_quant)
 #include "gemm_tile.cuh" // tile_epilogue
 
+// (attn-pf-next13) the later-stage weight L2 prefetch controls (bit-exact
+// cache-hint-only switches): FP8_WEIGHT_L2_PREFETCH=0 removes every tma3_l2
+// weight/scale prefetch in this task type; FP8_PREFETCH_HINT_FIRST=1 changes
+// their hint from EVICT_LAST to EVICT_FIRST (matching the weight TMA loads).
+#ifndef FP8_WEIGHT_L2_PREFETCH
+#define FP8_WEIGHT_L2_PREFETCH 1
+#endif
+#ifndef FP8_PREFETCH_HINT_FIRST
+#define FP8_PREFETCH_HINT_FIRST 0
+#endif
+
 namespace static_mk {
 
 // A stage (ring slot st, its 2 K tiles at = 0, 1):
@@ -76,6 +87,8 @@ struct Fp8Job {
   int row0, rb128, kt0, nst, ktall, akt;
 };
 
+constexpr uint64_t FP8_PF_HINT =
+    FP8_PREFETCH_HINT_FIRST ? EVICT_FIRST : EVICT_LAST;
 // the tensor map's box at (c0, c1, c2) into L2 only: no shared memory, no
 // barrier (TMA prefetch), cache hint `hint`
 __device__ __forceinline__ void
@@ -182,7 +195,7 @@ __device__ __forceinline__ void
 #endif
   int const npre = j.nst < SMAX ? j.nst : SMAX;
   uint32_t const full0 = rt.full0, empty0 = rt.empty0;
-#if FP8_PREFETCH_LATE != 2
+#if FP8_WEIGHT_L2_PREFETCH && FP8_PREFETCH_LATE != 2
 #pragma unroll 1
 #if FP8_LOADER_ORDER // (13.ar.556) stage npre's prefetch follows the first weight stage, below
   for (int s = npre + (npre > 0 ? 1 : 0); s < j.nst; s++) {
@@ -190,8 +203,8 @@ __device__ __forceinline__ void
   for (int s = npre; s < j.nst; s++) {
 #endif
     int const kt = j.kt0 + 2 * s;
-    tma3_l2(j.wmap, 0, j.row0, kt, EVICT_LAST);
-    tma3_l2(j.wsf, 0, 0, j.rb128 * j.ktall + kt, EVICT_LAST);
+    tma3_l2(j.wmap, 0, j.row0, kt, FP8_PF_HINT);
+    tma3_l2(j.wsf, 0, 0, j.rb128 * j.ktall + kt, FP8_PF_HINT);
   }
 #ifdef WS_ON
   WS_AT(13, true) // wait-split: the later stages' L2 prefetches issued (the weights_after poll begins)
@@ -274,11 +287,11 @@ __device__ __forceinline__ void
 #ifdef WS_ON
     WS_AT(14, s == 0) // wait-split: stage 0's weight tile and scale chunk issued
 #endif
-#if FP8_LOADER_ORDER && FP8_PREFETCH_LATE != 2
+#if FP8_WEIGHT_L2_PREFETCH && FP8_LOADER_ORDER && FP8_PREFETCH_LATE != 2
     if (s == 0 && npre > 0 && npre < j.nst) { // (13.ar.556) the first stage's load is out: now its successor's L2 prefetch
       int const kt = j.kt0 + 2 * npre;
-      tma3_l2(j.wmap, 0, j.row0, kt, EVICT_LAST);
-      tma3_l2(j.wsf, 0, 0, j.rb128 * j.ktall + kt, EVICT_LAST);
+      tma3_l2(j.wmap, 0, j.row0, kt, FP8_PF_HINT);
+      tma3_l2(j.wsf, 0, 0, j.rb128 * j.ktall + kt, FP8_PF_HINT);
     }
 #endif
     if (++st == SMAX) {
@@ -680,7 +693,7 @@ __device__ __noinline__ int
     static_assert(!PRODUCER_QUANT,
                   "gemm_fp8_tile: the Hopper 4-issuer path is not wired for WOA_PRODUCER_QUANT");
 #endif
-#if FP8_PREFETCH_LATE == 2
+#if FP8_WEIGHT_L2_PREFETCH && FP8_PREFETCH_LATE == 2
     // (FP8_PREFETCH_LATE=2) the later stages' L2 prefetches run on the two
     // epilogue warps (2, 5), not the loader warp 0: the same weight/scale
     // boxes and cache hint as the loader's early loop.
@@ -692,8 +705,8 @@ __device__ __noinline__ int
 #pragma unroll 1
       for (int s = npre_ + (warp == 2 ? 0 : 1); s < j.nst; s += 2) {
         int const kt = j.kt0 + 2 * s;
-        tma3_l2(j.wmap, 0, j.row0, kt, EVICT_LAST);
-        tma3_l2(j.wsf, 0, 0, j.rb128 * j.ktall + kt, EVICT_LAST);
+        tma3_l2(j.wmap, 0, j.row0, kt, FP8_PF_HINT);
+        tma3_l2(j.wsf, 0, 0, j.rb128 * j.ktall + kt, FP8_PF_HINT);
       }
 #ifdef WS_ON
       WS_AT(13, warp == 2) // wait-split: the epilogue warps' later-stage L2 prefetches issued
@@ -820,7 +833,7 @@ __device__ __noinline__ int
                                               : nullptr) WS_ARG(warp == 1 && stamp ? stamp + 2 : nullptr));
     }
   } else if (warp >= 2 && warp <= 5) {
-#if FP8_PREFETCH_LATE == 2
+#if FP8_WEIGHT_L2_PREFETCH && FP8_PREFETCH_LATE == 2
     // (FP8_PREFETCH_LATE=2) the later stages' L2 prefetches run on the epilogue warps (2..5), not the loader
     // warp 0: the loader arms the pre-stages and the ring without stalling on the prefetch issue queue, and the
     // epilogue warps are otherwise idle until the last stage lands. One elected lane a warp, stages split 4 ways;
@@ -830,8 +843,8 @@ __device__ __noinline__ int
 #pragma unroll 1
       for (int s = npre_ + (warp - 2); s < j.nst; s += 4) {
         int const kt = j.kt0 + 2 * s;
-        tma3_l2(j.wmap, 0, j.row0, kt, EVICT_LAST);
-        tma3_l2(j.wsf, 0, 0, j.rb128 * j.ktall + kt, EVICT_LAST);
+        tma3_l2(j.wmap, 0, j.row0, kt, FP8_PF_HINT);
+        tma3_l2(j.wsf, 0, 0, j.rb128 * j.ktall + kt, FP8_PF_HINT);
       }
 #ifdef WS_ON
       WS_AT(13, warp == 2) // wait-split: the epilogue warps' later-stage L2 prefetches issued

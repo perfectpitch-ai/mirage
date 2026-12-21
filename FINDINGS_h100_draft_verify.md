@@ -549,3 +549,14 @@ Negative results in round 7:
 - Analyzed opt123 H100 indexer_topk: KTOP=512, CAP=14336/28416, two 8-bit radix select passes + compact; B300 layer20 own time ~23us (fill 4.7 + select 2.05+6.64 + compact 3.1 + emit 6.35); earlier topk reductions (opt45b restricted, opt107 candidate-mask skip, IT_FILL_HIST/IT_COMPACT_FAST/IT_MASK) were negative on H100.
 - Exact threshold validation (`gt(prev_tk) < k <= gt+prev_eq`, fallback to full select on miss) is bit-exact; break-even requires ~26% hit. Simulation with adjacent-token bf16 score perturbation: hit 58% at alpha=0.005 std, 39% at 0.02, 23% at 0.1, ~0% at 0.5; exact prev-set reuse validation ~0 by alpha<=0.01 due ties. Dump data only has row0 valid so real adjacent-token scores unavailable; hidden-state turnover suggests hit rate low.
 - Expected net negative on H100 (hit saves ~8.7us own on layer20, miss adds ~3.1us; exposure ~2/3), plus code/register risk. No patch recommended; direction skipped.
+
+## 2026-12-21 round 15: opt131 GT late prefetch off + opt132 FP8 late prefetch off — NEW BEST 5.512 ms / 796 tok/s
+
+- opt131 (opt123 config + `-DGT_LATE_PREFETCH=0` in EXTRA, fresh r112): bit-exact, mean 5.5608 / median 5.5593 / 787.7 tok/s; repeat opt131b cached: mean 5.5550 / median 5.5629 / 788.7 tok/s; spec + dumps identical; disabling gemm_tile late weight prefetch (duplicated static L2 prefetch) gave ~-35..-40 us.
+- Applied attn-pf-next13 `02_gemm_fp8_weight_prefetch_controls.patch` (`FP8_WEIGHT_L2_PREFETCH`/`FP8_PREFETCH_HINT_FIRST`).
+- **opt132/132b ACCEPTED (NEW BEST)**: opt131 config + `-DFP8_WEIGHT_L2_PREFETCH=0` in EXTRA (fresh r113):
+  - opt132: bit-exact, mean **5.5018** / median **5.5103** ms / **796.1 tok/s**, elapsed 0.1331s
+  - repeat opt132b cached: mean **5.5215** / median **5.5099** ms / **793.6 tok/s**, elapsed 0.1336s
+  - spec/output_ids/8425 dumps identical
+  - vs opt123 (5.5951–5.5965 / 783.0): mean ~−80..−90 us, +12 tok/s; vs opt62 (5.9416/737.5): −430 us, +56 tok/s.
+- Current best EXTRA: `-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSA_NO_PF_WIN=1 -DSA_NO_PF_CK=1 -DFP8_FUSED_ACT_PF=0 -DGT_LATE_PREFETCH=0 -DFP8_WEIGHT_L2_PREFETCH=0`.
