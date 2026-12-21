@@ -746,3 +746,19 @@ Negative results in round 7:
   - opt203b repeat cached: bit-exact spec, mean **5.2917** / median **5.2876** / **827.7 tok/s**, elapsed 0.1281s
   - vs opt199/199c avg 5.2944 mean / 5.2875 median, 827.35 tok/s: mean avg −5.6 us, median avg −3.9 us, +0.7 tok/s.
 - opt204 (vfy-moe-routed30 `01_swiglu_ring_occupancy_v2.patch` + `-DSWIGLU_W13_APS4=1`, fixed atom parity bit-exact): bit-exact spec, 5.3610/5.3582/817.0; slower (+65 us) vs opt199, rejected.
+
+### Round 19 addendum 3: remaining tests opt205-211 + opt203 80-block pass
+
+- opt205 (indexer chain layout + 2-CTA topk on opt203): bit-exact, 5.2939/5.3022/827.4; slightly slower, schedule patch not adopted.
+- opt206 (`QNORM_DEFER=1` dense schedule): bit-exact, 5.3214/5.3047/823.4; slower, rejected.
+- opt207 (`W13_SCALE_HALF=1`): failed env check in weights.py (`STATIC_HOPPER` flag ordering patch bug); not tested.
+- opt208 (drf-markov-head30 `01_markov_fast2.patch`: `MARKOV_FAST=1 MARKOV_PF_HIT=1 MARKOV_PF_SLAB=2`): bit-exact, 5.3051/5.2961/825.8; slower, rejected.
+- opt209 (conn-vfy-post-handoff30 `post_dyn.patch`): conflicts with opt194's CB=2 patch in proj_fp8.py context; not applied.
+- opt210 (drf-preverify-tail30 `stack_01_02.patch` tail prefetch fused + decode template): bit-exact, 5.3162/5.2971/823.1; slower, rejected.
+- opt211/211b (drf-kv-writer30 writer-in-tail): first failed dump write because disk hit 100% (cleaned old run dumps, freed ~250GB); retry failed runtime c10 error; rejected.
+- **opt203_s80** (final opt203 config, SPEC=80 cached r158): emitted **354 tokens**, 355-entry output ids identical to opt132_s80; per-block log **5.29 ms**; 80-block non-audit passed. Tree clean at c3f6017.
+
+### Round 19 final summary (30 agents)
+- Adopted: opt194 post-proj CB=2 + reset-skip-verify (cf3f590); opt199 topk warp hist + score cand hoist (b854f9f); opt203 2-CTA topk smem histograms (c3f6017).
+- Best: mean 5.2859–5.2917 ms / median 5.2796–5.2876 ms / 827.7–828.3 tok/s; bit-exact spec + 8425 dumps + 80-block; vs opt185 avg 5.3296 / 821.5 tok/s: ~−40 µs / +6.5 tok/s; vs opt62 5.9416/737.5: ~−650 µs / +90 tok/s.
+- Other agent-strong but unverified/needs merge work: proj precompute during verify tail (35–60us model), FP8 six-issuer (hung), post-dyn single graph, W13 scale half, reset split post, indexer_q epilogue fusion, module code sharing.
