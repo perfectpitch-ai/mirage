@@ -591,3 +591,12 @@ Negative results in round 7:
 
 - MoE layers list 6.0 MB / 1 range and stay full at MB>=6; attention layers list 3 ranges truncated by budget (MB=7→6.1, MB=6→5.1). Lowering MB from 10→6 removes ~3 MB of late attention prefetch; MB 6/7/8 all ~5.47-5.48 ms mean, clearly better than MB=9/10 (~5.49-5.51) by ~15-35 us. Below MB=6 would truncate the MoE front 6.0 MB range, not tested.
 - **Best now opt137/137b-ish MB=6** (or MB=7 within noise): code 24334e0 + env `DSV41_STATIC_PREFETCH_MB=6`, same EXTRA as opt132; mean 5.4642-5.4712 ms / median 5.4744-5.4823 / 800.7-801.6 tok/s, bit-exact spec + 8425 dumps.
+
+### Round 15 addendum 4: opt138/139/141 post-MB micro-arms neutral/negative; opt137 80-block pass
+
+- opt138 (`DSV41_POST_PROJ_FIRST=1`, conn-v2d-next13 patch applied): bit-exact, mean 5.4712 / median 5.4803 / 800.8 tok/s; neutral vs opt137/137b, patch reverted.
+- opt139 (drf-moe 01a+01b + drf-attn 02: `DSV41_DRAFT_ONE_BULK=1 DSV41_PDL_PREWAIT_TOPK=1` + draft sparse newest-early): bit-exact, mean 5.4830 / median 5.4755 / 798.9 tok/s; neutral/slightly worse, patches reverted.
+- opt141 (drf-head-next13 `DSV41_TAIL_EMBED_MERGE=1`): bit-exact, mean 5.4781 / median 5.4784 / 799.8 tok/s; neutral, patch reverted.
+- opt137_s80 (final MB=6 config, SPEC=80 cached r118): emitted **354 tokens**, 355-entry output ids identical to opt132_s80; per-block log **5.45 ms**; 80-block non-audit validation passed.
+- Tree clean at 94fea25 (code 24334e0). Final best remains opt137/137b MB=6: mean 5.4642–5.4712 ms / median 5.4744–5.4823 / 800.7–801.6 tok/s, bit-exact spec + 8425 dumps + 80-block.
+- Fresh nsys profile opt140 (/tmp/opt140.sqlite on remote): 87 layer_kernels/block (40 attn + 40 MoE alternating, 6 draft stages, 1 grid54); typical attn ~58-60us, MoE ~70us, 8 indexer attn ~100-120us, last MoE layer ~156us (extra allreduce_send+gather_f32); non-layer: proj_split_ws 83us, reset_fill 70us, mk_tile_fused_bf16 5*15.8us, pv_tail_fused3 11us, _prep 11us, _commit_dev 9us, _pv_tables 7.8us. Next agent wave launched on these hotspots.
