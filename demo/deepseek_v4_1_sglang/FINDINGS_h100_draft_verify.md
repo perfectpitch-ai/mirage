@@ -735,3 +735,14 @@ Negative results in round 7:
   - opt199c repeat cached: bit-exact spec + 8425 dumps, mean **5.2909** / median **5.2852** / **827.9 tok/s**, elapsed 0.1280s
   - vs opt194/194b avg 5.3062 mean / 5.3016 median, 825.3 tok/s: mean avg −11.8 us, median avg −14.1 us, +2.1 tok/s; vs opt62 5.9416/737.5: −643 µs, +89.4 tok/s.
 - Round19 agents all 30 returned. Other ready not yet tested: reset split post fill, post-dyn single dynamic post graph, W13 scale half, 2-CTA topk, indexer chain / QNORM_DEFER / Engram offload schedules, PDL safe fused+hc/wait once, Markov fast2, draft writer in tail, precompute proj during verify tail, etc.
+
+### Round 19 addendum 2: opt200-204 — indexer 2-CTA topk small win; APS4 v2 slower
+
+- opt200 (conn-post-reset30 `RESET_SPLIT_POST=1`): patch conflicted with opt194's reset-skip-verify context; not tested.
+- opt201 (vfy-sched-pdl30 `01_pdl_wait_overhead.patch`: `PDL_SAFE_FUSED_HC=1 PDL_WAIT_ONCE=1` on opt199): bit-exact, 5.3295/5.3166/821.8; slower, rejected.
+- opt202 (vfy-attn-index-struct30 `01_indexer_chain_layout.patch`: `INDEXER_CHAIN=1 INDEXER_IQB=1` on opt199): bit-exact, 5.2881/5.2912/827.9; tied/no clear win (single run), not adopted yet.
+- **opt203/203b ACCEPTED (small NEW BEST)**: vfy-attn-index-struct30 `02_indexer_topk_2cta_smem.patch` (`DSV41_STATIC_FLAGS=-DIT_CTAS=2`, 2-CTA topk with smem histograms, fresh cache r158 on opt199 config):
+  - opt203: bit-exact spec + 8425 dumps, mean **5.2859** / median **5.2796** / **828.3 tok/s**, elapsed 0.1280s
+  - opt203b repeat cached: bit-exact spec, mean **5.2917** / median **5.2876** / **827.7 tok/s**, elapsed 0.1281s
+  - vs opt199/199c avg 5.2944 mean / 5.2875 median, 827.35 tok/s: mean avg −5.6 us, median avg −3.9 us, +0.7 tok/s.
+- opt204 (vfy-moe-routed30 `01_swiglu_ring_occupancy_v2.patch` + `-DSWIGLU_W13_APS4=1`, fixed atom parity bit-exact): bit-exact spec, 5.3610/5.3582/817.0; slower (+65 us) vs opt199, rejected.

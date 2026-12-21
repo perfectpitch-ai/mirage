@@ -1277,79 +1277,57 @@ __device__ IT_TASK_INLINE void indexer_topk_task(__nv_bfloat16 const *scores,
 // the candidate blocks ([T][CAP / 8] uint8, a graph tensor)}; the node's
 // counters: one per token
 
-// IT_CTAS > 1: split positions across CTAs; global hist in scratch; CTA 0 releases.
+// IT_CTAS > 1 (CTAS = 2, non-CSRC layers): split the positions across two
+// CTAs.  Each CTA keeps its half of the keys in shared memory and its two
+// 256-bin histograms (high byte, then the prefix's low byte) in its own
+// shared memory; only the 256-bin histograms (packed uint16 pairs, 512 B per
+// CTA per pass) are exchanged through scratch_tok, and both CTAs replicate the
+// same descending-bin scan locally, so two cross-CTA barriers (plus the final
+// release barrier) replace the global histogram atomics and per-CTA broadcasts
+// of the generic position-split path.  Positions [0, chunk) belong to CTA 0
+// and [chunk, n) to CTA 1 (chunk rounded up to a multiple of 8 for 16-B key
+// loads), so the ascending-position compaction of CTA 0 followed by CTA 1 is
+// the single-CTA position order; the threshold key and its above/equal counts
+// are the sums of the same integer histogram bins, and ties take the lowest
+// positions (CTA 0's before CTA 1's).  The output list is bit-identical.
+__device__ __forceinline__ int it_n_ld_acq(int const *p) {
+  int v;
+  asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+__device__ __forceinline__ void it_n_st_rel(int *p, int v) {
+  asm volatile("st.release.gpu.global.s32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+__device__ __forceinline__ int it_n_atom_add_acq_rel(int *p, int v) {
+  int o;
+  asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;"
+               : "=r"(o) : "l"(p), "r"(v) : "memory");
+  return o;
+}
+__device__ __forceinline__ uint32_t it_n_ld_cg32(uint32_t const *p) {
+  uint32_t v;
+  asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+
 template <int CAP, int KTOP, int R, bool CSRC, int TOPB, int CTAS>
 __device__ __forceinline__ void
     indexer_topk_task_n(__nv_bfloat16 const *scores, int const *pos, int *idx,
                         unsigned char *cand, int *scratch_tok,
                         uint32_t const *s_cnt, uint32_t s_target, uint32_t *done_cnt,
                         int t, int c, char *sm, bool warm STAGE_STAMP_PARAM) {
+  static_assert(CTAS == 2 && !CSRC, "indexer_topk_task_n: 2-CTA non-CSRC path");
+  static_assert(258 + 3 * CTAS + KTOP + 4 >= 514 && KTOP >= 256,
+                "indexer_topk_task_n: scratch layout (512 hist ints + 2 meta)");
+  (void)cand;
+  (void)warm;
   int const tid = threadIdx.x;
   int const p = pos[t], n = min((p + 1) / R, CAP), k = min(KTOP, n);
-  int const chunk = (n + CTAS - 1) / CTAS;
+  int const chunk = (((n + CTAS - 1) / CTAS) + 7) & ~7;
   int const lo = min(n, c * chunk), hi = min(n, lo + chunk), nloc = hi - lo;
-  int *const hist = scratch_tok;
-  int *const cta_gt = hist + 258;
-  int *const cta_eq = cta_gt + CTAS;
-  int *const cta_pg = cta_eq + CTAS;
-  int *const sel = cta_pg + CTAS;
-  int *const meta = sel + KTOP; // [0]=tk, [1]=gt_or_need, [2]=arrive, [3]=phase
-  uint16_t *const keys = reinterpret_cast<uint16_t *>(sm);
-  int *const red = reinterpret_cast<int *>(keys + ((chunk + 15) / 16 * 16));
-
-  // Sense-reversing barrier. A waiter samples the phase BEFORE it registers its arrival, so the
-  // releaser's flip can never be missed. With the read after the atomicAdd, a CTA reaching the
-  // barrier late reads the phase the releaser has already incremented and then waits for a flip
-  // that never comes -- the final barrier has no successor -- which is the IT_CTAS>1 hang of
-  // 13.am.13. Sampling first makes the waiter's ticket and its observed phase consistent, so every
-  // waiter either sees the flip it sampled before or is already past it.
-  auto barrier = [&]() {
-    __syncthreads();
-    if (tid == 0) {
-      int const ph = ((volatile int *)meta)[3];
-      __threadfence_block();
-      int const ticket = atomicAdd(&meta[2], 1);
-      if (ticket == CTAS - 1) {
-        meta[2] = 0;
-        __threadfence();
-        atomicAdd(&meta[3], 1);
-      } else {
-        while (((volatile int *)meta)[3] == ph) {
-        }
-      }
-    }
-    __syncthreads();
-  };
-
-  (void)warm;  // no dry pass here: this task always does the real work and releases
-  if (c == 0 && tid == 0) {
-    cnt_wait_shards<IS_SHARDS>(s_cnt + t * IS_SHARDS, s_target);
-  }
-  // scratch reset already zeros meta; do not clear meta here — races first barrier tickets
-  if (c == 0 && tid < 258) {
-    hist[tid] = 0;
-  }
-  if (tid == 0) {
-    cta_gt[c] = cta_eq[c] = cta_pg[c] = 0;
-  }
-  barrier();
-
-  unsigned char const *sb =
-      reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
-  for (int i = tid; i < nloc; i += 256) {
-    int const g = lo + i;
-    uint16_t raw = *reinterpret_cast<uint16_t const *>(sb + 2 * g);
-    uint16_t const key = (uint16_t)it_key(raw);
-    keys[i] = key;
-    if (k > 0) {
-      atomicAdd(&hist[key >> 8], 1);
-    }
-  }
-  barrier();
-
+  int *const out = idx + (size_t)t * KTOP;
   if (k == 0) {
     if (c == 0) {
-      int *const out = idx + (size_t)t * KTOP;
       for (int j = tid; j < KTOP; j += 256) {
         out[j] = -1;
       }
@@ -1358,234 +1336,305 @@ __device__ __forceinline__ void
         cnt_add(done_cnt + t, 1);
       }
     }
-    barrier(); // CTAS>1: CTA0 wrote/released; every CTA must leave together
     return;
   }
+  // scratch: [0,128) CTA0 phase0, [128,256) CTA1 phase0, [256,384) CTA0 phase1,
+  // [384,512) CTA1 phase1 (packed uint16 pairs: 256 bins each); meta [512] arrive, [513] phase.
+  int *const pub = scratch_tok;
+  int *const meta = scratch_tok + 512;
+  constexpr int CH_MAX = (((CAP + CTAS - 1) / CTAS + 7) & ~7);
+  uint16_t *const keys = reinterpret_cast<uint16_t *>(sm);
+  int *const lhist = reinterpret_cast<int *>(keys + CH_MAX); // 256 bins
+  int *const red = lhist + 256;                              // 16 ints (it_scan2)
+  int *const ssum = red + 16;                                // 4 ints
 
-  if (c == 0) {
-    int need = k;
-    int const w = tid >> 5, l = tid & 31;
-    if (w == 0) {
-      int cnt[8], s = 0;
-#pragma unroll
-      for (int j = 0; j < 8; j++) {
-        cnt[j] = hist[255 - 8 * l - j];
-        s += cnt[j];
-      }
-      int incl = s;
-      for (int d = 1; d < 32; d <<= 1) {
-        int const x = __shfl_up_sync(0xffffffffu, incl, d);
-        if (l >= d) {
-          incl += x;
-        }
-      }
-      int above = incl - s;
-      if (above < need && need <= incl) {
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-          if (above + cnt[j] >= need) {
-            hist[256] = 255 - 8 * l - j;
-            hist[257] = above;
-            break;
-          }
-          above += cnt[j];
-        }
-      }
-    }
+  // sense-reversing 2-CTA barrier with acq_rel atomics and a release store of the phase
+  auto gsync = [&]() {
     __syncthreads();
-    uint32_t prefix = hist[256];
-    int gt = hist[257];
-    need -= gt;
     if (tid == 0) {
-      meta[0] = (int)prefix;
-      meta[1] = need;
-    }
-    if (tid < 256) {
-      hist[tid] = 0;
+      __threadfence();
+      int const ph = it_n_ld_acq(meta + 1);
+      int const ticket = it_n_atom_add_acq_rel(meta, 1);
+      if (ticket == CTAS - 1) {
+        meta[0] = 0;
+        it_n_st_rel(meta + 1, ph + 1);
+      } else {
+        while (it_n_ld_acq(meta + 1) == ph) {
+        }
+      }
     }
     __syncthreads();
-  }
-  barrier();
+  };
 
+  // the scores are complete (the same per-token shards wait as the 1-CTA task)
+  if (tid == 0) {
+    cnt_wait_shards<IS_SHARDS>(s_cnt + t * IS_SHARDS, s_target);
+  }
+  __syncthreads();
+  if (tid < 256) {
+    lhist[tid] = 0;
+  }
+  if (tid == 0) {
+    ssum[0] = 0;
+    ssum[1] = 0;
+    ssum[2] = 0;
+    ssum[3] = 0;
+  }
+  __syncthreads();
+
+  // fill this CTA's keys (16 B a load when aligned; local index i = global lo + i)
+  // and its high-byte histogram in the same pass
+  unsigned char const *const sb = reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
+  int const n8 = nloc >> 3;
+  for (int g = tid; g < n8; g += 256) {
+    uint4 const v = ld16_poll(sb + 2 * (size_t)(lo + (g << 3)));
+    uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+    uint4 const nv = make_uint4(it_key2(wv[0]), it_key2(wv[1]), it_key2(wv[2]), it_key2(wv[3]));
+    *reinterpret_cast<uint4 *>(keys + (g << 3)) = nv;
+    uint32_t const kv[4] = {nv.x, nv.y, nv.z, nv.w};
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      uint32_t const key = (kv[j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
+      atomicAdd(&lhist[key >> 8], 1);
+    }
+  }
+  for (int i = (n8 << 3) + tid; i < nloc; i += 256) {
+    uint16_t const raw = *reinterpret_cast<uint16_t const *>(sb + 2 * (size_t)(lo + i));
+    uint16_t const key = (uint16_t)it_key(raw);
+    keys[i] = key;
+    atomicAdd(&lhist[key >> 8], 1);
+  }
+  __syncthreads();
   {
-    uint32_t const hi = (uint32_t)meta[0];
-    for (int i = tid; i < nloc; i += 256) {
-      uint32_t const key = keys[i];
-      if ((key >> 8) == hi) {
-        atomicAdd(&hist[key & 0xFFu], 1);
+    uint16_t *const p0 = reinterpret_cast<uint16_t *>(pub + c * 128);
+    if (tid < 256) {
+      p0[tid] = (uint16_t)lhist[tid];
+    }
+  }
+  gsync();
+
+  // phase 0: combine the two CTAs' high-byte histograms, descending-bin scan
+  int pa = 0, pb = 0;
+  int hi_pref = 0, gt_hi = 0;
+  {
+    int const bin = 255 - tid;
+    uint16_t const *const pp = reinterpret_cast<uint16_t const *>(pub + (1 - c) * 128);
+    uint32_t const w = it_n_ld_cg32(reinterpret_cast<uint32_t const *>(pp) + (bin >> 1));
+    int const pc = (bin & 1) ? (int)(w >> 16) : (int)(w & 0xFFFFu);
+    int const comb = lhist[bin] + pc;
+    it_scan2(comb, 0, pa, pb, red);
+    int const above = pa, incl = pa + comb;
+    if (above < k && k <= incl) {
+      ssum[0] = bin;
+      ssum[1] = above;
+    }
+  }
+  __syncthreads();
+  hi_pref = ssum[0];
+  gt_hi = ssum[1];
+  int const need1 = k - gt_hi;
+  if (tid < 256) {
+    lhist[tid] = 0;
+  }
+  __syncthreads();
+
+  // phase 1: low-byte histogram of the keys whose high byte is hi_pref
+  uint32_t const hi_u = (uint32_t)hi_pref;
+  for (int g = tid; g < n8; g += 256) {
+    uint4 const kv = *reinterpret_cast<uint4 const *>(keys + (g << 3));
+    uint32_t const wv[4] = {kv.x, kv.y, kv.z, kv.w};
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      uint32_t const key = (wv[j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
+      if ((key >> 8) == hi_u) {
+        atomicAdd(&lhist[key & 0xFFu], 1);
       }
     }
   }
-  barrier();
-
-  if (c == 0) {
-    int need = meta[1];
-    uint32_t prefix = (uint32_t)meta[0];
-    int gt0 = k - meta[1];
-    int const w = tid >> 5, l = tid & 31;
-    if (w == 0) {
-      int cnt[8], s = 0;
-#pragma unroll
-      for (int j = 0; j < 8; j++) {
-        cnt[j] = hist[255 - 8 * l - j];
-        s += cnt[j];
-      }
-      int incl = s;
-      for (int d = 1; d < 32; d <<= 1) {
-        int const x = __shfl_up_sync(0xffffffffu, incl, d);
-        if (l >= d) {
-          incl += x;
-        }
-      }
-      int above = incl - s;
-      if (above < need && need <= incl) {
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-          if (above + cnt[j] >= need) {
-            hist[256] = 255 - 8 * l - j;
-            hist[257] = above;
-            break;
-          }
-          above += cnt[j];
-        }
-      }
+  for (int i = (n8 << 3) + tid; i < nloc; i += 256) {
+    uint32_t const key = keys[i];
+    if ((key >> 8) == hi_u) {
+      atomicAdd(&lhist[key & 0xFFu], 1);
     }
-    __syncthreads();
-    prefix = (prefix << 8) | (uint32_t)hist[256];
-    int gt = gt0 + hist[257];
-    if (tid == 0) {
-      meta[0] = (int)prefix;
-      meta[1] = gt;
-    }
-    __syncthreads();
   }
-  barrier();
+  __syncthreads();
+  {
+    uint16_t *const p1 = reinterpret_cast<uint16_t *>(pub + 256 + c * 128);
+    if (tid < 256) {
+      p1[tid] = (uint16_t)lhist[tid];
+    }
+  }
+  gsync();
 
-  uint32_t const tk = (uint32_t)meta[0];
-  int const gt = meta[1];
+  // phase 1 combine + descending-bin scan
+  int lo_byte = 0, gt_lo = 0;
+  if (tid == 0) {
+    ssum[2] = 0;
+    ssum[3] = 0;
+  }
+  __syncthreads();
+  {
+    int const bin = 255 - tid;
+    uint16_t const *const pp = reinterpret_cast<uint16_t const *>(pub + 256 + (1 - c) * 128);
+    uint32_t const w = it_n_ld_cg32(reinterpret_cast<uint32_t const *>(pp) + (bin >> 1));
+    int const pc = (bin & 1) ? (int)(w >> 16) : (int)(w & 0xFFFFu);
+    int const comb = lhist[bin] + pc;
+    it_scan2(comb, 0, pa, pb, red);
+    int const above = pa, incl = pa + comb;
+    if (above < need1 && need1 <= incl) {
+      ssum[2] = bin;
+      ssum[3] = above;
+    }
+  }
+  __syncthreads();
+  lo_byte = ssum[2];
+  gt_lo = ssum[3];
+  uint32_t const tk = ((uint32_t)hi_pref << 8) | (uint32_t)lo_byte;
+  int const gt = gt_hi + gt_lo;
   int const eq = k - gt;
 
+  // per-CTA above/equal counts from the published histograms (no extra barrier)
+  int ngt0 = 0, neq0 = 0, ngt1 = 0, neq1 = 0;
   {
-    int ngt = 0, neq = 0;
-    for (int i = tid; i < nloc; i += 256) {
-      uint32_t const key = keys[i];
-      ngt += key > tk;
-      neq += key == tk;
-    }
+    uint16_t const *const P00 = reinterpret_cast<uint16_t const *>(pub + 0);
+    uint16_t const *const P01 = reinterpret_cast<uint16_t const *>(pub + 128);
+    uint16_t const *const P10 = reinterpret_cast<uint16_t const *>(pub + 256);
+    uint16_t const *const P11 = reinterpret_cast<uint16_t const *>(pub + 384);
+    int const bin = tid;
+    uint32_t const w00 = it_n_ld_cg32(reinterpret_cast<uint32_t const *>(P00) + (bin >> 1));
+    uint32_t const w01 = it_n_ld_cg32(reinterpret_cast<uint32_t const *>(P01) + (bin >> 1));
+    uint32_t const w10 = it_n_ld_cg32(reinterpret_cast<uint32_t const *>(P10) + (bin >> 1));
+    uint32_t const w11 = it_n_ld_cg32(reinterpret_cast<uint32_t const *>(P11) + (bin >> 1));
+    int const a00 = (bin & 1) ? (int)(w00 >> 16) : (int)(w00 & 0xFFFFu);
+    int const a01 = (bin & 1) ? (int)(w01 >> 16) : (int)(w01 & 0xFFFFu);
+    int const a10 = (bin & 1) ? (int)(w10 >> 16) : (int)(w10 & 0xFFFFu);
+    int const a11 = (bin & 1) ? (int)(w11 >> 16) : (int)(w11 & 0xFFFFu);
+    int s0 = (bin > hi_pref ? a00 : 0) + (bin > lo_byte ? a01 : 0);
+    int s1 = (bin == lo_byte) ? a01 : 0;
+    int s2 = (bin > hi_pref ? a10 : 0) + (bin > lo_byte ? a11 : 0);
+    int s3 = (bin == lo_byte) ? a11 : 0;
+#pragma unroll
     for (int d = 16; d > 0; d >>= 1) {
-      ngt += __shfl_down_sync(0xffffffffu, ngt, d);
-      neq += __shfl_down_sync(0xffffffffu, neq, d);
+      s0 += __shfl_down_sync(0xffffffffu, s0, d);
+      s1 += __shfl_down_sync(0xffffffffu, s1, d);
+      s2 += __shfl_down_sync(0xffffffffu, s2, d);
+      s3 += __shfl_down_sync(0xffffffffu, s3, d);
     }
     if ((tid & 31) == 0) {
-      red[tid >> 5] = ngt;
-      red[8 + (tid >> 5)] = neq;
+      int const w = tid >> 5;
+      lhist[w] = s0;
+      lhist[8 + w] = s1;
+      lhist[16 + w] = s2;
+      lhist[24 + w] = s3;
     }
     __syncthreads();
     if (tid == 0) {
-      int sa = 0, sb = 0;
       for (int w = 0; w < 8; w++) {
-        sa += red[w];
-        sb += red[8 + w];
+        ngt0 += lhist[w];
+        neq0 += lhist[8 + w];
+        ngt1 += lhist[16 + w];
+        neq1 += lhist[24 + w];
       }
-      cta_gt[c] = sa;
-      cta_eq[c] = sb;
-    }
-  }
-  barrier();
-
-  if (c == 0 && tid == 0) {
-    int run = 0;
-    for (int i = 0; i < CTAS; i++) {
-      cta_pg[i] = run;
-      run += cta_gt[i];
-    }
-    int eq_base = run;
-    run = 0;
-    for (int i = 0; i < CTAS; i++) {
-      hist[i] = eq_base + run;
-      run += cta_eq[i];
-    }
-  }
-  barrier();
-
-  int const gt_total = cta_pg[CTAS - 1] + cta_gt[CTAS - 1];
-  int const my_gt_off = cta_pg[c];
-  int const my_eq_prefix = hist[c] - gt_total;
-  {
-    int const per = (nloc + 255) / 256;
-    int const tlo = min(nloc, (int)tid * per), thi = min(nloc, tlo + per);
-    int lngt = 0, lneq = 0;
-    for (int i = tlo; i < thi; i++) {
-      uint32_t const key = keys[i];
-      lngt += key > tk;
-      lneq += key == tk;
-    }
-    int pg, pe;
-    it_scan2(lngt, lneq, pg, pe, red);
-    int o_gt = my_gt_off + pg;
-    int es = pe;
-    for (int i = tlo; i < thi; i++) {
-      uint32_t const key = keys[i];
-      int const gpos = lo + i;
-      if (key > tk) {
-        sel[o_gt++] = gpos;
-      } else if (key == tk) {
-        int const rank = my_eq_prefix + es;
-        es++;
-        if (rank < eq) {
-          sel[gt_total + rank] = gpos;
-        }
-      }
-    }
-  }
-  barrier();
-
-  if (c == 0) {
-    int *const out = idx + (size_t)t * KTOP;
-    for (int j = tid; j < KTOP; j += 256) {
-      out[j] = j < k ? sel[j] : -1;
+      ssum[0] = ngt0;
+      ssum[1] = neq0;
+      ssum[2] = ngt1;
+      ssum[3] = neq1;
     }
     __syncthreads();
-    if (tid == 0) {
-      cnt_add(done_cnt + t, 1);
+    ngt0 = ssum[0];
+    neq0 = ssum[1];
+    ngt1 = ssum[2];
+    neq1 = ssum[3];
+  }
+  (void)ngt1;
+  (void)neq1;
+  int const taken0 = min(neq0, eq);
+  int const base_out = (c == 0) ? 0 : (ngt0 + taken0);
+  int const eq_budget = (c == 0) ? eq : (eq - taken0);
+
+  // position-ordered compaction of this CTA's half (the 1-CTA IT_MASK_REG form)
+  {
+    constexpr int PER_MAX = (CH_MAX + 255) / 256;
+    constexpr int NW = (((PER_MAX + 7) & ~7) + 31) / 32;
+    int const per = (((nloc + 255) / 256) + 7) & ~7;
+    int const tlo = min(nloc, (int)tid * per), thi = min(nloc, tlo + per);
+    uint32_t m[NW];
+    int neq = 0;
+#pragma unroll
+    for (int w = 0; w < NW; w++) {
+      uint32_t bits = 0;
+      int const base = tlo + (w << 5);
+#pragma unroll
+      for (int q = 0; q < 4; q++) {
+        int const i0 = base + (q << 3);
+        if (i0 + 8 <= thi) {
+          uint4 const v = reinterpret_cast<uint4 const *>(keys)[i0 >> 3];
+          uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+          for (int j = 0; j < 8; j++) {
+            uint32_t const key = (wv[j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
+            if (key >= tk) {
+              bits |= 1u << ((q << 3) + j);
+            }
+            if (key == tk) {
+              neq++;
+            }
+          }
+        } else if (i0 < thi) {
+          for (int j = 0; i0 + j < thi; j++) {
+            uint32_t const key = keys[i0 + j];
+            if (key >= tk) {
+              bits |= 1u << ((q << 3) + j);
+            }
+            if (key == tk) {
+              neq++;
+            }
+          }
+        }
+      }
+      m[w] = bits;
     }
-    if constexpr (CSRC) {
-        int const nb = (n + 7) / 8, kb = min(TOPB, nb);
-        uint16_t *const bkeys = keys;
-        int *const lhist = red;
-        for (int b = tid; b < nb; b += 256) {
-          uint32_t m = 0;
-          for (int i = 8 * b; i < min(8 * b + 8, n); i++) {
-            uint16_t raw = *reinterpret_cast<uint16_t const *>(sb + 2 * i);
-            m = max(m, it_key(raw));
+    int ngt = 0;
+#pragma unroll
+    for (int w = 0; w < NW; w++) {
+      ngt += __popc(m[w]);
+    }
+    ngt -= neq;
+    int pg = 0, pe = 0;
+    it_scan2(ngt, neq, pg, pe, red);
+    int o = pg + min(pe, eq_budget), es = pe;
+#pragma unroll
+    for (int w = 0; w < NW; w++) {
+      uint32_t bits = m[w];
+      int const base = tlo + (w << 5);
+      while (bits) {
+        int const b = __ffs(bits) - 1;
+        bits &= bits - 1;
+        int const i = base + b;
+        if (keys[i] > tk) {
+          out[base_out + o++] = lo + i;
+        } else {
+          if (es < eq_budget) {
+            out[base_out + o++] = lo + i;
           }
-        bkeys[b] = (uint16_t)(b == (n - 1) / 8 ? IT_KEY_PINF : m);
+          es++;
         }
-        __syncthreads();
-        unsigned char *const cb = cand + (size_t)t * (CAP / 8);
-        for (int b = tid; b < CAP / 8; b += 256) {
-          cb[b] = 0;
-        }
-        __syncthreads();
-        if (kb > 0) {
-          for (int i = tid; i < 258; i += 256) {
-            lhist[i] = 0;
-          }
-          __syncthreads();
-          uint32_t tk2;
-          int gt2;
-          it_select(bkeys, nb, kb, lhist, tk2, gt2);
-          it_compact<CAP>(bkeys, nb, tk2, kb - gt2, lhist + 260, nullptr, [&](int b, int) {
-            cb[b] = bkeys[b] != IT_KEY_NINF;
-          });
-        }
-        __syncthreads();
+      }
     }
   }
-  barrier(); // CTAS>1: CTA0 finished store/release; peers must not exit early
+  if (c == CTAS - 1) {
+    for (int j = k + tid; j < KTOP; j += 256) {
+      out[j] = -1;
+    }
+  }
+  gsync();
+  if (c == 0) {
+    __syncthreads();
+    if (tid == 0) {
+      cnt_add(done_cnt + t, 1); // release after both CTAs' stores
+    }
+  }
 }
-
-
 
 // Cluster helpers for indexer_topk. The attention launch runs 120 CTAs at cluster 8, so 2..8 CTAs
 // of a task are always co-resident in one cluster. Inside a cluster barrier.cluster.arrive/wait is a
@@ -1930,7 +1979,7 @@ __device__ __forceinline__ void run_indexer_topk(Maps const &,
   constexpr int IT_TOPK_GRID_Y = (IT_CSRC_SPLIT && CSRC) ? 2 : IT_CTAS;
   static_assert(SELF::x == T && SELF::y == IT_TOPK_GRID_Y && SELF::z == 1,
                 "indexer_topk: grid (T, IT_TOPK_GRID_Y, 1)");
-  static_assert(!(IT_CSRC_SPLIT && IT_CTAS != 1),
+  static_assert(!(IT_CSRC_SPLIT && IT_CTAS != 1 && IT_CTAS != 2),
                 "IT_CSRC_SPLIT is the 2-CTA role split, not IT_CTAS position split");
   static_assert(SELF::buf < 0 && SELF::counter >= 0,
                 "indexer_topk: its output a graph tensor (compress_idx), a "
@@ -2018,8 +2067,10 @@ constexpr int smem_indexer_topk() {
     return ((chunk + 15) / 16 * 16) * 2 +
            (260 + 16 + PARAMS::v[1] + 2 * IT_CTAS + 3) * 4;
   } else {
-    int const chunk = (PARAMS::v[0] + IT_CTAS - 1) / IT_CTAS;
-    return ((chunk + 15) / 16 * 16) * 2 + (260 + 16) * 4;
+    // indexer_topk_task_n (IT_CTAS = 2): keys half (8-key aligned) + 256-bin
+    // local hist + red[16] + ssum[4]
+    int const chunk = (((PARAMS::v[0] + IT_CTAS - 1) / IT_CTAS) + 7) & ~7;
+    return chunk * 2 + (256 + 16 + 4) * 4;
   }
 }
 
