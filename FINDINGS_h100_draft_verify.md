@@ -501,3 +501,5 @@ Negative results in round 7:
 
 - Implemented `python/mirage/mpk/plan_rebalance.py` (adapted from verify-scheduling rebalance_schedule.py, using compiler.concurrent_groups for SM-distinct constraints) and compiler hook env `DSV41_STATIC_PLAN_REBALANCE=after` (cluster_size==1 attention layers).
 - opt116 (opt112 config + `DSV41_STATIC_PLAN_REBALANCE=after`, fresh cache r102): bit-exact (spec + 8425 dumps), mean **5.6292** / median **5.6331** / 778.0 tok/s; repeat opt116b cached: mean **5.6326** / median **5.6341** / 777.9 tok/s. Small repeatable improvement (~3–5 us vs opt112b 5.6339/5.6380); keep (env default off, no effect unless enabled).
+
+- opt116_s80 (opt116 final config, SPEC=80 WARM=4 cached r102): emitted exactly **354 tokens** with matching long prefix; per-block log **5.65 ms**; 80-block non-audit validation passed.
