@@ -496,3 +496,8 @@ Negative results in round 7:
 - opt114 (w13-next10 patches 01+02 + `DSV41_SWIGLU_W13_EPI_SPLIT=1`, fresh r100): bit-exact, mean 5.6322 / median 5.6391 / 778.0 tok/s; tied with opt112 (noise), patch reverted.
 - opt115 (`DSV41_SWIGLU_COARSE_TAIL_TILES=264` with SPLIT32=2, fresh r101): bit-exact, mean 5.6342 / median 5.6419 / 777.8 tok/s; tied/neutral, keep tail=132.
 - **Final best remains opt112/112b**: code 0ac314a + env `DSV41_SWIGLU_W13_SPLIT32=2` (plus SWIGLU_COARSE=4, tail=132, MOE_GATE_ROWS=64, DIRECT_ARGMAX=1, STATIC_PREFETCH_MB=10): mean 5.6339–5.6370 / median 5.6380–5.6381 ms / 777.3–777.7 tok/s, bit-exact.
+
+### Round 13 addendum 2: opt116 attention after-placement rebalance small win
+
+- Implemented `python/mirage/mpk/plan_rebalance.py` (adapted from verify-scheduling rebalance_schedule.py, using compiler.concurrent_groups for SM-distinct constraints) and compiler hook env `DSV41_STATIC_PLAN_REBALANCE=after` (cluster_size==1 attention layers).
+- opt116 (opt112 config + `DSV41_STATIC_PLAN_REBALANCE=after`, fresh cache r102): bit-exact (spec + 8425 dumps), mean **5.6292** / median **5.6331** / 778.0 tok/s; repeat opt116b cached: mean **5.6326** / median **5.6341** / 777.9 tok/s. Small repeatable improvement (~3–5 us vs opt112b 5.6339/5.6380); keep (env default off, no effect unless enabled).
