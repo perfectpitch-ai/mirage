@@ -708,3 +708,18 @@ Negative results in round 7:
 
 - opt186 (vfy-moe17 `03_hop_moe_hsf_compact_v2.patch` after fixing SB_STEP placement and 128-B TMA slots, `DSV41_HOP_MOE_HSF_COMPACT=1` on opt185): bit-exact spec, 5.3394 / 5.3319 / 820.3; slightly slower than opt185 avg 5.3296/5.3260, not adopted.
 - opt185_s80 (final opt185 config, SPEC=80 cached r146): emitted **354 tokens**, 355-entry output ids identical to opt132_s80; per-block log **5.33 ms**; 80-block non-audit validation passed. Tree clean at 64dcc1b.
+
+## 2026-12-21 round 19: 30-agent wave; opt194 post-proj CB=2 + reset-skip-verify NEW BEST 5.294-5.318 ms / 823-827 tok/s
+
+- opt187 (`RESET_SKIP_ROUTED=1` alone): bit-exact, 5.3532/5.3379/818.1; slower vs opt185, rejected.
+- opt188 (vfy-moe-l39-head30 `HEAD_PF_LATE=1`): bit-exact, 5.3224/5.3345/822.6; tied/noise.
+- opt189 (`ATTN_RING=5` with smem fix): compile fail static_assert in draft_kv_writer fused module; not adopted.
+- opt190 (`FP8_SIX_ISSUER=1`): compiled, hung during first step (GPU ~3-6%, ranks spinning); killed; patch deadlock bug, sent back.
+- opt191 (`WSCALE16=1` + `WPROJ_TRIM=1`): compiled, runtime `cudaErrorMisalignedAddress` (wscale16 TMA/scale map issue); not adopted.
+- opt192 (vfy-sched-layer30 `HCMIX_HOIST=1`): bit-exact, 5.4662/5.4710/801.4; +140 us slower, rejected.
+- opt193 (`SWIGLU_W13_APS4=1` ring occupancy): compiled, hung during first step; killed; sent back to agent.
+- **opt194/194b ACCEPTED (NEW BEST)**: conn-post-proj30 `01_proj_cb_tilemajor.patch` (`DSV41_PROJ_FP8_CB=2 DSV41_PROJ_FP8_CB_NS=4,5,6`: column register blocking CB=2 for n>=4) + vfy-reset-init30 `01_reset_skip_verify_scratch.patch` (`DSV41_RESET_SKIP_VERIFY=1`: skip 52.10 MB routed_rows 29.49 + sparse_attn_part 18.68 + attn hc_mix 3.93 from verify reset plan, reset chunks 8607→5427):
+  - opt194: bit-exact spec + 8425 dumps, mean **5.3183** / median **5.3039** / **823.4 tok/s**, elapsed 0.1287s
+  - opt194b repeat cached: bit-exact spec + 8425 dumps, mean **5.2940** / median **5.2992** / **827.2 tok/s**, elapsed 0.1281s
+  - vs opt185/185b avg 5.3296 mean / 5.3260 median, 821.5 tok/s: mean avg −23.4 us, median avg −24.4 us, +3.8 tok/s; vs opt62 5.9416/737.5: −636 us, +88 tok/s.
+- Remaining round19 candidates in agent queue (not yet tested): MOE_ROWS_POLL env; reset split/small-grid fill; moe-sync CTAPRO_HOIST/PDL_WAIT_LATCH/SWIGLU_FENCE_TRIM/SINGLE_TICKET; sched-pdl PDL_SAFE_FUSED_HC/PDL_WAIT_ONCE; sparse SA_STAGE_COALESCE/PV_FAST/DRY_TAIL_CLEAN; score topk warp hist/cand hoist; sass IT_SEL_SLIM/IS_LDS64; vfy-moe-routed v2; wscale16 fixed; attn ring5 fixed; W13 scale half; 2-CTA topk; indexer chain/QNORM_DEFER/Engram offload schedules; etc.

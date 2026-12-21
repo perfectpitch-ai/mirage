@@ -3280,6 +3280,30 @@ _RESET_EXCHANGE_SET_BYTES = (495616, 987136, 2056192, 2547712, 593920, 1085440, 
 # _reset_active_begin_verify and is constant thereafter.  Same bytes, same values, only the two stale
 # exchange generations are left unreset (they are never read before being rewritten).  Default off.
 _RESET_ACTIVE_DRAFT_FLAG = os.environ.get("DSV41_RESET_ACTIVE_DRAFT", "0") == "1"
+# DSV41_RESET_SKIP_VERIFY=1 (experimental, target modules only, T == 6): drop the reset entries of verify
+# scratch buffers that their consumers do not need prefilled (same final bytes written before every read):
+#   routed_rows (737,280 B, 0-fill, 40 MoE modules): every (t, k) row is written by the expert node's W2
+#     epilogue before its task's cnt_add; sum_store reads the rows only after cnt_wait(rows counter).
+#   sparse_attn_part (trimmed 491,520 B, 0xFF-fill, 38 compressed layers): with DSV41_SA_TAIL_WARM (default
+#     on in this driver) sa_tail_split synchronizes the split partials with the group release counter
+#     (cnt_add/cnt_wait) and plain loads, not a 0xFF poll; its dry pass's loads are discarded.
+#   the local hc_mix buffer (98,304 B, 0xFF-fill) of TP-sharded attention modules (the module's exchange
+#     triples include the 98,304-B hc_mix_x): hc_coef's hc_mix_tp_gather overwrites the whole local buffer
+#     from the exchange (whose 0xFF reset is kept) before hc_coef_task polls it; the local entry is the last
+#     98,304-B 0xFF record of the module's non-exchange list.
+# Sub-knobs (default 1 under the master switch): DSV41_RESET_SKIP_ROUTED, DSV41_RESET_SKIP_SA_PART,
+# DSV41_RESET_SKIP_ATTN_HCMIX; DSV41_RESET_SKIP_SA_PART also requires the counter-based tail
+# (DSV41_STATIC_SA_TAIL_WARM != 0 and no -DSA_TAIL_COMPACT=0).  Default off keeps the full reset plan.
+_RESET_SKIP_VERIFY_FLAG = os.environ.get("DSV41_RESET_SKIP_VERIFY", "0") == "1"
+_RESET_SKIP_ROUTED_FLAG = (os.environ.get("DSV41_RESET_SKIP_ROUTED", "1" if _RESET_SKIP_VERIFY_FLAG else "0")
+                           == "1")
+_RESET_SKIP_SA_PART_FLAG = (os.environ.get("DSV41_RESET_SKIP_SA_PART", "1" if _RESET_SKIP_VERIFY_FLAG else "0")
+                            == "1")
+_RESET_SKIP_ATTN_HCMIX_FLAG = (os.environ.get("DSV41_RESET_SKIP_ATTN_HCMIX",
+                                             "1" if _RESET_SKIP_VERIFY_FLAG else "0") == "1")
+_RESET_SA_TAIL_COUNTER = (os.environ.get("DSV41_STATIC_SA_TAIL_WARM", "1") != "0"
+                          and "-DSA_TAIL_COMPACT=0" not in os.environ.get("DSV41_STATIC_FLAGS", "").split()
+                          and "-DDSV41_SA_TAIL_WARM=0" not in os.environ.get("DSV41_STATIC_FLAGS", "").split())
 _DRAFT_RESET_ALIGNED = None
 
 
@@ -3296,8 +3320,9 @@ def _reset_record_blob(records):
     return b"".join(_rec.pack(p, n, w) for p, n, w in records)
 
 
-def _reset_parse_module(blob, trim):
-    """Split one module's reset_export blob into (non_exchange_records, exchange_sets[3], nex, n_trimmed).
+def _reset_parse_module(blob, trim, skip_routed=False, skip_sa_part=False, skip_hc_mix=False):
+    """Split one module's reset_export blob into (non_exchange_records, exchange_sets[3], nex, n_trimmed,
+    n_skipped) where n_skipped sums the removed byte counts by class (DSV41_RESET_SKIP_VERIFY).
     host.cuh build_bufs pushes the exchange generations in one contiguous run, EXCHANGE_SETS=3 consecutive
     entries per exchange buffer (set 0, 1, 2); build_shell_buffers appends the counter entry after them.
     Returns None when the record layout is not the expected one (caller falls back to the full reset)."""
@@ -3344,7 +3369,33 @@ def _reset_parse_module(blob, trim):
             else:
                 out.append((p, nb, w))
         non_ex = out
-    return non_ex, ex_sets, nex, ntrim
+    nskip = {"routed": 0, "sa_part": 0, "hc_mix": 0}
+    if T == 6 and skip_routed:
+        out = []
+        for (p, nb, w) in non_ex:
+            if nb == 737280 and w == 0:   # routed_rows [T*K][LAT] fp32 0-fill (written before its counter)
+                nskip["routed"] += nb
+                continue
+            out.append((p, nb, w))
+        non_ex = out
+    if T == 6 and skip_sa_part and _RESET_SA_TAIL_COUNTER:
+        out = []
+        for (p, nb, w) in non_ex:
+            # sparse_attn_part: 1966080 B raw (or 491520 B after the trim); counter-synchronized tail
+            if nb in (1966080, 491520) and w == 0xffffffff:
+                nskip["sa_part"] += nb
+                continue
+            out.append((p, nb, w))
+        non_ex = out
+    if T == 6 and skip_hc_mix:
+        ex_sizes = {rec[1] for s in range(3) for rec in ex_sets[s]}
+        if 98304 in ex_sizes:   # a TP-sharded attention module (hc_mix_x exchange buffer present)
+            idxs = [i for i, (p, nb, w) in enumerate(non_ex) if nb == 98304 and w == 0xffffffff]
+            if idxs:
+                i = idxs[-1]    # the local hc_mix out entry is the last 98304-B 0xFF record
+                nskip["hc_mix"] += non_ex[i][1]
+                non_ex = non_ex[:i] + non_ex[i + 1:]
+    return non_ex, ex_sets, nex, ntrim, nskip
 
 
 def _reset_prepare_plans(mod_blobs, device):
@@ -3354,13 +3405,17 @@ def _reset_prepare_plans(mod_blobs, device):
     from target_commit_gpu import ResetFillPlan
     parsed = []
     ntrim = 0
+    nskip = {"routed": 0, "sa_part": 0, "hc_mix": 0}
     for blob in mod_blobs:
-        pr = _reset_parse_module(blob, _RESET_TRIM_FLAG)
+        pr = _reset_parse_module(blob, _RESET_TRIM_FLAG, _RESET_SKIP_ROUTED_FLAG,
+                                 _RESET_SKIP_SA_PART_FLAG, _RESET_SKIP_ATTN_HCMIX_FLAG)
         if pr is None:
             parsed = None
             break
         parsed.append(pr)
         ntrim += pr[3]
+        for _k, _v in pr[4].items():
+            nskip[_k] += _v
     if parsed is None:
         _RESET_ACTIVE["disabled"] = "reset blob parse failed"
         globals()["_SRST_FILL_PLAN"] = ResetFillPlan(b"".join(mod_blobs), device)
@@ -3370,7 +3425,7 @@ def _reset_prepare_plans(mod_blobs, device):
         return
     full_recs = []
     for pr in parsed:
-        non_ex, ex_sets, nex, _ = pr
+        non_ex, ex_sets, nex = pr[0], pr[1], pr[2]
         full_recs.extend(non_ex)
         for j in range(nex):
             for s in range(3):
@@ -3380,6 +3435,10 @@ def _reset_prepare_plans(mod_blobs, device):
     if RANK == 0 and _RESET_TRIM_FLAG:
         log("[reset-trim] sparse_attn_part: %d entries trimmed 1966080 -> 491520 B (%.2f MB -> %.2f MB)"
             % (ntrim, ntrim * 1966080 / 1e6, ntrim * 491520 / 1e6))
+    if RANK == 0 and (nskip["routed"] or nskip["sa_part"] or nskip["hc_mix"]):
+        log("[reset-skip-verify] skipped %.2f MB: routed_rows %.2f, sparse_attn_part %.2f, attn hc_mix %.2f"
+            % ((nskip["routed"] + nskip["sa_part"] + nskip["hc_mix"]) / 1e6,
+               nskip["routed"] / 1e6, nskip["sa_part"] / 1e6, nskip["hc_mix"] / 1e6))
     globals()["_SRST_FILL_PLANS"] = None
     if not _RESET_ACTIVE_FLAG:
         return
