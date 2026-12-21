@@ -560,3 +560,9 @@ Negative results in round 7:
   - spec/output_ids/8425 dumps identical
   - vs opt123 (5.5951–5.5965 / 783.0): mean ~−80..−90 us, +12 tok/s; vs opt62 (5.9416/737.5): −430 us, +56 tok/s.
 - Current best EXTRA: `-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSA_NO_PF_WIN=1 -DSA_NO_PF_CK=1 -DFP8_FUSED_ACT_PF=0 -DGT_LATE_PREFETCH=0 -DFP8_WEIGHT_L2_PREFETCH=0`.
+
+### Round 15 addendum: opt133 negative; opt132 80-block validation pass
+
+- opt133 (opt132 + `-DSA_HEAD_MAX_POLL=1` in EXTRA, fresh r114): bit-exact but mean 5.5510 / median 5.5528 / 789.4 tok/s; slower than opt132b, rejected.
+- opt132_s80 (final opt132 config, SPEC=80 cached r113): emitted **354 tokens** with matching long prefix; per-block log **5.53 ms**; 80-block non-audit validation passed.
+- Final best remains **opt132/132b**: code 24334e0 + env with `EXTRA="-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSA_NO_PF_WIN=1 -DSA_NO_PF_CK=1 -DFP8_FUSED_ACT_PF=0 -DGT_LATE_PREFETCH=0 -DFP8_WEIGHT_L2_PREFETCH=0"`; mean 5.5018–5.5215 ms / median 5.5099–5.5103 / 793.6–796.1 tok/s, bit-exact.
