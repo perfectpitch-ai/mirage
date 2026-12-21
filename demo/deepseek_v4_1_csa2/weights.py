@@ -16,7 +16,7 @@ import os
 
 import torch
 from safetensors import safe_open
-from mirage.mpk.static_megakernel import w8_scale_chunks
+from mirage.mpk.static_megakernel import w8_scale_chunks, tm_fp8_pack, tm_bf16_pack
 
 HEADS, D, RD, GROUPS, OL = 64, 512, 64, 8, 1024   # n_heads, head_dim, rope_head_dim, o_groups, o_lora_rank
 
@@ -111,7 +111,16 @@ def layer_tensors(read, cfg: dict, layer: int, tp: int = 1, rank: int = 0, rows:
     def fp8(name, rows=slice(None), cols=slice(None)):   # e4m3 bytes and the scale chunks of a weight slice
         w, s = read(p + name + ".weight"), read(p + name + ".scale")
         div = lambda sl: slice(None if sl.start is None else sl.start // 32, None if sl.stop is None else sl.stop // 32)
-        return w[rows, cols].contiguous().view(torch.uint8), w8_scale_chunks(s[div(rows), div(cols)].contiguous())
+        ww = w[rows, cols].contiguous().view(torch.uint8)
+        # (DSV41_W8_TILEMAJOR) K-tile-major layout for the w8tm/w8tm64 tensor maps
+        if os.environ.get("DSV41_W8_TILEMAJOR", "0") == "1" and ww.shape[0] % 128 == 0 and ww.shape[1] % 128 == 0:
+            ww = tm_fp8_pack(ww)
+        return ww, w8_scale_chunks(s[div(rows), div(cols)].contiguous())
+
+    def bf16_tm(t):   # (DSV41_BF16_TILEMAJOR) K64-chunk-major layout for the bf16tm gemm_tile weight maps
+        if os.environ.get("DSV41_BF16_TILEMAJOR", "0") == "1" and t.shape[0] % 128 == 0 and t.shape[1] % 128 == 0:
+            return tm_bf16_pack(t)
+        return t
 
     out = {}
     out["wq_a_weight"], out["wq_a_scales"] = fp8("wq_a")
@@ -127,7 +136,7 @@ def layer_tensors(read, cfg: dict, layer: int, tp: int = 1, rank: int = 0, rows:
         w8 = wv[q0_:q0_ + G * OL].contiguous().view(torch.float8_e4m3fn).float()
         sc = sv[d(slice(q0_, q0_ + G * OL))].float()
         R, C = w8.shape
-        out["wo_a_weight"] = (w8.view(R // 32, 32, C // 32, 32) * sc[:, None, :, None]).reshape(R, C).bfloat16()
+        out["wo_a_weight"] = bf16_tm((w8.view(R // 32, 32, C // 32, 32) * sc[:, None, :, None]).reshape(R, C).bfloat16())
         out["wo_a_scales"] = fp8("wo_a", rows=slice(a0, a0 + G * OL))[1]   # (unused in the bf16 path)
     else:
         out["wo_a_weight"], out["wo_a_scales"] = fp8("wo_a", rows=slice(a0, a0 + G * OL))
@@ -138,11 +147,11 @@ def layer_tensors(read, cfg: dict, layer: int, tp: int = 1, rank: int = 0, rows:
     if var in ("full_r2", "full_r1", "reindex"):   # an index source: the indexer's own projections
         out["iwq_b_weight"], out["iwq_b_scales"] = fp8("indexer.wq_b")
         wp = read(p + "indexer.weights_proj.weight")   # [32, dim] bf16, padded to one 128-row gemm_tile block
-        out["wproj"] = torch.cat([wp, torch.zeros(128 - wp.shape[0], wp.shape[1], dtype=wp.dtype)])
+        out["wproj"] = bf16_tm(torch.cat([wp, torch.zeros(128 - wp.shape[0], wp.shape[1], dtype=wp.dtype)]))
     if var.startswith("full"):                     # a KV source: the compressor and the index keys
         r = cfg["compress_ratios"][layer]
         cw = [read(p + "compressor.wkv.weight")] + ([read(p + "compressor.wgate.weight")] if r == 2 else [])
-        out["cmp_weight"] = torch.cat(cw)
+        out["cmp_weight"] = bf16_tm(torch.cat(cw))
         out["cmp_norm_weight"] = read(p + "compressor.norm.weight")
-        out["wk"], out["k_norm_weight"] = read(p + "indexer.wk.weight"), read(p + "indexer.k_norm.weight")
+        out["wk"], out["k_norm_weight"] = bf16_tm(read(p + "indexer.wk.weight")), read(p + "indexer.k_norm.weight")
     return {k: v.to(device) for k, v in out.items()}

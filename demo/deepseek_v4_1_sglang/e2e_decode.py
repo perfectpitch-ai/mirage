@@ -2103,6 +2103,10 @@ HEAD_K = True
 
 def _head_logits(i, x):
     hw = moe[i].w["head_w"]
+    # (DSV41_BF16_TILEMAJOR) the host matmul needs the logical rows of the K64-chunk-major packed head_w
+    if os.environ.get("DSV41_BF16_TILEMAJOR", "0") == "1" and hw.shape[0] % 128 == 0 and hw.shape[1] % 128 == 0:
+        from mirage.mpk.static_megakernel import tm_bf16_unpack
+        hw = tm_bf16_unpack(hw)
     part = torch.matmul(x.float(), hw.float().t()).contiguous()
     if WORLD > 1:
         buf = torch.empty(WORLD * part.shape[0], part.shape[1], dtype=part.dtype, device=part.device)

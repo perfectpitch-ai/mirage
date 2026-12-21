@@ -50,8 +50,14 @@ def head_tensors(read, tp: int, rank: int, dev, shared: dict = None, fp8: bool =
     """GPU rank's tensors: its vocab rows of head.weight (bf16, zero rows to whole 128-row blocks), x and the logits. shared
     (11-21: a layer of another T): its head_w and logits' width instead of reading head.weight. fp8 (DSV41_DRAFT_HEAD_FP8):
     None = the module's HEAD_FP8 (DSV41_HEAD_FP8, target head); True/False = this call only (draft mtp.2 head)."""
+    use_fp8 = HEAD_FP8 if fp8 is None else bool(fp8)
     if shared is not None:
         hw, n = shared["head_w"], shared["logits"].shape[1]
+        hw_logical = hw
+        # (DSV41_BF16_TILEMAJOR) a shared head_w is in the packed K64-chunk-major layout: unpack for the fp8 codes
+        if os.environ.get("DSV41_BF16_TILEMAJOR", "0") == "1" and hw.shape[0] % 128 == 0 and hw.shape[1] % 128 == 0:
+            from mirage.mpk.static_megakernel import tm_bf16_unpack
+            hw_logical = tm_bf16_unpack(hw)
     else:
         w = read("head.weight")
         V = w.shape[0] // tp
@@ -59,10 +65,21 @@ def head_tensors(read, tp: int, rank: int, dev, shared: dict = None, fp8: bool =
         hw = torch.zeros(-(-V // 128) * 128, HID, dtype=torch.bfloat16)
         hw[:V] = w[rank * V:(rank + 1) * V]
         hw, n = hw.to(dev).contiguous(), tp * V
+        hw_logical = hw
     w = {"head_w": hw, "x": torch.zeros(T, HID, dtype=torch.bfloat16, device=dev),
          "logits": torch.zeros(T, n, dtype=torch.float32, device=dev)}
-    if HEAD_FP8 if fp8 is None else bool(fp8):
-        w["head_w_q"], w["head_w_scales"] = _mxfp8(hw)
+    if use_fp8:
+        hq, hs = _mxfp8(hw_logical)
+        # (DSV41_W8_TILEMAJOR) K-tile-major layout for the w8tm gemm_fp8_tile weight map
+        if os.environ.get("DSV41_W8_TILEMAJOR", "0") == "1" and hq.shape[0] % 128 == 0 and hq.shape[1] % 128 == 0:
+            from mirage.mpk.static_megakernel import tm_fp8_pack
+            hq = tm_fp8_pack(hq)
+        w["head_w_q"], w["head_w_scales"] = hq, hs
+    # (DSV41_BF16_TILEMAJOR) K64-chunk-major layout for the bf16tm gemm_tile weight map
+    if shared is None and os.environ.get("DSV41_BF16_TILEMAJOR", "0") == "1" and \
+            hw.shape[0] % 128 == 0 and hw.shape[1] % 128 == 0:
+        from mirage.mpk.static_megakernel import tm_bf16_pack
+        w["head_w"] = tm_bf16_pack(hw)
     if ARGMAX:
         w["head_ids"] = torch.zeros(T, dtype=torch.int32, device=dev)
     return w

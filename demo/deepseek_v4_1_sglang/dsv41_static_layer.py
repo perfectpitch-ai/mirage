@@ -401,7 +401,12 @@ def mhc_tensors(read, layer: int, kind: str, gamma_name: str, dev, stats: bool =
         fn_rows = 64 if os.environ.get("DSV41_HC_FN64", "0") == "1" else 128
         assert 2 * fn.shape[0] <= fn_rows, f"hc fn {tuple(fn.shape)} does not fit {fn_rows} rows"
         fn_w = torch.cat([hi, (fn - hi.float()).bfloat16(),
-                          torch.zeros(fn_rows - 2 * fn.shape[0], fn.shape[1], dtype=torch.bfloat16)]).to(dev).contiguous()
+                          torch.zeros(fn_rows - 2 * fn.shape[0], fn.shape[1], dtype=torch.bfloat16)])
+        # (DSV41_BF16_TILEMAJOR) K64-chunk-major layout for the bf16tm gemm_tile weight map (hc_mix)
+        if os.environ.get("DSV41_BF16_TILEMAJOR", "0") == "1" and fn_w.shape[0] % 128 == 0 and fn_w.shape[1] % 128 == 0:
+            from mirage.mpk.static_megakernel import tm_bf16_pack
+            fn_w = tm_bf16_pack(fn_w)
+        fn_w = fn_w.to(dev).contiguous()
         small = torch.cat([base, scale]).to(dev).contiguous()
     w = dict(streams=z(T, HC * HID), streams_out=z(T, HC * HID), hc_fn_w=fn_w, hc_small=small,
              h_pre=z(T, HC, dt=torch.float32), x_out=z(T, HID))
@@ -1195,6 +1200,10 @@ def engram_tensors(read, layer: int, tp: int, rank: int, dev, shared: dict = Non
          "eg_qk": read(p + "q_weight").float() * read(p + "k_weight").float(),
          "eg_emb": torch.zeros(T, wkv.shape[1], dtype=torch.bfloat16),
          "streams_eg": torch.zeros(T, HC * HID, dtype=torch.bfloat16)}
+    # (DSV41_W8_TILEMAJOR) K-tile-major layout for the w8tm gemm_fp8_tile weight map
+    if os.environ.get("DSV41_W8_TILEMAJOR", "0") == "1" and w["eg_wkv"].shape[0] % 128 == 0 and w["eg_wkv"].shape[1] % 128 == 0:
+        from mirage.mpk.static_megakernel import tm_fp8_pack
+        w["eg_wkv"] = tm_fp8_pack(w["eg_wkv"])
     return {k: v.to(dev).contiguous() for k, v in w.items()}
 
 

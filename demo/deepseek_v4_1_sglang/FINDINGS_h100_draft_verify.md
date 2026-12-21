@@ -647,3 +647,14 @@ Negative results in round 7:
 - Adopted patches (all default-off; enabled in best env): `02_compressor_r2_pair_wait.patch` (compressor.cuh), `03_csrc_direct_bkeys.patch` (indexer_topk.cuh), `01_reset_active_draft.patch` (e2e_decode.py), `02_writer_wkv_rows64.patch` (draft_kv_writer.py), `01_tail_prefetch.py.patch` (preverify_fused.py), `02_pv_writer_reset_early.py.patch` (device_chain_graph.py).
 - **Final best env (opt159)**: base opt62 env (see round 11 line above) with `DSV41_STATIC_PREFETCH_MB=0`, `DSV41_SWIGLU_W13_SPLIT32=2`, `DSV41_STATIC_PLAN_REBALANCE=after`, `EXTRA="-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSA_NO_PF_WIN=1 -DSA_NO_PF_CK=1 -DFP8_FUSED_ACT_PF=0 -DGT_LATE_PREFETCH=0 -DFP8_WEIGHT_L2_PREFETCH=0"`, plus `DSV41_RESET_ACTIVE_DRAFT=1 DSV41_DRAFT_KV_WRITER_WKV_ROWS64=1 DSV41_TAIL_PREFETCH=1 DSV41_TAIL_PREFETCH_SET=l0a DSV41_TAIL_PREFETCH_MB=16 DSV41_PV_WRITER_RESET_EARLY=1`.
 - Summary trajectory: opt62 5.9416 ms/737.5 tok/s -> opt123 5.595/783 -> opt132 5.502/796 -> opt134 5.487/798.5 -> opt145 MB0 5.446/804.4 -> opt153 5.420/808.3 -> **opt159 5.417/808.8** (all bit-exact).
+
+## 2026-12-21 round 17: fresh 10-agent wave; opt163 tile-major weight layout NEW BEST 5.403 ms / 812 tok/s
+
+- opt160 (`DSV41_SKIP_E3_EV=1` alone): bit-exact, 5.4317 / 5.4291 / 806.4; no gain, rejected.
+- opt161 (drf-markov17 fastpath: `MARKOV_HIT_VEC=1 MARKOV_THREADS=256 MARKOV_LOGIT_SMEM=1`): bit-exact, 5.4161 / 5.4218 / 808.9; neutral/tied with opt159, not adopted.
+- opt162 (conn-graph17 `POST_LAUNCH_FIRST=1 QD_TAIL_SIDE=1`): bit-exact, 5.4348 / 5.4191 / 805.7; no stable win, rejected.
+- **opt163/163b ACCEPTED (NEW BEST)**: vfy-mem17 `01_weight_tile_major.patch` (`DSV41_W8_TILEMAJOR=1 DSV41_BF16_TILEMAJOR=1`), weights repacked K-tile-major (e4m3 `[K/128][N][128]`, bf16 `[K/64][N][64]`) with new TMA map kinds w8tm/w8tm64/bf16tm; same kernel coordinates/arithmetic, byte permutation only. Fresh cache r134.
+  - opt163: bit-exact spec + 8425 dumps, mean **5.3943** / median **5.3977** / **812.0 tok/s**, elapsed 0.1305s
+  - opt163b repeat cached: bit-exact spec + 8425 dumps, mean **5.4108** / median **5.4063** / **809.6 tok/s**, elapsed 0.1309s
+  - vs opt159 (5.4172 / 5.4243 / 808.8): mean avg −14.6 us, median avg −22 us, +2.2 tok/s; vs opt62 5.9416/737.5: −539 us, +74.5 tok/s.
+- Agent wave (10 agents) returned additional candidates not yet tested: MoE scale padding trim (`vfy-moe17/patches/01_hop_moe_scale_trim.patch`, est ~70-100us/block), hc_coef slack relocation (`vfy-sched17/patches/01_relocate_hc_coef_slack.patch`, est 60-90us), safe-first schedule rebalance (`vfy-attn-dense17/patches/01_plan_rebalance_safe_first.patch`, est 80-150us model), indexer prelude extract (`vfy-attn-index17/patches/01_plan_indexer_prelude.patch`, est 25-60us), proj WS opts/reset-fill stores/post-proj fusion (conn-post17), post prefetch writer/draft0 + draft adaptive W13 split (drf-stage17). Test order by expected gain.

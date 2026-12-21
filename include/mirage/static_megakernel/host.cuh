@@ -143,6 +143,17 @@ struct GpuState {
 static std::vector<GpuState> g_gpus;
 
 // ---- tensor maps ----
+// (DSV41_TMA_L2_PROMO=none|128|256, default the map's own hint): override
+// every weight/activation map's L2 promotion hint for a cheap bit-exact A/B.
+static CUtensorMapL2promotion l2_promo_sel(CUtensorMapL2promotion dflt) {
+  const char *e = getenv("DSV41_TMA_L2_PROMO");
+  if (!e || !*e) return dflt;
+  const std::string v(e);
+  if (v == "none" || v == "0") return CU_TENSOR_MAP_L2_PROMOTION_NONE;
+  if (v == "128") return CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
+  if (v == "256") return CU_TENSOR_MAP_L2_PROMOTION_L2_256B;
+  return dflt;
+}
 // bf16 [rows, K] -> dims {64, rows, K / 64}, box {64, box_rows, 2}, 128-B
 // swizzle
 static void map_bf16(
@@ -160,7 +171,31 @@ static void map_bf16(
                                 es,
                                 CU_TENSOR_MAP_INTERLEAVE_NONE,
                                 CU_TENSOR_MAP_SWIZZLE_128B,
-                                CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_L2_128B),
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
+// (DSV41_BF16_TILEMAJOR) K64-chunk-major bf16 weights [K / 64][rows][64 elems]
+// (tm_bf16_pack): each K64 chunk block is rows x 128 B contiguous. The box
+// {64, box_rows, 2} and the kernel coordinates (0, row0, (k0 + s) * 2) are the
+// same as map_bf16; only the strides differ (row stride 128 B, K64 chunk stride
+// rows * 128 B, the full row count). valid_rows narrows the row dim for OOB
+// zero fill (hc_fn_w: 48 of 128 rows); the chunk stride keeps the full rows.
+static void map_bf16_tm(CUtensorMap *m, void *base, uint64_t rows, uint64_t K,
+                        uint32_t box_rows, uint64_t valid_rows) {
+  cuuint64_t gd[3] = {64, valid_rows ? valid_rows : rows, K / 64};
+  cuuint64_t gs[2] = {128, rows * 128};
+  cuuint32_t bd[3] = {64, box_rows, 2}, es[3] = {1, 1, 1};
+  MKS_CU(cuTensorMapEncodeTiled(m,
+                                CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+                                3,
+                                base,
+                                gd,
+                                gs,
+                                bd,
+                                es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_128B,
+                                l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_L2_128B),
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
 // Map packed weights, with bt pieces per tensor-map box.
@@ -189,7 +224,7 @@ static void map_wblk(CUtensorMap *m,
                                   es,
                                   CU_TENSOR_MAP_INTERLEAVE_NONE,
                                   CU_TENSOR_MAP_SWIZZLE_NONE,
-                                  CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                  l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_NONE),
                                   CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
     return;
   }
@@ -208,7 +243,7 @@ static void map_wblk(CUtensorMap *m,
                                 es,
                                 CU_TENSOR_MAP_INTERLEAVE_NONE,
                                 CU_TENSOR_MAP_SWIZZLE_128B,
-                                CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_NONE),
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
 // HOP_MOE_TRIM: the same packed pieces, a shorter box (box_rows rows of 64 B)
@@ -228,7 +263,7 @@ static void map_wblk_t(CUtensorMap *m, void *base, uint64_t ntiles, uint32_t bt,
                                 es,
                                 CU_TENSOR_MAP_INTERLEAVE_NONE,
                                 CU_TENSOR_MAP_SWIZZLE_NONE,
-                                CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_NONE),
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
 // FlashInfer W2: [expert][shuffled output row][K/2]. The 4-D box
@@ -247,7 +282,7 @@ static void map_mega_w2(CUtensorMap *m,
                                 4, base, gd, gs, bd, es,
                                 CU_TENSOR_MAP_INTERLEAVE_NONE,
                                 CU_TENSOR_MAP_SWIZZLE_128B,
-                                CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                                l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_L2_256B),
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
 // scale chunks of 512 B; box = bc chunks
@@ -266,7 +301,7 @@ static void
                                 es,
                                 CU_TENSOR_MAP_INTERLEAVE_NONE,
                                 CU_TENSOR_MAP_SWIZZLE_NONE,
-                                CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_NONE),
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
 // e4m3 [rows, Kb] as {128, rows, Kb / 128}; box {128, box_rows, nkt}: nkt K
@@ -296,7 +331,38 @@ static void map_act8_kt(CUtensorMap *m,
                                 es,
                                 CU_TENSOR_MAP_INTERLEAVE_NONE,
                                 CU_TENSOR_MAP_SWIZZLE_128B,
-                                CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_NONE),
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
+// (DSV41_W8_TILEMAJOR) K-tile-major e4m3 weights [K / 128][rows][128 B]
+// (tm_fp8_pack): each 128-column tile block is rows x 128 B contiguous. Same
+// box {128, box_rows, nkt} and kernel coordinates (0, row0, kt) as
+// map_act8_kt; the strides are row 128 B and K tile rows * 128 B (the full row
+// count). valid_rows/valid_ktiles narrow the global dims for OOB zero fill
+// exactly as map_act8_kt (the K tile stride keeps the full rows).
+static void map_act8_tm(CUtensorMap *m,
+                        void *base,
+                        uint64_t Kb,
+                        uint64_t rows,
+                        uint32_t nkt,
+                        uint32_t box_rows = 128,
+                        uint64_t valid_rows = 0,
+                        uint64_t valid_ktiles = 0) {
+  cuuint64_t gd[3] = {128, valid_rows ? valid_rows : rows,
+                      valid_ktiles ? valid_ktiles : Kb / 128};
+  cuuint64_t gs[2] = {128, rows * 128};
+  cuuint32_t bd[3] = {128, box_rows, nkt}, es[3] = {1, 1, 1};
+  MKS_CU(cuTensorMapEncodeTiled(m,
+                                CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                3,
+                                base,
+                                gd,
+                                gs,
+                                bd,
+                                es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_128B,
+                                l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_NONE),
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
 // e4m3 [rows, Kb]; box {128, TW} (TW rows: the tokens of a step, as above)
@@ -314,7 +380,7 @@ static void map_act8(CUtensorMap *m, void *base, uint64_t Kb, uint64_t rows) {
                                 es,
                                 CU_TENSOR_MAP_INTERLEAVE_NONE,
                                 CU_TENSOR_MAP_SWIZZLE_128B,
-                                CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_NONE),
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
 
@@ -623,6 +689,8 @@ static void build_map(Maps &maps,
   std::string const &kind = m[0];
   if (kind == "bf16" && m.size() == 5) {
     map_bf16(&maps.m[i], p, u(2), (uint32_t)u(4), u(3));
+  } else if (kind == "bf16tm" && m.size() == 6) {
+    map_bf16_tm(&maps.m[i], p, u(2), u(3), (uint32_t)u(4), u(5));
   } else if (kind == "wblk" && m.size() == 4) {
     map_wblk(&maps.m[i], p, u(2), (uint32_t)u(3));
   } else if (kind == "wblkt" && m.size() == 5) {
@@ -645,6 +713,14 @@ static void build_map(Maps &maps,
     map_act8_kt(&maps.m[i], p, u(2), u(3), (uint32_t)u(4), 64);
   } else if (kind == "w8kt64" && m.size() == 7) {
     map_act8_kt(&maps.m[i], p, u(2), u(3), (uint32_t)u(4), 64, u(5), u(6));
+  } else if (kind == "w8tm" && m.size() == 5) {
+    map_act8_tm(&maps.m[i], p, u(2), u(3), (uint32_t)u(4), 128);
+  } else if (kind == "w8tm" && m.size() == 7) {
+    map_act8_tm(&maps.m[i], p, u(2), u(3), (uint32_t)u(4), 128, u(5), u(6));
+  } else if (kind == "w8tm64" && m.size() == 5) {
+    map_act8_tm(&maps.m[i], p, u(2), u(3), (uint32_t)u(4), 64);
+  } else if (kind == "w8tm64" && m.size() == 7) {
+    map_act8_tm(&maps.m[i], p, u(2), u(3), (uint32_t)u(4), 64, u(5), u(6));
   } else {
     fprintf(stderr,
             "static_host: map.%d: bad declaration (%s, %zu fields)\n",

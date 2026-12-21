@@ -28,7 +28,7 @@ import os
 
 import torch
 from safetensors import safe_open
-from mirage.mpk.static_megakernel import w8_scale_chunks
+from mirage.mpk.static_megakernel import w8_scale_chunks, tm_fp8_pack, tm_bf16_pack
 
 INTER = 2304   # moe_inter_dim
 
@@ -300,4 +300,13 @@ def layer_tensors(read, layer: int, tp: int = 4, rank: int = 0, device="cuda", n
     w["sd_weight"] = torch.cat([pad_rows(w2, IP, 0, 1), torch.zeros(w2.shape[0], KO - IP, dtype=torch.uint8)], 1)
     w["sd_scales"] = w8_scale_chunks(torch.cat([pad_rows(s2, IP // 32, 127, 1),
                                                 torch.full((s2.shape[0], KO // 32 - IP // 32), 127, dtype=torch.uint8)], 1))
+    # (DSV41_W8_TILEMAJOR / DSV41_BF16_TILEMAJOR) tile/chunk-major weight layouts (the TMA maps w8tm/bf16tm)
+    if os.environ.get("DSV41_W8_TILEMAJOR", "0") == "1":
+        for k in ("sgu_weight", "sd_weight"):
+            if w[k].shape[0] % 128 == 0 and w[k].shape[1] % 128 == 0:
+                w[k] = tm_fp8_pack(w[k])
+    if os.environ.get("DSV41_BF16_TILEMAJOR", "0") == "1":
+        gw = w["gate_weight"]
+        if gw.shape[0] % 128 == 0 and gw.shape[1] % 128 == 0:
+            w["gate_weight"] = tm_bf16_pack(gw)
     return {k: v.contiguous().to(device) for k, v in w.items()}

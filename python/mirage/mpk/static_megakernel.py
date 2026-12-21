@@ -106,6 +106,30 @@ def w8_scale_chunks(scale: torch.Tensor) -> torch.Tensor:
     return line.unsqueeze(2).expand(n32 // 4, k32 // 4, 32, 4, 4).reshape(n32 // 4, k32 // 4, SF_CHUNK).contiguous()
 
 
+# (DSV41_W8_TILEMAJOR / DSV41_BF16_TILEMAJOR) weight-layout repacks: same bytes,
+# permuted so each TMA box is a contiguous run of rows instead of a strided gather
+# over the row-major tensor. The TMA map kinds w8tm/w8tm64/bf16tm (host.cuh) read
+# the same kernel coordinates; same smem bytes -> bit-exact.
+def tm_fp8_pack(w: torch.Tensor) -> torch.Tensor:
+    """e4m3 [N, K] bytes -> K-tile-major [K/128][N rows][128 B] (same shape/storage size)."""
+    n, k = int(w.shape[0]), int(w.shape[1])
+    assert n % 128 == 0 and k % 128 == 0, f"tm_fp8_pack: {tuple(w.shape)} not whole 128 x 128 tiles"
+    return w.contiguous().view(n, k // 128, 128).permute(1, 0, 2).contiguous().view(n, k)
+
+
+def tm_bf16_pack(w: torch.Tensor) -> torch.Tensor:
+    """bf16 [N, K] -> K64-chunk-major [K/64][N rows][64 elems] (same shape/storage size)."""
+    n, k = int(w.shape[0]), int(w.shape[1])
+    assert n % 128 == 0 and k % 128 == 0, f"tm_bf16_pack: {tuple(w.shape)} not whole 128 x 128 tiles"
+    return w.contiguous().view(n, k // 64, 64).permute(1, 0, 2).contiguous().view(n, k)
+
+
+def tm_bf16_unpack(w: torch.Tensor) -> torch.Tensor:
+    """Inverse of tm_bf16_pack (only for code that needs the logical rows of a packed bf16 weight)."""
+    n, k = int(w.shape[0]), int(w.shape[1])
+    return w.contiguous().view(k // 64, n, 64).permute(1, 0, 2).contiguous().view(n, k)
+
+
 def float_bits(v: float) -> int:
     """An fp32 value as the int of its bits (a param; the kernel template reads it with __int_as_float)."""
     return struct.unpack("<i", struct.pack("<f", v))[0]
@@ -291,22 +315,30 @@ class StaticMegakernel(PersistentKernel):
         self._maps.append((kind, source, tuple(dims), key))
         return len(self._maps) - 1
 
-    def _gemm_map(self, tensor: DTensor, box_rows: tuple, valid_rows: int = None) -> int:
+    def _gemm_map(self, tensor: DTensor, box_rows: tuple, valid_rows: int = None, tilemajor: bool = False) -> int:
         """The map slots of a bf16 [rows, K] tensor, one per box row count in box_rows (consecutive slots; the same tensor,
         valid rows and boxes again: the same slots). valid_rows (not None): the map's global row count, fewer than the
         tensor's rows: TMA reads rows [0, valid_rows) and zero-fills the box's rows from there on (host.cuh's bf16 map
-        takes the global rows separately from the box rows). Returns the first."""
+        takes the global rows separately from the box rows). tilemajor (DSV41_BF16_TILEMAJOR): the tensor is packed by
+        tm_bf16_pack ([K/64][rows][64 elems]) and read through map kind bf16tm, which keeps the same box and coordinates.
+        Returns the first."""
         rows, K = tensor.dim(0), tensor.dim(1)
         vrows = rows if valid_rows is None else int(valid_rows)
         assert 0 < vrows <= rows, f"_gemm_map: valid_rows {valid_rows} outside 1 .. {rows}"
+        kind = "bf16tm" if tilemajor else "bf16"
+        dims = (rows, K, None, vrows) if tilemajor else (vrows, K, None)
+        if tilemajor:
+            assert rows % 128 == 0 and K % 128 == 0, f"_gemm_map bf16tm: {rows} x {K} not whole 128 x 128 tiles"
+        key = lambda b: (kind, ("t", tensor.guid), tuple(b if d is None else d for d in dims))
+        val = lambda b: tuple(b if d is None else d for d in dims)
         for i in range(len(self._maps) - len(box_rows) + 1):
-            if all(self._maps[i + j][3] == ("bf16", ("t", tensor.guid), (vrows, K, b)) for j, b in enumerate(box_rows)):
+            if all(self._maps[i + j][3] == key(b) for j, b in enumerate(box_rows)):
                 return i
         mm = getattr(self, "max_maps", MAX_MAPS)
         assert len(self._maps) + len(box_rows) <= mm, f"more than {mm} tensor maps (StaticMegakernel.max_maps, config.cuh MAX_MAPS)"
         first = len(self._maps)
         for b in box_rows:
-            self._maps.append(("bf16", ("t", tensor), (vrows, K, b), ("bf16", ("t", tensor.guid), (vrows, K, b))))
+            self._maps.append((kind, ("t", tensor), val(b), key(b)))
         return first
 
     def exchange_layout(self):
@@ -451,6 +483,9 @@ class StaticMegakernel(PersistentKernel):
         assert weight_valid_rows is None or 0 < weight_valid_rows <= weight.dim(0), \
             f"gemm_tile_layer: weight_valid_rows {weight_valid_rows} outside 1 .. {weight.dim(0)}"
         mode, N, K, T, GPUS = COMBINE[combine], weight.dim(0), weight.dim(1), self._tokens(input.dim(0)), self.num_gpus
+        # (DSV41_BF16_TILEMAJOR) weight maps read the tm_bf16_pack layout; activation maps stay row-major bf16.
+        w_tm = (os.environ.get("DSV41_BF16_TILEMAJOR", "0") == "1" and N % 128 == 0 and K % 128 == 0
+                and (weight_valid_rows is None or N == 128 or weight_valid_rows % 128 == 0))
         assert inverse_rope is None or (output_mxfp8 and input_polled and K == 4096)
         assert not parts_split_over_gpus or (combine == "slots" and not input_polled and not output_mxfp8
                                                and skip_seq is None and not rows_split_over_gpus), \
@@ -488,7 +523,7 @@ class StaticMegakernel(PersistentKernel):
         tiles = K // 128
         if input_polled:
             parts = next(y for y in range(1, tiles + 1) if tiles % y == 0 and tiles // y <= ring_stages(T))
-            params, map_slots = [mode, K, N, 1], [self._gemm_map(weight, (128,), weight_valid_rows), -1]
+            params, map_slots = [mode, K, N, 1], [self._gemm_map(weight, (128,), weight_valid_rows, w_tm), -1]
             changeable = {1: (128, 2, ring_stages(T))}
         else:
             parts = 1
@@ -500,7 +535,7 @@ class StaticMegakernel(PersistentKernel):
                 raise ValueError("staged rotated wo_a requires a mode-6 attention producer")
             # N = 64 (hc_fn_w under DSV41_HC_FN64): one 64-row tile (M = 64); two 64-row map slots keep
             # run_gemm_tile's ROWS==64 map selection (WMAP + 1) valid without a kernel change.
-            w_map = self._gemm_map(weight, (128, 64) if N % 128 == 0 else (64, 64), weight_valid_rows)
+            w_map = self._gemm_map(weight, (128, 64) if N % 128 == 0 else (64, 64), weight_valid_rows, w_tm)
             a_map = (self._map("bf16", ("b", p.info["buf"], 0), (T, K, max(T, 8))) if dsm_input
                      else self._gemm_map(input, (max(T, 8),)))
             params, map_slots = [mode, K, N, 0], [w_map, a_map]
@@ -965,7 +1000,10 @@ class StaticMegakernel(PersistentKernel):
             # Graph dimensions stay logical; the device reads fragment-packed weight bytes.
             map_slots = []
         else:
-            wkind = "w8kt64" if rows64 else "w8kt"
+            if os.environ.get("DSV41_W8_TILEMAJOR", "0") == "1" and N % 128 == 0 and K % 128 == 0:
+                wkind = "w8tm64" if rows64 else "w8tm"
+            else:
+                wkind = "w8kt64" if rows64 else "w8kt"
             if weight_valid_rows is None and weight_valid_k is None:
                 wmap = self._map(wkind, ("t", weight), (K, N, 2))
             else:   # TMA OOB zero fill of the stored zero padding (rows / K tiles)
