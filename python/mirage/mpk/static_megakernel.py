@@ -1492,7 +1492,14 @@ class StaticMegakernel(PersistentKernel):
         HD, RD = 128, 2 * freqs.dim(1)
         assert N == 32 * HD and RD == 64   # tasks/indexer_q.cuh: 16 columns per thread
         assert output.num_dims == 2 and (output.dim(0), output.dim(1)) == (T, N)
-        self._add_node("indexer_q", (T, 1, 1), block_dim, [input, positions, freqs, output],
+        # (vfy-attn-index17) DSV41_INDEXER_Q_SPLIT=2|4: one token's indexer_q is split over
+        # grid y tasks, each owning H / split heads; the bits of q_idx are unchanged.  The
+        # score node waits for kernel QWAIT = this QI::y (indexer_score.cuh).
+        import os as _os
+        sp = int(_os.environ.get("DSV41_INDEXER_Q_SPLIT", "1"))
+        if sp not in (1, 2, 4):
+            raise ValueError(f"DSV41_INDEXER_Q_SPLIT: {sp}, expected 1, 2 or 4")
+        self._add_node("indexer_q", (T, sp, 1), block_dim, [input, positions, freqs, output],
                        [(0, -1, -1), (0, -1, -1), (-1, -1, -1), (0, -1, -1)], [N // HD, HD, RD],
                        out_buffer=lambda n: (T * N * 2, -1, False), counters=T,
                        buf_slots=[self._tensor_slot(positions), self._tensor_slot(freqs)], cost_inputs=[0])

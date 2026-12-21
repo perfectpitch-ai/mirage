@@ -190,6 +190,178 @@ __device__ IQ_TASK_INLINE void indexer_q_task(float const *part,
   }
 }
 
+// (DSV41_INDEXER_Q_SPLIT=2|4) Split one token's indexer query across SP CTAs along
+// grid y: each task owns H / SP heads.  Same per-column arithmetic and order as
+// indexer_q_task (part sum in part order, bf16, RoPE fmaf/mul contraction, fp4
+// group-32 amax over the same 32 columns, fp4_exponent, fp4_quant4, dequantized
+// bf16 bytes); the bits of every q_idx column are identical.  Each task counts
+// once on the token's q counter (indexer_score waits for QI::y = SP).
+template <int H, int HD, int RD, int P, int SP>
+__device__ IQ_TASK_INLINE void indexer_q_task_split(float const *part,
+                                                    int const *pos,
+                                                    float const *freqs,
+                                                    __nv_bfloat16 *out,
+                                                    uint32_t *done_cnt,
+                                                    int t, int sy) {
+  static_assert(H == 32 && HD == 128 && RD == 64 && (SP == 2 || SP == 4),
+                "indexer_q split: 32 heads of 128 columns, split 2 or 4");
+  constexpr int HT = H / SP;      // heads this task owns (16 or 8)
+  constexpr int TPH = 256 / HT;   // threads per head (16 or 32)
+  constexpr int COLS = HD / TPH;  // columns per thread (8 or 4)
+  constexpr int NF4 = COLS / 4;   // float4 loads per part (2 or 1)
+  constexpr int GRP = 32 / COLS;  // threads per 32-column scale group (4 or 8)
+  static_assert(HT * TPH == 256 && TPH * COLS == HD && COLS % 4 == 0 &&
+                    GRP >= 2 && (GRP & (GRP - 1)) == 0,
+                "indexer_q split: thread/column mapping");
+  constexpr size_t N = (size_t)H * HD;
+  int const i = threadIdx.x;
+  int const hl = i / TPH, c = COLS * (i % TPH);
+  int const h = sy * HT + hl;
+  size_t const col = (size_t)h * HD + c;
+  bool const rope = c >= HD - RD;
+#ifdef I1B_FQ
+  if (rope) {
+    float4 const *f = reinterpret_cast<float4 const *>(
+        freqs + ((size_t)pos[t] * (RD / 2) + (c - (HD - RD)) / 2) * 2);
+#pragma unroll
+    for (int k = 0; k < NF4; k++) {
+      asm volatile("prefetch.global.L1 [%0];" ::"l"(f + k));
+    }
+  }
+#else
+  float4 fq[NF4];
+  if (rope) {
+    float4 const *f = reinterpret_cast<float4 const *>(
+        freqs + ((size_t)pos[t] * (RD / 2) + (c - (HD - RD)) / 2) * 2);
+#pragma unroll
+    for (int k = 0; k < NF4; k++) {
+      fq[k] = f[k];
+    }
+  }
+#endif
+  float4 v[P][NF4];
+  bool ok[P];
+#pragma unroll
+  for (int p = 0; p < P; p++) {
+    ok[p] = false;
+  }
+  bool all;
+  do {
+    all = true;
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      if (!ok[p]) {
+#pragma unroll
+        for (int k = 0; k < NF4; k++) {
+          v[p][k] = ldf4_poll(part + ((size_t)p * T + t) * N + col + 4 * k);
+        }
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      if (!ok[p]) {
+        bool o = true;
+#pragma unroll
+        for (int k = 0; k < NF4; k++) {
+          o = o && validf4(v[p][k]);
+        }
+        ok[p] = o;
+      }
+      all = all && ok[p];
+    }
+    if (!all) {
+      poll_pause(STATIC_POLL_NS);
+    }
+  } while (!all);
+  IWS_AT(0, threadIdx.x == 0);
+  float x[COLS];
+#pragma unroll
+  for (int k = 0; k < NF4; k++) {
+    x[4 * k] = v[0][k].x;
+    x[4 * k + 1] = v[0][k].y;
+    x[4 * k + 2] = v[0][k].z;
+    x[4 * k + 3] = v[0][k].w;
+  }
+#pragma unroll
+  for (int p = 1; p < P; p++) { // in part order
+#pragma unroll
+    for (int k = 0; k < NF4; k++) {
+      x[4 * k] += v[p][k].x;
+      x[4 * k + 1] += v[p][k].y;
+      x[4 * k + 2] += v[p][k].z;
+      x[4 * k + 3] += v[p][k].w;
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < COLS; j++) {
+    x[j] = bf16r(x[j]); // wq_b's output
+  }
+  if (rope) {
+#ifdef I1B_FQ
+    float4 fq[NF4];
+    {
+      float4 const *f = reinterpret_cast<float4 const *>(
+          freqs + ((size_t)pos[t] * (RD / 2) + (c - (HD - RD)) / 2) * 2);
+#pragma unroll
+      for (int k = 0; k < NF4; k++) {
+        fq[k] = f[k];
+      }
+    }
+#endif
+#pragma unroll
+    for (int k = 0; k < COLS / 2; k++) {
+      float const a = x[2 * k], b = x[2 * k + 1];
+      float const cr = (k & 1) ? fq[k / 2].z : fq[k / 2].x,
+                  ci = (k & 1) ? fq[k / 2].w : fq[k / 2].y;
+      x[2 * k] = bf16r(__fmaf_rn(a, cr, -__fmul_rn(b, ci)));
+      x[2 * k + 1] = bf16r(__fmaf_rn(b, cr, __fmul_rn(a, ci)));
+    }
+  }
+  float amax = 0.f;
+#pragma unroll
+  for (int j = 0; j < COLS; j++) {
+    amax = fmaxf(amax, fabsf(x[j]));
+  }
+#pragma unroll
+  for (int d = 1; d < GRP; d <<= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+  }
+  int const e = fp4_exponent(amax);
+  float d[COLS];
+#pragma unroll
+  for (int k = 0; k < NF4; k++) {
+    fp4_quant4(x + 4 * k, e, d + 4 * k);
+  }
+  if constexpr (REARM) { // the parts are read by exactly one task per 16 B chunk
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+#pragma unroll
+      for (int k = 0; k < NF4; k++) {
+        rearm16(part + ((size_t)p * T + t) * N + col + 4 * k);
+      }
+    }
+  }
+  __nv_bfloat16 *o = out + (size_t)t * N + col;
+  if constexpr (COLS == 4) {
+    __nv_bfloat162 const h0 = __floats2bfloat162_rn(d[0], d[1]);
+    __nv_bfloat162 const h1 = __floats2bfloat162_rn(d[2], d[3]);
+    *reinterpret_cast<uint2 *>(o) =
+        make_uint2(*reinterpret_cast<uint32_t const *>(&h0),
+                   *reinterpret_cast<uint32_t const *>(&h1));
+  } else {
+    *reinterpret_cast<uint4 *>(o) =
+        pack_bf16x8(make_float4(d[0], d[1], d[2], d[3]),
+                    make_float4(d[4], d[5], d[6], d[7]));
+  }
+  IWS_AT(1, threadIdx.x == 0);
+  __syncthreads();
+  IWS_AT(2, threadIdx.x == 0);
+  if (threadIdx.x == 0) {
+    cnt_add(done_cnt + t, 1); // release: the CTA's stores before (the barrier)
+    IWS_AT(3, true);
+  }
+}
+
 // indexer_q task t = token t, grid (T, 1, 1); WB: the indexer wq_b's node (a
 // gemm_fp8_tile in slots: WB::y K parts, WB::v[2] = H HD rows). PARAMS {H, HD,
 // RD}; BUF_SLOTS {positions ([T] int32), freqs ([rows][RD / 2][2] fp32)},
@@ -205,21 +377,32 @@ __device__ __forceinline__ void run_indexer_q(Maps const &,
                                               KernelLocals &L,
                                               StaticTask const &tk) {
   constexpr int H = PARAMS::v[0], HD = PARAMS::v[1], RD = PARAMS::v[2];
-  static_assert(SELF::x == T && SELF::y == 1 && SELF::z == 1,
-                "indexer_q: one task per token");
+  static_assert(SELF::x == T && (SELF::y == 1 || SELF::y == 2 || SELF::y == 4) &&
+                    SELF::z == 1,
+                "indexer_q: grid (T, split, 1), split 1, 2 or 4");
   static_assert(SELF::buf >= 0 && SELF::counter >= 0,
                 "indexer_q: its output in its buffer, a counter per token");
   static_assert(WB::buf >= 0 && WB::v[0] == COMBINE_SLOTS &&
                     WB::v[2] == H * HD && WB::y >= 1 && WB::y <= 4,
                 "indexer_q: the indexer wq_b's K parts in slots, at most 4 "
                 "(in registers, 16 values each)");
-  indexer_q_task<H, HD, RD, WB::y>(
-      buf_at<float const>(g, WB::buf),
-      buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
-      buf_at<float const>(g, slot_at<BUF_SLOTS, 1>()),
-      buf_at<__nv_bfloat16>(g, SELF::buf),
-      g.cnt + SELF::counter,
-      tk.x IWS_ARG(L.stage_stamps + 2));
+  if constexpr (SELF::y == 1) {
+    indexer_q_task<H, HD, RD, WB::y>(
+        buf_at<float const>(g, WB::buf),
+        buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
+        buf_at<float const>(g, slot_at<BUF_SLOTS, 1>()),
+        buf_at<__nv_bfloat16>(g, SELF::buf),
+        g.cnt + SELF::counter,
+        tk.x IWS_ARG(L.stage_stamps + 2));
+  } else {
+    indexer_q_task_split<H, HD, RD, WB::y, SELF::y>(
+        buf_at<float const>(g, WB::buf),
+        buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
+        buf_at<float const>(g, slot_at<BUF_SLOTS, 1>()),
+        buf_at<__nv_bfloat16>(g, SELF::buf),
+        g.cnt + SELF::counter,
+        tk.x, tk.y IWS_ARG(L.stage_stamps + 2));
+  }
 }
 
 template <class SELF,

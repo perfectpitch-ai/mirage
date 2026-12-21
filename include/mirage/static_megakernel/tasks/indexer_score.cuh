@@ -232,7 +232,8 @@ template <int H,
           int WP,
           int WN,
           bool KNODE,
-          int NCH>
+          int NCH,
+          int QWAIT = 1>
 __device__ IS_TASK_INLINE void indexer_score_task(__nv_bfloat16 const *q,
                                                    float const *wpart,
                                                    unsigned char const *kc,
@@ -425,7 +426,7 @@ __device__ IS_TASK_INLINE void indexer_score_task(__nv_bfloat16 const *q,
       ws[tid] = bf16r(s) * 0x1p-6f;
     }
     if (tid == 0) {
-      cnt_wait(q_cnt + t, 1); // indexer_q wrote token t's q
+      cnt_wait(q_cnt + t, QWAIT); // indexer_q (or its split tasks) wrote token t's q
     }
     __syncthreads();
     IS_MARK(1)
@@ -773,7 +774,8 @@ template <int H,
           int WP,
           int WN,
           bool KNODE,
-          int NCH>
+          int NCH,
+          int QWAIT = 1>
 __device__ __forceinline__ void
     indexer_score_task5(__nv_bfloat16 const *q,
                         float const *wpart,
@@ -967,7 +969,7 @@ __device__ __forceinline__ void
 #endif
     IWS_AT(2, threadIdx.x == 0);
     if (tid == 0) {
-      cnt_wait(q_cnt + t, 1); // indexer_q wrote token t's q
+      cnt_wait(q_cnt + t, QWAIT); // indexer_q (or its split tasks) wrote token t's q
     }
     IWS_AT(3, threadIdx.x == 0);
     __syncthreads();
@@ -1276,8 +1278,10 @@ __device__ __forceinline__ void run_indexer_score(Maps const &,
   static_assert(SELF::buf >= 0 && SELF::counter >= 0,
                 "indexer_score: its output in its buffer, a counter per token");
   static_assert(QI::buf >= 0 && QI::counter >= 0 && QI::v[0] == H &&
-                    QI::v[1] == HD && QI::x == T,
-                "indexer_score: q is indexer_q's output (a counter per token)");
+                    QI::v[1] == HD && QI::x == T &&
+                    (QI::y == 1 || QI::y == 2 || QI::y == 4),
+                "indexer_score: q is indexer_q's output (a counter per task; "
+                "grid y is its split count)");
   static_assert(WP::buf >= 0 && WP::v[0] == COMBINE_SLOTS && WP::v[2] >= H &&
                     WP::y >= 1 && WP::y <= 8,
                 "indexer_score: weights_proj's K parts in slots (at most 8)");
@@ -1289,7 +1293,8 @@ __device__ __forceinline__ void run_indexer_score(Maps const &,
     cand = buf_at<unsigned char const>(g, slot_at<BUF_SLOTS, 3>());
   }
 #ifdef IS_TCGEN05
-  indexer_score_task5<H, HD, CAP, R, CAND, WP::y, WP::v[2], KNODE, SELF::y>(
+  indexer_score_task5<H, HD, CAP, R, CAND, WP::y, WP::v[2], KNODE, SELF::y,
+                      QI::y>(
       buf_at<__nv_bfloat16 const>(g, QI::buf),
       buf_at<float const>(g, WP::buf),
       buf_at<unsigned char const>(g, slot_at<BUF_SLOTS, 0>()),
@@ -1306,7 +1311,8 @@ __device__ __forceinline__ void run_indexer_score(Maps const &,
       L.base,
       L.tb STAGE_STAMP_ARG(L.stage_stamps) IWS_ARG(L.stage_stamps + 2));
 #else
-  indexer_score_task<H, HD, CAP, R, CAND, WP::y, WP::v[2], KNODE, SELF::y>(
+  indexer_score_task<H, HD, CAP, R, CAND, WP::y, WP::v[2], KNODE, SELF::y,
+                     QI::y>(
       buf_at<__nv_bfloat16 const>(g, QI::buf),
       buf_at<float const>(g, WP::buf),
       buf_at<unsigned char const>(g, slot_at<BUF_SLOTS, 0>()),

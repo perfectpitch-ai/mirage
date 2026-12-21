@@ -676,3 +676,14 @@ Negative results in round 7:
 - Best env now opt172: opt163 env (`MB=0`, `W8_TILEMAJOR=1 BF16_TILEMAJOR=1`, opt159 small arms) + `DSV41_STATIC_PLAN_PRELUDE_EXTRACT=1 DSV41_STATIC_PLAN_SCORE_BEFORE_WQB=1`, code commit next.
 
 - opt172_s80 (final opt172 config, SPEC=80 cached r134): emitted **354 tokens**, 355-entry output ids identical to opt132_s80; per-block log **5.36 ms**; 80-block non-audit validation passed. Tree clean at d7c2d1d (code + FINDINGS).
+
+### Round 18: opt173-176 — indexer_q split SP=4 NEW BEST 5.354 ms / 817-818 tok/s
+
+- opt173 (conn-post17 `PROJ_WS_OPTS=pipe,ldcs,fence1` on opt172): bit-exact, 5.3875 / 5.3976 / 813.0; neutral/slightly worse, not adopted.
+- opt174 (`DSV41_TMA_L2_PROMO=none` on opt172 build): bit-exact, 5.3755 / 5.3785 / 815.0; tied with opt172 (mean ~same, median −9us noise); not adopted.
+- opt175 (vfy-moe17 `01` idea 2: `DSV41_HOP_MOE_XQ_RESIDENT=1`, resident x_q in swiglu SMEM + compact ring): bit-exact, 5.3976 / 5.3988 / 811.5; slower ~+19 us vs opt172, rejected.
+- **opt176/176b ACCEPTED (NEW BEST)**: vfy-attn-index17 `02_indexer_q_split.patch` (`DSV41_INDEXER_Q_SPLIT=4`), splits indexer_q into 4 CTAs/token (grid (T,4,1)) and indexer_score waits for 4 arrivals; fresh cache r139.
+  - opt176: bit-exact spec + 8425 dumps, mean **5.3598** / median **5.3541** / **816.3 tok/s**
+  - opt176b repeat cached: bit-exact spec + 8425 dumps, mean **5.3476** / median **5.3443** / **818.5 tok/s**, elapsed 0.1295s
+  - vs opt172/172b avg 5.3783 mean / 5.3879 median, 814.4 tok/s: mean avg −24.6 us, median avg −38.7 us, +3.1 tok/s; vs opt62 5.9416/737.5: −588 us, +80 tok/s.
+- Other new patches ready not yet tested: conn-post 05_busypoll_argmax_sync (~3-7us), 03_post_proj_fusion clean (~4-8us), 06_reset_skip_routed (~3-8us risky), 04_verify_tail_overlap; sass17 03_sa_tail_addrspec (~5-15us); drf-stage17 structural patch pending.

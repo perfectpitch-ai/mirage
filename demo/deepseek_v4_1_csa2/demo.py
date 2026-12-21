@@ -945,6 +945,9 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     if _sa_node is not None:
         grid["o_q"] = _sa_node.grid   # (T, heads / 16, 1 or a task per pair: the layer's)
     grid["scores"] = next((n.grid for n in nodes if n.name == "indexer_score"), None)   # (T, score_chunks: the layer's)
+    # (vfy-attn-index17) DSV41_INDEXER_Q_SPLIT=2|4: indexer_q's grid is (T, split, 1); keep the plan's
+    # q_idx grid in step with the node (hand_grids has the unsplit (T, 1, 1) default).
+    grid["q_idx"] = next((n.grid for n in nodes if n.name == "indexer_q"), grid.get("q_idx"))
     _itk = next((n for n in nodes if n.name == "indexer_topk"), None)
     if _itk is not None:
         grid["compress_idx"] = _itk.grid   # (T, IT_CTAS, 1)
