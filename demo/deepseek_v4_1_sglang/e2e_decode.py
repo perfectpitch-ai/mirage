@@ -3266,8 +3266,17 @@ _RESET_ACTIVE_CHECK = os.environ.get("DSV41_RESET_ACTIVE_CHECK", "0") == "1"
 _RESET_WAIT_LATE = os.environ.get("DSV41_RESET_WAIT_LATE", "0") == "1"
 _RESET_ACTIVE = {"enabled": False, "init": False, "next_set": 0, "checked": 0, "disabled": ""}
 _RESET_ENTRY_STRUCT = None
-_RESET_EXCHANGE_BYTES = (491520, 1560576, 98304)        # y_sent, head_sent, hc_mix_x (TP shard, DSV41_TP_SHARD; T = 6 build)
-_RESET_EXCHANGE_SET_BYTES = (495616, 987136, 2056192, 2547712, 593920, 1085440, 2154496, 2646016)    # STATIC_EXCHANGE_SET: standalone y_sent / y_sent+head_sent; fused a+m y_sent / +head_sent; +hc_mix_x (98304 B)
+_RESET_EXCHANGE_BYTES = (491520, 1560576, 98304, 409600, 1300480)        # y_sent, head_sent, hc_mix_x (TP shard, DSV41_TP_SHARD; T = 6 build); draft T=5 y_sent/head_sent
+_RESET_EXCHANGE_SET_BYTES = (495616, 987136, 2056192, 2547712, 593920, 1085440, 2154496, 2646016, 413696, 1716224)    # STATIC_EXCHANGE_SET: standalone y_sent / y_sent+head_sent; fused a+m y_sent / +head_sent; +hc_mix_x (98304 B); draft T=5 sets
+# DSV41_RESET_ACTIVE_DRAFT=1 (requires DSV41_RESET_ACTIVE_SET=1 + DSV41_RESET_MERGE_FILL=1): the draft
+# modules' reset plan in the merged side fill uses the same one-of-three active exchange-set rotation as
+# the 80 target modules instead of its full 3-generation plan (12.50 MB -> 4.17 MB of exchange fills,
+# 16.73 MB -> 8.39 MB total for the 6 draft modules).  The draft graph replays once per steady block and
+# advances every draft module's gen exactly like the verify replay; the gen offset is read once at
+# _reset_active_begin_verify and is constant thereafter.  Same bytes, same values, only the two stale
+# exchange generations are left unreset (they are never read before being rewritten).  Default off.
+_RESET_ACTIVE_DRAFT_FLAG = os.environ.get("DSV41_RESET_ACTIVE_DRAFT", "0") == "1"
+_DRAFT_RESET_ALIGNED = None
 
 
 def _reset_entry_struct():
@@ -3401,6 +3410,64 @@ def _reset_prepare_plans(mod_blobs, device):
                                           (ne_bytes + sum(set_bytes)) / 1e6, [p.n_chunks for p in plans]))
 
 
+def _reset_prepare_draft_active_plans(device, target_gen):
+    """DSV41_RESET_ACTIVE_DRAFT: split the draft modules' reset blob into non-exchange + one
+    exchange set per plan and align those plans with the target active-plan index
+    _RESET_ACTIVE["next_set"].  Called at _reset_active_begin_verify right after its synchronize,
+    so the draft gens read here are those after this block's draft replay (the target gens are
+    those before this block's verify replay); both advance once per block, so the offset is fixed."""
+    global _DRAFT_RESET_ALIGNED
+    _DRAFT_RESET_ALIGNED = None
+    if not _RESET_ACTIVE_DRAFT_FLAG:
+        return
+    from target_commit_gpu import ResetFillPlan
+    dg = (globals().get("_draft_graph") or [None])[0]
+    if dg is None or getattr(dg, "_reset_plan", None) is None:
+        if RANK == 0:
+            log("[reset-active-draft] disabled: no draft graph reset plan")
+        return
+    dmods = list(getattr(dg, "atts", ())) + list(getattr(dg, "moes", ()))
+    if not dmods:
+        if RANK == 0:
+            log("[reset-active-draft] disabled: no draft modules")
+        return
+    dgens = [int(m.sk.read_gen()) for m in dmods]
+    if len(set(dgens)) != 1:
+        if RANK == 0:
+            log("[reset-active-draft] disabled: draft gen mismatch %s" % (sorted(set(dgens))[:8],))
+        return
+    parsed = []
+    for m in dmods:
+        pr = _reset_parse_module(m.sk.reset_export(0), False)
+        if pr is None or pr[2] < 1:
+            if RANK == 0:
+                log("[reset-active-draft] disabled: unexpected draft reset blob layout")
+            return
+        parsed.append(pr)
+    all_ex = [rec for pr in parsed for s in range(3) for rec in pr[1][s]]
+    if len({(p, n, w) for p, n, w in all_ex}) != len(all_ex):
+        if RANK == 0:
+            log("[reset-active-draft] disabled: duplicate draft exchange entries")
+        return
+    dplans = []
+    set_bytes = []
+    for s in range(3):
+        recs = []
+        for pr in parsed:
+            recs.extend(pr[0])
+            recs.extend(pr[1][s])
+        set_bytes.append(sum(n for pr in parsed for _, n, _ in pr[1][s]))
+        dplans.append(ResetFillPlan(_reset_record_blob(recs), device))
+    diff = (dgens[0] - int(target_gen) - 1) % 3
+    _DRAFT_RESET_ALIGNED = [dplans[(s + diff) % 3] for s in range(3)]
+    if RANK == 0:
+        ne_bytes = sum(n for pr in parsed for _, n, _ in pr[0])
+        log("[reset-active-draft] on: %d draft modules at gen %d (target gen %d, offset %d): "
+            "%.2f MB non-exchange + %.2f MB exchange per set (merged draft plan %.2f MB -> %.2f MB)"
+            % (len(dmods), dgens[0], int(target_gen), diff, ne_bytes / 1e6, set_bytes[0] / 1e6,
+               (ne_bytes + 3 * set_bytes[0]) / 1e6, (ne_bytes + set_bytes[0]) / 1e6))
+
+
 def _reset_active_begin_verify():
     """DSV41_RESET_ACTIVE_SET: read the 80 modules' launch numbers once before the first verify replay;
     every module must be at the same gen (each verify replay launches all of them once).  Sets
@@ -3431,6 +3498,12 @@ def _reset_active_begin_verify():
                     log("[reset-active] on: %d modules at gen %d; next verify uses exchange set %d "
                         "(plan chunks %s)" % (len(mods), gens[0], _RESET_ACTIVE["next_set"],
                                              [p.n_chunks for p in globals()["_SRST_FILL_PLANS"]]))
+                try:
+                    _reset_prepare_draft_active_plans(dev, gens[0])
+                except Exception as _e:
+                    globals()["_DRAFT_RESET_ALIGNED"] = None
+                    if RANK == 0:
+                        log("[reset-active-draft] disabled: %r" % (_e,))
     if not _RESET_ACTIVE["enabled"] and RANK == 0 and _RESET_ACTIVE["disabled"]:
         log("[reset-active] disabled: %s; the full reset list is kept" % _RESET_ACTIVE["disabled"])
 
@@ -3470,17 +3543,26 @@ def _srst_launch():
 
 def _merged_fill_plan(dg):
     """DSV41_RESET_MERGE_FILL: the current active exchange-set plan + the draft modules' reset plan as one
-    ResetFillPlan (built once per plan set), or None when either plan is unavailable."""
+    ResetFillPlan (built once per plan set), or None when either plan is unavailable.
+    DSV41_RESET_ACTIVE_DRAFT: the draft side is its aligned active exchange-set plan instead of
+    the full 3-generation blob, indexed with the same _RESET_ACTIVE["next_set"]."""
     from target_commit_gpu import ResetFillPlan
     plans = globals().get("_SRST_FILL_PLANS")
-    dplan = getattr(dg, "_reset_plan", None)
-    if not (plans and dplan is not None and dplan.n_chunks):
+    aligned = globals().get("_DRAFT_RESET_ALIGNED")
+    if aligned is not None:
+        dplans = aligned
+    else:
+        dplan = getattr(dg, "_reset_plan", None)
+        if dplan is None or not dplan.n_chunks:
+            return None
+        dplans = [dplan, dplan, dplan]
+    if not (plans and all(p is not None and p.n_chunks for p in dplans)):
         return None
-    key = tuple(id(p) for p in plans) + (id(dplan),)
+    key = tuple(id(p) for p in plans) + tuple(id(p) for p in dplans)
     cache = globals().setdefault("_MERGED_RESET_PLANS", {})
     ent = cache.get(key)
     if ent is None:
-        ent = [ResetFillPlan.concat([plans[s], dplan]) for s in range(3)]
+        ent = [ResetFillPlan.concat([plans[s], dplans[s]]) for s in range(3)]
         cache.clear()
         cache[key] = ent
     return ent[_RESET_ACTIVE["next_set"] % 3]

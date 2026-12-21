@@ -903,18 +903,21 @@ __device__ __forceinline__ void it_compact(uint16_t const *keys,
 
 // (13.ar.198) Post-release candidate mask body. NOINLINE moves its register frame out of indexer_topk_task so the
 // CSRC=true specialisation does not keep select/compact live across the release.
-template <int CAP, int TOPB>
+// HAVE_BKEYS: bkeys were computed directly from the score row (indexer_csrc_task), so the keys -> bkeys pass is skipped.
+template <int CAP, int TOPB, bool HAVE_BKEYS = false>
 __device__ __forceinline__ static void it_csrc_write_mask(uint16_t *keys, uint16_t *bkeys, int *hist, int *red,
                                          unsigned char *cand, int n, int t) {
   int const tid = threadIdx.x;
   int const nb = (n + 7) / 8, kb = min(TOPB, nb);
   if (!(IT_CSRC_SKIP & 8)) {
-    for (int b = tid; b < nb; b += 256) {
-      uint32_t m = 0;
-      for (int i = 8 * b; i < min(8 * b + 8, n); i++) {
-        m = max(m, (uint32_t)keys[i]);
+    if constexpr (!HAVE_BKEYS) {
+      for (int b = tid; b < nb; b += 256) {
+        uint32_t m = 0;
+        for (int i = 8 * b; i < min(8 * b + 8, n); i++) {
+          m = max(m, (uint32_t)keys[i]);
+        }
+        bkeys[b] = (uint16_t)(b == (n - 1) / 8 ? IT_KEY_PINF : m);
       }
-      bkeys[b] = (uint16_t)(b == (n - 1) / 8 ? IT_KEY_PINF : m);
     }
   }
   if (!(IT_CSRC_SKIP & 32)) {
@@ -1807,16 +1810,42 @@ __device__ IT_TASK_INLINE void indexer_csrc_task(__nv_bfloat16 const *scores,
   __syncthreads();
   unsigned char const *sb =
       reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
-  for (int i = 8 * tid; i < n; i += 8 * 256) {
-    uint4 const v = ld16_relaxed(sb + 2 * i);
-    uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+  // Block keys straight from the score row: block b < (n - 1) / 8 has all 8
+  // positions valid and is one 16-B load (8 bf16 scores); the block holding
+  // position n - 1 is forced to IT_KEY_PINF below, as in it_csrc_write_mask.
+  // Bit-exact block maxima (same it_key values, same max); no CAP-key fill or
+  // keys -> bkeys pass.
+  int const nb = (n + 7) / 8, nread = (n > 0) ? (n - 1) >> 3 : 0;
+  auto mx8 = [](uint4 const &v) -> uint16_t {
+    uint32_t const w[4] = {it_key2(v.x), it_key2(v.y), it_key2(v.z), it_key2(v.w)};
+    uint32_t m = 0;
 #pragma unroll
-    for (int j = 0; j < 8; j++) {
-      keys[i + j] = (uint16_t)it_key((wv[j / 2] >> (16 * (j & 1))) & 0xFFFFu);
+    for (int j = 0; j < 4; j++) {
+      m = max(m, w[j] & 0xFFFFu);
+      m = max(m, w[j] >> 16);
+    }
+    return (uint16_t)m;
+  };
+  int b = tid;
+  for (; b + 3 * 256 < nread; b += 4 * 256) {
+    uint4 v[4];
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+      v[q] = ld16_poll(sb + 2 * (size_t)(8 * (b + q * 256)));
+    }
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+      bkeys[b + q * 256] = mx8(v[q]);
     }
   }
+  for (; b < nread; b += 256) {
+    bkeys[b] = mx8(ld16_poll(sb + 2 * (size_t)(8 * b)));
+  }
+  if (tid == 0 && nb > 0) {
+    bkeys[(n - 1) >> 3] = IT_KEY_PINF;
+  }
   __syncthreads();
-  it_csrc_write_mask<CAP, TOPB>(keys, bkeys, hist, red, cand, n, t);
+  it_csrc_write_mask<CAP, TOPB, true>(keys, bkeys, hist, red, cand, n, t);
 }
 
 template <class SELF,

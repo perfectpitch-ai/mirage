@@ -133,6 +133,19 @@ class FusedDraftKvWriter:
         for _g in src:
             if "x_q" not in _g:
                 _g["x_q"] = (int(self.T), 1, 1)   # DSV41_DRAFT_FUSED_ACTQ: source stage has no act_quant node
+        # DSV41_DRAFT_KV_WRITER_WKV_ROWS64=1: build the three wkv gemm_fp8_tile nodes with 64-row
+        # weight tiles (rows64=True: w8kt64 map, grid x = N / 64 = 8, same K parts y = 2) instead of
+        # the 128-row default (grid x = 4).  Same per-row arithmetic (the target attn wkv_part already
+        # uses this rows64 path, bit-exact); 24 -> 48 wkv tasks, 54 -> 78 tasks, still <= 132 SMs.
+        _w64 = os.environ.get("DSV41_DRAFT_KV_WRITER_WKV_ROWS64", "0") == "1"
+        if _w64:
+            for k in range(3):
+                g0 = src[k]["wkv_part"]
+                _N = int(w["wkv_weight_%d" % k].shape[0])
+                assert _N % 64 == 0 and int(g0[0]) == _N // 128, (
+                    "DRAFT_KV_WRITER_WKV_ROWS64: wkv grid %s does not match N=%d" % (g0, _N))
+                src[k]["wkv_part"] = (_N // 64, int(g0[1]) if len(g0) > 1 else 1,
+                                      int(g0[2]) if len(g0) > 2 else 1)
         _wkvp = int(os.environ.get("DSV41_DRAFT_KV_WRITER_WKV_PARTS", "0") or 0)
         if _wkvp > 0:
             _K = int(self.stages[0].w["wkv_weight"].shape[1])
@@ -168,7 +181,8 @@ class FusedDraftKvWriter:
         for k in range(3):
             pk = mpk.new_tensor(dims=(self.T, 512), dtype=float32, name="wkv_part_%d" % k)
             mpk.gemm_fp8_tile_layer(input=xq, weight=attach("wkv_weight_%d" % k),
-                                    weight_scales=attach("wkv_scales_%d" % k), output=pk)
+                                    weight_scales=attach("wkv_scales_%d" % k), output=pk,
+                                    rows64=_w64)
             mpk.kv_post_layer(input=pk, gamma=attach("kv_norm_weight_%d" % k), positions=attach("positions"),
                               freqs=attach("freqs_cis_%d" % k), output=attach("window_cache_%d" % k),
                               window_loc=attach("window_loc_%d" % k))

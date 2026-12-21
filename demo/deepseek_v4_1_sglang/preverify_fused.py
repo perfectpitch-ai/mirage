@@ -3088,7 +3088,48 @@ class PreVerifyFused:
             print("[preverify-fused] tail single-stream: tables_in_head=%d direct_pin_dt=%d "
                   "tail_singlestream=%d" % (int(self.tables_in_head), int(self.direct_pin),
                                              int(self.tail_singlestream)), flush=True)
+        # (draft-head-next) DSV41_TAIL_PREFETCH: the next verify's first-layer weights are prefetched into
+        # L2 by pv_tail_prefetch running on its own stream concurrently with pv_tail_fused3 (and the
+        # following verify graph starts immediately after this tail graph).  The e2e_decode hook builds
+        # the weight ranges and calls set_prefetch(); read-only cache hints only -> bit-identical.
+        self.pf_vtab = None
+        self.pf_vsink = None
+        self.pf_nchunks = 0
+        self.pf_wmax = 0
+        self.pf_tail = False
+        self.pf_tail_stream = None
         self.launches = 0
+
+    def set_prefetch(self, entries, chunk=256):
+        """DSV41_TAIL_PREFETCH: build the 256-B chunk address table pv_tail_prefetch walks while the
+        tail kernel runs.  entries = [(device_ptr, nbytes)] of read-only weight tensors of the next
+        verify's first layer; returns the number of bytes listed.  Only loads/cache hints."""
+        dev = self.pre.dt.device
+        addrs, total = [], 0
+        for ptr, nb in entries:
+            p0, nb = int(ptr), int(nb)
+            total += max(0, nb)
+            start = (p0 + 15) & ~15
+            end = p0 + nb
+            o = start
+            while o + 16 <= end:
+                addrs.append(o)
+                o += int(chunk)
+        self.pf_vtab = torch.tensor(addrs, dtype=torch.int64, device=dev) if addrs else None
+        self.pf_vsink = torch.zeros(1, dtype=torch.int32, device=dev) if addrs else None
+        self.pf_nchunks = len(addrs)
+        try:
+            _w = int(os.environ.get("DSV41_TAIL_PREFETCH_WARPS", "15") or 15)
+        except ValueError:
+            _w = 15
+        self.pf_wmax = max(1, min(15, _w))
+        self.pf_tail = bool(addrs) and bool(getattr(self, "fast", False)) \
+            and bool(getattr(self, "tail_fused", False)) \
+            and not getattr(self, "tail_pipe", False) \
+            and not getattr(self, "tail_singlestream", False)
+        if self.pf_tail and self.pf_tail_stream is None:
+            self.pf_tail_stream = torch.cuda.Stream(device=dev)
+        return total
 
     @staticmethod
     def _p(t):
@@ -3312,6 +3353,19 @@ class PreVerifyFused:
         s3 = self.side3 if self.fast2 else None
         used1 = bool(getattr(self, "_side1_used", True))
         used2 = used3 = False
+        used4 = False
+        s4 = getattr(self, "pf_tail_stream", None)
+        if (getattr(self, "pf_tail", False) and s4 is not None
+                and getattr(self, "pf_vtab", None) is not None and self.pf_vtab.numel() > 0):
+            # (draft-head-next) DSV41_TAIL_PREFETCH: next verify's L0 weights into L2, on their own
+            # stream under the pv_tail_fused3 launch (cur already holds the Markov chain).
+            s4.wait_stream(cur)
+            with torch.cuda.stream(s4):
+                _pfs = self._p(torch.cuda.current_stream().cuda_stream)
+                _check(lib.pv_tail_prefetch_launch(
+                    self._p(self.pf_vtab), int(self.pf_vtab.numel()), self._p(self.pf_vsink), _pfs),
+                    "verify tail prefetch")
+            used4 = True
         if pre.pin_dt is not None and not getattr(pre, "_direct_pin", False):
             # dt is complete after the Markov chain on cur
             side = s1 if getattr(self, "tail_side3_fold", False) else (s3 if s3 is not None else s2)
@@ -3361,6 +3415,8 @@ class PreVerifyFused:
                 cur.wait_stream(s2)
             if used3:
                 cur.wait_stream(s3)
+            if used4:
+                cur.wait_stream(s4)
             return
         h = pre.spec_eg.hasher
         _check(lib.pv_rows_hash_launch(

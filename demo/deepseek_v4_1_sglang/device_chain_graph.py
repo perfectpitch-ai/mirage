@@ -271,6 +271,12 @@ class PostVerify:
         self.writer_streams = None
         if self._wr_par and self.writers:
             self.writer_streams = [torch.cuda.Stream(device=dev) for _ in self.writers]
+        # (draft-head-next) DSV41_PV_WRITER_RESET_EARLY=1: queue the writer modules' per-step reset
+        # fills at the start of the post-verify graph (on their own streams, under the projection/
+        # tables) instead of between the epilogue and the writer kernel. Same reset calls, streams
+        # and order before each writer launch; only the issue time moves -> bit-identical.
+        self._wr_early = (os.environ.get("DSV41_PV_WRITER_RESET_EARLY", "0") == "1"
+                          and self._wr_par and bool(self.writers))
         # DSV41_FUSED_PV_TABLES (default on since 13.ar.613; 0 restores the torch path): the draft
         # pos/window tables and integer fills as one kernel, with the same values and the same place
         # in the graph before _commit_dev.
@@ -345,6 +351,15 @@ class PostVerify:
         self.hist.index_copy_(0, (self.hcnt + torch.arange(n, device=dev)) % self.hist.shape[0], self.mx[:n])
         self.hcnt += n
 
+    def _writer_resets_early(self):
+        if not getattr(self, "_wr_early", False) or not self.writer_streams:
+            return
+        cur = torch.cuda.current_stream(self.pos.device)
+        for w, s in zip(self.writers, self.writer_streams):
+            s.wait_stream(cur)
+            with torch.cuda.stream(s):
+                w.sk.reset_state_mode(torch.cuda.current_stream(self.pos.device).cuda_stream, 0)
+
     def _run_writers(self):
         dev = self.pos.device
         if not (self.pc_plan is not None and self.pc_plan.kv_copy):
@@ -352,10 +367,12 @@ class PostVerify:
             self.kv.pos.copy_(self.pos)
         if self._wr_par and self.writer_streams is not None:
             cur = torch.cuda.current_stream(dev)
+            _early = bool(getattr(self, "_wr_early", False))
             for w, s in zip(self.writers, self.writer_streams):
                 s.wait_stream(cur)
                 with torch.cuda.stream(s):
-                    w.sk.reset_state_mode(torch.cuda.current_stream(dev).cuda_stream, 0)
+                    if not _early:
+                        w.sk.reset_state_mode(torch.cuda.current_stream(dev).cuda_stream, 0)
                     w.run(self.kv.xf, self.kv.pos)
             for s in self.writer_streams:
                 cur.wait_stream(s)
@@ -367,6 +384,7 @@ class PostVerify:
 
     def _launch(self, n):
         dev = self.pos.device
+        self._writer_resets_early()
         if self.tbl_stream is not None:
             # pin copies + tables + commit on the side stream under the projection; the epilogue
             # waits it before reading pos_dev / the tables. Same values, same graph nodes.

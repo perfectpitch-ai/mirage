@@ -637,3 +637,13 @@ Negative results in round 7:
 - opt155 (`DSV41_ATTN_RING=5` patch): launch failed `cudaFuncSetAttribute MaxDynamicSharedMemorySize invalid argument`; rejected/reverted.
 - opt156 (TAIL_PREFETCH=1 l0a MB16 + PV_WRITER_RESET_EARLY=1): 5.4221 / 5.4246 / 807.8; tied with opt153.
 - opt157/157b (moe micro: MOE_CNT_SHARDS=4 + HOP_MX_MASK_SCALE_SKIP=1 after fixing wrong first hunk in hop_mx_gemm -> hop_mx_gemm_v2): 5.4378 / 5.4428 / 804.6; no gain; patch not adopted.
+
+### Round 16 addendum 2: opt158/159 final combined small arms + clean-tree validation — NEW BEST 5.417 ms / 808.8 tok/s
+
+- opt158 (opt153 compressor+CSRC + RESET_ACTIVE_DRAFT=1 + DRAFT_KV_WRITER_WKV_ROWS64=1 + TAIL_PREFETCH=1 SET=l0a MB=16 + PV_WRITER_RESET_EARLY=1, MB=0): bit-exact spec+8425 dumps, mean **5.4186** / median **5.4267** / **808.4 tok/s**, elapsed 0.1311s.
+- opt158b cached repeat: bit-exact spec+8425 dumps, mean **5.4216** / median **5.4279** / **808.0 tok/s**, elapsed 0.1312s.
+- Clean tree (only 6 adopted patches applied, no head/argmax/ring/rebalance/moe-micro patches): opt159 fresh cache r133: bit-exact spec + 8425 dumps, mean **5.4172** / median **5.4243** / **808.8 tok/s**, elapsed 0.1311s.
+- opt159_s80 (final config, SPEC=80 cached r133): emitted **354 tokens**, 355-entry output ids identical to opt132_s80; per-block log **5.45 ms**; 80-block non-audit passed.
+- Adopted patches (all default-off; enabled in best env): `02_compressor_r2_pair_wait.patch` (compressor.cuh), `03_csrc_direct_bkeys.patch` (indexer_topk.cuh), `01_reset_active_draft.patch` (e2e_decode.py), `02_writer_wkv_rows64.patch` (draft_kv_writer.py), `01_tail_prefetch.py.patch` (preverify_fused.py), `02_pv_writer_reset_early.py.patch` (device_chain_graph.py).
+- **Final best env (opt159)**: base opt62 env (see round 11 line above) with `DSV41_STATIC_PREFETCH_MB=0`, `DSV41_SWIGLU_W13_SPLIT32=2`, `DSV41_STATIC_PLAN_REBALANCE=after`, `EXTRA="-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSA_NO_PF_WIN=1 -DSA_NO_PF_CK=1 -DFP8_FUSED_ACT_PF=0 -DGT_LATE_PREFETCH=0 -DFP8_WEIGHT_L2_PREFETCH=0"`, plus `DSV41_RESET_ACTIVE_DRAFT=1 DSV41_DRAFT_KV_WRITER_WKV_ROWS64=1 DSV41_TAIL_PREFETCH=1 DSV41_TAIL_PREFETCH_SET=l0a DSV41_TAIL_PREFETCH_MB=16 DSV41_PV_WRITER_RESET_EARLY=1`.
+- Summary trajectory: opt62 5.9416 ms/737.5 tok/s -> opt123 5.595/783 -> opt132 5.502/796 -> opt134 5.487/798.5 -> opt145 MB0 5.446/804.4 -> opt153 5.420/808.3 -> **opt159 5.417/808.8** (all bit-exact).

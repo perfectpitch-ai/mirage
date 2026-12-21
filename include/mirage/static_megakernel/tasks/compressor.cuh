@@ -92,6 +92,29 @@ __device__ CT_TASK_INLINE void compressor_task(float const *part,
   int const c = 8 * threadIdx.x, p = pos[t];
   bool const on = threadIdx.x < D / 8;
   bool const fires = (p + 1) % R == 0; // the same for the whole CTA
+  // Verify-block fast path (R = 2): every row has its own state copy
+  // (req[u] == u), reads the previous row's copy (prev[u] == u - 1), and the
+  // block's positions are consecutive (so the two ring slots alternate).  A
+  // non-firing row only writes its own copy and the next firing row depends on
+  // it; a firing row reads only the copy its previous row wrote.  Wait for that
+  // one previous task's flag (done_cnt + 1 + t - 1) instead of the whole row
+  // prefix, and let non-firing rows run without a wait.  Same arithmetic and
+  // same per-column values; the old prefix wait is kept for every other case.
+  bool pair_ok = false;
+  if constexpr (R == 2) {
+#ifdef SA_SHARED_RING
+    static_assert(T <= 30, "compressor: per-task flags fit the counter line");
+    if (prev != nullptr && req != nullptr) {
+      bool ok = prev[0] == 0;
+#pragma unroll
+      for (int u = 0; u < T; u++) {
+        ok = ok && req[u] == u &&
+             (u == 0 || (prev[u] == u - 1 && pos[u] == pos[u - 1] + 1));
+      }
+      pair_ok = ok;
+    }
+#endif
+  }
   float x[8] = {}; // the latent before the norm (bf16 values)
   uint4 gb = make_uint4(0, 0, 0, 0);
   if (on) {
@@ -123,7 +146,13 @@ __device__ CT_TASK_INLINE void compressor_task(float const *part,
       // row t + 1 overwrite slot p % R before row t pool reads it -- the pool then mixes the wrong pair.
       // Every row waits for rows 0 .. t - 1: state access is serialized in row order, task 0 waits for nothing.
       if (t > 0) {
-        cnt_wait(done_cnt, (uint32_t)t);
+        if (pair_ok) {
+          if (fires) {
+            cnt_wait(done_cnt + 1 + (t - 1), 1);
+          }
+        } else {
+          cnt_wait(done_cnt, (uint32_t)t);
+        }
       }
 #endif
       // (fix 13.ar.285) state_prev: with per-position state staging (a verify block stages one state copy per
@@ -181,6 +210,9 @@ __device__ CT_TASK_INLINE void compressor_task(float const *part,
   }
   __syncthreads();
   if (threadIdx.x == 0) {
+    if (pair_ok) {
+      cnt_add(done_cnt + 1 + t, 1); // release: row t's state copy and latent
+    }
     cnt_add(done_cnt, 1); // release: the CTA's stores before (the barrier)
   }
 }
