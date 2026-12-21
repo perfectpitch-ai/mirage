@@ -489,3 +489,10 @@ Negative results in round 7:
   - vs opt99 (5.8419-5.8481 ms / 750.1 tok/s): **mean −205..−214 us, +27 tok/s**; vs opt62 (5.9416/737.5): **−308 us, +40 tok/s**.
   - Why: adaptive predicate (u<=14 or u>=27) left real target/draft MoE layers in the 15..26 band unsplit; forcing split32 all layers balances W13 work/claims.
   - Best code remains clean 0ac314a + env: SWIGLU_COARSE=4, W13_SPLIT32=2, tail=132, MOE_GATE_ROWS=64, DIRECT_ARGMAX=1, STATIC_PREFETCH_MB=10 (+ base opt62 env).
+
+### Round 13 addendum: opt113-115 around opt112
+
+- opt113 (`SWIGLU_COARSE=5` with W13_SPLIT32=2, fresh r99): bit-exact, mean 5.6688 / median 5.6784 ms / 772.9 tok/s; worse than coarse4 opt112, keep coarse=4.
+- opt114 (w13-next10 patches 01+02 + `DSV41_SWIGLU_W13_EPI_SPLIT=1`, fresh r100): bit-exact, mean 5.6322 / median 5.6391 / 778.0 tok/s; tied with opt112 (noise), patch reverted.
+- opt115 (`DSV41_SWIGLU_COARSE_TAIL_TILES=264` with SPLIT32=2, fresh r101): bit-exact, mean 5.6342 / median 5.6419 / 777.8 tok/s; tied/neutral, keep tail=132.
+- **Final best remains opt112/112b**: code 0ac314a + env `DSV41_SWIGLU_W13_SPLIT32=2` (plus SWIGLU_COARSE=4, tail=132, MOE_GATE_ROWS=64, DIRECT_ARGMAX=1, STATIC_PREFETCH_MB=10): mean 5.6339–5.6370 / median 5.6380–5.6381 ms / 777.3–777.7 tok/s, bit-exact.
