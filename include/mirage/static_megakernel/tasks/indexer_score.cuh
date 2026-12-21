@@ -1279,7 +1279,7 @@ __device__ __forceinline__ void run_indexer_score(Maps const &,
                 "indexer_score: its output in its buffer, a counter per token");
   static_assert(QI::buf >= 0 && QI::counter >= 0 && QI::v[0] == H &&
                     QI::v[1] == HD && QI::x == T &&
-                    (QI::y == 1 || QI::y == 2 || QI::y == 4),
+                    (QI::y == 1 || QI::y == 2 || QI::y == 4 || QI::y == 8),
                 "indexer_score: q is indexer_q's output (a counter per task; "
                 "grid y is its split count)");
   static_assert(WP::buf >= 0 && WP::v[0] == COMBINE_SLOTS && WP::v[2] >= H &&

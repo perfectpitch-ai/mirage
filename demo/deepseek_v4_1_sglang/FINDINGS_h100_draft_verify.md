@@ -687,3 +687,21 @@ Negative results in round 7:
   - opt176b repeat cached: bit-exact spec + 8425 dumps, mean **5.3476** / median **5.3443** / **818.5 tok/s**, elapsed 0.1295s
   - vs opt172/172b avg 5.3783 mean / 5.3879 median, 814.4 tok/s: mean avg −24.6 us, median avg −38.7 us, +3.1 tok/s; vs opt62 5.9416/737.5: −588 us, +80 tok/s.
 - Other new patches ready not yet tested: conn-post 05_busypoll_argmax_sync (~3-7us), 03_post_proj_fusion clean (~4-8us), 06_reset_skip_routed (~3-8us risky), 04_verify_tail_overlap; sass17 03_sa_tail_addrspec (~5-15us); drf-stage17 structural patch pending.
+
+### Round 18 addendum: opt177-185 — ALL_LOADS + indexer_q SP=8 NEW BEST 5.327 ms / 821-822 tok/s
+
+- opt177 (conn-post17 `BUSYPOLL_SYNC=1` on opt176): bit-exact, 5.3604 / 5.3639 / 817.2; no gain, rejected.
+- opt178/180 (drf-stage17 draft sum_store merge into hc_post_combine): v1 compile fail (act_quant producer misclassified; fixed v2 with `X::buf < 0 || param_or0<X,0>() != COMBINE_SLOTS`); v2 bit-exact but 5.4581 / 5.4489 / 802.2 (+100 us, slower); rejected.
+- opt179/179b (conn-post17 fixed `POST_PROJ_FUSION=1` on opt176): bit-exact spec + 8425 dumps, 5.3494/5.3432 and 5.3618/5.3565; avg 5.3556 mean / 5.3499 median ~= opt176 5.3537/5.3492, tied/noise; not adopted.
+- opt181 (sass17 `SA_TAIL_ADDRSPACE=1`): bit-exact, 5.3606 / 5.3768 / 817.0; no gain, not adopted.
+- opt183/183b (vfy-moe17 `HOP_MOE_HSF_COMPACT=1` h_q scale table): v1 compile fail (SB_STEP misplaced into hop_mx_gemm), then runtime misaligned address (TMA dest slot stride 96 not 128-B aligned); agent v2 fixes with 128-B slots in stage0 W_STAGE upper hole (`03_hop_moe_hsf_compact_v2.patch`), not yet retested.
+- **opt182/182b ACCEPTED (env-only)**: opt176 config + `-DFP8_FUSED_ACT_ALL_LOADS=1` in EXTRA (fused wo_b activation polls all unit K-parts together; fresh cache r143):
+  - opt182: bit-exact spec + 8425 dumps, mean **5.3314** / median **5.3256** / **821.4 tok/s**
+  - opt182b repeat cached: bit-exact spec, mean **5.3561** / median **5.3318** / **817.9 tok/s**
+  - vs opt176/176b avg 5.3537 mean / 5.3492 median, 817.4 tok/s: mean avg −9.9 us, median avg −20.5 us, +1.9 tok/s.
+- opt184/184b (indexer_q SP=8 + score pair `DSV41_INDEXER_SCORE_PAIR=1`): bit-exact spec + 8425 dumps, 5.3257/5.3348 and 5.3289/5.3319 (avg 5.3273/5.3334, 822.2 tok/s).
+- **opt185/185b ACCEPTED (NEW BEST)**: opt182 config + vfy-attn-index17 `03_indexer_q_split8.patch` (`DSV41_INDEXER_Q_SPLIT=8`, 4 heads/CTA, fresh cache r146), no score pair:
+  - opt185: bit-exact spec + 8425 dumps, mean **5.3226** / median **5.3257** / **822.6 tok/s**, elapsed 0.1289s
+  - opt185b repeat cached: bit-exact spec + 8425 dumps, mean **5.3365** / median **5.3262** / **820.4 tok/s**, elapsed 0.1292s
+  - vs opt182/182b avg 5.3438 mean / 5.3287 median, 819.7 tok/s: mean avg −14.2 us, median avg −2.7 us, +1.7 tok/s; vs opt62 5.9416/737.5: −606 us, +83.6 tok/s.
+- Best env now opt185: opt159 small arms + tilemajor W8/BF16 + indexer prelude schedule + `INDEXER_Q_SPLIT=8` + EXTRA ALL_LOADS=1, MB=0.

@@ -362,6 +362,133 @@ __device__ IQ_TASK_INLINE void indexer_q_task_split(float const *part,
   }
 }
 
+
+// (DSV41_INDEXER_Q_SPLIT=8) 8 CTAs per token, 4 heads (512 columns) per CTA:
+// 256 threads = 64 threads/head, 2 columns/thread.  Each pair of adjacent lanes
+// shares one 16-B part chunk (the even lane polls it and broadcasts the four
+// floats with shfl); the 16 threads of a 32-column fp4 group reduce amax with
+// xor 1, 2, 4, 8.  Same per-column arithmetic/order as indexer_q_task; q_idx
+// bytes are bit-identical.
+template <int H, int HD, int RD, int P>
+__device__ IQ_TASK_INLINE void indexer_q_task_split8(float const *part,
+                                                     int const *pos,
+                                                     float const *freqs,
+                                                     __nv_bfloat16 *out,
+                                                     uint32_t *done_cnt,
+                                                     int t, int sy) {
+  static_assert(H == 32 && HD == 128 && RD == 64,
+                "indexer_q split8: 32 heads of 128 columns");
+  constexpr int HT = H / 8;       // 4 heads per task
+  constexpr int TPH = 256 / HT;   // 64 threads per head
+  constexpr int COLS = HD / TPH;  // 2 columns per thread
+  constexpr int GRP = 32 / COLS;  // 16 threads per 32-column scale group
+  static_assert(HT * TPH == 256 && TPH * COLS == HD && COLS == 2 &&
+                    GRP == 16 && TPH == 64,
+                "indexer_q split8: thread/column mapping");
+  constexpr size_t N = (size_t)H * HD;
+  int const i = threadIdx.x, lane = i & 31;
+  int const hl = i / TPH, j = i % TPH, c = COLS * j;
+  int const h = sy * HT + hl;
+  size_t const col = (size_t)h * HD + c;
+  size_t const col_al = col & ~(size_t)3; // 4-column aligned (even lane's chunk)
+  bool const odd_lane = (c & 2) != 0;
+  bool const rope = c >= HD - RD;
+#ifdef I1B_FQ
+  if (rope) {
+    float const *const fp =
+        freqs + ((size_t)pos[t] * (RD / 2) + (c - (HD - RD)) / 2) * 2;
+    asm volatile("prefetch.global.L1 [%0];" ::"l"(fp));
+  }
+#else
+  float2 fq = make_float2(0.f, 0.f);
+  if (rope) {
+    float const *const fp =
+        freqs + ((size_t)pos[t] * (RD / 2) + (c - (HD - RD)) / 2) * 2;
+    fq = *reinterpret_cast<float2 const *>(fp);
+  }
+#endif
+  float2 vv[P];
+  bool ok[P];
+#pragma unroll
+  for (int p = 0; p < P; p++) {
+    ok[p] = false;
+  }
+  bool wdone;
+  do {
+    bool all = true;
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      float4 t4 = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (!odd_lane && !ok[p]) {
+        t4 = ldf4_poll(part + ((size_t)p * T + t) * N + col_al);
+      }
+      int const src = lane & ~1;
+      uint32_t const x = __shfl_sync(0xffffffffu, __float_as_uint(t4.x), src);
+      uint32_t const y = __shfl_sync(0xffffffffu, __float_as_uint(t4.y), src);
+      uint32_t const z = __shfl_sync(0xffffffffu, __float_as_uint(t4.z), src);
+      uint32_t const w = __shfl_sync(0xffffffffu, __float_as_uint(t4.w), src);
+      if (!ok[p]) {
+        if (validf4(make_float4(__uint_as_float(x), __uint_as_float(y),
+                                __uint_as_float(z), __uint_as_float(w)))) {
+          ok[p] = true;
+          vv[p] = odd_lane ? make_float2(__uint_as_float(z), __uint_as_float(w))
+                           : make_float2(__uint_as_float(x), __uint_as_float(y));
+        }
+      }
+      all = all && ok[p];
+    }
+    wdone = __all_sync(0xffffffffu, all);
+    if (!wdone) {
+      poll_pause(STATIC_POLL_NS);
+    }
+  } while (!wdone);
+  IWS_AT(0, threadIdx.x == 0);
+  if constexpr (REARM) { // one even lane re-arms each 16-B chunk after both halves read
+    if (!odd_lane) {
+#pragma unroll
+      for (int p = 0; p < P; p++) {
+        rearm16(part + ((size_t)p * T + t) * N + col_al);
+      }
+    }
+  }
+  float x0 = vv[0].x, x1 = vv[0].y;
+#pragma unroll
+  for (int p = 1; p < P; p++) { // in part order
+    x0 += vv[p].x;
+    x1 += vv[p].y;
+  }
+  x0 = bf16r(x0); // wq_b's output
+  x1 = bf16r(x1);
+  if (rope) {
+#ifdef I1B_FQ
+    float const *const fp =
+        freqs + ((size_t)pos[t] * (RD / 2) + (c - (HD - RD)) / 2) * 2;
+    float2 const fq = *reinterpret_cast<float2 const *>(fp);
+#endif
+    float const a = x0, b = x1, cr = fq.x, ci = fq.y;
+    x0 = bf16r(__fmaf_rn(a, cr, -__fmul_rn(b, ci)));
+    x1 = bf16r(__fmaf_rn(b, cr, __fmul_rn(a, ci)));
+  }
+  float amax = fmaxf(fabsf(x0), fabsf(x1));
+#pragma unroll
+  for (int d = 1; d < GRP; d <<= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+  }
+  int const e = fp4_exponent(amax);
+  float x4[4] = {x0, x1, 0.f, 0.f}, d4[4];
+  fp4_quant4(x4, e, d4);
+  __nv_bfloat162 const hh = __floats2bfloat162_rn(d4[0], d4[1]);
+  *reinterpret_cast<uint32_t *>(out + (size_t)t * N + col) =
+      *reinterpret_cast<uint32_t const *>(&hh);
+  IWS_AT(1, threadIdx.x == 0);
+  __syncthreads();
+  IWS_AT(2, threadIdx.x == 0);
+  if (threadIdx.x == 0) {
+    cnt_add(done_cnt + t, 1); // release: the CTA's stores before (the barrier)
+    IWS_AT(3, true);
+  }
+}
+
 // indexer_q task t = token t, grid (T, 1, 1); WB: the indexer wq_b's node (a
 // gemm_fp8_tile in slots: WB::y K parts, WB::v[2] = H HD rows). PARAMS {H, HD,
 // RD}; BUF_SLOTS {positions ([T] int32), freqs ([rows][RD / 2][2] fp32)},
@@ -377,9 +504,10 @@ __device__ __forceinline__ void run_indexer_q(Maps const &,
                                               KernelLocals &L,
                                               StaticTask const &tk) {
   constexpr int H = PARAMS::v[0], HD = PARAMS::v[1], RD = PARAMS::v[2];
-  static_assert(SELF::x == T && (SELF::y == 1 || SELF::y == 2 || SELF::y == 4) &&
+  static_assert(SELF::x == T && (SELF::y == 1 || SELF::y == 2 || SELF::y == 4 ||
+                                 SELF::y == 8) &&
                     SELF::z == 1,
-                "indexer_q: grid (T, split, 1), split 1, 2 or 4");
+                "indexer_q: grid (T, split, 1), split 1, 2, 4 or 8");
   static_assert(SELF::buf >= 0 && SELF::counter >= 0,
                 "indexer_q: its output in its buffer, a counter per token");
   static_assert(WB::buf >= 0 && WB::v[0] == COMBINE_SLOTS &&
@@ -394,6 +522,14 @@ __device__ __forceinline__ void run_indexer_q(Maps const &,
         buf_at<__nv_bfloat16>(g, SELF::buf),
         g.cnt + SELF::counter,
         tk.x IWS_ARG(L.stage_stamps + 2));
+  } else if constexpr (SELF::y == 8) {
+    indexer_q_task_split8<H, HD, RD, WB::y>(
+        buf_at<float const>(g, WB::buf),
+        buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
+        buf_at<float const>(g, slot_at<BUF_SLOTS, 1>()),
+        buf_at<__nv_bfloat16>(g, SELF::buf),
+        g.cnt + SELF::counter,
+        tk.x, tk.y IWS_ARG(L.stage_stamps + 2));
   } else {
     indexer_q_task_split<H, HD, RD, WB::y, SELF::y>(
         buf_at<float const>(g, WB::buf),
