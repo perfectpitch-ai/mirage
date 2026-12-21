@@ -531,3 +531,15 @@ Negative results in round 7:
   - repeat opt123b cached: mean **5.5951** / median **5.6002** ms / **783.0 tok/s**, elapsed 0.1354s
   - spec/output_ids/8425 dumps identical.
   - vs opt119 (5.6101–5.6177 / 780.5): mean ~−15..−22 us, +2.5 tok/s; vs opt62 (5.9416/737.5): −346 us, +45.5 tok/s.
+
+### Round 14 addendum: agent follow-ups opt124-130; best remains opt123/123b
+
+- opt124/disk-full: freed ~250GB by deleting old run dumps (kept opt119b/opt123b only).
+- opt125 (vfy-moe-next13 W2 late-slot fine claims, fresh r108): bit-exact but mean 5.6331 / median 5.6380 / 777.9 tok/s; worse; reverted.
+- opt126/126b (force-audit draft attention rows64, fresh r109): bit-exact, opt126 mean 5.5897 / opt126b mean 5.5952 (median 5.5990/5.5969) / 783.8/783.1 tok/s; tied with opt123 within noise; patch reverted (not adopted).
+- opt127 (drf-head-next13 MARKOV_HIT_PIPE=1 + DRAFT_HEAD_BF16_LOGITS=1, fresh r110): bit-exact but mean 5.6231 / median 5.6159 / 779.2 tok/s; negative; reverted.
+- opt128/128b (vfy-sched-next13 calibrated rebalance `DSV41_STATIC_PLAN_REBALANCE=cal`, fresh r111): bit-exact; opt128 mean 5.5888 / median 5.5924; repeat opt128b mean 5.6132 / median 5.6033; inconsistent/neutral; kept legacy `after`.
+- opt129 (conn-v2d-next13 fused tables/commit + pos-from-verify, cache r107): bit-exact but mean 5.6068 / median 5.6089 / 781.4 tok/s; negative; reverted.
+- opt130 (conn-d2v-next13 TAIL_STREAM_UNIFY=1 + TAIL_SINGLESTREAM=1, cache r107): bit-exact but mean 5.6107 / median 5.6010 / 780.8 tok/s; negative; reverted.
+- **Final best remains opt123/123b**: code 925c333 + env SWIGLU_COARSE=4, W13_SPLIT32=2, tail=132, MOE_GATE_ROWS=64, DIRECT_ARGMAX=1, STATIC_PREFETCH_MB=10, PLAN_REBALANCE=after, EXTRA="-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSA_NO_PF_WIN=1 -DSA_NO_PF_CK=1 -DFP8_FUSED_ACT_PF=0"; mean 5.5951–5.5965 ms / median 5.6002–5.6030 / 783.0 tok/s, bit-exact.
+- New indexer-spec-next agent launched to investigate adjacent-token indexer topk similarity + exact speculative threshold fast path with fallback.
