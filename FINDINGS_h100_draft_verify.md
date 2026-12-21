@@ -543,3 +543,9 @@ Negative results in round 7:
 - opt130 (conn-d2v-next13 TAIL_STREAM_UNIFY=1 + TAIL_SINGLESTREAM=1, cache r107): bit-exact but mean 5.6107 / median 5.6010 / 780.8 tok/s; negative; reverted.
 - **Final best remains opt123/123b**: code 925c333 + env SWIGLU_COARSE=4, W13_SPLIT32=2, tail=132, MOE_GATE_ROWS=64, DIRECT_ARGMAX=1, STATIC_PREFETCH_MB=10, PLAN_REBALANCE=after, EXTRA="-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSA_NO_PF_WIN=1 -DSA_NO_PF_CK=1 -DFP8_FUSED_ACT_PF=0"; mean 5.5951–5.5965 ms / median 5.6002–5.6030 / 783.0 tok/s, bit-exact.
 - New indexer-spec-next agent launched to investigate adjacent-token indexer topk similarity + exact speculative threshold fast path with fallback.
+
+### Indexer topk adjacent-token speculative fast path (indexer-spec-next) — not viable
+
+- Analyzed opt123 H100 indexer_topk: KTOP=512, CAP=14336/28416, two 8-bit radix select passes + compact; B300 layer20 own time ~23us (fill 4.7 + select 2.05+6.64 + compact 3.1 + emit 6.35); earlier topk reductions (opt45b restricted, opt107 candidate-mask skip, IT_FILL_HIST/IT_COMPACT_FAST/IT_MASK) were negative on H100.
+- Exact threshold validation (`gt(prev_tk) < k <= gt+prev_eq`, fallback to full select on miss) is bit-exact; break-even requires ~26% hit. Simulation with adjacent-token bf16 score perturbation: hit 58% at alpha=0.005 std, 39% at 0.02, 23% at 0.1, ~0% at 0.5; exact prev-set reuse validation ~0 by alpha<=0.01 due ties. Dump data only has row0 valid so real adjacent-token scores unavailable; hidden-state turnover suggests hit rate low.
+- Expected net negative on H100 (hit saves ~8.7us own on layer20, miss adds ~3.1us; exposure ~2/3), plus code/register risk. No patch recommended; direction skipped.
