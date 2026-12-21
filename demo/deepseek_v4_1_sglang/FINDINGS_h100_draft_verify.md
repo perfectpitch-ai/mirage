@@ -600,3 +600,22 @@ Negative results in round 7:
 - opt137_s80 (final MB=6 config, SPEC=80 cached r118): emitted **354 tokens**, 355-entry output ids identical to opt132_s80; per-block log **5.45 ms**; 80-block non-audit validation passed.
 - Tree clean at 94fea25 (code 24334e0). Final best remains opt137/137b MB=6: mean 5.4642–5.4712 ms / median 5.4744–5.4823 / 800.7–801.6 tok/s, bit-exact spec + 8425 dumps + 80-block.
 - Fresh nsys profile opt140 (/tmp/opt140.sqlite on remote): 87 layer_kernels/block (40 attn + 40 MoE alternating, 6 draft stages, 1 grid54); typical attn ~58-60us, MoE ~70us, 8 indexer attn ~100-120us, last MoE layer ~156us (extra allreduce_send+gather_f32); non-layer: proj_split_ws 83us, reset_fill 70us, mk_tile_fused_bf16 5*15.8us, pv_tail_fused3 11us, _prep 11us, _commit_dev 9us, _pv_tables 7.8us. Next agent wave launched on these hotspots.
+
+## 2026-12-21 round 15 addendum 5: static prefetch MB=5/4/2/0 sweep — prefetch OFF (MB=0) NEW BEST 5.446 ms / 804.4 tok/s
+
+| run | MB | prefetch list | mean ms | median ms | tok/s | bit-exact |
+|---|---|---|---|---|---|---|
+| opt142 | 5 | attn 4.1 MB/2 ranges, MoE 5.0 MB/1 | 5.4605 | 5.4607 | 802.4 | yes (spec+8425 dumps) |
+| opt143 | 4 | 4.0 MB/1 range (both) | 5.4613 | 5.4707 | 802.1 | yes (spec+8425 dumps) |
+| opt144 | 2 | 2.0 MB/1 range | 5.4598 | 5.4520 | 802.4 | yes (spec+8425 dumps) |
+| opt145 | 0 | off (0 ranges) | **5.4457** | **5.4455** | **804.4** | yes (spec+8425 dumps) |
+| opt145b | 0 | off | **5.4460** | 5.4561 | **804.4** | yes (spec+8425 dumps) |
+
+- With the internal FP8/gemm_tile prefetch paths disabled (opt123/131/132), the static L2 prefetch list is now net harmful all the way to zero: each 1 MB removed from 9→2 helps ~2-6 us, and MB=0 (completely off) is best. `opt145/145b` repeatable 5.4457–5.4460 ms mean / 804.4 tok/s; vs opt137 MB=6 5.4642–5.4712 (mean −18..−25 us, +2.8 tok/s); vs opt132 5.50-5.52 (−60..−75 us, +8-11 tok/s); vs opt62 5.9416 (737.5 tok/s): −496 us, +67 tok/s.
+- `opt145_s80` (final MB=0 config, SPEC=80 cached r125): emitted **354 tokens**, 355-entry output ids identical to opt132_s80; per-block log **5.44 ms**; 80-block non-audit passed.
+- **Final best: opt145/145b** = code 24334e0 + `DSV41_STATIC_PREFETCH_MB=0` (prefetch off) and same EXTRA `-DSA_SHARED_RING -DKVP_LOC_FROM_POS=0 -DSA_NO_PF_WIN=1 -DSA_NO_PF_CK=1 -DFP8_FUSED_ACT_PF=0 -DGT_LATE_PREFETCH=0 -DFP8_WEIGHT_L2_PREFETCH=0`; mean 5.4457–5.4460 ms / median 5.4455–5.4561 / 804.4 tok/s, bit-exact.
+
+### Round 16: fresh agent wave on latest nsys (opt140) — candidate patches to test
+
+- lastlayer-next: `lastlayer_head_tail.patch` (target head bounded L2 prefetch `DSV41_HEAD_L2_PREFETCH=1 DSV41_GT_L2_PREFETCH_N=8`, expected 3-9 us; `DSV41_QD_TAIL_OVERLAP=1` ~2 us) + `lastlayer_head_argmax.patch` (`DSV41_HEAD_ARGMAX=1` fused gather_f32 argmax + HEAD_GQ=22, removes `_qv_argmax_part/_reduce` ~5.5 us, adjusts logits_am buffer reset to keep 8425 dump gate unchanged).
+- sync-post-next: `01_reset_active_draft.patch` (`DSV41_RESET_ACTIVE_DRAFT=1`, trims draft reset exchange to active set, expected 3.5-5 us); `02_writer_wkv_rows64.patch` (`DSV41_DRAFT_KV_WRITER_WKV_ROWS64=1`, expected 3-5 us); `03_verify_tail_overlap.patch` (`DSV41_VERIFY_TAIL_OVERLAP=1`, ~1.5-2 us); env-only `DSV41_SKIP_E3_EV=1` and `DSV41_PV_WRITER_RESET_EARLY=1` follow-ups.
