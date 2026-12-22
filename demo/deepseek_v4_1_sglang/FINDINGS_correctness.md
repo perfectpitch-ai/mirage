@@ -29021,3 +29021,40 @@ Run `runs/native_bonly_fused_writer_reset_20261216T044041Z` (model `e2e40_fmlali
 (span shift). No gain: kept default off.
 
 **Verdict: default off (neutral).**
+
+### 13.ar.643 Exact BF16 Markov head compression default on (DSV41_SPEC_MARKOV_BF16), B-only 953.22 tok/s on new board
+
+**What was measured.** `preverify_fused.py` (single switch, restored onto `fa031b8` after the 2026-12-16 board loss): the
+checkpoint stores `markov_head.head.weight` in BF16 while the e2e driver widens it to fp32; the setup already checks every
+fp32 word is exactly a BF16 value (`torch.equal` on the int32 view) and keeps a BF16 copy. `mk_tile_fused_bf16` streams the
+head in half the bytes (66.2 MB/step vs 132.4 MB/step, five steps/block) and widens in shared-memory loads with the same
+FMA order and `((c0+c2)+(c1+c3))` combine, grid up to 296 CTAs (2/SM). Selftest exists (`_selftest_markov_bf16`).
+
+**Correctness (new board 18.60.251.169, 2026-12-22; context_rank00..07.pt re-exported with stock SGLang).** New-board
+baseline reference: full `e2e40_fmlalink_te8zcdkk.d2FXin` (560 IDs == serial prefix, 424/650, 130 blocks, 8425/8425 dumps
+byte-identical, strict80 `fvhucok4.T5X7JO` 80/80). The re-exported context is deterministic and differs from the old
+`e2e40_spanbase.X7pUcj` only in draft proposal partition of blocks 8-17 (identical emitted IDs/accept total); the gate now
+uses `runs/e2e40_spanbase_newboard/spec_blocks.json` and `measure_tokens=410`. With `DSV41_SPEC_MARKOV_BF16=1`:
+full `e2e40_fmlalink_7x5krflp.SpZ0Cv` rc=0 (560 IDs equal serial prefix, 424/650, 130 blocks, 8425/8425 dumps
+byte-identical), strict80 `e2e40_fmlalink_exnqd7aj.n6eVb1` 80/80 all-rank rc=0.
+
+**Timing (B-only, new board, empty board, no A, no repeats).** B1/TP8/eightB300, T6, ~28K, 130 blocks, 16-111 measured.
+
+| Arm | tok/s | Block median | Block p90 | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| previous default 13.ar.642 (old-board reference) | 928.16 | 4.5151 ms | 4.5671 ms | 3.8615 ms | 0.3612 ms |
+| plus DSV41_SPEC_MARKOV_BF16=1 (this entry, new board) | 953.22 | 4.4131 ms | 4.4584 ms | 3.8291 ms | 0.2943 ms |
+
+Run `runs/native_bonly_markov_bf16_20261222T110312Z` (run `e2e40_fmlalink_q43n26nb.fcIll6`), qualified
+(`source_stable=true`, `identities_stable=true`, empty board, no neighbour/NVML events): tok/s +25.06 (+2.70 percent),
+block median -102.0 us, p90 -108.7 us, verify median -32.4 us, draft median -66.9 us (0.3612 -> 0.2943 ms, matching the
+expected ~60-67 us Markov saving). An earlier B-only run `native_bonly_markov_bf16_20261222T104244Z` gave 953.09 tok/s /
+4.4074 ms / draft 0.2943 and was marked INVALID only because gate.py expected old measure tokens=409 vs 410 (fixed).
+Board swap means the verify shift is not attributed to this switch. Per owner rule a clearly positive B-only result is
+promoted immediately.
+
+**Verdict: default on (`DSV41_SPEC_MARKOV_BF16`, default "1"; 0 disables).**
+
+**Why it could be wrong.** Single qualified B-only run on a different board against a historical default; the verify
+median moved -32.4 us too (board/context difference, not this switch); exactness rests on the setup int32 equality check,
+the kernel's identical FMA order and the full/strict/8425 gates.

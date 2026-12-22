@@ -62,6 +62,11 @@ lookup 1 starts right after rows/hash like lookup 0; the norm writes its output 
 reduction order; and the two Engram lookups are one fused kernel on side1 (dim 256, FP8_BLOCK_SIZE 32, mxfp4 off),
 with the same FP8/E8M0 decode and bf16 rounding as engram_gather_peer. Same values bit for bit.
 
+DSV41_SPEC_MARKOV_BF16=1 (default on since 13.ar.643; 0 disables; with DSV41_SPEC_MARKOV_FUSED): when every fp32 word of the Markov head
+is exactly a BF16 value (the checkpoint stores markov_head.head.weight as BF16 and the driver widens it), a BF16
+copy is kept at setup and mk_tile_fused_bf16 streams the head in half the bytes, widening in the shared-memory
+load with the same FMA order; same slog/dt bits. Grid up to twice the SM count (296).
+
 Built with nvcc into a cached .so and called through ctypes, the way engram_pre_norm.py builds (no ninja,
 no C++ ABI); each rank builds in its own directory under DSV41_SPEC_PV_BUILD_DIR (default
 /tmp/sx_draft_impl/build/preverify_fused).
@@ -893,6 +898,156 @@ __global__ __launch_bounds__(512) void pv_norm_v2(
   }
 }
 
+
+// ---- DSV41_SPEC_MARKOV_BF16 (default on since 13.ar.643; 0 disables): exact BF16 copy of the fp32 Markov head ----
+// The checkpoint stores markov_head.head.weight as BF16; the e2e driver widens it to fp32. When every
+// fp32 word is exactly representable as BF16 (the lower 16 mantissa bits are zero), the head can be
+// streamed as BF16 (half the HBM bytes) and widened exactly in shared-memory loads with identical FMA
+// order. Same arithmetic, same slog/dt bits.
+constexpr int MKBF_SLAB = 64, MKBF_NBUF = 2, MKBF_T = 128, MKBF_U = 4;
+constexpr int MKBF_K4B = 32, MKBF_SB = (MKBF_K4B + 1) * 16;      // padded BF16 row bytes 528
+constexpr int MKBF_SMEM = MKBF_NBUF * MKBF_SLAB * MKBF_SB + 1024;
+__global__ void __launch_bounds__(MKBF_T) mk_tile_fused_bf16(
+    const __nv_bfloat16* __restrict__ A, const float* __restrict__ MW1, const int64_t* __restrict__ idx_ptr,
+    const void* __restrict__ lg, float* __restrict__ slog, int64_t* __restrict__ dt,
+    float* __restrict__ mv, unsigned long long* __restrict__ key, int* __restrict__ ticket,
+    int V, int K, int lg_f32) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  __shared__ float sv[4];
+  __shared__ int si[4];
+  __shared__ int sn[4];
+  __shared__ int slast;
+  __shared__ float slg[MKBF_NBUF][MKBF_SLAB];
+  constexpr int K4 = 64;
+  float* xs = reinterpret_cast<float*>(smem + MKBF_NBUF * MKBF_SLAB * MKBF_SB);
+  const int tid = threadIdx.x, pair = tid >> 1, half = tid & 1, pairs = MKBF_T >> 1;
+  const int lane = tid & 31, warp = tid >> 5;
+  {
+    const float* x = MW1 + (*idx_ptr) * K;
+    for (int i = tid; i < K4; i += MKBF_T) reinterpret_cast<float4*>(xs)[i] = reinterpret_cast<const float4*>(x)[i];
+  }
+  __syncthreads();
+  const int per = (V + (int)gridDim.x - 1) / (int)gridDim.x;
+  const int r_lo = min(V, (int)blockIdx.x * per), r_hi = min(V, r_lo + per);
+  const int nslab = (r_hi - r_lo + MKBF_SLAB - 1) / MKBF_SLAB;
+  const unsigned char* sbase = smem;
+  auto issue = [&](int s) {
+    const int buf = s % MKBF_NBUF;
+    const int r0 = r_lo + s * MKBF_SLAB, rows = min(MKBF_SLAB, r_hi - r0);
+    const uint4* src = reinterpret_cast<const uint4*>(A + (size_t)r0 * 256);
+    const int n4 = rows * MKBF_K4B;
+    for (int idx = tid; idx < n4; idx += MKBF_T) {
+      const int row = idx >> 5, c = idx & 31;
+      const uint32_t dst = (uint32_t)__cvta_generic_to_shared(sbase + (buf * MKBF_SLAB + row) * MKBF_SB + c * 16);
+      mkt_cp16(dst, src + idx);
+    }
+    if (lg_f32) {
+      const float* lgrow = reinterpret_cast<const float*>(lg) + r0;
+      for (int r = tid; r < rows; r += MKBF_T) {
+        const uint32_t sdst = (uint32_t)__cvta_generic_to_shared(&slg[buf][r]);
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"(sdst), "l"((uint64_t)(lgrow + r)) : "memory");
+      }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+  };
+  int issued = 0;
+  for (; issued < nslab && issued < MKBF_NBUF; ++issued) issue(issued);
+  const float4* x4 = reinterpret_cast<const float4*>(xs) + half;
+  float4 xr[32];
+#pragma unroll
+  for (int m = 0; m < 32; ++m) xr[m] = x4[2 * m];
+  float bv = NEG_INF;
+  int bi = 0, nn = V;
+  for (int done = 0; done < nslab; ++done) {
+    if (done + MKBF_NBUF <= nslab) asm volatile("cp.async.wait_group 1;" ::: "memory");
+    else asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    const int buf = done % MKBF_NBUF;
+    const int r0 = r_lo + done * MKBF_SLAB, rows = min(MKBF_SLAB, r_hi - r0);
+    for (int row0 = pair; row0 < MKBF_SLAB; row0 += pairs) {
+      const int row = row0 < rows ? row0 : 0;
+      const unsigned char* rb = sbase + (buf * MKBF_SLAB + row) * MKBF_SB;
+      float c[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int m0 = 0; m0 < 32; m0 += MKBF_U) {
+        float4 a[MKBF_U], x[MKBF_U];
+#pragma unroll
+        for (int q = 0; q < MKBF_U; ++q) {
+          const int m = m0 + q;
+          union { uint2 u; __nv_bfloat162 h[2]; } cv;
+          cv.u = *reinterpret_cast<const uint2*>(rb + m * 16 + half * 8);
+          const float2 f0 = __bfloat1622float2(cv.h[0]);
+          const float2 f1 = __bfloat1622float2(cv.h[1]);
+          a[q].x = f0.x; a[q].y = f0.y; a[q].z = f1.x; a[q].w = f1.y;
+          x[q] = xr[m];
+        }
+#pragma unroll
+        for (int q = 0; q < MKBF_U; ++q) {
+          c[0] = fmaf(a[q].x, x[q].x, c[0]); c[1] = fmaf(a[q].y, x[q].y, c[1]);
+          c[2] = fmaf(a[q].z, x[q].z, c[2]); c[3] = fmaf(a[q].w, x[q].w, c[3]);
+        }
+      }
+      float tt[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) tt[q] = __fadd_rn(c[q], __shfl_xor_sync(0xffffffffu, c[q], 1));
+      const float v = __fadd_rn(__fadd_rn(tt[0], tt[2]), __fadd_rn(tt[1], tt[3]));
+      if (half == 0 && row0 < rows) {
+        const int r = r0 + row0;
+        if (mv != nullptr) mv[r] = v;
+        const float lgv = lg_f32 ? slg[buf][row0] : pv_lg(lg, r, 0);
+        const float ss = __fadd_rn(v, lgv);
+        slog[r] = ss;
+        if (isnan(ss)) nn = min(nn, r);
+        if (pv_better(ss, r, bv, bi)) { bv = ss; bi = r; }
+      }
+    }
+    __syncthreads();
+    if (issued < nslab) {
+      issue(issued);
+      ++issued;
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    float ov = __shfl_down_sync(0xffffffffu, bv, off);
+    int oi = __shfl_down_sync(0xffffffffu, bi, off);
+    if (pv_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    nn = min(nn, __shfl_down_sync(0xffffffffu, nn, off));
+  }
+  if (lane == 0) { sv[warp] = bv; si[warp] = bi; sn[warp] = nn; }
+  __syncthreads();
+  nn = sn[0];
+  for (int w = 1; w < 4; ++w) nn = min(nn, sn[w]);
+  if (warp == 0) {
+    bv = lane < 4 ? sv[lane] : NEG_INF;
+    bi = lane < 4 ? si[lane] : V;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float ov = __shfl_down_sync(0xffffffffu, bv, off);
+      int oi = __shfl_down_sync(0xffffffffu, bi, off);
+      if (pv_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) {
+      unsigned long long k = (nn < V) ? pv_key(__int_as_float(0x7fc00000), nn) : pv_key(bv, bi);
+      atomicMax(key, k);
+    }
+  }
+  if (tid == 0) {
+    __threadfence();
+    slast = atomicAdd(ticket, 1) == (int)gridDim.x - 1;
+  }
+  __syncthreads();
+  if (!slast) return;
+  __threadfence();
+  if (tid == 0) {
+    unsigned long long k = *key;
+    int i = (int)(0xFFFFFFFFu - (unsigned int)k);
+    dt[0] = (int64_t)i;
+    *key = 0ULL;
+    *ticket = 0;
+  }
+}
+
 static int mk_tile_fused_init_one() {
   return (int)cudaFuncSetAttribute(mk_tile_fused, cudaFuncAttributeMaxDynamicSharedMemorySize, MKT_SMEM);
 }
@@ -908,6 +1063,19 @@ int mk_tile_fused_launch(const void* A, const void* MW1, const void* idx, const 
                          int V, int K, int blocks, int lg_f32, const void* stream) {
   mk_tile_fused<<<blocks, MKT_T, (size_t)MKT_SMEM, (cudaStream_t)stream>>>(
       (const float*)A, (const float*)MW1, (const int64_t*)idx, lg, (float*)slog, (int64_t*)dt,
+      (float*)mv, (unsigned long long*)key, (int*)ticket, V, K, lg_f32);
+  return (int)cudaGetLastError();
+}
+
+int mk_tile_fused_bf16_init(void) {
+  return (int)cudaFuncSetAttribute(mk_tile_fused_bf16, cudaFuncAttributeMaxDynamicSharedMemorySize, MKBF_SMEM);
+}
+
+int mk_tile_fused_bf16_launch(const void* A, const void* MW1, const void* idx, const void* lg,
+                              void* slog, void* dt, void* mv, void* key, void* ticket,
+                              int V, int K, int blocks, int lg_f32, const void* stream) {
+  mk_tile_fused_bf16<<<blocks, MKBF_T, (size_t)MKBF_SMEM, (cudaStream_t)stream>>>(
+      (const __nv_bfloat16*)A, (const float*)MW1, (const int64_t*)idx, lg, (float*)slog, (int64_t*)dt,
       (float*)mv, (unsigned long long*)key, (int*)ticket, V, K, lg_f32);
   return (int)cudaGetLastError();
 }
@@ -1120,10 +1288,16 @@ def build(verbose=False):
     lib.mk_tile_fused_init.restype = i
     lib.mk_tile_fused_launch.argtypes = [v] * 9 + [i] * 4 + [v]
     lib.mk_tile_fused_launch.restype = i
+    lib.mk_tile_fused_bf16_init.argtypes = []
+    lib.mk_tile_fused_bf16_init.restype = i
+    lib.mk_tile_fused_bf16_launch.argtypes = [v] * 9 + [i] * 4 + [v]
+    lib.mk_tile_fused_bf16_launch.restype = i
     if lib.mk_tile_init() != 0:
         raise RuntimeError("preverify_fused: mk_tile_init failed")
     if lib.mk_tile_fused_init() != 0:
         raise RuntimeError("preverify_fused: mk_tile_fused_init failed")
+    if lib.mk_tile_fused_bf16_init() != 0:
+        raise RuntimeError("preverify_fused: mk_tile_fused_bf16_init failed")
     _LIB = lib
     return lib
 
@@ -1172,6 +1346,9 @@ class PreVerifyFused:
         self.launches = 0
         self.mk_blocks = 0
         self.markov_fused = False
+        self.markov_bf16 = False
+        self.mw2_bf = None
+        self.mk_blocks_bf16 = 0
         self.markov_tile = False
         if self.markov_kernel:
             assert self.K == 256, "mk_step and mk_exact are written for a 256-wide markov embedding"
@@ -1191,6 +1368,19 @@ class PreVerifyFused:
                         self.mkey = torch.zeros(pre.n_draft, dtype=torch.uint64, device=dev)
                         print("[preverify-fused] markov product: fused tile kernel with add/argmax (logits prefetched, "
                               "atomic finalize; DSV41_SPEC_MARKOV_FUSED=1)", flush=True)
+                        if os.environ.get("DSV41_SPEC_MARKOV_BF16", "1") == "1":
+                            _wb = pre.mw2.to(torch.bfloat16)
+                            _exact = torch.equal(_wb.float().view(torch.int32), pre.mw2.view(torch.int32))
+                            if _exact:
+                                self.mw2_bf = _wb.contiguous()
+                                self.mk_blocks_bf16 = max(1, min(-(-self.V // 128),
+                                                                 2 * torch.cuda.get_device_properties(dev).multi_processor_count))
+                                self.markov_bf16 = True
+                                print("[preverify-fused] markov bf16 exact: head stored bf16, grid %d "
+                                      "(DSV41_SPEC_MARKOV_BF16=1)" % self.mk_blocks_bf16, flush=True)
+                            else:
+                                print("[preverify-fused] markov bf16 exact: head is not bf16-exact; keeping fp32",
+                                      flush=True)
                     else:
                         print("[preverify-fused] markov product: shared-memory tile kernel (DSV41_SPEC_MARKOV_TILE=1)", flush=True)
             else:
@@ -1295,10 +1485,17 @@ class PreVerifyFused:
         idx = pre.anchor                                  # step 0 reads the anchor's row
         for j in range(n_draft):
             if self.markov_fused:
-                _check(lib.mk_tile_fused_launch(
-                    self._p(pre.mw2), self._p(pre.mw1), self._p(idx), self._p(logits[j]), self._p(pre.slog[j]),
-                    self._p(pre.dt[j:j + 1]), ctypes.c_void_p(0), self._p(self.mkey[j:j + 1]),
-                    self._p(self.mticket[j:j + 1]), V, K, self.mk_blocks, self.lg_f32, stream), "markov fused")
+                if self.markov_bf16:
+                    _check(lib.mk_tile_fused_bf16_launch(
+                        self._p(self.mw2_bf), self._p(pre.mw1), self._p(idx), self._p(logits[j]),
+                        self._p(pre.slog[j]), self._p(pre.dt[j:j + 1]), ctypes.c_void_p(0),
+                        self._p(self.mkey[j:j + 1]), self._p(self.mticket[j:j + 1]), V, K,
+                        self.mk_blocks_bf16, self.lg_f32, stream), "markov fused bf16")
+                else:
+                    _check(lib.mk_tile_fused_launch(
+                        self._p(pre.mw2), self._p(pre.mw1), self._p(idx), self._p(logits[j]), self._p(pre.slog[j]),
+                        self._p(pre.dt[j:j + 1]), ctypes.c_void_p(0), self._p(self.mkey[j:j + 1]),
+                        self._p(self.mticket[j:j + 1]), V, K, self.mk_blocks, self.lg_f32, stream), "markov fused")
                 idx = pre.dt[j:j + 1]
                 continue
             if self.markov_tile:
@@ -1593,6 +1790,7 @@ def _selftest():
     _selftest_markov(lib)
     bad += _selftest_markov_exact(lib)
     bad += _selftest_markov_fused(lib)
+    bad += _selftest_markov_bf16(lib)
     return bad
 
 
@@ -1814,6 +2012,78 @@ def _selftest_hash(lib):
     print("rows/hash: %d of 50 cases differ" % bad)
     return bad
 
+
+def _selftest_markov_bf16(lib):
+    """mk_tile_fused_bf16 against torch.mv + add + argmax on the real head (fp32 and bf16 logits) and edge rows."""
+    import json
+    from safetensors import safe_open
+    torch.manual_seed(13)
+    dev = torch.device("cuda")
+    ckpt = "/opt/dlami/nvme/saboxu/models/DeepSeek-V4.1-Flash-1017"
+    idx_map = json.load(open(os.path.join(ckpt, "model.safetensors.index.json")))["weight_map"]
+    with safe_open(os.path.join(ckpt, idx_map["mtp.2.markov_head.head.weight"]), "pt") as h:
+        A = h.get_slice("mtp.2.markov_head.head.weight")[:].to(dev).float().contiguous()
+    with safe_open(os.path.join(ckpt, idx_map["mtp.2.markov_head.embed.weight"]), "pt") as h:
+        MW1 = h.get_slice("mtp.2.markov_head.embed.weight")[:].to(dev).float().contiguous()
+    A_bf = A.to(torch.bfloat16).contiguous()
+    exact = torch.equal(A_bf.float().view(torch.int32), A.view(torch.int32))
+    V, K = A.shape
+    P = lambda t: ctypes.c_void_p(t)
+    s = torch.cuda.current_stream().cuda_stream
+    blocks = max(1, min(-(-V // 128), 2 * torch.cuda.get_device_properties(dev).multi_processor_count))
+    mv = torch.empty(V, device=dev)
+    ticket = torch.zeros(1, dtype=torch.int32, device=dev)
+    key = torch.zeros(1, dtype=torch.uint64, device=dev)
+    words = total = bad_arg = bad_ticket = bad_mv = 0
+    for t in range(12):
+        idx = torch.randint(0, MW1.shape[0], (1,), device=dev)
+        lg = (torch.randn(V, device=dev) * 4).bfloat16().contiguous()
+        lg_in = lg.float() if t % 2 else lg
+        ref = torch.add(lg_in.float(), torch.mv(A, MW1[idx[0]]))
+        slog = torch.empty(V, device=dev)
+        dt = torch.zeros(1, dtype=torch.int64, device=dev)
+        ticket.zero_(); key.zero_(); mv.zero_()
+        _check(lib.mk_tile_fused_bf16_launch(P(A_bf.data_ptr()), P(MW1.data_ptr()), P(idx.data_ptr()),
+            P(lg_in.data_ptr()), P(slog.data_ptr()), P(dt.data_ptr()), P(mv.data_ptr()), P(key.data_ptr()),
+            P(ticket.data_ptr()), V, K, blocks, t % 2, P(s)), "mk_tile_fused_bf16", sync=True)
+        words += int((slog.view(torch.int32) != ref.view(torch.int32)).sum()); total += V
+        bad_mv += int((mv.view(torch.int32) != torch.mv(A, MW1[idx[0]]).view(torch.int32)).sum() != 0)
+        bad_arg += int(dt[0]) != int(torch.argmax(ref))
+        bad_ticket += int(ticket[0]) != 0 or int(key[0]) != 0
+    print("markov fused bf16 kernel on the real head (exact=%s, blocks=%d): slog words differing %d of %d; "
+          "argmax differs %d of 12; mv mismatch steps %d; ticket/key nonzero %d"
+          % (exact, blocks, words, total, bad_arg, bad_mv, bad_ticket))
+    idx2 = torch.randint(0, MW1.shape[0], (1,), device=dev)
+    mv_ref = torch.mv(A, MW1[idx2[0]])
+    base_lg = torch.randn(V, device=dev)
+    edge_cases = {
+        "nan_mid": torch.where(torch.arange(V, device=dev) == 50000,
+                               torch.tensor(float("nan"), device=dev), base_lg),
+        "nan_first": torch.where(torch.arange(V, device=dev) == 7,
+                                 torch.tensor(float("nan"), device=dev), base_lg),
+        "all_neg_inf": torch.full((V,), float("-inf"), device=dev),
+        "tie": -mv_ref,
+    }
+    bad_edge = 0
+    for name, lg2 in edge_cases.items():
+        ref2 = torch.add(lg2, mv_ref)
+        slog2 = torch.empty(V, device=dev)
+        dt2 = torch.zeros(1, dtype=torch.int64, device=dev)
+        ticket.zero_(); key.zero_(); mv.zero_()
+        _check(lib.mk_tile_fused_bf16_launch(P(A_bf.data_ptr()), P(MW1.data_ptr()), P(idx2.data_ptr()),
+            P(lg2.data_ptr()), P(slog2.data_ptr()), P(dt2.data_ptr()), P(mv.data_ptr()), P(key.data_ptr()),
+            P(ticket.data_ptr()), V, K, blocks, 1, P(s)), "mk_tile_fused_bf16 edge", sync=True)
+        if name.startswith("nan"):
+            sl_ok = bool((torch.isnan(slog2) == torch.isnan(ref2)).all())
+            fin = ~torch.isnan(ref2)
+            sl_ok = sl_ok and bool((slog2.view(torch.int32)[fin] == ref2.view(torch.int32)[fin]).all())
+        else:
+            sl_ok = torch.equal(slog2, ref2)
+        ok = (sl_ok and int(dt2[0]) == int(torch.argmax(ref2))
+              and int(ticket[0]) == 0 and int(key[0]) == 0)
+        bad_edge += not ok
+    print("markov fused bf16 edge cases: %d of %d differ" % (bad_edge, len(edge_cases)))
+    return int((not exact) or words != 0 or bad_arg != 0 or bad_ticket != 0 or bad_mv != 0 or bad_edge != 0)
 
 if __name__ == "__main__":
     if "--selftest" in __import__("sys").argv:
