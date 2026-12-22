@@ -29280,3 +29280,18 @@ records the draft stages' PDL edges, so there is nothing to convert. Candidate c
 `_pdl_edges` skips edges whose type is already 1 for the verify graph too.
 
 **Verdict: no-op, discarded.**
+
+### 13.ar.654 proj_fp8 one-ahead weight-load pipelining negative (two B), default off
+
+**What was measured.** Candidate `DSV41_PROJ_PIPE=1` (default off compile flag `-DPROJ_PIPE=1` in `proj_fp8.cu`):
+software-prefetch the next `uint4` weight and block scale one iteration ahead in `proj_split_kernel`, same accumulation
+order/arithmetic. Timing-first on default 409b6db; no strict gate run because timing was negative.
+
+**Timing (B-only, new board, empty board, no A).** Reference default: run `native_bonly_attn_plan1_20261222T141805Z`
+969.52 tok/s, block 4.3312 ms, verify 3.7788 ms, draft 0.2726 ms. Candidate runs:
+`native_bonly_proj_pipe_20261222T152346Z` 966.19 tok/s, block 4.3446 ms, verify 3.7824 ms, draft 0.2872 ms;
+`native_bonly_proj_pipe_20261222T152703Z` 966.81 tok/s, block 4.3464 ms, verify 3.7871 ms, draft 0.2771 ms.
+Both slightly lower (-3.33 / -2.71 tok/s; block +13.4 / +15.2 us). Second B was run because the difference is small.
+Candidate reverted; default off.
+
+**Verdict: negative (reverted).**
