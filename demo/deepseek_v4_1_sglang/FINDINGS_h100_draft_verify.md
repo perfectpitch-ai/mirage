@@ -816,3 +816,12 @@ Negative results in round 7:
   - opt235 (cache r179): spec ids/blocks identical to opt228, 8425 dump md5 all OK; mean **4.9211** / median **4.9224** / **889.7 tok/s**
   - opt235b repeat cached: bit-exact spec + 8425 dump md5; mean **4.9174** / median **4.9205** / **890.5 tok/s**
   - vs opt228/228b avg 4.9326 mean / 4.9280 median, 887.7 tok/s: mean avg −13.3 us, median avg −6.5 us, +2.4 tok/s; vs opt62 5.9416/737.5: −1022 us, +152 tok/s.
+
+### Round 21 addendum 2: opt236-237 rejected; opt238 topk stage1 redux + score2 NEW BEST 4.893 ms / 895 tok/s
+
+- opt236 (drf-markov21 `01_markov_l2_persist.patch`, `DSV41_MARKOV_L2_PERSIST_MB=auto`, reuse r179 with opt235): persisting L2 set-aside 37.5 MiB active; bit-exact spec (228 tokens), but mean 5.5321 / median 5.5010 / 791.8 tok/s; +615 us slower (set-aside starves the streaming verify/draft working set), rejected.
+- opt237 (drf-markov21 `04_markov_prewarm_early.patch`, `DSV41_MARKOV_PREWARM=1`, reuse r179 with opt235): markov anchor prewarm on side stream (96 blocks) active; bit-exact spec (228 tokens), mean 4.9666 / median 4.9570 / 882.0 tok/s; +50 us slower, rejected.
+- **opt238/238b ACCEPTED (NEW BEST)**: vfy-moe-shared21 `01_topk_stage1_redux_score2_rebased.patch` + `DSV41_TR_STAGE1_REDUX=1 DSV41_TR_SCORE2=1` on opt235 config (fresh cache r180; same EXTRA incl SA_SWAPAB_QK/PV):
+  - opt238: bit-exact spec ids/blocks identical + 8425 dump md5 all OK; mean **4.8935** / median **4.8909** / **894.7 tok/s**
+  - opt238b repeat cached: bit-exact spec + 8425 dump md5; mean **4.8930** / median **4.8943** / **895.0 tok/s**
+  - vs opt235/235b avg 4.9193 mean / 4.9215 median, 890.1 tok/s: mean avg **−26.2 us**, median avg **−28.9 us**, **+4.7 tok/s**; vs opt228 avg 4.9326/4.9280, 887.7 tok/s: **−39.4 us / +6.7 tok/s**; vs opt62 5.9416/737.5: **−1049 us, +157 tok/s**.

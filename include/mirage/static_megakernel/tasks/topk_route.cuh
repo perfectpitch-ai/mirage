@@ -127,6 +127,38 @@ __device__ __forceinline__ float weight(float w, float sum, float scale) {
 } // namespace mega_text_gate
 #endif
 
+// (round20-vfy-moe-shared20) bit-exact router speedups, default off:
+//   TR_STAGE1_REDUX=1: stage 1 warp max via two redux.sync.max.u32 (high key
+//     word, then the unique low tie-break word) instead of a five-step 64-bit
+//     shuffle tree. Lexicographic max of (hi, lo) is the same 64-bit order:
+//     same candidates, same order, same pairs.
+//   TR_SCORE2=1: for NE/2 <= 256 the scores are formed by NE/2 threads with
+//     two experts each (float2 loads) instead of NE/4 threads with four
+//     experts (float4): per-expert arithmetic and NSPLIT addition order are
+//     unchanged, only the thread mapping and load width change (bit-exact).
+#ifndef TR_STAGE1_REDUX
+#define TR_STAGE1_REDUX 0
+#endif
+#ifndef TR_SCORE2
+#define TR_SCORE2 0
+#endif
+#if TR_STAGE1_REDUX
+__device__ __forceinline__ uint32_t tr_warp_max_u32(uint32_t v) {
+  uint32_t r;
+  asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;"
+               : "=r"(r)
+               : "r"(v));
+  return r;
+}
+#endif
+__device__ __forceinline__ float2 tr_ldf2_relaxed(float const *p) {
+  float x, y;
+  asm volatile("ld.relaxed.gpu.global.v2.f32 {%0, %1}, [%2];"
+               : "=f"(x), "=f"(y)
+               : "l"(p));
+  return make_float2(x, y);
+}
+
 // the scratch below is in the ring area (from the dynamic base: no load is in
 // flight during topk_route)
 template <int NE, int K>
@@ -222,59 +254,100 @@ __device__ TR_TASK_INLINE void topk_route_task(float const *bias,
 #ifdef WS_ON
     WS_AT(0, threadIdx.x == 0) // wait-split: the real pass begins (the router's logits are polled next)
 #endif
-    // scores: thread q < NE / 4 owns experts 4q .. 4q + 3; the NSPLIT partial
-    // sums are loaded together (float4, independent loads)
-    if (threadIdx.x < NE / 4) {
-      float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-      float4 lp[NSPLIT];
+    // scores: with TR_SCORE2 and NE / 2 <= 256, thread q < NE / 2 owns
+    // experts 2q .. 2q + 1 (float2 loads, half the serial chain per thread);
+    // otherwise thread q < NE / 4 owns experts 4q .. 4q + 3 (float4 loads).
+    // Both form every expert's score, bias add and key with the same
+    // arithmetic and the same NSPLIT accumulation order (bit-exact).
+    constexpr bool TR_SC2 = TR_SCORE2 && (NE / 2 <= 256);
+    if (TR_SC2 ? (threadIdx.x < NE / 2) : (threadIdx.x < NE / 4)) {
+      constexpr int EPT = TR_SC2 ? 2 : 4;
+      float acc[4];
 #pragma unroll
-      for (int p_ = 0; p_ < NSPLIT; p_++) {
-        lp[p_] = make_float4(
-            0.f, 0.f, 0.f, 0.f); // dry pass: scores from the bias only
-      }
+      for (int k = 0; k < EPT; k++) acc[k] = 0.f;
+      float lp[4][NSPLIT];
+#pragma unroll
+      for (int k = 0; k < EPT; k++)
+#pragma unroll
+        for (int p_ = 0; p_ < NSPLIT; p_++)
+          lp[k][p_] = 0.f; // dry pass: scores from the bias only
       if (real) { // re-load all parts until every one has landed (0xFF prefill)
         bool all;
         do {
+          if constexpr (TR_SC2) {
+            float2 v[NSPLIT];
 #pragma unroll
-          for (int p_ = 0; p_ < NSPLIT; p_++) {
-            lp[p_] = ldf4_relaxed(lpart + ((size_t)p_ * T + t) * N +
-                                  threadIdx.x * 4);
-          }
-          all = true;
+            for (int p_ = 0; p_ < NSPLIT; p_++) {
+              v[p_] = tr_ldf2_relaxed(lpart + ((size_t)p_ * T + t) * N +
+                                      threadIdx.x * 2);
+            }
+            all = true;
 #pragma unroll
-          for (int p_ = 0; p_ < NSPLIT; p_++) {
-            all = all && validf4(lp[p_]);
+            for (int p_ = 0; p_ < NSPLIT; p_++) {
+              all = all && validf(v[p_].x) && validf(v[p_].y);
+            }
+#pragma unroll
+            for (int p_ = 0; p_ < NSPLIT; p_++) {
+              lp[0][p_] = v[p_].x;
+              lp[1][p_] = v[p_].y;
+            }
+          } else {
+            float4 v[NSPLIT];
+#pragma unroll
+            for (int p_ = 0; p_ < NSPLIT; p_++) {
+              v[p_] = ldf4_relaxed(lpart + ((size_t)p_ * T + t) * N +
+                                   threadIdx.x * 4);
+            }
+            all = true;
+#pragma unroll
+            for (int p_ = 0; p_ < NSPLIT; p_++) {
+              all = all && validf4(v[p_]);
+            }
+#pragma unroll
+            for (int p_ = 0; p_ < NSPLIT; p_++) {
+              lp[0][p_] = v[p_].x;
+              lp[1][p_] = v[p_].y;
+              lp[2][p_] = v[p_].z;
+              lp[3][p_] = v[p_].w;
+            }
           }
         } while (!all);
       }
 #pragma unroll
-      for (int p_ = 0; p_ < NSPLIT; p_++) {
-        acc.x += lp[p_].x;
-        acc.y += lp[p_].y;
-        acc.z += lp[p_].z;
-        acc.w += lp[p_].w;
-      }
-      float4 const b4 =
-          *reinterpret_cast<float4 const *>(bias + threadIdx.x * 4);
-      float const lg4[4] = {acc.x, acc.y, acc.z, acc.w},
-                  bs4[4] = {b4.x, b4.y, b4.z, b4.w};
+      for (int k = 0; k < EPT; k++)
 #pragma unroll
-      for (int k = 0; k < 4; k++) {
-        int const e = threadIdx.x * 4 + k;
+        for (int p_ = 0; p_ < NSPLIT; p_++) acc[k] += lp[k][p_];
+      float bs[4];
+      if constexpr (TR_SC2) {
+        float2 const b2 =
+            *reinterpret_cast<float2 const *>(bias + threadIdx.x * 2);
+        bs[0] = b2.x;
+        bs[1] = b2.y;
+      } else {
+        float4 const b4 =
+            *reinterpret_cast<float4 const *>(bias + threadIdx.x * 4);
+        bs[0] = b4.x;
+        bs[1] = b4.y;
+        bs[2] = b4.z;
+        bs[3] = b4.w;
+      }
+#pragma unroll
+      for (int k = 0; k < EPT; k++) {
+        int const e = threadIdx.x * EPT + k;
         float sg, biased;
 #if defined(DSV41_MEGA_PARITY_WIP) && DSV41_MEGA_PARITY_WIP
         if constexpr (SCORE == 1) {
-          sg = mega_text_gate::score(lg4[k]);
-          biased = mega_text_gate::rank_score(sg, bs4[k]);
+          sg = mega_text_gate::score(acc[k]);
+          biased = mega_text_gate::rank_score(sg, bs[k]);
         } else
 #endif
         {
           if constexpr (SCORE == 0) {
-            sg = 1.0f / (1.0f + __expf(-lg4[k]));
+            sg = 1.0f / (1.0f + __expf(-acc[k]));
           } else { // torch: softplus (x > 20 ? x : log1p(exp(x))), then sqrt
-            sg = sqrtf(lg4[k] > 20.0f ? lg4[k] : log1pf(expf(lg4[k])));
+            sg = sqrtf(acc[k] > 20.0f ? acc[k] : log1pf(expf(acc[k])));
           }
-          biased = sg + bs4[k];
+          biased = sg + bs[k];
         }
         sc_s[e] = sg;
         uint32_t u = __float_as_uint(biased);
@@ -303,6 +376,38 @@ __device__ TR_TASK_INLINE void topk_route_task(float const *bias,
         int const i = lane + 32 * q;
         mine[q] = (i < PER_WARP) ? key_s[warp * PER_WARP + i] : 0ull;
       }
+#if TR_STAGE1_REDUX
+#pragma unroll 1
+      for (int r = 0; r < K; r++) {
+        uint32_t hi = (uint32_t)(mine[0] >> 32);
+#pragma unroll
+        for (int q = 1; q < QN; q++) {
+          uint32_t const h = (uint32_t)(mine[q] >> 32);
+          hi = h > hi ? h : hi;
+        }
+        hi = tr_warp_max_u32(hi);
+        uint32_t lo = 0;
+#pragma unroll
+        for (int q = 0; q < QN; q++) {
+          if ((uint32_t)(mine[q] >> 32) == hi) {
+            uint32_t const l = (uint32_t)mine[q];
+            lo = l > lo ? l : lo;
+          }
+        }
+        lo = tr_warp_max_u32(lo);
+        unsigned long long const w =
+            ((unsigned long long)hi << 32) | (unsigned long long)lo;
+#pragma unroll
+        for (int q = 0; q < QN; q++) {
+          if (mine[q] == w) {
+            mine[q] = 0ull;
+          }
+        }
+        if (lane == 0) {
+          cand_s[warp * K + r] = w;
+        }
+      }
+#else
 #pragma unroll 1
       for (int r = 0; r < K; r++) {
         unsigned long long w = mine[0];
@@ -331,6 +436,7 @@ __device__ TR_TASK_INLINE void topk_route_task(float const *bias,
           cand_s[warp * K + r] = w;
         }
       }
+#endif
     }
     __syncthreads();
 #ifdef WS_ON

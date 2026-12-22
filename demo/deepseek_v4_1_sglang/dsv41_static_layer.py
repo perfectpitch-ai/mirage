@@ -1357,6 +1357,12 @@ class StaticMoE(MhcMixin):
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split() + os.environ.get("DSV41_MOE_STATIC_FLAGS", "").split()
         flags += _struct_fusion_flags()
         _wsf16_flag(flags)
+        # (round20-vfy-moe-shared20) bit-exact router micro-optimizations (tasks/topk_route.cuh): stage-1
+        # warp max by two redux.sync.max.u32 words, and the 2-experts-per-thread score mapping. Default off.
+        if os.environ.get("DSV41_TR_STAGE1_REDUX", "0") not in ("", "0"):
+            flags.append("-DTR_STAGE1_REDUX=1")
+        if os.environ.get("DSV41_TR_SCORE2", "0") not in ("", "0"):
+            flags.append("-DTR_SCORE2=1")
         if balanced_ep is False:   # (13.ar.333) the draft stages: the plain TP8 MoE, no top-6 EP kernel
             flags = [f for f in flags if f.split("=", 1)[0] != "-DDSV41_MOE_BALANCED_EP"]
         # (native_expert_tail) DSV41_STATIC_EXPERT_TWO_RANGE=1: the expert node's W2 entries cut evenly over every CTA
