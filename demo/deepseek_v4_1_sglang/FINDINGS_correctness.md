@@ -29295,3 +29295,18 @@ Both slightly lower (-3.33 / -2.71 tok/s; block +13.4 / +15.2 us). Second B was 
 Candidate reverted; default off.
 
 **Verdict: negative (reverted).**
+
+### 13.ar.655 SA_QK_KW16 negative (two B), default off
+
+**What was measured.** Candidate compile switch `SA_QK_KW16=1` in `sparse_attn.cuh`: use 16 keys per warp on all 8
+warps for QK on every layer (instead of 32 keys on warps 0..3, the existing CNODE/CCNODE layout); same MMA key order.
+Timing-first on default 409b6db; no strict gate run because timing was negative.
+
+**Timing (B-only, new board, empty board, no A).** Reference default: run `native_bonly_attn_plan1_20261222T141805Z`
+969.52 tok/s, block 4.3312 ms, verify 3.7788 ms, draft 0.2726 ms. Candidate runs:
+`native_bonly_sa_qk_kw16_20261222T153057Z` 968.28 tok/s, block 4.3410 ms, verify 3.7830 ms, draft 0.2769 ms;
+`native_bonly_sa_qk_kw16_20261222T153456Z` 966.76 tok/s, block 4.3440 ms, verify 3.7867 ms, draft 0.2739 ms.
+Both slightly lower (-1.24 / -2.76 tok/s; block +9.8 / +12.8 us). Second B run because the difference is small.
+Candidate reverted; default off.
+
+**Verdict: negative (reverted).**
