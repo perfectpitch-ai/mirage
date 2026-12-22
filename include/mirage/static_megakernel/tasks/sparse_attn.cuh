@@ -113,6 +113,20 @@ static_assert(128 * SA_S_TR * 4 <= SA_HPT * SA_SLD * 4,
 #ifndef SA_HEAD_MAX_POLL
 #define SA_HEAD_MAX_POLL 0
 #endif
+// (attn-bw-issue25, default off) SWAPAB PV: (a) DSV41_SA_PV_NOSKIP drops the
+// per-k-step `pr == 0 && 16 k + 15 < lo` continue: those 16 keys are masked
+// (P = +0 bf16) and their K rows are zeroed in ks, so the skipped HMMA steps
+// add +0 to the fp32 accumulators -- the same bits, without the per-step
+// branch. (b) DSV41_SA_PV_ROLL rolls the 2x4 unrolled blk/kk loop into one
+// 8-step loop (same k order, same block-boundary rescales, same bits): the
+// unrolled body is ~270 static instructions fetched cold on every SM of every
+// layer; the rolled body is ~45. Default 0 = exact previous code.
+#ifndef DSV41_SA_PV_NOSKIP
+#define DSV41_SA_PV_NOSKIP 0
+#endif
+#ifndef DSV41_SA_PV_ROLL
+#define DSV41_SA_PV_ROLL 0
+#endif
 // SA_TAIL_COMPACT (default on since 13.ar.619; -DSA_TAIL_COMPACT=0 restores the full PART_ROWS tail):
 // the split tail stores/polls/merges only the live HL rows and live blocks (SA_TAIL_PR=HL, SA_TAIL_NB=HL*D/128)
 // and quantizes only active quads; same arithmetic order, merge factors, quantization and output bytes.
@@ -3468,6 +3482,39 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                         ((l >> 3) & 1) * 8) * 2;
         uint32_t const pb =
             su32(ps) + ((l & 7) * SA_PLD + ((l >> 3) & 1) * 8) * 2;
+#if DSV41_SA_PV_ROLL
+        // (attn-bw-issue25) rolled k-steps: one static copy of the 4-tile MMA
+        // body; the rescale runs once before k == 4 (block 1) and, for
+        // multi-pair tasks, before k == 0 (pr != first), as the unrolled code.
+#pragma unroll 1
+        for (int k = 0; k < 8; k++) {
+          if (k == 4 || (k == 0 && pr != first)) {
+            int const blk = k >> 2;
+            int const h0 = 2 * qd, h1 = h0 + 1;
+            float const f0 = rs[4 * h0 + blk], f1 = rs[4 * h1 + blk];
+#pragma unroll
+            for (int m = 0; m < 4; m++) {
+              accm[m][0] = __fmul_rn(accm[m][0], f0);
+              accm[m][1] = __fmul_rn(accm[m][1], f1);
+              accm[m][2] = __fmul_rn(accm[m][2], f0);
+              accm[m][3] = __fmul_rn(accm[m][3], f1);
+            }
+          }
+#if !DSV41_SA_PV_NOSKIP
+          if (pr == 0 && 16 * k + 15 < lo) {
+            continue;
+          }
+#endif
+          uint32_t b[2];
+          sa_ldsm_x2(pb + k * 32, b);
+#pragma unroll
+          for (int m = 0; m < 4; m++) {
+            uint32_t a[4];
+            sa_ldsm_x4_t(va + (k * 16 * SA_QLD + 16 * m) * 2, a);
+            sa_mma(accm[m], a, b[0], b[1]);
+          }
+        }
+#else
 #pragma unroll
         for (int blk = 0; blk < 2; blk++) {
           if (blk == 1 || pr != first) {
@@ -3484,9 +3531,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #pragma unroll
           for (int kk = 0; kk < 4; kk++) {
             int const k = 4 * blk + kk;
+#if !DSV41_SA_PV_NOSKIP
             if (pr == 0 && 16 * k + 15 < lo) {
               continue;
             }
+#endif
             uint32_t b[2];
             sa_ldsm_x2(pb + k * 32, b);
 #pragma unroll
@@ -3497,6 +3546,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
             }
           }
         }
+#endif
       } else
 #endif
       {

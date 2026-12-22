@@ -979,3 +979,15 @@ Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.
 - opt305/305b (r23-draft-spec23 `02_draft_rows64_fix.patch`, `DSV41_DRAFT_FP8_ROWS64_NAMES=wq_a_part,wq_b_part,wkv_part`, fresh r233): fixes FusedDraftKvWriter rows64 assertion; bit-exact spec ids/blocks + 8425 dump md5; opt305 mean 4.8342 / median 4.8385 / 905.8, repeat opt305b mean 4.8309 / median 4.8404 / 906.6.
   - vs opt303/303b avg 4.83815 mean / 4.83385 median / 904.9 tok/s: mean avg −5.6 us, tok/s +1.3; median slightly worse (+5 us) but mean/tok/s repeatable; bit-exact; accepted as opt305.
 - AF-separation feasibility (5 agents afd-arch/comm/kernel/model/impl): unanimous **NOT VIABLE for B=1** (strict serial attn→MoE chain, no overlap; fewer GPUs per pool increases per-rank bytes; 4+4 MoE floor alone ≥ verify; 2+6 TP6 unsupported/capacity; intra-device 1 CTA/SM no co-residency + SM split slows active phase; PDL overlap 0.75ms lost; FUSE opt293 6.93ms). Only possible future angle B>1 cross-request pipelining; B=1 keep TP8 alternating PDL chain.
+
+### Round 25 attention addendum 1: opt306-310; opt310 SA_PV_NOSKIP/ROLL small repeatable NEW BEST 4.831 ms / 906.5 tok/s
+
+- opt306 (`attn-bw-mem25/01_kv_l2_hint.patch`, `-DKV_L2_HINT=1`, fresh r234): runtime `CUDA error: an illegal instruction was encountered` (PTX cache hint on sm_90 path); rejected/needs fix.
+- opt307/307b (`r23-graph-host23/02_draft_stage0_w_prefetch_rebased.patch`, `DSV41_DRAFT_W_PREFETCH=1`, reuse r233): first mean 4.8288 / median 4.8410 / 906.9 but repeat mean 4.8564 / median 4.8611 / 901.8; non-repeatable, rejected.
+- opt308/308b (`attn-bw-task25/01_gemm_tile_rows32_draft_woa.patch`, `DSV41_DRAFT_WOA_32X2=1`, fresh r235): bit-exact; opt308 mean 4.8299 / median 4.8314 / 906.8, repeat opt308b mean 4.8360 / median 4.8293 / 905.1; not repeatable mean, rejected.
+- opt309 (`attn-bw-algo25/03_is_cand_skip.patch`, `-DIS_CAND_SKIP=1`, fresh r236): bit-exact spec (228), mean 4.8484 / median 4.8601 / 902.9; slower ~17 us, rejected.
+- **opt310/310b ACCEPTED (small NEW BEST)**: `attn-bw-issue25/01_sa_pv_noskip_roll.patch` + EXTRA `-DDSV41_SA_PV_NOSKIP=1 -DDSV41_SA_PV_ROLL=1` on opt305 config (fresh cache r237):
+  - opt310: bit-exact spec ids/blocks + 8425 dump md5; mean 4.8291 / median 4.8255 / 906.9 tok/s
+  - opt310b repeat cached: bit-exact spec + 8425 dump md5; mean 4.8325 / median 4.8314 / 906.1 tok/s
+  - vs opt305/305b avg 4.83255 mean / 4.83945 median / 906.2 tok/s: mean avg −1.8 us, median avg −11.0 us, +0.3 tok/s. Small repeatable bit-exact win; accepted.
+- Other attention-agent (round25) findings: 5 agents completed. mem25 true HBM attention ~0.44 TB/s (L2-level 0.59–0.65), bottleneck serial/task/issue not HBM; wgmma25 bit-exact WGMMA no-go (QGMMA K32 tree differs; golden-gated not worth); task25 draft wo_a rows32 not repeatable; issue25 delivered SA_PV_NOSKIP/ROLL (accepted), gemm_fp8 loader poll/roll + hcp_roll patches untested; algo25 delivered indexer hoist/SA_NOSPLIT/IS_CAND_SKIP (IS_CAND_SKIP rejected).
