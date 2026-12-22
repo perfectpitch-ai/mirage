@@ -825,3 +825,10 @@ Negative results in round 7:
   - opt238: bit-exact spec ids/blocks identical + 8425 dump md5 all OK; mean **4.8935** / median **4.8909** / **894.7 tok/s**
   - opt238b repeat cached: bit-exact spec + 8425 dump md5; mean **4.8930** / median **4.8943** / **895.0 tok/s**
   - vs opt235/235b avg 4.9193 mean / 4.9215 median, 890.1 tok/s: mean avg **−26.2 us**, median avg **−28.9 us**, **+4.7 tok/s**; vs opt228 avg 4.9326/4.9280, 887.7 tok/s: **−39.4 us / +6.7 tok/s**; vs opt62 5.9416/737.5: **−1049 us, +157 tok/s**.
+
+### Round 21 addendum 3: opt239-242 rejected (no gain over opt238)
+
+- opt239 (vfy-moe-shared21 `05_gt_tail_l2_prefetch.patch`, `DSV41_GT_TAIL_L2=1` on opt238 config, fresh cache r181): bit-exact spec (228 tokens), mean 4.9128 / median 4.9089 / 891.3 tok/s; +20 us slower, rejected.
+- opt240 (drf-tail21 `01_markov_anchor_precompute.patch`, `DSV41_MARKOV_PRECOMPUTE=1`, reuse r180): markov-precompute on active; bit-exact spec (228 tokens), mean 4.8990 / median 4.9007 / 893.9 tok/s; +6 us slower, rejected.
+- opt241 (drf-attn21 `drf_attn21_01_draft_scoped_bounded_late_prefetch.patch`, `DSV41_DRAFT_LATE_PREFETCH=1`, fresh cache r182): bit-exact spec (228 tokens), mean 4.8985 / median 4.8965 / 893.9 tok/s; +5.5 us slower, rejected.
+- opt242 (vfy-hc-post21 `02_hcp_micro_sass.patch`, `-DHCP_COEF_T0=1 -DHCP_SKIP_END_BARRIER=1`, fresh cache r183): bit-exact spec (228 tokens), mean 4.9057 / median 4.8988 / 892.6 tok/s; +12.7 us slower, rejected.
