@@ -29267,3 +29267,16 @@ schedule change delayed the shared-expert/mHC chain on the stacked SMs and lost 
 gained).
 
 **Verdict: negative, reverted.**
+
+### 13.ar.653 Draft graph PDL edge conversion is a no-op: captured draft stage edges are already programmatic
+
+**What was measured.** Attempted `DSV41_DRAFT_PDL=1` (timing-first; draft graph capture hook converting the 5
+stage->stage edges to programmatic PDL edges like `_pdl_edges` does for verify). On the new board default 409b6db the
+capture-end diagnostic shows the draft graph has n=6 `layer_kernel` nodes and ne=5 edges, and every edge already reads
+`(from_port=1, to_port=0, type=1)` (cudaGraphDependencyTypeProgrammatic): the PyTorch 2.14 graph capture already
+records the draft stages' PDL edges, so there is nothing to convert. Candidate code reverted; no timing run
+(qualification rejected the no-op hook before measurement twice: `native_bonly_draft_pdl1_20261222T151228Z`,
+`native_bonly_draft_pdl1_20261222T151622Z`, `native_bonly_draft_pdl1_20261222T151952Z`). Note the same helper in
+`_pdl_edges` skips edges whose type is already 1 for the verify graph too.
+
+**Verdict: no-op, discarded.**
