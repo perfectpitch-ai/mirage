@@ -998,3 +998,9 @@ Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.
   - opt311: bit-exact spec ids/blocks + 8425 dump md5; mean **4.8004** / median **4.8041** / **912.0 tok/s**
   - opt311b repeat cached: bit-exact spec + 8425 dump md5; mean **4.8193** / median **4.8023** / **908.6 tok/s**
   - vs opt310/310b avg 4.8308 mean / 4.82845 median / 906.5 tok/s: mean avg **−21.0 us**, median avg **−25.2 us**, **+3.8 tok/s**. Bit-exact repeatable win; accepted.
+
+### Round 25 attention addendum 3: opt312 rejected; opt313 indexer hoist small repeatable NEW BEST 4.799 ms / 912.25 tok/s
+
+- opt312 (`attn-bw-issue25/03_hcp_roll_ea.patch`, `-DDSV41_HCP_ROLL_EA=1`, fresh r239): bit-exact spec (228), mean 4.8467 / median 4.8303 / 903.6 tok/s; slower +25 us, rejected.
+- opt313/313b (`attn-bw-algo25/01_plan_indexer_hoist.patch`, `DSV41_STATIC_PLAN_INDEXER_HOIST=1`, fresh r240; on opt311 config): bit-exact spec ids/blocks + 8425 dump md5; opt313 mean 4.7983 / median 4.8003 / 912.5 tok/s; opt313b mean 4.7992 / median 4.7996 / 912.0 tok/s.
+  - vs opt311/311b avg 4.80985 mean / 4.8032 median / 910.3 tok/s: mean avg −11.1 us, median avg −3.3 us, +1.95 tok/s. Repeatable bit-exact win; accepted as opt313.

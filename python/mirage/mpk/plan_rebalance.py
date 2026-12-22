@@ -345,3 +345,147 @@ def score_before_wqb(tasks, nodes, lists, num_sms, groups):
         print(f"[plan] score_before_wqb skipped (deadlock check) for {moved_n} tasks", flush=True)
         return lists
     return out
+
+
+# ---------------------------------------------------------------------------
+# (attn-bw-algo25) Indexer-chain straggler hoist, env DSV41_STATIC_PLAN_INDEXER_HOIST=1.
+#
+# Generalizes r23-indexer-topk23's iq_before_index_k_post (DSV41_STATIC_PLAN_IQ_BEFORE_IKP,
+# which swaps only (index_k_post, indexer_q) on the r2 layers).  On the full layers
+# (full_r2 L2/L8/L14, full_r1 L20) a few indexer_q tasks sit in an SM list behind an
+# unrelated node whose inputs arrive later than theirs -- index_k_post on SMs 99/100 of
+# the r2 layers, ckv_post on SMs 74..78 of L20.  A token's indexer_score waits for all 8
+# of its indexer_q splits and indexer_topk waits for all 19 score chunks of its token,
+# so one such late task delays that token's topk and all 10 of its sparse_attn tasks;
+# wo_a waits for every token, so the layer's tail moves with it.  The indexer task is
+# not dependent on the node in front of it; the dependency counter it waits on is already
+# satisfied.
+#
+# Pass: bubble an indexer_q / indexer_score / indexer_topk task one place earlier in
+# its SM list when neither it nor the task it crosses is an ancestor of the other in
+# the dependency graph, the move does not increase the modelled makespan, and it
+# truly starts the moved task earlier.  The model is the fitted cost in _hoist_cost
+# under the passes' own _simulate_finish.  Placement/order only: same tasks, same SM
+# sets, same arithmetic, same counters; every accepted move is checked with
+# _task_deadlock_free and the pass returns the original lists if any check fails.
+HOIST_NAMES = ("indexer_q", "indexer_score", "indexer_topk")
+# Node costs (us) for the hoist pass's acceptance model: the vrf-sched schedule
+# model fitted to the H100 build and recalibrated to the opt263 measured spans
+# (reuse 51.7 us, full_r2 ~87, full_r1 96.8, reindex 90.0) with indexer_q at its
+# current split cost (2.5 us).  Not shared with the other passes' LAT below.
+_HOIST_LAT = {
+    "act_quant": 0.0794, "q_norm": 0.8845, "kv_post": 1.2895, "sum_store": 2.7727,
+    "hc_coef": 2.5117, "hc_post_combine": 7.9505, "topk_route": 8.0,
+    "indexer_topk": 18.341, "indexer_score": 7.5356, "compressor": 12.793,
+    "ckv_post": 5.681, "index_k_post": 1.879, "indexer_q": 2.5,
+    "sparse_attn": 14.643, "allreduce_send": 0.5894, "gather_f32": 2.0,
+    "engram_gate": 8.0, "gemm_tile": 5.1479, "gemm_fp8_tile": 4.1354,
+    "swiglu_moe_experts": 166.8, "dry_fixed": 6.89,
+}
+_HOIST_BW = 3.7501426929293333e-05
+_HOIST_CAPB = 4 * 32768
+
+
+def _hoist_cost(node):
+    nm, grid, p = node["name"], node["grid"], node["params"]
+    x, y, z = grid
+    b = 0.0
+    if nm == "gemm_fp8_tile":
+        b = p[2] * p[1] / float(x * y) * 1.03
+    elif nm == "gemm_tile":
+        b = p[2] * p[1] / float(x * y) * 2.03
+    if b > 0:
+        pre = min(b, _HOIST_CAPB) * _HOIST_BW
+        return pre, _HOIST_LAT[nm] + b * _HOIST_BW - pre
+    if nm == "indexer_score":
+        return 0.0, _HOIST_LAT["indexer_score"] * (p[2] / float(y)) / 1024.0
+    if nm == "indexer_topk":
+        csrc = p[3] if len(p) > 3 else 0
+        if csrc:
+            return 0.0, 20.0
+        return 0.0, 22.0 if p[0] >= 20000 else 11.0
+    if nm == "sparse_attn":
+        return 0.0, _HOIST_LAT["sparse_attn"]
+    return 0.0, _HOIST_LAT.get(nm, 5.0)
+
+
+def indexer_hoist(tasks, nodes, lists, num_sms, groups):
+    by_idx = {n.graph_idx: n for n in nodes}
+    if not any(getattr(n, "name", "") == "indexer_score" for n in nodes):
+        return lists
+    if len(tasks) > 1500:   # MoE and other large layers are not indexer layers
+        return lists
+    d_tasks = [{"node": t.node, "pos": list(t.pos), "deps": list(t.deps)} for t in tasks]
+    nodes_d = {n.graph_idx: {"name": n.name, "grid": list(n.grid), "params": list(n.params)} for n in nodes}
+    names = [nodes_d[t["node"]]["name"] for t in d_tasks]
+    hoist = {i for i, nm in enumerate(names) if nm in HOIST_NAMES}
+    if not hoist:
+        return lists
+    pre, post = [], []
+    for t in d_tasks:
+        a, b = _hoist_cost(nodes_d[t["node"]])
+        pre.append(a)
+        post.append(b)
+    out = [list(q) for q in lists]
+
+    anc = {}
+
+    def anc_of(i):
+        r = anc.get(i)
+        if r is None:
+            r = set()
+            st = list(d_tasks[i]["deps"])
+            while st:
+                x = st.pop()
+                if x not in r:
+                    r.add(x)
+                    st.extend(d_tasks[x]["deps"])
+            anc[i] = r
+        return r
+
+    for i in range(len(d_tasks)):
+        anc_of(i)
+    desc = {i: set() for i in range(len(d_tasks))}
+    for i, a in anc.items():
+        for x in a:
+            desc[x].add(i)
+    try:
+        fin = _simulate_finish(d_tasks, out, pre, post)
+    except ValueError:
+        return lists
+    makespan = max(fin) if fin else 0.0
+    moved = 0
+    for _round in range(8):
+        any_m = False
+        for q in out:
+            for t in [x for x in list(q) if x in hoist]:
+                while True:
+                    idx = q.index(t)
+                    if idx == 0:
+                        break
+                    u = q[idx - 1]
+                    if u in anc[t] or t in anc[u] or u in desc[t] or t in desc[u]:
+                        break
+                    q[idx - 1], q[idx] = t, u
+                    try:
+                        nfin = _simulate_finish(d_tasks, out, pre, post)
+                        nmk = max(nfin) if nfin else 0.0
+                        nstart = nfin[t] - post[t]
+                        ostart = fin[t] - post[t]
+                        ok = (nmk <= makespan + 1e-6 and nstart < ostart - 0.05
+                              and _task_deadlock_free(tasks, out, groups))
+                    except ValueError:
+                        ok = False
+                    if ok:
+                        fin, makespan = nfin, nmk
+                        moved += 1
+                        any_m = True
+                    else:
+                        q[idx - 1], q[idx] = u, t
+                        break
+        if not any_m:
+            break
+    if not moved:
+        return lists
+    print(f"[plan] indexer_hoist: {moved} adjacent moves", flush=True)
+    return out
