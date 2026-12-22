@@ -832,3 +832,9 @@ Negative results in round 7:
 - opt240 (drf-tail21 `01_markov_anchor_precompute.patch`, `DSV41_MARKOV_PRECOMPUTE=1`, reuse r180): markov-precompute on active; bit-exact spec (228 tokens), mean 4.8990 / median 4.9007 / 893.9 tok/s; +6 us slower, rejected.
 - opt241 (drf-attn21 `drf_attn21_01_draft_scoped_bounded_late_prefetch.patch`, `DSV41_DRAFT_LATE_PREFETCH=1`, fresh cache r182): bit-exact spec (228 tokens), mean 4.8985 / median 4.8965 / 893.9 tok/s; +5.5 us slower, rejected.
 - opt242 (vfy-hc-post21 `02_hcp_micro_sass.patch`, `-DHCP_COEF_T0=1 -DHCP_SKIP_END_BARRIER=1`, fresh cache r183): bit-exact spec (228 tokens), mean 4.9057 / median 4.8988 / 892.6 tok/s; +12.7 us slower, rejected.
+
+### Round 21 addendum 4: opt243-245 rejected (no gain over opt238)
+
+- opt243 (vfy-bw21 `02_asf128_rebased.patch`, `DSV41_ASF128=1`, fresh cache r184): compiled but hung at warm step 0 (GPU 100%, log stopped at warm-position); killed, rejected (same hang class as XSF128).
+- opt244 (vfy-attn-sparse21 `01_sa_stage_pipe_tail_fast.patch`, `-DSA_STAGE_PIPE=1 -DSA_TAIL_FAST=1`, fresh cache r185): bit-exact spec (228 tokens), mean 4.9025 / median 4.9045 / 893.2 tok/s; +9.5 us slower, rejected.
+- opt245 (vfy-attn-sparse21 `02_sa_ht8_reuse_reset.patch`, `DSV41_SA_HEAD_TASK_REUSE=8 DSV41_SA_HEAD_TASK_INDEX=8`, fresh cache r186): bit-exact spec (228 tokens), mean 4.9110 / median 4.9071 / 890.6 tok/s; +18 us slower, rejected.
