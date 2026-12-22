@@ -949,3 +949,11 @@ Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.
   - opt291: bit-exact spec ids/blocks + 8425 dump md5 all OK; mean **4.8446** / median **4.8413** / **903.8 tok/s**
   - opt291b repeat cached: bit-exact spec + 8425 dump md5; mean **4.8399** / median **4.8415** / **904.5 tok/s**
   - vs opt275/275b avg 4.8477 mean / 4.8447 median / 903.35 tok/s: mean avg −5.5 us, median avg −3.3 us, +0.8 tok/s. Small repeatable bit-exact win; accepted.
+
+### Round 23 addendum 2: opt292-296 (MOE_XSF128 small new best 4.840 ms / 904.5 tok/s)
+
+- opt292 (`DSV41_MARKOV_TCACHE=0 DSV41_MARKOV_HALF_TRAVERSE=1`, reuse r221): bit-exact spec (228), mean 4.9331 / median 4.9449 / 886.9 tok/s; slower +93 us, rejected.
+- opt293 (FUSE stack patches 01-04, `FUSE=1 DSV41_FUSE_ALLOW_LEGACY_KV=1 DSV41_FUSE_SHARE=1 DSV41_DEFER_BUILD=0 DSV41_FUSE_OUTLINE=1 EXCLUDE=sa`, fresh r222): mean 6.9346 / median 6.9417 / 602.8 tok/s, output/spec mismatch (0 emitted 228); spills/boundary cost, rejected.
+- opt294/opt296 (`02_moe_xsf128_scale_maps.patch`, `DSV41_MOE_XSF128=1`, fresh r223/r225): first opt294 hung (W2 loader `mbar_expect` H_BYTES still SF_CHUNK 512 vs sf128 box 128, agent fixed to HOP_MOE_SF_B); opt296/296b bit-exact spec ids/blocks + 8425 dump md5; opt296 mean 4.8410 / median 4.8392 / 904.2, repeat opt296b mean 4.8386 / median 4.8426 / 904.9.
+  - vs opt291/291b avg 4.84225 mean / 4.8414 median / 904.15 tok/s: mean avg −2.5 us, median ~flat, +0.4 tok/s. Bit-exact repeatable small win; accepted as opt296.
+- opt295 (`04_pdl_order_moe_first.patch`, `DSV41_PDL_ORDER_MOE_FIRST=1`, fresh r224): bit-exact spec (228), mean 4.8674 / median 4.8737 / 899.7 tok/s; slower, rejected.

@@ -475,9 +475,9 @@ struct Smem {
   // HOP_ACC_OFF), and the x_q scale chunks are staged at HOP_ZQ_OFF (not the
   // ring's slot 0: the loaders refill it while the issuer reads them)
   static constexpr int OFF_ZQ_SF = HOP_ZQ_OFF;
-  static constexpr int OFF_HSF = RING_BYTES, OFF_ACC = OFF_HSF + SMAX * 2 * SF_CHUNK;
+  static constexpr int OFF_HSF = RING_BYTES, OFF_ACC = OFF_HSF + SMAX * 2 * HOP_MOE_SF_B;
   static constexpr int ACC_LD = HOP_ACC_SSTRIDE; // acc_s row stride (fp32)
-  static constexpr int BYTES = HOP_ZQ_OFF + RES::KT_LAT * SF_CHUNK;
+  static constexpr int BYTES = HOP_ZQ_OFF + RES::KT_LAT * HOP_MOE_SF_B;
 #else
   static constexpr int OFF_ZQ_SF = OFF_W,          // x_q's scale chunks, staged
                                                     // once at the phase switch
@@ -614,7 +614,11 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
       }
       int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2;
       uint32_t const full = full0 + 8 * st, dst = base + st * FSTAGE;
-      constexpr int H_BYTES = TW * 128 + SF_CHUNK;
+      // (SWIGLU_MOE_XSF128) the h_q scale chunks are sf128 boxes (128 B per chunk,
+      // 2 per na==2 stage / 1 per na==1 stage), the same HOP_MOE_SF_B the loader's
+      // hsf_dst and the issuer's sfb strides use; mbar_expect must count those bytes
+      // or the stage's full barrier never completes.
+      constexpr int H_BYTES = TW * 128 + HOP_MOE_SF_B;
 #if HOP_MOE_TRIM
       bool const wtrim = RES::PAD_SKIP && na == 1 && (2 * s) == KT2 - 1;
       int const W_BYTES = (wtrim ? 2048 : 8192) + SF_CHUNK;
@@ -652,7 +656,7 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
           asm volatile("fence.proxy.async.global;" ::: "memory");
           chk = slot;
         }
-        uint32_t const hsf_dst = base + Smem<RES>::OFF_HSF + st * 2 * SF_CHUNK;
+        uint32_t const hsf_dst = base + Smem<RES>::OFF_HSF + st * 2 * HOP_MOE_SF_B;
         if (na == 2) {
           tma3(&maps.m[RES::HQ_KT], full, dst + W_STAGE,
                0, slot * TW, 2 * s, EVICT_LAST);
@@ -717,7 +721,7 @@ __device__ __forceinline__ int
           base + st * FSTAGE + W_STAGE + (uint32_t)at * (TW * 128);
       uint32_t const sfa =
           base + OFF_WSF + (st * 2 + at) * SF_CHUNK + (uint32_t)(mh * 8);
-      uint32_t const sfb = base + Smem<RES>::OFF_HSF + (st * 2 + at) * SF_CHUNK;
+      uint32_t const sfb = base + Smem<RES>::OFF_HSF + (st * 2 + at) * HOP_MOE_SF_B;
 #if HOP_MOE_TRIM
       {
         static_assert(RES::PAD_SKIP && RES::KT2 % 2 == 1,
@@ -2160,7 +2164,7 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
   __syncthreads();
   if (threadIdx.x == 0 && mk) mk[0] = gtime();   // ring re-initialised
   if (threadIdx.x == 0) {
-    mbar_expect(rt.misc0, KT_LAT * SF_CHUNK);
+    mbar_expect(rt.misc0, KT_LAT * HOP_MOE_SF_B);
     tma3(&maps.m[RES::ZQ_SF], rt.misc0, base + OFF_ZQ_SF, 0, 0, 0, EVICT_LAST);
   }
 #if SWIGLU_SWITCH_POLL_EARLY
@@ -2487,7 +2491,7 @@ __device__ SW_RUN_INLINE void run_swiglu_moe_experts(Maps const &maps,
       prefetch_tmap(&maps.m[RES::HQ_KT]);
       prefetch_tmap(&maps.m[RES::HQ_SF2]);
       asm volatile("fence.proxy.async.global;" ::: "memory");
-      mbar_expect(rt.misc0, KT_LAT * SF_CHUNK);
+      mbar_expect(rt.misc0, KT_LAT * HOP_MOE_SF_B);
       tma3(&maps.m[RES::ZQ_SF], rt.misc0, L.base + OFF_ZQ_SF, 0, 0, 0, EVICT_LAST);
 #if SWIGLU_FRONT_WARP
     } else if constexpr (FRONT_WARP) {

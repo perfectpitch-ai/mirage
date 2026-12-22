@@ -1433,6 +1433,13 @@ class StaticMoE(MhcMixin):
         if _htrim:
             if "-DHOP_MOE_TRIM=1" not in flags:
                 flags.append("-DHOP_MOE_TRIM=1")
+        # (DSV41_MOE_XSF128) Hopper T <= 8: the routed experts' x_q and h_q scale maps
+        # (static_megakernel.py swiglu_moe_experts_layer) read only the first 128 B of each
+        # 512-B scale chunk (host.cuh map_sf128); the Hopper issuer reads bytes 0..115 only
+        # (hop_mx_gemm_v2). Same scale bytes, arithmetic and outputs: bit-identical.
+        if os.environ.get("DSV41_MOE_XSF128", "0") == "1" and T <= 8:
+            if "-DSWIGLU_MOE_XSF128=1" not in flags:
+                flags.append("-DSWIGLU_MOE_XSF128=1")
         # (second-stage scales once) DSV41_STATIC_EXPERT_W2_SCALE_ONCE=0 turns it off; on by default in this driver since
         # 14 December 2026 (B-only 783.09 against 779.81 tok/s, outputs bit-identical). The expert node's second-stage
         # issuers copy an entry's input scales to tensor memory once per entry instead of once per stage, and take their

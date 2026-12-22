@@ -96,6 +96,20 @@ constexpr int W2QD = 4; // entries in moe_experts' shared-memory copy (loader ->
 //      RING_BYTES (its smem_<name>) ----
 constexpr int W_STAGE = 32768, A_STAGE = TW * 256,
               SF_CHUNK = 512; // SF_CHUNK: one MX scale chunk (128 rows x 4 B)
+#ifndef SWIGLU_MOE_XSF128
+// (DSV41_MOE_XSF128) routed experts on Hopper, T <= 8: the x_q and h_q scale
+// maps read only the first 128 B of each 512-B scale chunk (host.cuh
+// map_sf128). The Hopper issuer's scale reads (hop_mx_gemm_v2: 16*(2*tig) and
+// 16*(2*tig+1), tig 0..3) touch bytes 0..115 of a chunk only, and each chunk's
+// 128-B line 0 holds the 8 token rows' 4 scale bytes (act_quant xq_scale_line /
+// the W13 epilogue h_q scale store). The same bytes and the same arithmetic at
+// a 128-B chunk stride in shared memory: bit-identical. Default off (0).
+#define SWIGLU_MOE_XSF128 0
+#endif
+#if SWIGLU_MOE_XSF128 && !STATIC_HOPPER
+#error "SWIGLU_MOE_XSF128 requires STATIC_HOPPER"
+#endif
+constexpr int HOP_MOE_SF_B = SWIGLU_MOE_XSF128 ? 128 : SF_CHUNK;
 constexpr int FSTAGE = W_STAGE + A_STAGE; // one ring stage: a 32 KB weight tile
                                           // + the activation tile (TW x 256 B)
 constexpr int OFF_W = 0;                  // SMAX ring stages
@@ -122,7 +136,7 @@ __host__ __device__ constexpr int smem_launch_bytes(int need) {
 constexpr int HOP_ACC_STRIDE = TW + 2;
 constexpr int HOP_ACC_SSTRIDE = 12;
 constexpr int HOP_ACC_OFF =
-    RING_BYTES + SMAX * 2 * SF_CHUNK + 128 * HOP_ACC_SSTRIDE * 4;
+    RING_BYTES + SMAX * 2 * HOP_MOE_SF_B + 128 * HOP_ACC_SSTRIDE * 4;
 constexpr int HOP_ACC_BYTES = 2 * ACC_STAGES * 128 * HOP_ACC_STRIDE * 4;
 constexpr int HOP_ACC_END = HOP_ACC_OFF + HOP_ACC_BYTES;
 // swiglu's x_q scale chunks (SWIGLU_FRONT_HOIST / phase_switch): staged here

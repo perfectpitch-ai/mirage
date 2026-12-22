@@ -2008,10 +2008,14 @@ class StaticMegakernel(PersistentKernel):
             else:
                 maps += [self._map("wblk", ("t", weight), (pieces, n)) for n in (1, 2)]
             maps += [self._map("sf", ("t", scales), (pieces, n)) for n in (1, 2)]
+        # (DSV41_MOE_XSF128) Hopper T <= 8: the x_q and h_q scale maps read only the first 128 B of each
+        # 512-B scale chunk (host.cuh map_sf128), the bytes the Hopper issuer reads (kernel flag -DSWIGLU_MOE_XSF128=1,
+        # set by dsv41_static_layer for this env). Same scale bytes and arithmetic: bit-exact.
+        _xsf = "sf128" if (os.environ.get("DSV41_MOE_XSF128", "0") == "1" and T <= 8) else "sf"
         maps += [self._map("act8", ("t", x_q), (L, T)), self._map("act8kt", ("t", x_q), (L, T, 2)),
-                 self._map("sf", ("b", xq.info["buf"], T * L), (KT_L, KT_L)),
-                 self._map("act8kt", ("b", hq, 0), (IRP, hq_rows, 2)), self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 1)),
-                 self._map("act8", ("b", hq, 0), (IRP, hq_rows)), self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 2))]
+                 self._map(_xsf, ("b", xq.info["buf"], T * L), (KT_L, KT_L)),
+                 self._map("act8kt", ("b", hq, 0), (IRP, hq_rows, 2)), self._map(_xsf, ("b", hsf, 0), (NSLOT * KT2, 1)),
+                 self._map("act8", ("b", hq, 0), (IRP, hq_rows)), self._map(_xsf, ("b", hsf, 0), (NSLOT * KT2, 2))]
         if getattr(self, "hop_trim", False):   # (DSV41_HOP_MOE_TRIM) compact trim maps
             i_true = int(self.hop_i_true)
             m_rem = i_true - (I // 64 - 1) * 64        # valid feature rows in the last W13 item

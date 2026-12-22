@@ -1914,7 +1914,7 @@ __device__ __forceinline__ int
           base + st * FSTAGE + W_STAGE + (uint32_t)at * (TW * 128);
       uint32_t const sfa =
           base + OFF_WSF + (st * 2 + at) * SF_CHUNK + (uint32_t)(mh * 8);
-      uint32_t const sfb = base + HOP_ZQ_OFF + (j.k0 + atom) * SF_CHUNK;
+      uint32_t const sfb = base + HOP_ZQ_OFF + (j.k0 + atom) * HOP_MOE_SF_B;
 #if HOP_MOE_TRIM
       // compact layout: W13 m-order [gate0,up0,gate1,up1,...]; the M half is
       // mh*1024 and each m tile is 2048 B. A 32-feature sub-item (j.wsub >= 0)
