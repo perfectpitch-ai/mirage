@@ -29251,3 +29251,19 @@ all-rank rc=0.
 
 **Why it could be wrong.** Single qualified B-only run vs default; the schedule change shifts task start times and the
 verify median moved with it (-28.2 us); exactness rests on unchanged task/graph semantics and the full/strict/8425 gates.
+
+### 13.ar.652 MoE hand_plan front-stacking negative (B-only 951.01 tok/s), reverted
+
+**What was measured.** Experimental `DSV41_HAND_PLAN_MOE=1` in `demo/deepseek_v4_1_moe/demo.py` (timing-first, no
+correctness gate because timing was negative): for T=6, 148 SMs standard MoE, keep pairs/x_q/logit_part/hs_q on SMs
+0..41 and stack sgu_part+sd_part+hc_mix+hc_coef on SMs 107..147, leaving SMs 42..106 with no front task so their
+experts start at routing time. Tested on new default bb4d6dc.
+
+**Timing (B-only, new board, empty board, no A, no repeat).** Reference default bb4d6dc: run
+`native_bonly_attn_plan1_20261222T141805Z` 969.52 tok/s, block 4.3312 ms, verify 3.7788 ms, draft 0.2726 ms. With the
+stacked plan: run `native_bonly_moe_plan1_20261222T150550Z` 951.01 tok/s, block 4.3539 ms, verify 3.7990 ms, draft
+0.2747 ms: tok/s -18.51 (-1.91 percent), block +22.7 us, verify +20.2 us. Negative: candidate code reverted (the
+schedule change delayed the shared-expert/mHC chain on the stacked SMs and lost more than the earlier expert start
+gained).
+
+**Verdict: negative, reverted.**
