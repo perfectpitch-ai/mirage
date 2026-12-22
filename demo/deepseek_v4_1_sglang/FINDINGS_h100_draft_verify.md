@@ -792,3 +792,6 @@ Negative results in round 7:
   - opt227: bit-exact spec + 8425 dumps, mean **4.9871** / median **4.9951** / **877.8 tok/s**, elapsed 0.1208s
   - opt227b repeat cached r171: bit-exact spec, mean **5.0071** / median **4.9872** / **874.5 tok/s**, elapsed 0.1212s
   - vs opt216/216b avg 5.2026 mean / 5.2006 median, 841.5 tok/s: mean avg **−205.5 us**, median avg **−209.4 us**, **+34.7 tok/s**; vs opt62 5.9416/737.5: **−945 us, +139 tok/s**.
+
+- opt227_s80 (final opt227 config, SPEC=80 cached r171): emitted **354 tokens**, 355-entry output ids identical to opt132_s80; per-block log **4.94 ms**; 80-block non-audit validation passed. Tree clean at 6005616.
+- Round20 final: best opt227/227b (`DSV41_SHARE_MODULES=1 DSV41_SHARE_KINDS=attn,moe` + opt216 WSCALE16 + opt203/199/194 stack) = mean **4.9871–5.0071 ms** / median **4.9872–4.9951 ms** / **874.5–877.8 tok/s**, bit-exact spec + 8425 dumps + 80-block. vs opt62 5.9416/737.5: **−945 us / +139 tok/s**.
