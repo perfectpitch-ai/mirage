@@ -29227,3 +29227,27 @@ because timing was negative, per owner timing-first rule). Both B runs: `native_
 block; draft flat). Second B was run because the difference is small; consistent no-gain.
 
 **Verdict: default off (negative).**
+
+### 13.ar.651 Attention hand_plan placement uses idle post-sparse SMs default on (DSV41_HAND_PLAN_ATTN), B-only 969.52 tok/s
+
+**What was measured.** `demo/deepseek_v4_1_csa2/demo.py::hand_plan` (new env switch `DSV41_HAND_PLAN_ATTN`, timing-first):
+for T=6 verify non-indexer reuse layers (n=60 sparse tasks on SMs 0..59, after counts [16 wo_a, 80 wo_b, 40 sum_store,
+24 hc_post]), the old round-robin put the 8 overflow wo_b tasks behind wo_a on SMs 60..67 and the 40 sum_store tasks
+behind wo_a/wo_b on SMs 68..107, while SMs 0..59 sat idle after sparse_attn ends. The new placement keeps wo_a on
+SMs 60..75, puts wo_b's 80 tasks on SMs 76..147 plus sparse SMs 0..7, and sum_store's 40 tasks on sparse SMs 8..47;
+hc_post_combine keeps its slots 108..131. Same tasks, same dependencies/arithmetic; only SM placement changes.
+
+**Timing (B-only, new board, empty board, no A, no repeat).** Reference default d3a1724: run
+`native_bonly_sa_draft_window_early_20261222T140313Z` 963.05 tok/s, block median 4.3592 ms, verify 3.8070 ms, draft
+0.2818 ms. With `DSV41_HAND_PLAN_ATTN=1`: run `native_bonly_attn_plan1_20261222T141805Z` **969.52 tok/s**, block
+median **4.3312 ms**, verify **3.7788 ms**, draft **0.2726 ms** (tok/s +6.47 / +0.67 percent, block -28.0 us,
+verify -28.2 us, draft -9.2 us).
+
+**Correctness (positive timing -> full gates).** Full `e2e40_fmlalink_l51o8t4l.kZukYU` rc=0: 560 IDs == serial
+prefix, 424/650, 130 blocks, 8425/8425 dumps byte-identical; strict80 `e2e40_fmlalink_mblmify0.Kvb8Vf` 80/80
+all-rank rc=0.
+
+**Verdict: default on (`DSV41_HAND_PLAN_ATTN`, default 1; 0 disables).**
+
+**Why it could be wrong.** Single qualified B-only run vs default; the schedule change shifts task start times and the
+verify median moved with it (-28.2 us); exactness rests on unchanged task/graph semantics and the full/strict/8425 gates.

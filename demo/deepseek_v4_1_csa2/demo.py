@@ -855,6 +855,16 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     # whole plan at the narrowest slot's ceiling (STATIC_CLUSTER_CTAS overrides the budget for measurement).
     cluster_sms = min(sms, int(os.environ.get("STATIC_CLUSTER_CTAS", 120)))
     a_off, a_mod = (m, sms - m) if os.environ.get("TOPK_SM_EXCL") else (n, sms - n)
+    # DSV41_HAND_PLAN_ATTN=1 (default on since 13.ar.651; 0 disables; T=6 verify reuse layers only): use the SMs idle after sparse_attn for
+    # the overflow after-sparse tasks instead of queuing them behind wo_a / wo_b on the same SM: wo_b's 80 tasks go
+    # to SMs 76..147 (72) plus sparse SMs 0..7; sum_store's 40 tasks go to sparse SMs 8..47; hc_post_combine keeps
+    # its round-robin slots (108..131). Only SM-list placement changes; same tasks, same graph order per SM.
+    hp_attn = os.environ.get("DSV41_HAND_PLAN_ATTN", "1") == "1"
+    _after_nodes = sorted({idx for idx, _ in after})
+    _after_counts = [sum(1 for i2, _ in after if i2 == idx) for idx in _after_nodes]
+    _hp_ok = (hp_attn and T == 6 and n == 60 and m == 60 and not hcp
+              and not any(node.name == "indexer_score" for node in nodes)
+              and _after_counts == [16, 80, 40, 24] and not cluster_nodes)
     for i, tk in enumerate(tk for tk in after if tk not in hcp):
         idx, pos = tk
         if idx in cluster_nodes:
@@ -867,6 +877,17 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
                 placed_groups[key] = base % cluster_sms
                 cluster_bases[idx] = base + 8
             lists[placed_groups[key] + rank].append(tk)
+        elif _hp_ok:
+            if i < 16:
+                sm = 60 + i
+            elif i < 96:
+                j = i - 16
+                sm = 76 + j if j < 72 else (j - 72)
+            elif i < 136:
+                sm = 8 + (i - 96)
+            else:
+                sm = 108 + (i - 136)
+            lists[sm].append(tk)
         else:
             # indexer_topk holds its own SM for the whole layer (it waits for every score chunk), so a node placed
             # behind it waits for that hold. TOPK_SM_EXCL keeps the nodes after sparse_attn off its SMs: measured,
