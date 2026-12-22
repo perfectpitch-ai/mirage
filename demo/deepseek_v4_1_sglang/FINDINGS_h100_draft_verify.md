@@ -803,3 +803,16 @@ Negative results in round 7:
   - opt228: mean **4.9311** / median **4.9281** / **887.9 tok/s**, elapsed 0.1194s
   - opt228b repeat cached: mean **4.9341** / median **4.9278** / **887.5 tok/s**, elapsed 0.1194s
   - vs opt227/227b avg 4.9971/4.9912, 876.2 tok/s: mean avg −64.5 us, median avg −63.2 us, +11.5 tok/s; vs opt62 5.9416/737.5: −1009 us, +150 tok/s.
+
+### Round 21 addendum 1: opt229-234 rejected; opt235 SA_SWAPAB_QK/PV NEW BEST 4.92 ms / 890 tok/s
+
+- opt229 (vfy-attn-gemm21 `01_xsf128_compact_act_scale.patch`, `DSV41_XSF128=1`): hung at warm step 0 (GPU 100%); killed, patch bug, rejected.
+- opt230 (vfy-moe-routed21 `01_routed_ring_opts.patch`, `SWIGLU_W2_APS3=1 SWIGLU_W13SF_L2=1`): mean 4.9905 / median 4.9710 / 877.7 tok/s; slower than opt228, rejected.
+- opt231 (vfy-bw21 `01_moe_wsf16.patch`, `DSV41_MOE_WSF16=1`): mean 4.8511 / 928.6 tok/s, but spec_blocks/spec_output_ids mismatch (non-bit-exact, emitted 231 vs 228 tokens); rejected and reverted.
+- opt232 (vfy-hc-post21 `01_opt20_hc_arms.patch`, `DSV41_RESET_SKIP_MAILBOX=1`, `-DHCP_REARM_MAILBOX=1`): reset-skip-mailbox log active (skip {491520:240}, one-time prime 117.96 MB), but hung after reset-active at first verify (GPU 100%); killed; rearm likely incomplete.
+- opt233 (vfy-sched21 `01_vfy_sched21_restricted_placement.patch`, `DSV41_STATIC_PLAN_IQ_EARLY=1`): bit-exact spec, mean 4.9490 / median 4.9391 / 884.8 tok/s; slower +18 us, rejected.
+- opt234 (conn-post-proj21 `01_post_dyn_fix.patch`, `DSV41_POST_DYN=1`): dynamic-n post graph captured, bit-exact spec (228 tokens), mean 4.9566 / median 4.9551 / 883.2 tok/s; slower +25 us, rejected.
+- **opt235/235b ACCEPTED (small NEW BEST)**: vfy-attn-dense21 `01_sa_swapab_hopper.patch` + EXTRA `-DDSV41_SA_SWAPAB_QK=1 -DDSV41_SA_SWAPAB_PV=1` (Hopper m16n8k16 A/B role swap for dense sparse_attn QK and PV; same MMA order, bit-exact):
+  - opt235 (cache r179): spec ids/blocks identical to opt228, 8425 dump md5 all OK; mean **4.9211** / median **4.9224** / **889.7 tok/s**
+  - opt235b repeat cached: bit-exact spec + 8425 dump md5; mean **4.9174** / median **4.9205** / **890.5 tok/s**
+  - vs opt228/228b avg 4.9326 mean / 4.9280 median, 887.7 tok/s: mean avg −13.3 us, median avg −6.5 us, +2.4 tok/s; vs opt62 5.9416/737.5: −1022 us, +152 tok/s.

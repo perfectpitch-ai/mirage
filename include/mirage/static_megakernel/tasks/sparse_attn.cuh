@@ -107,6 +107,9 @@ constexpr int SA_OFF_Q = 0, // q [16][512] bf16; after S, o_q's bytes [16][512]
         SA_OFF_F + 32 * 8;       // O [16][SA_OSLD] fp32 for the tail (its own
                                  // place: the dry pass's tail must not touch K)
 constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
+constexpr int SA_S_TR = 12; // (DSV41_SA_SWAPAB_QK) transposed S [128 keys][SA_S_TR] row stride
+static_assert(128 * SA_S_TR * 4 <= SA_HPT * SA_SLD * 4,
+              "sparse_attn: the transposed S fits S's area");
 #ifndef SA_HEAD_MAX_POLL
 #define SA_HEAD_MAX_POLL 0
 #endif
@@ -315,6 +318,20 @@ __device__ __forceinline__ void sa_v4_swapab_tile(
 #endif
 #ifndef SA_TIME_NOQK
 #define SA_TIME_NOQK 0
+#endif
+// (DSV41_SA_SWAPAB_QK / _PV) Hopper m16n8k16 A/B role swap for the HL=4
+// dense/reuse attention task: QK computes S^T[key][head] with A = K (16 keys)
+// and B = q^T (8 heads) so all 8 warps run 16 keys each with one n8 tile
+// (instead of 4 warps padding 4 live heads into m16); PV computes O^T[D][head]
+// with A = V^T and B = P^T, 4 m16 tiles per warp and one n8 head tile instead
+// of 8 n8 tiles over 16 padded head rows. Same bf16 products in the same k
+// order (the MMA dot-product order over k is fixed by the instruction), so the
+// results are bit-identical; default off.
+#ifndef DSV41_SA_SWAPAB_QK
+#define DSV41_SA_SWAPAB_QK 0
+#endif
+#ifndef DSV41_SA_SWAPAB_PV
+#define DSV41_SA_SWAPAB_PV 0
 #endif
   for (int i = tid; i < 128 * 32; i += 256) {
     int const row = i / 32, c = (i % 32) * 16;
@@ -2012,6 +2029,16 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   constexpr int SA_TAIL_PR = SA_TAIL_COMPACT_ON ? HL : PART_ROWS;
   constexpr int SA_TAIL_NB = SA_TAIL_COMPACT_ON ? HL * D / 128 : NB;
 #endif
+  // (DSV41_SA_SWAPAB_QK/_PV): the HL=4 window/reuse attention layouts above.
+  constexpr bool SA_SWAPAB_OK = HL == 4 && !V4 && !V4_TILE && DRAFT_TAIL == 0 &&
+                                !COMPRESSED64 && !BF16K && !WINDOW_CLUSTER &&
+                                !LOCAL_SOFTMAX && !TILE_SOFTMAX && !WINDOW64 && !BF16O;
+  constexpr bool SWAPAB_QK = SA_SWAPAB_OK && (DSV41_SA_SWAPAB_QK != 0);
+#if defined(DSV41_SA_PV_COMPENSATE) && DSV41_SA_PV_COMPENSATE
+  constexpr bool SWAPAB_PV = false;
+#else
+  constexpr bool SWAPAB_PV = SA_SWAPAB_OK && (DSV41_SA_SWAPAB_PV != 0);
+#endif
   uint32_t peer = 0;
   if constexpr (WINDOW_CLUSTER) {
     asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(peer));
@@ -2827,6 +2854,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     // kbf, half 0 during block 1's P V, half 1 after it). Per head the running
     // max mr (from -1e30) and sum sr carry from pair to pair, O in acc
     float acc[8][4] = {};
+#if DSV41_SA_SWAPAB_PV
+    float accm[4][4] = {}; // (DSV41_SA_SWAPAB_PV) O^T [4 D16 tiles][4]
+#endif
     float mr = -1.0e30f, sr = 0.f; // the softmax thread's head's
     float bs0 = 0.f, bs1 = 0.f;    // (split: the pair's block sums)
     // (split: pair s alone, its K in ks since the prologue or the pass start)
@@ -2868,6 +2898,47 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       if (!(V4 && HL == 8 && !BF16K && real))
 #endif
 #if !SA_TIME_NOQK
+#if DSV41_SA_SWAPAB_QK
+      if constexpr (SWAPAB_QK) {
+        // (DSV41_SA_SWAPAB_QK) S^T[key][head] = K[key] . q[head]: A = K m16 keys,
+        // B = q^T n8 heads. All 8 warps cover 16 keys each; same products/k order.
+        float accq[4] = {};
+        if (pr > 0 || 16 * w + 15 >= lo) {
+          uint32_t const ka =
+              su32(ks) + ((16 * w + (l & 15)) * SA_QLD + (l >> 4) * 8) * 2;
+          uint32_t const qb =
+              su32(qs) + ((((l >> 4) * 8) + (l & 7)) * SA_QLD + ((l >> 3) & 1) * 8) * 2;
+#pragma unroll 8
+          for (int k = 0; k < D / 16; k++) {
+            uint32_t a[4], b[2];
+            sa_ldsm_x4(ka + k * 32, a);
+            sa_ldsm_x2(qb + k * 32, b);
+            sa_mma(accq, a, b[0], b[1]);
+          }
+        }
+        float const scale = __int_as_float(SCALE_BITS);
+        if (2 * qd < HL) {
+          int const k0 = 16 * w + gr, k1 = k0 + 8;
+          bool ok0, ok1;
+          if (pr > 0) {
+            int const idb = CK * (pr - 1);
+            ok0 = ids[idb + k0] >= 0;
+            ok1 = ids[idb + k1] >= 0;
+          } else {
+            ok0 = k0 >= lo;
+            ok1 = k1 >= lo;
+          }
+          int const h0 = 2 * qd;
+          float2 v0, v1;
+          v0.x = ok0 ? __fmul_rn(accq[0], scale) : NEG_INF;
+          v0.y = ok0 ? __fmul_rn(accq[1], scale) : NEG_INF;
+          v1.x = ok1 ? __fmul_rn(accq[2], scale) : NEG_INF;
+          v1.y = ok1 ? __fmul_rn(accq[3], scale) : NEG_INF;
+          *reinterpret_cast<float2 *>(ss + k0 * SA_S_TR + h0) = v0;
+          *reinterpret_cast<float2 *>(ss + k1 * SA_S_TR + h0) = v1;
+        }
+      } else
+#endif
       {
         // keys per warp: 32 (warps 0..3, q's fragments read 4 times, not 8)
         // without an indexer list or a compressed row written this launch;
@@ -3038,7 +3109,17 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                 x[i] = NEG_INF;
               }
             }
-          } else {
+#if DSV41_SA_SWAPAB_QK
+          } else if constexpr (SWAPAB_QK) {
+            // (DSV41_SA_SWAPAB_QK) S lives transposed: [key][head]
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+              x[k] = ss[(base + 8 * k) * SA_S_TR + r];
+              x[4 + k] = ss[(base + 8 * k + 1) * SA_S_TR + r];
+            }
+          } else
+#endif
+          {
 #pragma unroll
             for (int k = 0; k < 4; k++) {
               float2 const v =
@@ -3272,6 +3353,48 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #endif
       } else
 #endif
+#if DSV41_SA_SWAPAB_PV
+      if constexpr (SWAPAB_PV) {
+        // (DSV41_SA_SWAPAB_PV) O^T[d][head] = sum_key V[key][d] P[head][key]:
+        // A = V^T (m16 D, k16 keys, transposed from ks), B = P (n8 heads, row
+        // major [head][key], non-trans). Four m16 D tiles and one n8 head tile
+        // per warp; same products/key order, same bits.
+        uint32_t const va =
+            su32(ks) + (((l & 7) + ((l >> 4) & 1) * 8) * SA_QLD + 64 * w +
+                        ((l >> 3) & 1) * 8) * 2;
+        uint32_t const pb =
+            su32(ps) + ((l & 7) * SA_PLD + ((l >> 3) & 1) * 8) * 2;
+#pragma unroll
+        for (int blk = 0; blk < 2; blk++) {
+          if (blk == 1 || pr != first) {
+            int const h0 = 2 * qd, h1 = h0 + 1;
+            float const f0 = rs[4 * h0 + blk], f1 = rs[4 * h1 + blk];
+#pragma unroll
+            for (int m = 0; m < 4; m++) {
+              accm[m][0] = __fmul_rn(accm[m][0], f0);
+              accm[m][1] = __fmul_rn(accm[m][1], f1);
+              accm[m][2] = __fmul_rn(accm[m][2], f0);
+              accm[m][3] = __fmul_rn(accm[m][3], f1);
+            }
+          }
+#pragma unroll
+          for (int kk = 0; kk < 4; kk++) {
+            int const k = 4 * blk + kk;
+            if (pr == 0 && 16 * k + 15 < lo) {
+              continue;
+            }
+            uint32_t b[2];
+            sa_ldsm_x2(pb + k * 32, b);
+#pragma unroll
+            for (int m = 0; m < 4; m++) {
+              uint32_t a[4];
+              sa_ldsm_x4_t(va + (k * 16 * SA_QLD + 16 * m) * 2, a);
+              sa_mma(accm[m], a, b[0], b[1]);
+            }
+          }
+        }
+      } else
+#endif
       {
         uint32_t const pa = su32(ps) + ((l & 15) * SA_PLD + (l >> 4) * 8) * 2;
 #if DSV41_SA_PV_COMPENSATE
@@ -3405,6 +3528,22 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     }
     // O -> fp32 rows os [16][SA_OSLD]; tile-local PV writes these from TMEM.
     if constexpr (!TILE_SOFTMAX) {
+#if DSV41_SA_SWAPAB_PV
+      if constexpr (SWAPAB_PV) {
+        int const h0 = 2 * qd, h1 = h0 + 1;
+        if (h0 < HL) {
+#pragma unroll
+          for (int m = 0; m < 4; m++) {
+            int const d0 = 64 * w + 16 * m + gr, d1 = d0 + 8;
+            os[h0 * SA_OSLD + d0] = accm[m][0];
+            os[h1 * SA_OSLD + d0] = accm[m][1];
+            os[h0 * SA_OSLD + d1] = accm[m][2];
+            os[h1 * SA_OSLD + d1] = accm[m][3];
+          }
+        }
+      } else
+#endif
+      {
 #if SA_TAIL_COMPACT
     if constexpr (SA_TAIL_COMPACT_ON) {
       if (gr < HL) {
@@ -3437,6 +3576,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           make_float2(acc[j][2], acc[j][3]);
     }
     }
+      }
     }
     __syncthreads();
 #if SA_SLEEP_NS > 0
