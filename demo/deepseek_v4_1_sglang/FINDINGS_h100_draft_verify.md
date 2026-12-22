@@ -838,3 +838,14 @@ Negative results in round 7:
 - opt243 (vfy-bw21 `02_asf128_rebased.patch`, `DSV41_ASF128=1`, fresh cache r184): compiled but hung at warm step 0 (GPU 100%, log stopped at warm-position); killed, rejected (same hang class as XSF128).
 - opt244 (vfy-attn-sparse21 `01_sa_stage_pipe_tail_fast.patch`, `-DSA_STAGE_PIPE=1 -DSA_TAIL_FAST=1`, fresh cache r185): bit-exact spec (228 tokens), mean 4.9025 / median 4.9045 / 893.2 tok/s; +9.5 us slower, rejected.
 - opt245 (vfy-attn-sparse21 `02_sa_ht8_reuse_reset.patch`, `DSV41_SA_HEAD_TASK_REUSE=8 DSV41_SA_HEAD_TASK_INDEX=8`, fresh cache r186): bit-exact spec (228 tokens), mean 4.9110 / median 4.9071 / 890.6 tok/s; +18 us slower, rejected.
+
+### Round 21 addendum 5: opt246-253 rejected (no gain over opt238)
+
+- opt246 (vfy-bw21 `03_wproj_trim.patch`, `DSV41_WPROJ_TRIM=1`, fresh cache r187): bit-exact spec (228 tokens), mean 4.8975 / median 4.8930 / 894.1 tok/s; tied/slightly slower mean, rejected.
+- opt247 (ext-only `-DHCP_SS_STAGGER=1`, fresh cache r188): bit-exact spec (228 tokens), mean 4.9415 / median 4.9329 / 886.4 tok/s; +48 us slower, rejected.
+- opt248 (drf-moe21 `01_draft_head_l2_prefetch_v2.patch`, `DSV41_DRAFT_HEAD_PF_MB=16`, fresh cache r189): bit-exact spec (228 tokens), mean 4.9144 / median 4.9003 / 891.2 tok/s; +21 us slower, rejected.
+- opt249 (drf-attn21 `drf_attn21_02_writer_in_tail_front_pack.patch`, `DSV41_PV_WRITER_IN_TAIL=1 DSV41_DRAFT_ATTN0_FRONT_PACK=1`, fresh cache r190): bit-exact spec (228 tokens), mean 4.8954 / median 4.8964 / 894.4 tok/s; tied/slightly slower, rejected.
+- opt250 (vfy-sass21 `01_is_lds64_e8m0.patch` + `02_validf4_umax.patch`, EXTRA `-DDSV41_IS_LDS64=1 -DDSV41_E8M0_IMAD=1 -DDSV41_VALIDF4_UMAX=1`, fresh cache r191): bit-exact spec (228 tokens), mean 4.9114 / median 4.9119 / 891.6 tok/s; +18 us slower, rejected.
+- opt251 (vfy-attn-index21 `01_fix_itctas2_histogram.patch` + `02_itctas2_warphist_csrc.patch`, EXTRA `-DIT_CTAS=2`, fresh cache r192): clean run/bit-exact spec (228 tokens) after histogram fix, mean 4.9624 / median 4.9574 / 881.5 tok/s; +69 us slower than IT_CTAS=1, rejected (2-CTA path remains not deployed).
+- opt252 (vfy-special21 `01_eg_adaptive_dry.patch` header hunk only + EXTRA `-DDSV41_EG_ADAPTIVE_DRY`, fresh cache r193): bit-exact spec (228 tokens), mean 4.8951 / median 4.8934 / 894.4 tok/s; tied, rejected.
+- opt253 (drf-tail21 `04_draft_prep_load_hoist.patch`, `DSV41_DRAFT_PREP_HOIST=1`, reuse r180): bit-exact spec (228 tokens), mean 4.9064 / median 4.8956 / 892.5 tok/s; slower/tied, rejected.
