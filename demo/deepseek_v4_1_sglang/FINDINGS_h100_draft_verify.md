@@ -918,3 +918,20 @@ Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.
   - opt275: bit-exact spec ids/blocks + 8425 dump md5; mean 4.8470 / median 4.8446 / 903.5 tok/s
   - opt275b repeat cached: bit-exact spec + 8425 dump md5; mean 4.8484 / median 4.8447 / 903.2 tok/s
   - vs opt268/268b avg mean 4.8489 / median 4.8502 / 903.0 tok/s: mean avg −1.2 us, median avg −5.5 us, +0.4 tok/s. Bit-exact repeatable; accepted.
+
+### Round 22 addendum 3: opt276-288 rejected / bug history (best remains opt275)
+
+- opt276 (b1-wsf16fix22 `01_moe_wsf16_compact_fix.patch`, `DSV41_MOE_WSF16=1`, fresh r207): hung at warm step; root cause flag typo `-DSV41_MOE_WSF16=1` (kernel compiled legacy reader vs compact maps -> mbarrier tx mismatch); agent fixed.
+- opt277 (b1-draftfusion22 `01_presync_proj_dyn.patch`, `DSV41_PRESYNC_PROJ=1`, reuse r206): bit-exact spec (228), mean 4.8552 / median 4.8547 / 901.8 tok/s; slower than opt275, rejected.
+- opt278 (b1-wgmma22 `01_wgmma_fp8_tile.patch`, `-DDSV41_WGMMA_FP8=1`, fresh r208): compiled (ptxas C7510 serialization warning) but all outputs NaN 0x7fff (81 sublayers non-finite), rejected; sent back to agent.
+- opt279 (MOE_WSF16 compact after flag fix, fresh r209): `cudaErrorMisalignedAddress` in W2 trimmed scale reader (hop_ld_u32 at byte row offset); agent fixed to aligned 32-bit word + shift.
+- opt280/280b (b1-collective22 `02_hop_prologue_barrier_hoist.patch` + `03_hcp_ssq_own_part.patch`, `DSV41_HOP_PROLOGUE_BARRIER_HOIST=1 DSV41_HCP_SSQ_OWN=1`, fresh r210): bit-exact spec + 8425 dumps; opt280 mean 4.8450 / median 4.8505 / 903.8, opt280b mean 4.8419 / median 4.8449 / 904.0; mean slightly better but median not consistently; mixed/tiny, not committed.
+- opt281 (MOE_WSF16 compact alignment+word fix, fresh r211): runs but non-bit-exact (emitted 221 vs 228); root cause W13 512-B scale slot aliasing W2 1024-B slots in shared ring during W13→W2 transition; agent fixed to uniform 1024-B slots.
+- opt282 (`DSV41_STATIC_SA_WINDOW_EARLY=0`, fresh r212): bit-exact spec (228), mean 4.9125 / median 4.9122 / 891.1 tok/s; +64 us slower, rejected.
+- opt283 (MOE_WSF16 compact uniform-slot fix, fresh r213): bit-exact spec (228), mean 4.8607 / median 4.8620 / 900.9 tok/s; slower than opt275, rejected (no net gain from compact scales).
+- opt284 (b1-sparse22 `01_sa_pv_fast_rebased.patch` + `04_sa_win_allstage.patch`, `-DSA_PV_FAST=1 -DSA_WIN_ALLSTAGE=1`, fresh r214): spec_output_ids equal & 8425 dump OK but spec_blocks differs (block5 draft token 12947 vs 285); non-bit-exact; rejected, opt284b killed.
+- opt285 (`GRID_OVERRIDE=wp_part=2,4,1`, fresh r215): bit-exact spec (228), mean 4.8594 / median 4.8515 / 901.3 tok/s; slower, rejected.
+- opt286/286b (b1-collective22 `03_hcp_ssq_own_part.patch` alone, `DSV41_HCP_SSQ_OWN=1`, fresh r216): bit-exact spec + 8425 dumps; opt286 mean 4.8413 / median 4.8311 / 903.2, repeat opt286b mean 4.8468 / median 4.8465 / 902.9; not repeatable, rejected.
+- opt287 (b1-indexer22 `01/02/03_indexer_score_batch_*`, `-DDSV41_IS_BATCH=1`, fresh r217): bit-exact spec (228), mean 4.8792 / median 4.8836 / 897.4 tok/s; slower, rejected.
+- opt288 (b1-draftfusion22 `02_draft_rows64.patch`, `DSV41_DRAFT_FP8_ROWS64_NAMES=wq_b_part,wkv_part`, fresh r218): failed assertion in FusedDraftKvWriter (`wkv grid (8,2,1) does not match N=512`); patch conflict, not run.
+- Agent weightbytes22 audit: MoE MXFP4 scales are per-row 512B (cannot use 16-B prefix); `hc_fn_w` trim already active via HC_FN_TRIM; `sgu/sd` partially trimmed; WPROJ trim tested tied; remaining scale/padding savings small and/or already tested.
