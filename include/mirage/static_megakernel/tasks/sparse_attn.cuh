@@ -119,6 +119,15 @@ static_assert(128 * SA_S_TR * 4 <= SA_HPT * SA_SLD * 4,
 #ifndef SA_TAIL_COMPACT
 #define SA_TAIL_COMPACT 1
 #endif
+#ifndef SA_DRY_TAIL_CLEAN
+// (SA_DRY_TAIL_CLEAN) (vfy-attn-sparse-kernel30, rebased round22) the split tail's dry warm-up run
+// (real = false) does not load the other splits' partials/sums from the scratch (stale after
+// RESET_SKIP_SA_PART, 0xFF before): those loads were unused (the merge's stand-ins replace them)
+// and could feed NaN/denormals into quant8's divisions, taking the IEEE slow path while the real
+// pass only needs the instructions warm. The stand-ins keep the merge and fast division path warm;
+// real outputs are unchanged (the dry run writes nothing). Same instructions otherwise, default off.
+#define SA_DRY_TAIL_CLEAN 0
+#endif
 // Balanced split of NB 128-column blocks over NS splits: the first NB % NS splits take one extra block (the
 // window split s = 0 absorbs the extra block instead of the last split).
 __device__ __forceinline__ constexpr void sa_tail_span(int s, int NB, int NS, int &b0, int &nb) {
@@ -171,6 +180,14 @@ __device__ __forceinline__ constexpr void sa_tail_span(int s, int NB, int NS, in
 #endif
 #ifndef DSV41_SA_TAIL_WARM
 #define DSV41_SA_TAIL_WARM 0
+#endif
+#ifndef DSV41_SA_TAIL_CLEAN
+// (DSV41_SA_TAIL_CLEAN) pass the tail's context as scalar parameters (no SaTailCtx in the
+// caller's local stack: no STL/LDL round trips), merge sa_tail_split's partial + pml stores
+// ahead of one CTA barrier (the release add after it still orders every thread's stores), and
+// simplify the partial-store index arithmetic (b = i >> 5, r = i >> 7, offset = 4 * i for
+// D = 512). Same stores, same values, same arithmetic -> bit-exact; default off.
+#define DSV41_SA_TAIL_CLEAN 0
 #endif
 #if DSV41_SA_TAIL_WARM && defined(SA_TIME_NOMERGE) && SA_TIME_NOMERGE
 #error "sparse_attn: DSV41_SA_TAIL_WARM replaces the tail that SA_TIME_NOMERGE skips; not together"
@@ -746,7 +763,15 @@ template <int H, int D, int NS, int HL, bool BF16O, bool V4
           , bool TC
 #endif
 >
+#if DSV41_SA_TAIL_CLEAN
+__device__ __noinline__ void sa_tail_split(char *sm_, float *part_, float *mlb_,
+                                           unsigned char *out_, float const *sink_,
+                                           int t_, int g_, int s_,
+                                           unsigned long long *stamp_,
+                                           uint32_t *grp_cnt_, bool real, float bs0, float bs1) {
+#else
 __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> const &cx, bool real, float bs0, float bs1) {
+#endif
   constexpr int G = H / HL;
 #if SA_TAIL_COMPACT
   constexpr int NB = TC ? HL * D / 128 : SA_HPT * D / 128;
@@ -759,17 +784,30 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> const
   int const tid = threadIdx.x;
   // (struct-fusion) cache the ctx fields once: the struct lives in the caller's local stack (its address is this
   // function's argument), so every cx.s / cx.t reload inside the loops was an LDL from local memory.
+#if DSV41_SA_TAIL_CLEAN
+  int const cx_t = t_, cx_g = g_, cx_s = s_;
+  float *const cx_part = part_, *const cx_mlb = mlb_;
+  unsigned char *const cx_out = out_;
+  uint32_t *const cx_grp = grp_cnt_;
+  unsigned long long *const stamp = stamp_;
+  char *const sm = sm_;
+#else
   int const cx_t = cx.t, cx_g = cx.g, cx_s = cx.s;
   float *const cx_part = cx.part, *const cx_mlb = cx.mlb;
   unsigned char *const cx_out = cx.out;
   uint32_t *const cx_grp = cx.grp_cnt;
   unsigned long long *const stamp = cx.stamp;
   char *const sm = cx.sm;
+#endif
   float *const os = reinterpret_cast<float *>(sm + SA_OFF_O);
   float *const rs = reinterpret_cast<float *>(sm + SA_OFF_R);
   float2 const *const fs = reinterpret_cast<float2 const *>(sm + SA_OFF_F);
   unsigned char *const es = reinterpret_cast<unsigned char *>(sm + SA_OFF_E);
+#if DSV41_SA_TAIL_CLEAN
+  float const snk = sink_[cx_g * HL + (tid >> 4 < HL ? tid >> 4 : HL - 1)];
+#else
   float const snk = cx.sink[cx_g * HL + (tid >> 4 < HL ? tid >> 4 : HL - 1)];
+#endif
   float *const pml = cx_mlb + (size_t)(cx_t * G + cx_g) * NS * SA_HPT * 4;
   constexpr bool LOCAL_SOFTMAX = false; // this is the default split tail (the task excludes the others)
     int const q4 = tid & 3;
@@ -876,6 +914,51 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> const
       size_t const grp = (size_t)(cx_t * G + cx_g) * NS;
       float *const po = cx_part + grp * (PART_ROWS * D);
       float *const fac = reinterpret_cast<float *>(sm + SA_OFF_Y); // [NS][16]
+#if DSV41_SA_TAIL_CLEAN
+      if (real) {
+        // (DSV41_SA_TAIL_CLEAN) partial and pml stores ahead of ONE CTA barrier; the release
+        // add after the barrier orders every thread's stores. D == 512: for float4 index i,
+        // 128-column block b = i >> 5, row r = i >> 7, and the linear float offset is 4 * i.
+        float *const po_s = po + (size_t)cx_s * PART_ROWS * D;
+        for (int i = tid; i < PART_ROWS * D / 4; i += 256) {
+          int const b = i >> 5;
+          if (b < b0 || b >= b1) {
+            int const r = i >> 7;
+            *reinterpret_cast<float4 *>(po_s + 4 * i) =
+                *reinterpret_cast<float4 const *>(os + 4 * i + 8 * r);
+          }
+        }
+        if ((tid & 15) == 0) {
+#if defined(SA_XFENCE) && SA_XFENCE == 2 // measurement: the sums as one atomic exchange
+          atomicExch(reinterpret_cast<unsigned long long *>(
+                         pml + (cx_s * SA_HPT + (tid >> 4)) * 4 + 2),
+                     (unsigned long long)__float_as_uint(bs0) |
+                         ((unsigned long long)__float_as_uint(bs1) << 32));
+#else
+          *reinterpret_cast<float2 *>(pml + (cx_s * SA_HPT + (tid >> 4)) * 4 + 2) =
+              make_float2(bs0, bs1);
+#endif
+#if defined(SA_XFENCE) && SA_XFENCE == 3 // measurement: the storing threads' fence
+          __threadfence();
+#endif
+        }
+#if defined(SA_XFENCE) && SA_XFENCE == 1 // measurement: every thread's fence
+        __threadfence();
+#endif
+      }
+      __syncthreads();
+      if (real) {
+        // (vopt-sched) release/acquire group counter instead of the 0xFF partial/sum polls:
+        // all CTA stores are past the barrier above; this task releases and waits for all NS
+        // splits, then one acquire orders the plain loads.
+        if (tid == 0) {
+          cnt_add(cx_grp, 1);
+          cnt_wait(cx_grp, NS);
+        }
+        __syncthreads();
+        SA_MARK(16)
+      }
+#else
       if (real) {
         for (int i = tid; i < PART_ROWS * D / 4; i += 256) {
           int const r = i / (D / 4), c = 4 * (i % (D / 4)),
@@ -918,6 +1001,7 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> const
         __syncthreads();
         SA_MARK(16)
       }
+#endif
       // the group's sums (thread 16 rh: head rh's) and the share's partials
       // (every quad: the share's 32-column groups 4 b0 .. 4 b1 - 1; the quads
       // past them the share's first group, nothing loaded or stored), loaded
@@ -932,11 +1016,22 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> const
         bool ok[NS], oks[NS];
 #pragma unroll
         for (int s2 = 0; s2 < NS; s2++) {
+#if SA_DRY_TAIL_CLEAN
+          // dry run: the scratch is stale; the real pass rewrites the stand-ins, so skip the
+          // loads (the zero stand-in keeps quant8 on its fast division path).
+          ok[s2] = !real || !act || s2 == cx_s;
+#if SA_TAIL_COMPACT
+          oks[s2] = !real || !(sumt && (!TC || rh < HL));
+#else
+          oks[s2] = !real || !sumt;
+#endif
+#else
           ok[s2] = !act || s2 == cx_s;
 #if SA_TAIL_COMPACT
           oks[s2] = !(sumt && (!TC || rh < HL));
 #else
           oks[s2] = !sumt;
+#endif
 #endif
           v[s2][0] = *reinterpret_cast<float4 const *>(own);
           v[s2][1] = *reinterpret_cast<float4 const *>(own + 4);
@@ -2255,6 +2350,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         *reinterpret_cast<float4 *>(os + r * SA_OSLD + 32 * gi + 8 * q4) = make_float4(0.f, 0.f, 0.f, 0.f);
         *reinterpret_cast<float4 *>(os + r * SA_OSLD + 32 * gi + 8 * q4 + 4) = make_float4(0.f, 0.f, 0.f, 0.f);
         __syncthreads();
+#if DSV41_SA_TAIL_CLEAN
+        sa_tail_split<H, D, NS, HL, BF16O, V4
+#if SA_TAIL_COMPACT
+                       , SA_TAIL_COMPACT_ON
+#endif
+                       >(sm, part, mlb, out, sink, t, g, s, nullptr,
+                         done_cnt + 1 + t * G + g, false, 0.f, 0.f); // no stamps from the dry run
+#else
         SaTailCtx<D, NS, HL, BF16O, V4> cx{sm, part, mlb, out, sink, t, g, s,
 #ifdef STATIC_TIMING_BUILD
                                          nullptr,
@@ -2267,6 +2370,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                        , SA_TAIL_COMPACT_ON
 #endif
                        >(cx, false, 0.f, 0.f);
+#endif
       }
     }
   };
@@ -3783,6 +3887,19 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       // 1)
 #if DSV41_SA_TAIL_WARM
       {
+#if DSV41_SA_TAIL_CLEAN
+        sa_tail_split<H, D, NS, HL, BF16O, V4
+#if SA_TAIL_COMPACT
+                       , SA_TAIL_COMPACT_ON
+#endif
+                       >(sm, part, mlb, out, sink, t, g, s,
+#ifdef STATIC_TIMING_BUILD
+                         stamp,
+#else
+                         nullptr,
+#endif
+                         done_cnt + 1 + t * G + g, true, bs0, bs1);
+#else
         SaTailCtx<D, NS, HL, BF16O, V4> cx{sm,     part, mlb, out, sink, t, g, s,
 #ifdef STATIC_TIMING_BUILD
                                         stamp,
@@ -3795,6 +3912,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                        , SA_TAIL_COMPACT_ON
 #endif
                        >(cx, true, bs0, bs1);
+#endif
       }
 #if SA_TAIL_COMPACT
       sa_tail_span(s, SA_TAIL_NB, NS, lb0, lnb);

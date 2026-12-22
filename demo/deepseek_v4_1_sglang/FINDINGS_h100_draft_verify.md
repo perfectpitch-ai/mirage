@@ -905,3 +905,16 @@ Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.
 - opt268 (opt263 config + fixed XSF128 patch + `DSV41_XSF128=1`, fresh cache r200): bit-exact spec ids/blocks + 8425 dump md5 all OK; mean **4.8486** / median **4.8524** / **903.1 tok/s**
 - opt268b repeat cached: bit-exact spec + 8425 dump md5; mean **4.8492** / median **4.8479** / **902.8 tok/s**
 - vs opt263/263b avg mean 4.8531 / median 4.8549 / 901.55 tok/s: mean avg −4.2 us, median avg −4.7 us, +1.4 tok/s. Small but repeatable and bit-exact; accepted. ASF128 fixed patch (`02_asf128_rebased_fixed.patch`) remains mutually exclusive and untested.
+
+### Round 22 addendum 2: opt269-274 rejected; opt275 sparse tail bundle small repeatable NEW BEST 4.848 ms / 903.3 tok/s
+
+- opt269/269b (b1-xtokkv22 `01_indexer_score_token_pack.patch`, `-DIS_TOKEN_PACK=3`; first compile failed indexer_topk static_assert SC::x==T, manually fixed to allow SC::x*IS_TOKEN_PACK==T): bit-exact spec (228 tokens), mean 4.8922 / median 4.8928 / 895.2 tok/s; +43 us slower, rejected (token-pack grid/register pressure outweighs shared decode).
+- opt270 (b1-sched22 `01_b1_sched22_restricted_passes.patch`, flags `DSV41_STATIC_PLAN_DENSE_WQB_KV=1 DSV41_STATIC_PLAN_FULL_IQ_SWAP=1 DSV41_STATIC_PLAN_ATTN13_HCMIX_AR=1`, fresh cache r202): bit-exact spec (228 tokens), mean 4.8788 / median 4.8839 / 897.2 tok/s; +30 us slower combined, rejected (individual passes not isolated).
+- opt271 (b1-host22 `01_reset_after_post_side_graph.patch`, `DSV41_RESET_AFTER_POST=1 DSV41_RESET_SIDE_GRAPH=1`, reuse r200): bit-exact spec (228 tokens), mean 4.8794 / median 4.8822 / 897.6 tok/s; +30 us slower, rejected.
+- opt272/272b (b1-collective22 `01_hcp_flag_landing.patch` fuzz-applied + indentation fix, `DSV41_HCP_FLAG_LANDING=1`, fresh cache r203): bit-exact spec (228 tokens), mean 5.0517 / median 5.0541 / 867.0 tok/s; much slower (+200 us), rejected.
+- opt273 (b1-weightbytes22/b1-asf128fix22 fixed ASF128 `01_asf128_head.patch` on opt263/ad22b66 code, `DSV41_ASF128=1`, fresh cache r204): bit-exact spec (228 tokens), mean 4.8556 / median 4.8620 / 901.8 tok/s; vs opt268 (4.8486/4.8524/903.1) worse; rejected (keep XSF128).
+- opt274 (b1-split22 `01_rows64_wqa_iwqb.patch` + `02_plan_shadow_before.patch`, env `DSV41_FP8_ROWS64_NAMES=wq_b_part,wkv_part,wo_a_part,wq_a_part DSV41_FP8_ROWS64_WQA_REUSE_ONLY=1 DSV41_STATIC_PLAN_SHADOW_BEFORE=1`, fresh cache r205): bit-exact spec (228 tokens), mean 4.9127 / median 4.9163 / 891.4 tok/s; +63 us slower, rejected.
+- **opt275/275b ACCEPTED (small NEW BEST)**: b1-sparse22 `03_sa_tail_barrier_ctx_rebased.patch` + `02_sa_dry_tail_clean_rebased.patch` + EXTRA `-DDSV41_SA_TAIL_CLEAN=1 -DSA_DRY_TAIL_CLEAN=1` on opt268 config (fresh cache r206):
+  - opt275: bit-exact spec ids/blocks + 8425 dump md5; mean 4.8470 / median 4.8446 / 903.5 tok/s
+  - opt275b repeat cached: bit-exact spec + 8425 dump md5; mean 4.8484 / median 4.8447 / 903.2 tok/s
+  - vs opt268/268b avg mean 4.8489 / median 4.8502 / 903.0 tok/s: mean avg −1.2 us, median avg −5.5 us, +0.4 tok/s. Bit-exact repeatable; accepted.
