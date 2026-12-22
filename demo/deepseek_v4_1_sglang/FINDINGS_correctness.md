@@ -29166,3 +29166,32 @@ kept default off.
 
 **Why it could be wrong.** Single B-only run vs default; the pre-VTD run was slightly positive, so interaction with VTD
 and/or timing noise may matter; block median moved only +8.8 us while the draft span shifted +98 us.
+
+### 13.ar.648 Hybrid W2 tail claims default on (SWIGLU_W2_TAIL_SPLIT), B-only 960.61 tok/s on new board
+
+**What was measured.** `swiglu_moe_experts.cuh` (restored default-off candidate from 2026-12-16, compiled with
+`-DSWIGLU_W2_TAIL_SPLIT=1 -DSWIGLU_W2_TAIL_SLOTS=2 -DSWIGLU_W2_TAIL_TILES=2`; defaults SLOTS=2/TILES=2): on the legacy
+W2 queue with `STATIC_SWIGLU_COARSE > 2`, keep COARSE-tile claims for the first `n_live - SLOTS` slots and cut each of the
+last SLOTS slots into TILES-tile claims. Same tiles, per-slot order, coordinates and MMA order; only the claim partition
+and the order in the second ticket change (bit-identical by construction). Tested on new default `550c41d` (Markov BF16
++ VTD).
+
+**Correctness (`SWIGLU_W2_TAIL_SPLIT=1 SLOTS=2 TILES=2`).** Full `e2e40_fmlalink_wsf5qqau.D2xGei` rc=0: 560 IDs ==
+serial prefix, 424/650, 130 blocks, 8425/8425 dumps byte-identical; strict80 `e2e40_fmlalink_vxtt85on.hDJiA7` 80/80
+all-rank rc=0.
+
+**Timing (B-only, new board, empty board, no A, no repeat).** Reference default 550c41d: run
+`native_bonly_vtd_20261222T131054Z` 955.91 tok/s, block median 4.3873 ms, verify 3.8267 ms, draft 0.2469 ms.
+
+| Arm | tok/s | Block median | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: |
+| default 550c41d | 955.91 | 4.3873 ms | 3.8267 ms | 0.2469 ms |
+| plus SWIGLU_W2_TAIL_SPLIT=1 SLOTS=2 TILES=2 (`native_bonly_w2_tail_split_20261222T134319Z`) | 960.61 | 4.3735 ms | 3.8022 ms | 0.2909 ms |
+
+tok/s +4.70 (+0.49 percent), block median -13.8 us, verify median -24.5 us, draft median +44.0 us (span shift). Promoted
+per the owner rule that a positive B-only result counts.
+
+**Verdict: default on (`SWIGLU_W2_TAIL_SPLIT`, default 1; 0 disables; SLOTS=2, TILES=2).**
+
+**Why it could be wrong.** Single qualified B-only run vs default on the new board; the gain is ~14 us block median
+with a large draft-span shift; exactness rests on the unchanged tile/MMA order and the full/strict/8425 gates.

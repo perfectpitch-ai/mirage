@@ -183,6 +183,25 @@
 #define SWIGLU_W2_SCALE_ONCE 0
 #endif
 
+
+#ifndef SWIGLU_W2_TAIL_SPLIT
+// (w2_tail_split) default ON since 13.ar.648 (0 disables); legacy W2 queue with STATIC_SWIGLU_COARSE > 2 only (COARSE=5, OT2=40).
+// Keep COARSE-tile claims for the first (n_live - SWIGLU_W2_TAIL_SLOTS) slots, and cut each of the last
+// SWIGLU_W2_TAIL_SLOTS slots into SWIGLU_W2_TAIL_TILES-tile claims (1 or 2). The tiles, their per-slot order,
+// the coordinates, arithmetic and MMA order are unchanged: only the claim partition/order mapping changes.
+// The tail entries are the last claims of the second ticket, so late/second claims are small. Bit-identical.
+#define SWIGLU_W2_TAIL_SPLIT 1
+#endif
+#ifndef SWIGLU_W2_TAIL_SLOTS
+#define SWIGLU_W2_TAIL_SLOTS 2
+#endif
+#ifndef SWIGLU_W2_TAIL_TILES
+#define SWIGLU_W2_TAIL_TILES 2
+#endif
+#if SWIGLU_W2_TAIL_SPLIT && (!defined(STATIC_SWIGLU_COARSE) || STATIC_SWIGLU_COARSE <= 2)
+#error "SWIGLU_W2_TAIL_SPLIT needs STATIC_SWIGLU_COARSE > 2"
+#endif
+
 #ifndef MOE_SLEEP_NS
 // (13.ar.175) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every expert task, before its SM counts
 // its rows. 13.ar.173 measured that sum_store ends every MoE launch after waiting on this node's counter, and the task
@@ -980,7 +999,20 @@ __device__ __forceinline__ void run_dynamic(G const &g,
   // 2-tile entries, the last t1 = min(the tiles after the first ~4/5 of the
   // slots, NSM) in 1-tile entries
   int const n_live = s_ints[1], n13 = n_live * MT13, n2 = n_live * OT2;
-#if defined(STATIC_SWIGLU_FINE) && STATIC_SWIGLU_FINE
+#if SWIGLU_W2_TAIL_SPLIT
+  static_assert(!RES::MEGA_ROUTE, "SWIGLU_W2_TAIL_SPLIT: legacy route only");
+  constexpr int TT = SWIGLU_W2_TAIL_TILES;
+  constexpr int TSL = SWIGLU_W2_TAIL_SLOTS;
+  constexpr int CB = STATIC_SWIGLU_COARSE;
+  static_assert(TT >= 1 && TT <= 2 && (OT2 % TT) == 0, "SWIGLU_W2_TAIL_TILES must divide OT2 and be 1 or 2");
+  static_assert((OT2 % CB) == 0, "SWIGLU_W2_TAIL_SPLIT needs COARSE dividing OT2");
+  int const tail_slots = n_live < TSL ? n_live : TSL;
+  int const bulk_slots = n_live - tail_slots;
+  int const tail_per_slot = OT2 / TT;
+  int const bulk_entries = bulk_slots * (OT2 / CB);
+  int const tail_entries = tail_slots * tail_per_slot;
+  int const nfull = n2, n2e = bulk_entries + tail_entries, off1 = n2, t1 = 0;
+#elif defined(STATIC_SWIGLU_FINE) && STATIC_SWIGLU_FINE
   // (DSV41) Every W2 entry carries ONE output tile: the tail's scheduling
   // quantum drops from 2 tiles (~2 x 19 us) to 1 (~19 us). The set of tiles
   // and their per-slot order are unchanged, so the result is bit-identical;
@@ -1094,6 +1126,27 @@ __device__ __forceinline__ void run_dynamic(G const &g,
       e.b = idx % MT13;
       return;
     }
+#if SWIGLU_W2_TAIL_SPLIT
+    if (idx < n13 + bulk_entries) {
+      int const i0 = CB * (idx - n13);
+      e.kind = QE_W2;
+      e.a = i0;
+      e.b = CB;
+      return;
+    }
+    if (idx < nentries) {
+      int const j = idx - (n13 + bulk_entries);
+      int const qi = j / tail_per_slot;
+      int const ti = j - qi * tail_per_slot;
+      e.kind = QE_W2;
+      e.a = (bulk_slots + qi) * OT2 + ti * TT;
+      e.b = TT;
+      return;
+    }
+    e.kind = QE_END;
+    e.a = e.b = 0;
+    return;
+#endif
     if constexpr (RES::MEGA_ROUTE) {
       // Mega's raster is output tiles within an expert tile. Keep every
       // Mirage multi-tile claim inside that expert, including partial tails.
