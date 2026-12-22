@@ -957,3 +957,12 @@ Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.
 - opt294/opt296 (`02_moe_xsf128_scale_maps.patch`, `DSV41_MOE_XSF128=1`, fresh r223/r225): first opt294 hung (W2 loader `mbar_expect` H_BYTES still SF_CHUNK 512 vs sf128 box 128, agent fixed to HOP_MOE_SF_B); opt296/296b bit-exact spec ids/blocks + 8425 dump md5; opt296 mean 4.8410 / median 4.8392 / 904.2, repeat opt296b mean 4.8386 / median 4.8426 / 904.9.
   - vs opt291/291b avg 4.84225 mean / 4.8414 median / 904.15 tok/s: mean avg −2.5 us, median ~flat, +0.4 tok/s. Bit-exact repeatable small win; accepted as opt296.
 - opt295 (`04_pdl_order_moe_first.patch`, `DSV41_PDL_ORDER_MOE_FIRST=1`, fresh r224): bit-exact spec (228), mean 4.8674 / median 4.8737 / 899.7 tok/s; slower, rejected.
+
+### Round 23 addendum 3: opt297-302 rejected
+
+- opt297 (r23-indexer-topk23 `01_indexer_topk_perlane_hist.patch`, `-DIT_PLH_HIST=1`, fresh r226): bit-exact spec (228), mean 4.8630 / median 4.8497 / 899.0 tok/s; slower ~24 us, rejected.
+- opt298 (`DSV41_WOB_EPI_PUBLISH=1` retest on opt296 config, fresh r227): bit-exact spec (228), mean 5.8253 / median 5.8199 / 752.1 tok/s; huge regression, rejected (old negative confirmed after current epilogue/SA changes).
+- opt299 (r23-cluster-tma23 `01_tp_slot_shard.patch`, `DSV41_TP_SLOT_SHARD=wkv`, fresh r228): bit-exact spec (228), mean 5.9072 / median 5.9077 / 742.1 tok/s; NVLS/gather/barrier overhead dominates, rejected.
+- opt300 (r23-sass-micro23 `05_stack_all.patch` = key2 PRMT + SA_DIV8 + IS_ROW_LDS128 + E8M0_MUL, fresh r229): bit-exact spec (228), mean 4.8402 / median 4.8368 / 904.5 tok/s; tie/no clear gain vs opt296 (4.8398/4.8409/904.55), not committed.
+- opt301 (r23-moe-gap23 `01_routed_ring_opts_clean.patch` + `-DSWIGLU_DECOUPLE=1 -DSWIGLU_W2_ALIGN_LOADER=1`, fresh r230; patch 03 prefetch failed to apply due opt296 swiglu context): runtime CUDA unspecified launch failure at block launch, rejected/bug.
+- opt302 (r23-attn-dataflow23 `01_sa_pv_swapab_fast` + `02_sa_tail_fac` + `05_sa_expf_identity` + `04_woa_fused_swa`, `DSV41_WOA_FUSED_SWA=1` + flags, fresh r231): bit-exact spec (228), mean 4.8639 / median 4.8600 / 900.2 tok/s; slower +25 us, rejected.
