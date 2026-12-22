@@ -149,6 +149,17 @@ __device__ __forceinline__ void
 #ifndef FP8_POLL_NS // the loader's sleep between reads of x_q's counter
 #define FP8_POLL_NS STATIC_CNT_POLL_NS
 #endif
+#ifndef FP8_ISSUER_FREE
+// (round21, default off) STATIC_HOPPER gemm_fp8: the two issuer parities own
+// alternate ring stages (stage s: parity s & 1; with even SMAX every slot is
+// owned by one parity for a whole job). A parity no longer waits on the other
+// parity's stages: it waits `full` only for its own stages, and the two M-half
+// warps of the owning pair each arrive `empty` once (still count 2) after their
+// own shared-memory reads, replacing the per-stage 64-thread pair barrier.
+// Same stage order, loads, MMAs, FMAs, accumulator stores and acc_full
+// protocol; bit-exact.
+#define FP8_ISSUER_FREE 0
+#endif
 #ifndef FP8_ACT_LD32
 // (FP8_ACT_LD32, default off) the fused input quant polls each K part's 8 floats with one 32-byte relaxed
 // vector load instead of two 16-byte ones: adjacent, 32-B aligned, the same bytes, the same validity test
@@ -431,6 +442,17 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
   constexpr int MT = ROWS / 32;
   float acc[MT][4] = {};
   for (int s = 0; s < j.nst; s++, g++) {
+#if FP8_ISSUER_FREE
+    if ((s & 1) != iss) { // the other parity's stage: nothing to read or signal
+#ifdef STATIC_TIMING_BUILD
+      STAGE_STAMP(FP8_STAMP == 1 ? s == 0 : s == j.nst - 1)
+#endif
+      continue;
+    }
+    int const st = g % SMAX;
+    mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
+    STAGE_STAMP(FP8_STAMP == 1 ? s == 0 : s == j.nst - 1)
+#else
     int const st = g % SMAX;
     mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
     STAGE_STAMP(FP8_STAMP == 1 ? s == 0 : s == j.nst - 1)
@@ -443,6 +465,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
       }
       continue;
     }
+#endif
     for (int at = 0; at < 2; at++) {
       int const c = 2 * st + at;
       // (attn-proj rows64) a 64-row task is half of a 128-row scale-chunk
@@ -495,11 +518,18 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
         }
       }
     }
+#if FP8_ISSUER_FREE
+    __syncwarp();
+    if (lane == 0) {
+      mbar_arrive(empty0 + 8 * st); // `empty` count 2: one per M-half warp
+    }
+#else
     __syncwarp();
     hop_fp8_pair_sync(iss);
     if (mh == 0 && lane == 0) {
       mbar_arrive(empty0 + 8 * st); // `empty` count 2: one per issuer pair
     }
+#endif
   }
   hop_store_acc8<MT>(base, iss, a, acc, mh * (ROWS / 2));
   __syncwarp();

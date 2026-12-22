@@ -856,3 +856,14 @@ Negative results in round 7:
 - opt255 (drf-tail21 `02_tail_fp8_hw.patch`, `DSV41_TAIL_FP8_HW=1`, reuse r180): bit-exact spec (228 tokens), mean 4.9120 / median 4.8984 / 891.4 tok/s; slower, rejected.
 - opt256 (drf-tail21 `03_tail_prefetch_early_sets.patch`, `DSV41_TAIL_PREFETCH_EARLY=1`, reuse r180): bit-exact spec (228 tokens), mean 4.9155 / median 4.9028 / 890.6 tok/s; slower, rejected.
 - opt257/257b (module-sharing-follow21 `01_share_kv_cap_reuse_unify.patch`, `DSV41_SHARE_KV_CAP=1`, fresh cache r194): bit-exact spec + 8425 dump md5; opt257 mean 4.8913 / median 4.8797 / 895.3 tok/s but repeat opt257b mean 4.9021 / median 4.9088 / 893.1 tok/s (slower than opt238 4.8930/4.8943/895.0); no repeatable gain, rejected.
+
+### Round 21 addendum 7: opt258-262 rejected/tiny; opt263 FP8_ISSUER_FREE BIG NEW BEST 4.853 ms / 901.6 tok/s
+
+- opt258/259c (conn-post bundle: `04_proj_sq_combine` + `02_tail_argmax_fused_rebased` + `04_reset_post_chain_split_fill_rebased`): opt258 failed Triton compile in `_qv_tail_argmax_fused` (`offs` shape mismatch 128 vs 256 between branches); patch bug, rejected. opt259/259b failed `NameError: torch` in proj_fp8.py patch; after adding global `import torch` fix manually (not in patch), opt259c mean 4.9317 / median 4.9369 / 887.3 tok/s (slower +39 us vs opt238), rejected.
+- opt260 (conn-post-proj21 `04_proj_sq_combine.patch` alone + manual import torch, `DSV41_PROJ_SQ=1`, reuse r180): bit-exact spec (228 tokens), mean 4.8989 / median 4.9023 / 893.8 tok/s; slower, rejected.
+- opt261 (vfy-attn-dense21 `03_sa_tail_barrier_ctx.patch` fuzz-applied to HEAD with SA_SWAPAB, `-DDSV41_SA_TAIL_CLEAN=1`): nvcc compile fail (`SaTailCtxParam` alias placed wrongly by fuzz context); patch not cleanly rebased, skipped.
+- opt262/262b (vfy-moe-shared21 `02_moe_sgu_rows64.patch` + `03_engram_prewait.patch` + vfy-special21 `02_eg_spread_eglayers.patch`, `DSV41_MOE_SGU_ROWS64=1 DSV41_EG_PREWAIT=1 DSV41_ATTN_SPREAD_AFTER=1`, fresh cache r196): bit-exact spec + 8425 dump md5; opt262 mean 4.8862 / median 4.8898 / 896.2 tok/s, repeat opt262b mean 4.8898 / median 4.8983 / 895.5 tok/s; avg ~−5 us mean / ~−0.3 us median, tiny not committed (superseded by opt263).
+- **opt263/263b ACCEPTED (BIG NEW BEST)**: vfy-attn-gemm21 `02_fp8_issuer_free.patch` + EXTRA `-DFP8_ISSUER_FREE=1` on opt238 config (fresh cache r197):
+  - opt263: bit-exact spec ids/blocks identical + 8425 dump md5 all OK; mean **4.8487** / median **4.8547** / **901.7 tok/s**
+  - opt263b repeat cached: bit-exact spec + 8425 dump md5; mean **4.8575** / median **4.8551** / **901.4 tok/s**
+  - vs opt238/238b avg 4.8930 mean / 4.8943 median, 895.0 tok/s: mean avg **−39.9 us**, median avg **−39.4 us**, **+6.5 tok/s**; vs opt62 5.9416/737.5: **−1088 us, +164 tok/s**.
