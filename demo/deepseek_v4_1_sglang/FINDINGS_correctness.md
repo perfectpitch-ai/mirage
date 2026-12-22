@@ -29139,3 +29139,30 @@ argmax copy moved behind the verify graph replay). Promoted per the owner rule t
 **Why it could be wrong.** Single qualified B-only run; the draft median drop (-47 us) is a span shift from moving the
 copy node, so the block-median improvement (-25.8 us) is the meaningful number; exactness relies on the copy reading
 separately allocated `_gpu`, the side event ordering and the full/strict/8425 gates.
+
+### 13.ar.647 BARRIER_STRUCT negative on new VTD default (B-only 949.19 tok/s), default off
+
+**What was measured.** Existing default-off switch `DSV41_BARRIER_STRUCT` in `e2e_decode.py`: (1) the post graph no
+longer waits the draft-reset event (only the full `RESET_SIDE_EVENT` after it before `_early_draft_launch`); (3) barrier(2),
+generation bump, Engram 0xFF fills and barrier(3) are captured as one reset-graph replay. Re-gated and timed on new
+default `550c41d` (13.ar.643 Markov BF16 + 13.ar.646 VTD).
+
+**Correctness (`DSV41_BARRIER_STRUCT=1`).** Full `e2e40_fmlalink_er0hn3sg.onHsGn` rc=0: 560 IDs == serial prefix,
+424/650, 130 blocks, 8425/8425 dumps byte-identical; strict80 `e2e40_fmlalink_i0qyldhw.0MbkPb` 80/80 all-rank rc=0.
+
+**Timing (B-only, new board, empty board, no A, no repeat).** Reference default 550c41d: run
+`native_bonly_vtd_20261222T131054Z` 955.91 tok/s, block median 4.3873 ms, verify 3.8267 ms, draft 0.2469 ms.
+
+| Arm | tok/s | Block median | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: |
+| default 550c41d | 955.91 | 4.3873 ms | 3.8267 ms | 0.2469 ms |
+| plus DSV41_BARRIER_STRUCT=1 (`native_bonly_barrier_struct_20261222T132815Z`) | 949.19 | 4.3961 ms | 3.8243 ms | 0.3450 ms |
+
+tok/s -6.72 (-0.70 percent), block median +8.8 us, verify median -2.4 us, draft median +98.1 us (span shift). Earlier on
+the pre-VTD default 6bc09fb it measured 953.90 vs 953.22 (+0.07 percent, within noise). Negative on the current default:
+kept default off.
+
+**Verdict: default off (negative on 550c41d).**
+
+**Why it could be wrong.** Single B-only run vs default; the pre-VTD run was slightly positive, so interaction with VTD
+and/or timing noise may matter; block median moved only +8.8 us while the draft span shifted +98 us.
