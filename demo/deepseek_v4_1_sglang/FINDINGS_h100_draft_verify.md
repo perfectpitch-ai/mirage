@@ -879,3 +879,8 @@ Negative results in round 7:
   - MoE L39+LM head: 295.59 MB, 154.5 us -> 1.91 TB/s (85% / 57%)
   - Draft 6 stages total: 365.1 MB, 419 us -> 0.87 TB/s (39% / 26%)
   - Non-layer (device0): proj_split_ws_cb 65.6 us, reset_fill_chunks64 40.0 us, mk_tile_fused_bf16 20.7 us, pv_tail_fused3 18.6 us, pv_tail_prefetch 17.9 us, _prep 10.4 us.
+
+### Round 21 addendum 9: opt265-266 rejected
+
+- opt265 (conn-graph21 `03_d2v_handoff_single_stream.patch` + drf-markov21 `markov_fast_isolate.patch`, `DSV41_VERIFY_TAIL_PIN_DT=1 DSV41_MARKOV_FAST=1`, reuse r197): bit-exact spec (228 tokens), mean 4.8761 / median 4.8559 / 897.9 tok/s; no repeatable gain (worse mean), rejected.
+- opt266/266b (drf-moe21 `02_draft_head_xq_fuse.patch` + drf-markov21 `03_draft_head_bf16_logits_share.patch` + drf-attn21 `drf_attn21_03_rows64_wq_a.patch`, `DSV41_DRAFT_HEAD_XQ_FUSE=1 DSV41_DRAFT_HEAD_BF16_LOGITS=1 DSV41_DRAFT_FP8_ROWS64_NAMES=wq_a_part`, fresh cache r199): bit-exact spec + 8425 dump md5; opt266 mean 4.8478 / median 4.8445 / 903.4 tok/s, but repeat opt266b mean 4.8729 / median 4.8639 / 898.7 tok/s; not repeatable, rejected.
