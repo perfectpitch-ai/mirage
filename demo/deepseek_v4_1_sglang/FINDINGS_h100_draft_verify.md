@@ -774,3 +774,21 @@ Negative results in round 7:
   - opt216b repeat cached: bit-exact spec + 8425 dump md5, mean **5.2016** / median **5.1927** / **841.3 tok/s**, elapsed 0.1260s
   - vs opt203/203b avg 5.2888 mean / 5.2836 median, 828.0 tok/s: mean avg **−86.2 us**, median avg **−83.0 us**, **+13.5 tok/s**; vs opt62 5.9416/737.5: −739 us, +104 tok/s.
   - Removes ~51.8 MB/block weight-scale TMA bytes (16-B line read instead of replicated 512-B chunks).
+
+### Round 20 addendum: opt216-227 — WSCALE16 big win, module sharing HUGE win 4.997 ms / 876 tok/s
+
+- opt216/216b (fix-wscale-w13half20 `01_wscale16_fixed.patch`, `DSV41_WSCALE16=1`): bit-exact spec+8425 dumps, mean **5.2036 / 5.2016** avg 5.2026, median 5.2084 / 5.1927, **841.8 / 841.3 tok/s**; vs opt203 5.2888/828.0: −86 us, +13.5 tok/s. Committed 36ea4fd.
+- opt217 (W13_SCALE_HALF fixed + opt216): bit-exact spec, 5.1990/5.1987/842.6; tiny ~−3.6 us, not committed yet (manual host.cuh merge).
+- opt218 (head self L2 prefetch `HEAD_PF_OWN=6`): spec bit-exact, 5.2108/5.1976/840.7; tied, not adopted.
+- opt219 (dense20 rebased `01_fp8_sf_dedup_v2.patch`, `-DDSV41_FP8_SF_DEDUP=1`): bit-exact spec+8425 dumps, 5.1995/5.1937/842.2; tiny ~−3 us, not committed yet.
+- opt220 (fix-fp8-six20 rebased `FP8_SIX_ISSUER=1` v2): bit-exact spec, 5.2459/5.2473/835.2; slower +43 us, rejected.
+- opt221 (actually enabling `-DIT_CTAS=2` via EXTRA; prior DSV41_STATIC_FLAGS was overwritten by run_e2e): runtime `cudaErrorIllegalAddress`; 2-CTA topk path bug, not deployed (c3f6017 source remains default IT_CTAS=1).
+- opt222 (rebased FP8 rows64 KTS4 `DSV41_FP8_KTS4=1`): ran but spec_blocks/output_ids **False** (non-bit-exact), rejected.
+- opt223 (PDL front rescue + late front rescue + WQB_FIRST + ATTN_HC schedule passes): spec bit-exact, 5.7078/5.6952/768.1; much slower, rejected.
+- opt224 (HC_GATHER_SMEM + HC_SSQ_LDG + DHCP_EARLY_R on opt216): spec bit-exact, 5.1992/5.1962/842.6; tied/noise vs opt219, not adopted.
+- opt225 (verify tail fused + RESET_FILL_WARPS=8): spec bit-exact, 5.2186/5.1965/839.4; no gain, rejected.
+- opt226 (`cross-module20/share_modules_v2.patch`, `DSV41_SHARE_MODULES=1 DSV41_SHARE_KINDS=attn`): bit-exact spec+8425 dumps, 5.1839/5.1830/844.5; −18 us vs opt216.
+- **opt227/227b ACCEPTED (HUGE NEW BEST)**: same patch with `DSV41_SHARE_MODULES=1 DSV41_SHARE_KINDS=attn,moe` (per-layer host contexts share CUmodule for all identical layer.cu groups; 80 modules → 11 distinct kernels, ~13.7 MB/block code text saved):
+  - opt227: bit-exact spec + 8425 dumps, mean **4.9871** / median **4.9951** / **877.8 tok/s**, elapsed 0.1208s
+  - opt227b repeat cached r171: bit-exact spec, mean **5.0071** / median **4.9872** / **874.5 tok/s**, elapsed 0.1212s
+  - vs opt216/216b avg 5.2026 mean / 5.2006 median, 841.5 tok/s: mean avg **−205.5 us**, median avg **−209.4 us**, **+34.7 tok/s**; vs opt62 5.9416/737.5: **−945 us, +139 tok/s**.

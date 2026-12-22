@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import time
 
 import torch
@@ -84,25 +85,20 @@ TIMING = os.environ.get("DSV41_STATIC_TIMING", "0") != "0"
 def _timing_profile(name_prefix):
     return TIMING or (os.environ.get("DSV41_DRAFT_TIMING", "0") == "1" and str(name_prefix or "").startswith("mtp."))
 I1C_VARIANTS = tuple(os.environ.get("DSV41_I1C_VARIANTS", "full_r2,full_r1,reindex").split(","))   # (DSV41_I1C)
-# (11-20, default off) DSV41_SHARE_MODULES=1: same-kind layers share one kernel module. Each layer is otherwise a module of its
-# own (compile_static loads its own copy of the .so even from the build cache), so in situ every kernel's code comes from HBM.
-# With it, the first layer of a kind builds and loads its module as before; a later layer whose generated layer.cu, flags,
-# device and rank are the same loads nothing and takes that module and its node buffers; before a launch of the module after
-# another layer's, the layer rebinds all its graph tensors (static_host_rebind: the buffer slots read by pointer and the tensor
-# maps over them; a CUDA graph captures the arguments of its moment). The code is then fetched from HBM once a step and found in
-# L2 by the next layers of the kind (the weights stream with evict-first loads; docs/draft.md "Code fetch, measured"). The
-# per-SM launch numbers, both buffer sets and the exchange region follow the module's own launches, which the layers make in
-# turn. Not with the timing build or the in-situ samples (each reads its module's stamps).
+# (11-20; v2 round 20) DSV41_SHARE_MODULES=1: same-kind layers share one kernel module, each with its own host context.
+# Each layer is otherwise a module of its own (compile_static loads its own copy of the .so even from the build cache), so in
+# situ every kernel's code comes from HBM. With it, the first layer of a kind builds and loads its module as before; a later
+# layer whose generated layer.cu, flags, device and rank are the same does not build or load anything and instead adds a
+# host slot to that module (host.cuh g_gpu_slots[slot]: its own G, Maps, out/scratch buffers, resets, counters, gen state,
+# exchange region and argument bindings, built from this layer's own tensors exactly as a module of its own does). The
+# compiled kernel code and the static task table are shared (identical layer.cu / rank), so the code stays in L2 between the
+# layers of the kind. No buffer is aliased and no rebinding between layers is needed: the layers' launches pass their own
+# slot's G and Maps by value (eager launch_stream and CUDA-graph capture both bake that slot's arguments). Per-slot reset
+# export/state/fire preserve the per-layer reset plan exactly. Not with the timing build or the in-situ samples (each reads
+# its module's stamps).
 SHARE = os.environ.get("DSV41_SHARE_MODULES", "0") != "0"
-_SHARED = {}   # md5 of layer.cu, the flags, device, rank and GPU count -> [sk, bufs, info, w] of the first layer built with it
-# a graph tensor the module cannot rebind is one of its own buffers: a sharing layer reads the first layer's (aliased in its w);
-# only these may be such (anything else, e.g. a state tensor of the layer's own, is an error). y: with the in-kernel
-# all-reduce the sum's own buffer (written at its build address); with mHC SGLang takes the sublayer's end from hc_state, and y
-# only marks the output (_OUTS in the hook), so every layer of a group returning the first layer's y is the same. x_out: a
-# post that computes no next input (the last layer) reads and writes none
-SHARE_ALIAS = ("oa_q", "y", "x_out")
-# DSV41_STATIC_PROF with sharing (11-20): each layer its own per-SM stamps and start-barrier word, bound like a graph tensor
-# (host.cuh STATIC_STAMP_REBIND: "@stamps" / "@start_barrier"); dsv41_static_prof reads the layer's own (prof_stamps)
+_SHARED = {}   # md5 of layer.cu, the flags, device, rank and GPU count -> {"sk": first StaticKernel, "n": next slot}
+_SHARE_LOCK = threading.Lock()
 PROF_SHARE = SHARE and bool(os.environ.get("DSV41_STATIC_PROF"))
 
 
@@ -263,23 +259,38 @@ def _build_shared(build, *args, **kw):
                 schedules.append(json.load(f))
         h = hashlib.md5(static_schedule.generate_code(self, schedules, profile).encode())
         h.update(repr((list(extra_flags or []), int(device), rank, len(schedule_paths))).encode())
-        if _kind(build) not in SHARE_KINDS:   # no match possible: this layer builds and loads a module of its own
+        shareable = (_kind(build) in SHARE_KINDS and rank is not None and not defer and not profile
+                     and gpu_tensors is not None and exchange is not None
+                     and os.environ.get("STATIC_MAPS_PTR", "0") == "0")
+        if not shareable:   # no match possible: this layer builds and loads a module of its own
             _KIND_SEQ[0] += 1
             h.update(f":{_kind(build)}:{_KIND_SEQ[0]}".encode())
-        key.append(h.hexdigest())
-        if key[-1] in _SHARED:
-            raise _ShareHit(_SHARED[key[-1]])
-        return orig(self, schedule_paths, gpu_tensors, out_dir, extra_flags=extra_flags, profile=profile, device=device,
-                    rank=rank, exchange=exchange, defer=defer)
+        keyd = h.hexdigest()
+        if shareable:
+            with _SHARE_LOCK:
+                ent = _SHARED.get(keyd)
+                slot = None
+                if ent is not None:
+                    slot = ent["n"]
+                    if slot >= 128:
+                        raise RuntimeError("DSV41_SHARE_MODULES: more than 128 layers of one kind")
+                    ent["n"] = slot + 1
+                    sk0 = ent["sk"]
+            if slot is not None:   # this layer's own host context in the shared module (no build, no load, no aliasing)
+                return sk0.with_slot(slot, gpu_tensors, int(device), int(rank), exchange)
+        sk = orig(self, schedule_paths, gpu_tensors, out_dir, extra_flags=extra_flags, profile=profile, device=device,
+                  rank=rank, exchange=exchange, defer=defer)
+        if shareable:
+            with _SHARE_LOCK:
+                _SHARED.setdefault(keyd, {"sk": sk, "n": 1})
+        key.append(keyd)
+        return sk
 
     static_megakernel.StaticMegakernel.compile_static = compile_static
     try:
         sk, bufs, info = build(*args, **kw)
-    except _ShareHit as e:
-        return (*e.entry[:3], e.entry[3])
     finally:
         static_megakernel.StaticMegakernel.compile_static = orig
-    _SHARED[key[-1]] = [sk, bufs, info, None, 1]   # (w: set by the layer, _init_binds; next launch-state slot)
     return sk, bufs, info, None
 
 
@@ -428,84 +439,38 @@ class MhcMixin:
         host call per (name, tensor) inside host.cuh's maps. Skipping an unchanged one is exactly equivalent -- the
         binding is a slot's address, not a state machine -- and it is host time directly off the critical path: 40
         launches a step at ~18 us of Python each is what the GPU waits for (FINDINGS 12.53.3's 12 us p50 gap)."""
-        if self.binds.get(name) == ptr and (not SHARE or getattr(self.sk, "_owner", None) is self):
+        if self.binds.get(name) == ptr:
             return
         self.binds[name] = ptr
-        if not SHARE or getattr(self.sk, "_owner", None) is self:
-            self.sk.rebind(name, ptr)
+        self.sk.rebind(name, ptr)
 
     def _init_binds(self, w: dict, first: dict):
-        """(DSV41_SHARE_MODULES) this layer's bindings: every graph tensor of w that the module reads by pointer or through a
-        tensor map, rebound now (this layer holds the module from here on). first: the w of the layer that built the module
-        (None: this one built it, and whatever it cannot rebind is its own). In a sharing layer a tensor the module cannot
-        rebind is the first layer's (a node's output, kept at its build address, or unused): allowed for SHARE_ALIAS only,
-        and its w takes the first layer's tensor of that name (the one the module writes)."""
-        fixed = []
+        """(DSV41_SHARE_MODULES v2) this slot was initialised with this layer's own tensors, out buffers, maps and
+        exchange region, so every binding the module reads is already this layer's; only remember the addresses so _rb
+        skips unchanged rebinds. first is unused (no buffers are aliased between layers)."""
+        for bg in (self.bufs or []):
+            if isinstance(bg, dict):
+                for name, t in bg.items():
+                    if torch.is_tensor(t):
+                        self.binds[name] = t.data_ptr()
         for name, t in w.items():
-            if not torch.is_tensor(t):
-                continue
-            try:
-                self.sk.rebind(name, t.data_ptr())
+            if name not in self.binds and torch.is_tensor(t):
                 self.binds[name] = t.data_ptr()
-            except KeyError:
-                fixed.append(name)
-        # (13.ar.107) DSV41_SHARE_UNREAD=1: a name this module has no buffer slot and no tensor map for is not read by
-        # the generated code at all -- two layers reach the same source while their w differ in it -- so which layer's
-        # tensor is recorded cannot change a number, and it may alias like SHARE_ALIAS does. The probe rebinds each
-        # name to ITS OWN pointer, never a stand-in: static_host_rebind assigns s.tensors[name] before it knows whether
-        # a slot or a map reads the name, so probing with another tensor's address leaves the map build reading the
-        # wrong one (an earlier attempt did exactly that and moved 1232 of 1552 tensors).
-        unread = set()
-        if first is not None and os.environ.get("DSV41_SHARE_UNREAD", "0") != "0":
-            for n in fixed:
-                try:
-                    self.sk.rebind(n, w[n].data_ptr())
-                except KeyError:
-                    unread.add(n)
-        bad = [n for n in fixed if n not in SHARE_ALIAS and n not in unread] if first is not None else []
-        if bad:
-            raise RuntimeError(f"DSV41_SHARE_MODULES: {type(self).__name__} L{self.layer}: graph tensors the module cannot "
-                               f"rebind (a layer's own state or weights would be another layer's): {bad}")
-        entry = next((v for v in _SHARED.values() if v[0] is self.sk), None)
-        if entry is None:   # built on its own (DSV41_SHARE_KINDS): slot 0 is what every module starts on
-            self.gen_slot = 0
-            self.sk._owner = self
-            return
-        if first is not None:
-            for name in fixed:
-                w[name] = first[name]
-            # (13.ar.108) the module's launch number, arrival count and generation pointer are per layer: a shared
-            # module carries one copy a layer, and this layer takes its own. Without it `gen` advanced once per launch
-            # of the module -- ~5 times a step for the attention kinds -- so dbuf_par and egen differed between a layer
-            # and the layer it reads, and `g.arrive` outran `gen * gridDim.x` so the reset wait was skipped (1230 of
-            # 1552 tensors differed from the golden dump).
-            self.gen_slot = entry[4]
-            entry[4] += 1
-        else:
-            entry[3] = w
-            self.gen_slot = 0
-        self.sk.set_slot(self.gen_slot)
-        if PROF_SHARE:   # this layer's own stamps (the module's G points at the last launch's layer's)
+        if PROF_SHARE:   # this layer's own stamps and start-barrier word, bound like a graph tensor
             from mirage.mpk.static_harness import Harness
             lay = Harness(self.sk).layout
             dev = next(v.device for v in w.values() if torch.is_tensor(v))
             self.prof_stamps = torch.zeros(lay["num_sms"] * lay["num_stamps"], dtype=torch.int64, device=dev)
             self.prof_sb = torch.zeros(8, dtype=torch.int64, device=dev)
             for name, buf in (("@stamps", self.prof_stamps), ("@start_barrier", self.prof_sb)):
-                self.sk.rebind(name, buf.data_ptr())
-                self.binds[name] = buf.data_ptr()
-        self.sk._owner = self
+                self._rb(name, buf.data_ptr())
         if os.environ.get("DSV41_SHARE_LOG"):
-            print(f"[dsv41_static] {type(self).__name__} L{self.layer}: {'shares' if first is not None else 'built'} its module "
-                  f"({len(self.binds)} tensors bound, not rebindable: {fixed})", flush=True)
+            print(f"[dsv41_static] {type(self).__name__} L{self.layer}: slot {getattr(self.sk, 'slot', 0)} "
+                  f"({len(self.binds)} tensors bound)", flush=True)
 
     def _own(self):
-        """(DSV41_SHARE_MODULES) before a launch: when another layer holds the module, rebind every tensor of this layer."""
-        if SHARE and getattr(self.sk, "_owner", None) is not self:
-            for name, ptr in self.binds.items():
-                self.sk.rebind(name, ptr)
-            self.sk.set_slot(self.gen_slot)   # (13.ar.108) this layer's launch state, as its tensors are this layer's
-            self.sk._owner = self
+        """(DSV41_SHARE_MODULES v2) nothing to do: a layer's launch reads its own slot's G/Maps."""
+        return
 
     def bind_streams(self, R: torch.Tensor):
         """The streams of this step's n <= T rows (n < T, DSV41_STATIC_ROWS: read in place when R is the first rows of a
