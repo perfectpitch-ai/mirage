@@ -884,3 +884,13 @@ Negative results in round 7:
 
 - opt265 (conn-graph21 `03_d2v_handoff_single_stream.patch` + drf-markov21 `markov_fast_isolate.patch`, `DSV41_VERIFY_TAIL_PIN_DT=1 DSV41_MARKOV_FAST=1`, reuse r197): bit-exact spec (228 tokens), mean 4.8761 / median 4.8559 / 897.9 tok/s; no repeatable gain (worse mean), rejected.
 - opt266/266b (drf-moe21 `02_draft_head_xq_fuse.patch` + drf-markov21 `03_draft_head_bf16_logits_share.patch` + drf-attn21 `drf_attn21_03_rows64_wq_a.patch`, `DSV41_DRAFT_HEAD_XQ_FUSE=1 DSV41_DRAFT_HEAD_BF16_LOGITS=1 DSV41_DRAFT_FP8_ROWS64_NAMES=wq_a_part`, fresh cache r199): bit-exact spec + 8425 dump md5; opt266 mean 4.8478 / median 4.8445 / 903.4 tok/s, but repeat opt266b mean 4.8729 / median 4.8639 / 898.7 tok/s; not repeatable, rejected.
+
+### Round 21 closeout: unresolved / retry candidate list (current best opt263)
+
+Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.patch` + EXTRA `-DFP8_ISSUER_FREE=1`): mean 4.8487–4.8575 ms / median 4.8547–4.8551 ms / 901.4–901.7 tok/s, bit-exact spec + 8425 dump md5. FINDINGS HEAD `2f812f7`.
+
+- **Bug-blocked, worth fixing**: ASF128/XSF128 (`01_xsf128_compact_act_scale.patch`, `02_asf128_rebased.patch`) hang at warm step 0; MOE_WSF16 (`01_moe_wsf16.patch`) fast 4.8511 ms/928.6 tok/s but non-bit-exact (scale layout); RESET_SKIP_MAILBOX + HCP_REARM_MAILBOX hang at first verify; SA_TAIL_CLEAN (`03_sa_tail_barrier_ctx.patch`) conflicts/compile fail after fuzz; SA_PV_FAST/SA_DRY_TAIL_CLEAN need clean rebase on current sparse_attn; TAIL_ARGMAX_FUSED Triton `offs` shape compile bug; XSCALE8 compile fail `T` undefined; proj_sq_combine missing `import torch`; RESET_SPLIT_POST untested alone.
+- **Only bundled, not isolated**: opt262 (`MOE_SGU_ROWS64 + EG_PREWAIT + EG_SPREAD_EGLAYERS`, ~−5 us mean, unstable); opt266 (`DRAFT_HEAD_XQ_FUSE + BF16_LOGITS + DRAFT_ROWS64 wq_a`, first −10 us then repeat +15 us); opt265 (`VERIFY_TAIL_PIN_DT + MARKOV_FAST`, worse mean).
+- **Untested small items**: `02_proj_ws3_nt_cb`; `VALIDF4_UMAX` alone; `03_poll_pause_ns`; `03_iq_before_index_k_post_plan`; `01_scale_small_wins` (W13_SCALE_HALF); `head_l2_prefetch`/`head_late_full_prefetch`; `DRAFT_HEAD_PF_MB=24/32`; `it_sel_slim` (not recommended); smaller `MARKOV_L2_PERSIST_MB` carve-outs.
+- **Confirmed negative/do not repeat**: opt229–opt266 all rejected except opt235/238/263; see addenda 1–9.
+- **Bandwidth takeaway**: MoE already 80–85% of measured 2.25 TB/s HBM; attention 26–29% (0.59–0.65 TB/s) and draft ~39% (0.87 TB/s) are latency/issue/parallelism-bound. L2 prefetch/persisting does not help; raising attention BW needs higher task concurrency, less serial/issue cost (WGMMA/layout rewrite), or algorithmic changes (adaptive T / batched indexer).
