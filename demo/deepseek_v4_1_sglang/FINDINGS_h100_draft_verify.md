@@ -894,3 +894,7 @@ Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.
 - **Untested small items**: `02_proj_ws3_nt_cb`; `VALIDF4_UMAX` alone; `03_poll_pause_ns`; `03_iq_before_index_k_post_plan`; `01_scale_small_wins` (W13_SCALE_HALF); `head_l2_prefetch`/`head_late_full_prefetch`; `DRAFT_HEAD_PF_MB=24/32`; `it_sel_slim` (not recommended); smaller `MARKOV_L2_PERSIST_MB` carve-outs.
 - **Confirmed negative/do not repeat**: opt229–opt266 all rejected except opt235/238/263; see addenda 1–9.
 - **Bandwidth takeaway**: MoE already 80–85% of measured 2.25 TB/s HBM; attention 26–29% (0.59–0.65 TB/s) and draft ~39% (0.87 TB/s) are latency/issue/parallelism-bound. L2 prefetch/persisting does not help; raising attention BW needs higher task concurrency, less serial/issue cost (WGMMA/layout rewrite), or algorithmic changes (adaptive T / batched indexer).
+
+### Round 21 addendum 10: opt267 rejected
+
+- opt267 (conn-post-proj21 `02_proj_ws3_nt_cb.patch`, `DSV41_PROJ_FP8_NT=64`, reuse r197 on opt263 config): bit-exact spec (228 tokens), mean 4.8609 / median 4.8708 / 899.5 tok/s; slower than opt263b (4.8575/4.8551), rejected.
