@@ -3870,6 +3870,14 @@ _POST_SIDE_LATE = os.environ.get("DSV41_POST_SIDE_LATE", "1") == "1"
 # and stream order; the host bookkeeping that used to sit between the wake and cudaGraphLaunch now runs
 # under the replayed post graph. Disabled for audits, POSTN_DEV and HEAD_IN_POST.
 _POST_EARLY_LAUNCH = os.environ.get("DSV41_POST_EARLY_LAUNCH", "0") == "1"
+# DSV41_POST_HOT_LAUNCH=1 (default 0): replay the per-n post-verify graph inside _block_launch's
+# early branch immediately after the verify wait: compare the pinned argmax/draft-id numpy views,
+# write the pinned [P, k] pair and call graph.replay(), all before the .tolist() snapshots and the
+# loop's Python bookkeeping.  _eager3_post_verify then consumes the precomputed k (_EAGER3_POST_K)
+# and skips its own k loop / pin write / replay, while keeping the side-reset wait and the early
+# draft launch in the same order.  Same pin bytes, same per-n graph, same stream order; bit-exact.
+# Falls back to the normal path when the graph for k+1 is not captured yet or any guard fails.
+_POST_HOT_LAUNCH = os.environ.get("DSV41_POST_HOT_LAUNCH", "0") == "1"
 # DSV41_POST_SIDE_LATE_WAIT_MERGE (default 0): on the POST_SIDE_LATE path, skip the pre-post-graph
 # wait_event(RESET_SIDE_DRAFT_EVENT) and keep only the post-graph wait_event(RESET_SIDE_EVENT).
 # The side stream is FIFO: RESET_SIDE_EVENT is recorded after the target fill, which is queued after
@@ -6035,9 +6043,13 @@ if _GEN_N > 0:
             rank since), so the rendezvous can sit here, right after the verify graph. The loop's bookkeeping
             then runs under these. Returns k."""
             _t_post = _pt_t0()
-            _k = 0
-            while _k < len(_draft) and _out[_k] == _draft[_k]:
-                _k += 1
+            _pre_k = globals().pop("_EAGER3_POST_K", None)
+            if _pre_k is None:
+                _k = 0
+                while _k < len(_draft) and _out[_k] == _draft[_k]:
+                    _k += 1
+            else:
+                _k = int(_pre_k)
             _preq = bool(globals().pop("_POSTN_PREQUEUED", False))
             if _preq and _POSTN_AUDIT:
                 _pno = globals().get("_POSTN_OBJ")
@@ -6078,21 +6090,26 @@ if _GEN_N > 0:
                             _d.tables_shared = True
                         _post._ts_done = True
                 else:
-                    _g = _post.graphs.get(_k + 1)
-                    if _pn is not None and _g is not None:
-                        _pn[0] = _P
-                        _pn[1] = _k
-                        if not getattr(_post, "_ts_done", False):
-                            for _d in _post.drafts:
-                                _d.tables_shared = True
-                            _post._ts_done = True
-                        if getattr(_post, "_pin_precopy", False):
-                            _post._pin_copy_host()
-                        _g.replay()
+                    if _pre_k is not None:
+                        # DSV41_POST_HOT_LAUNCH: _block_launch already wrote the pin and replayed
+                        # this block's per-n graph (and set tables_shared) right after the wait.
+                        pass
                     else:
-                        _post.run(_k + 1, _P, _k)
-                        if _pn is not None:
-                            _post._ts_done = True
+                        _g = _post.graphs.get(_k + 1)
+                        if _pn is not None and _g is not None:
+                            _pn[0] = _P
+                            _pn[1] = _k
+                            if not getattr(_post, "_ts_done", False):
+                                for _d in _post.drafts:
+                                    _d.tables_shared = True
+                                _post._ts_done = True
+                            if getattr(_post, "_pin_precopy", False):
+                                _post._pin_copy_host()
+                            _g.replay()
+                        else:
+                            _post.run(_k + 1, _P, _k)
+                            if _pn is not None:
+                                _post._ts_done = True
                 if _side_rst:
                     if globals().get("_SIDE_MERGED_THIS"):
                         # DSV41_RESET_MERGE_FILL: the side stream's single barrier event (draft + target
@@ -6230,6 +6247,48 @@ if _GEN_N > 0:
                     if _a is None:
                         _a = _EAGER_ARGMAX[2].numpy()
                         globals()["_EAGER_ARGMAX_NP"] = _a
+                    if (_POST_HOT_LAUNCH and _EAGER3["on"] and not _EAGER3["audit"]
+                            and _SPEC_EARLY_DRAFT and not _HEAD_IN_POST["on"] and not _POSTN_DEV
+                            and _DEV_CHAIN and _DEV_CHAIN_ON and _EAGER_GRAPHS_DRAFT and _side_ok
+                            and globals().get("_DEV_CHAIN_OBJ") is not None
+                            and os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1") == "-1"
+                            and os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") != "1"
+                            and not os.environ.get("DSV41_E2E_DUMPS")):
+                        _hc = globals().get("_POST_SIDE_CHAIN")
+                        if _hc is None:
+                            _hc = _get_device_chain(globals().get("_VERIFY_PREP_GRAPH"))
+                            globals()["_POST_SIDE_CHAIN"] = _hc
+                        _hpost = _hc.post
+                        _hvd = globals().get("_PIN_DT_NP")
+                        if _hvd is None:
+                            _hvd = globals()["_DEV_CHAIN_OBJ"].pre.pin_dt.numpy()
+                            globals()["_PIN_DT_NP"] = _hvd
+                        _hk = 0
+                        _hnd = int(_hvd.shape[0])
+                        while _hk < _hnd and int(_a[_hk]) == int(_hvd[_hk]):
+                            _hk += 1
+                        _hg = _hpost.graphs.get(_hk + 1)
+                        _hpn = getattr(_hpost, "pin_np", None)
+                        if _hpn is None and _hpost.pin is not None:
+                            _hpn = _hpost.pin.numpy()
+                            _hpost.pin_np = _hpn
+                        if _hg is not None and _hpn is not None:
+                            _hpost.precomputed = _DEV_CHAIN_ON
+                            _hpn[0] = _P
+                            _hpn[1] = _hk
+                            if not getattr(_hpost, "_ts_done", False):
+                                for _hd in _hpost.drafts:
+                                    _hd.tables_shared = True
+                                _hpost._ts_done = True
+                            if getattr(_hpost, "_pin_precopy", False):
+                                _hpost._pin_copy_host()
+                            _hg.replay()
+                            # Snapshot the host views now that the post graph is queued: the early
+                            # draft launch later overwrites pin_dt and the argmax buffer.
+                            _hout = _a.tolist()
+                            globals()["_EAGER3_PRE_VD"] = _hvd.tolist()
+                            globals()["_EAGER3_POST_K"] = _hk
+                            return _hout
                     if (_POST_EARLY_LAUNCH and _EAGER3["on"] and not _EAGER3["audit"]
                             and _SPEC_EARLY_DRAFT and not _HEAD_IN_POST["on"] and not _POSTN_DEV
                             and _DEV_CHAIN and _EAGER_GRAPHS_DRAFT

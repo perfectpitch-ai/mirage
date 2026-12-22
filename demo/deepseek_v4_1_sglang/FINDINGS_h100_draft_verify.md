@@ -966,3 +966,9 @@ Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.
 - opt300 (r23-sass-micro23 `05_stack_all.patch` = key2 PRMT + SA_DIV8 + IS_ROW_LDS128 + E8M0_MUL, fresh r229): bit-exact spec (228), mean 4.8402 / median 4.8368 / 904.5 tok/s; tie/no clear gain vs opt296 (4.8398/4.8409/904.55), not committed.
 - opt301 (r23-moe-gap23 `01_routed_ring_opts_clean.patch` + `-DSWIGLU_DECOUPLE=1 -DSWIGLU_W2_ALIGN_LOADER=1`, fresh r230; patch 03 prefetch failed to apply due opt296 swiglu context): runtime CUDA unspecified launch failure at block launch, rejected/bug.
 - opt302 (r23-attn-dataflow23 `01_sa_pv_swapab_fast` + `02_sa_tail_fac` + `05_sa_expf_identity` + `04_woa_fused_swa`, `DSV41_WOA_FUSED_SWA=1` + flags, fresh r231): bit-exact spec (228), mean 4.8639 / median 4.8600 / 900.2 tok/s; slower +25 us, rejected.
+
+### Round 23 addendum 4: opt303 POST_HOT_LAUNCH small repeatable NEW BEST 4.838 ms / 905.0 tok/s
+
+- opt303/303b (r23-graph-host23 `01_post_hot_launch_rebased.patch`, `DSV41_POST_HOT_LAUNCH=1` on opt296 config, reuse r225): replays per-n post graph immediately after verify wait before .tolist snapshots; bit-exact spec ids/blocks + 8425 dump md5.
+  - opt303 mean 4.8384 / median 4.8308 / 904.8 tok/s; repeat opt303b mean 4.8379 / median 4.8369 / 905.0 tok/s
+  - vs opt296/296b avg 4.8398 mean / 4.8409 median / 904.55 tok/s: mean avg −1.7 us, median avg −7.1 us, +0.35 tok/s. Small repeatable bit-exact win; accepted.
