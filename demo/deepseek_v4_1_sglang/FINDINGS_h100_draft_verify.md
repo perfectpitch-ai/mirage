@@ -849,3 +849,10 @@ Negative results in round 7:
 - opt251 (vfy-attn-index21 `01_fix_itctas2_histogram.patch` + `02_itctas2_warphist_csrc.patch`, EXTRA `-DIT_CTAS=2`, fresh cache r192): clean run/bit-exact spec (228 tokens) after histogram fix, mean 4.9624 / median 4.9574 / 881.5 tok/s; +69 us slower than IT_CTAS=1, rejected (2-CTA path remains not deployed).
 - opt252 (vfy-special21 `01_eg_adaptive_dry.patch` header hunk only + EXTRA `-DDSV41_EG_ADAPTIVE_DRY`, fresh cache r193): bit-exact spec (228 tokens), mean 4.8951 / median 4.8934 / 894.4 tok/s; tied, rejected.
 - opt253 (drf-tail21 `04_draft_prep_load_hoist.patch`, `DSV41_DRAFT_PREP_HOIST=1`, reuse r180): bit-exact spec (228 tokens), mean 4.9064 / median 4.8956 / 892.5 tok/s; slower/tied, rejected.
+
+### Round 21 addendum 6: opt254-257 rejected (no repeatable gain over opt238)
+
+- opt254 (conn-post-proj21 `03_proj_sqmean.patch`, `DSV41_PROJ_SQMEAN=1`, reuse r180): bit-exact spec (228 tokens), mean 4.9146 / median 4.8982 / 891.0 tok/s; slower/neutral, rejected.
+- opt255 (drf-tail21 `02_tail_fp8_hw.patch`, `DSV41_TAIL_FP8_HW=1`, reuse r180): bit-exact spec (228 tokens), mean 4.9120 / median 4.8984 / 891.4 tok/s; slower, rejected.
+- opt256 (drf-tail21 `03_tail_prefetch_early_sets.patch`, `DSV41_TAIL_PREFETCH_EARLY=1`, reuse r180): bit-exact spec (228 tokens), mean 4.9155 / median 4.9028 / 890.6 tok/s; slower, rejected.
+- opt257/257b (module-sharing-follow21 `01_share_kv_cap_reuse_unify.patch`, `DSV41_SHARE_KV_CAP=1`, fresh cache r194): bit-exact spec + 8425 dump md5; opt257 mean 4.8913 / median 4.8797 / 895.3 tok/s but repeat opt257b mean 4.9021 / median 4.9088 / 893.1 tok/s (slower than opt238 4.8930/4.8943/895.0); no repeatable gain, rejected.
