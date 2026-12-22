@@ -867,3 +867,15 @@ Negative results in round 7:
   - opt263: bit-exact spec ids/blocks identical + 8425 dump md5 all OK; mean **4.8487** / median **4.8547** / **901.7 tok/s**
   - opt263b repeat cached: bit-exact spec + 8425 dump md5; mean **4.8575** / median **4.8551** / **901.4 tok/s**
   - vs opt238/238b avg 4.8930 mean / 4.8943 median, 895.0 tok/s: mean avg **−39.9 us**, median avg **−39.4 us**, **+6.5 tok/s**; vs opt62 5.9416/737.5: **−1088 us, +164 tok/s**.
+
+### Round 21 addendum 8: opt264 XSCALE8 patch compile fail; current module bandwidth audit (opt263 nsys)
+
+- opt264 (vfy-attn-dense21 `02_fp8_xscale8.patch`, `DSV41_XSCALE8=1`, fresh cache r198): nvcc compile fail in gemm_fp8_tile.cuh(61) `identifier "T" is undefined` (patch references T outside template scope); not adopted.
+- Fresh nsys profile of current opt263 config (`/tmp/opt263.sqlite`, 8-block capture, device0 median per layer position) + current byte model (opt227/238 config, WSCALE16/HOP_MOE_TRIM included):
+  - Dense/reuse attention (32): 33.71 MB, 51.8 us -> 0.65 TB/s (29% of measured 2.25 TB/s, 19% of 3.35 peak)
+  - Indexer/full attention (8): 54.67 MB, 92.3 us -> 0.59 TB/s (26% / 18%)
+  - Attention weighted: 37.9 MB, 59.9 us -> 0.63 TB/s (28% / 19%)
+  - MoE typical (39): 119.57 MB, 66.5 us -> 1.80 TB/s (80% / 54%)
+  - MoE L39+LM head: 295.59 MB, 154.5 us -> 1.91 TB/s (85% / 57%)
+  - Draft 6 stages total: 365.1 MB, 419 us -> 0.87 TB/s (39% / 26%)
+  - Non-layer (device0): proj_split_ws_cb 65.6 us, reset_fill_chunks64 40.0 us, mk_tile_fused_bf16 20.7 us, pv_tail_fused3 18.6 us, pv_tail_prefetch 17.9 us, _prep 10.4 us.
