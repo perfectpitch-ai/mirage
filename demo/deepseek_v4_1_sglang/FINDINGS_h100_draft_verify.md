@@ -941,3 +941,11 @@ Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.
 - opt289 (b1-sched22 `01_b1_sched22_restricted_passes.patch`, only `DSV41_STATIC_PLAN_DENSE_WQB_KV=1`, fresh r219): bit-exact spec (228), mean 4.8895 / median 4.8891 / 895.6 tok/s; +41 us slower, rejected.
 - opt290 (b1-wgmma22 fixed `01_wgmma_fp8_tile_v2.patch` + `-DDSV41_WGMMA_FP8=1`, fresh r220): no NaN now (sfb FP8_XSF_B stride fixed), but non-bit-exact (emitted 234 vs 228 tokens) and slower mean 4.926 / median 4.9296 / 897.2 tok/s; rejected (WGMMA numeric order differs from mma.sync e4m3 path; also ptxas C7510 serialization risk).
 - Round22 closeout: all 14 agents completed; only repeatable bit-exact gains accepted were opt268 XSF128 fixed (24dc982), opt275 sparse tail clean bundle (45300ee); all other round22 candidates either slower, non-bit-exact, compile/runtime failed, or non-repeatable; best remains **opt275** mean 4.8470–4.8484 ms / median 4.8446–4.8447 / 903.2–903.5 tok/s, bit-exact.
+
+### Round 23 addendum 1: opt291 GT_ISSUER_FREE small repeatable NEW BEST 4.842 ms / 904 tok/s
+
+- r23-wgmma-golden23: confirmed WGMMA v2 non-bit-exact is intrinsic (`QGMMA.64x8x32.F32.E4M3.E4M3` internal K32 reduction tree differs from emulated 2x HMMA.16816 k16 pair; no scale folding hardware); also opt290 slower due ptxas C7510 full-drain serialization (`WARPGROUP.DEPBAR.LE gsb0,0x0` after every QGMMA, not spills, REG254/STACK32); no practical bit-exact WGMMA variant. Proposed GT_ISSUER_FREE mirroring FP8_ISSUER_FREE for gemm_tile.
+- **opt291/291b (b1-wgmma-golden23 `01_gt_issuer_free.patch` + EXTRA `-DGT_ISSUER_FREE=1` on opt275 config, fresh cache r221)**:
+  - opt291: bit-exact spec ids/blocks + 8425 dump md5 all OK; mean **4.8446** / median **4.8413** / **903.8 tok/s**
+  - opt291b repeat cached: bit-exact spec + 8425 dump md5; mean **4.8399** / median **4.8415** / **904.5 tok/s**
+  - vs opt275/275b avg 4.8477 mean / 4.8447 median / 903.35 tok/s: mean avg −5.5 us, median avg −3.3 us, +0.8 tok/s. Small repeatable bit-exact win; accepted.

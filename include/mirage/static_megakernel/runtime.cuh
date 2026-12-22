@@ -1732,6 +1732,19 @@ __device__ __forceinline__ void prefetch_tmap(void const *m) {
 // kind 0 job: gemm_tile; the stages with s % 2 == iss). Both issuers wait on
 // EVERY stage in order (parity rule). TMEM columns: acc = tb + T a + 4 T iss
 // (T fp32 each: ticks 0..3 of issuer 0, then of issuer 1, 8 T columns in all).
+#ifndef GT_ISSUER_FREE
+// (round23, default off) STATIC_HOPPER gemm_tile: the two issuer warps own
+// alternate ring stages (stage s: parity s & 1). Under SMAX = 4 every slot is
+// filled and released for one parity at a time, so the non-owning warp need
+// not wait on `full` or arrive on `empty` for the other parity's stages (its
+// tight try_wait spin otherwise shares an SMSP with the epilogue). The owning
+// warp makes the ring's two `empty` arrivals itself after its reads, exactly
+// as gemm_fp8_tile's FP8_ISSUER_FREE does for its two M-half warps. Same
+// stages, ldmatrix/MMA order, accumulator stores and acc_full protocol;
+// bit-exact. (ROWS = 128 and 64, and every STATIC_HOPPER gemm_tile mode use
+// the same issue_job; the non-Hopper path is untouched.)
+#define GT_ISSUER_FREE 0
+#endif
 // timing build: *stamp = when the job's first stage has landed
 template <int ROWS = 128>
 __device__ __forceinline__ int issue_job(TileJob const &j,
@@ -1758,6 +1771,16 @@ __device__ __forceinline__ int issue_job(TileJob const &j,
   for (int s = 0; s < j.nst; s++, g++) {
     bool const mine = (s & 1) == iss;
     int const st = g % SMAX;
+#if GT_ISSUER_FREE
+    if (!mine) { // the other parity's stage: nothing to read or signal
+#ifdef STATIC_TIMING_BUILD
+      STAGE_STAMP(s == 0)
+#endif
+      continue;
+    }
+    mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
+    STAGE_STAMP(s == 0)
+#else
     mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
     STAGE_STAMP(s == 0)
     if (!mine) {
@@ -1767,6 +1790,7 @@ __device__ __forceinline__ int issue_job(TileJob const &j,
       }
       continue;
     }
+#endif
     uint32_t const wst = base + st * FSTAGE, ast = base + st * FSTAGE + W_STAGE;
     // (attn-sass 01b) fully unroll at/k with the ldmatrix loads: one 128x128
     // bf16 stage is ~72 LDSM + 64 HMMA + address (the m offsets are immediate);
@@ -1791,8 +1815,13 @@ __device__ __forceinline__ int issue_job(TileJob const &j,
     }
     __syncwarp();
     if (lane == 0) {
+#if GT_ISSUER_FREE
+      mbar_arrive(empty0 + 8 * st); // `empty` count 2: both arrivals from the
+      mbar_arrive(empty0 + 8 * st); // owning warp (the other parity never reads)
+#else
       mbar_arrive(empty0 + 8 * st); // `empty` count 2: this issuer's MMAs
                                     // done + the other issuer's arrive
+#endif
     }
   }
   hop_store_acc<MT>(base, iss, a, acc);
