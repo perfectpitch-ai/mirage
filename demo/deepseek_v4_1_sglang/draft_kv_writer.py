@@ -66,6 +66,11 @@ class DraftKvWriter:
         flags = ['-DSTATIC_RESET_IN_KERNEL', '-DKVP_LOC_FROM_POS=0']
         if os.environ.get("DSV41_WSCALE16", "0") == "1":   # (DSV41_WSCALE16) the wkv weight-scale map sf16
             flags.append("-DDSV41_WSCALE16=1")
+        # (DSV41_XSF128) this module is built outside dsv41_static_layer's flag helper: its kernel must get
+        # the same activation-scale layout macro as the sf128 map static_megakernel.py picks for T <= 8,
+        # or its mbarrier.tx count disagrees with the TMA box (hang; not bit-exact).
+        if os.environ.get("DSV41_XSF128", "0") == "1" and self.T <= 8:
+            flags.append("-DFP8_XSF128=1")
         # e2e_decode adds -DFP8_PREFETCH_LATE=2 to DSV41_STATIC_FLAGS (gemm_fp8_tile's later stages' L2
         # prefetches issued by the idle epilogue warps); the stage.flags copy below keeps only -DSTATIC_* and
         # so dropped it. Same boxes / same cache hint / no change to loads or arithmetic (bit-exact).
@@ -202,6 +207,11 @@ class FusedDraftKvWriter:
         flags = ["-DSTATIC_RESET_IN_KERNEL", "-DKVP_LOC_FROM_POS=0"]
         if os.environ.get("DSV41_WSCALE16", "0") == "1":   # (DSV41_WSCALE16) the wkv weight-scale map sf16
             flags.append("-DDSV41_WSCALE16=1")
+        # (DSV41_XSF128) this module is built outside dsv41_static_layer's flag helper: its kernel must get
+        # the same activation-scale layout macro as the sf128 map static_megakernel.py picks for T <= 8,
+        # or its mbarrier.tx count disagrees with the TMA box (hang; not bit-exact).
+        if os.environ.get("DSV41_XSF128", "0") == "1" and self.T <= 8:
+            flags.append("-DFP8_XSF128=1")
         _wpl = os.environ.get("DSV41_DRAFT_KV_WRITER_PREFETCH_LATE", "2").strip()
         if _wpl and _wpl != "0":
             flags.append(f"-DFP8_PREFETCH_LATE={_wpl}")

@@ -44,6 +44,19 @@
 #if DSV41_WSCALE16 && !STATIC_HOPPER
 #error "DSV41_WSCALE16 requires STATIC_HOPPER"
 #endif
+// (DSV41_XSF128 / -DFP8_XSF128=1) the activation (x_q) scale chunks are read
+// through the sf128 map (host.cuh): one stage's two 512-B chunks are staged as
+// their first 128 B only (lines 0..7 = the TW = 8 token scale lines the issuer
+// reads: sfb + 16*(2 tig) and +16*(2 tig + 1), tig < 4), a 256-B TMA box
+// instead of 1024 B; staged 128 B apart (128-B aligned destination). Same
+// bytes at the same line offsets in shared memory; bit-exact. Requires the
+// T <= 8 Hopper build (TW = 8), and the matching sf128 map (DSV41_XSF128=1).
+#ifndef FP8_XSF128
+#define FP8_XSF128 0
+#endif
+#if FP8_XSF128 && !STATIC_HOPPER
+#error "FP8_XSF128 requires STATIC_HOPPER"
+#endif
 
 namespace static_mk {
 
@@ -59,6 +72,10 @@ static_assert(FP8_WSF_STAGE >= 2 * FP8_WSF_B && FP8_WSF_STAGE <= 2 * SF_CHUNK &&
                   FP8_WSF_STAGE % 128 == 0 && OFF_WSF % 128 == 0,
               "gemm_fp8_tile: the weight-scale slots fit the ring region and are "
               "128-B aligned for TMA");
+// (FP8_XSF128) bytes per activation scale chunk in the map box / shared slot
+// and the two-chunk stage stride; the historical 512-B chunks otherwise
+constexpr int FP8_XSF_B = FP8_XSF128 ? 128 : SF_CHUNK;
+constexpr int FP8_XSF_STAGE = 2 * FP8_XSF_B;
 
 // A stage (ring slot st, its 2 K tiles at = 0, 1):
 //   base + st FSTAGE + 16 KB at            the weight tile: 128 rows x 128 B
@@ -73,9 +90,13 @@ static_assert(FP8_WSF_STAGE >= 2 * FP8_WSF_B && FP8_WSF_STAGE <= 2 * SF_CHUNK &&
 // one SM the two never overlap in time (each starts behind a __syncthreads,
 // which the other's epilogue reaches only after its last MMAs are done).
 constexpr int OFF_XSF = RING_BYTES; // SMAX x 2 activation scale chunks
-constexpr int FP8_SMEM = OFF_XSF + SMAX * 2 * SF_CHUNK;
+constexpr int FP8_SMEM = OFF_XSF + SMAX * FP8_XSF_STAGE;
+static_assert(!FP8_XSF128 || (TW <= 8 && FP8_XSF_STAGE % 128 == 0 &&
+                              OFF_XSF % 128 == 0),
+              "gemm_fp8_tile: FP8_XSF128 is the TW = 8 Hopper build and its "
+              "stage slots must be 128-B aligned for TMA");
 constexpr uint32_t FP8_STAGE_TX =
-    2 * (16384 + FP8_WSF_B + TW * 128 + SF_CHUNK); // the bytes of one stage
+    2 * (16384 + FP8_WSF_B + TW * 128 + FP8_XSF_B); // the bytes of one stage
 constexpr uint32_t FP8_W_TX =
     2 * (16384 + FP8_WSF_B); // a stage's weight bytes alone (x_q made in the
                             // task: fused act_quant, fp8_fused_act)
@@ -83,7 +104,7 @@ constexpr uint32_t FP8_W_TX =
 // box is {128 B, ROWS, 2 K tiles}; the scale and activation boxes do not change
 template <int ROWS_>
 __host__ __device__ constexpr uint32_t fp8_stage_tx() {
-  return 2 * ((uint32_t)ROWS_ * 128u + FP8_WSF_B + TW * 128u + SF_CHUNK);
+  return 2 * ((uint32_t)ROWS_ * 128u + FP8_WSF_B + TW * 128u + FP8_XSF_B);
 }
 template <int ROWS_>
 __host__ __device__ constexpr uint32_t fp8_w_tx() {
@@ -308,7 +329,7 @@ __device__ __forceinline__ void
          EVICT_LAST);
     tma3(j.asf,
          full,
-         base + OFF_XSF + st_ * 2 * SF_CHUNK,
+         base + OFF_XSF + st_ * FP8_XSF_STAGE,
          0,
          0,
          j.akt + kt,
@@ -480,7 +501,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
       uint32_t const sfa =
           base + OFF_WSF + st * FP8_WSF_STAGE + at * FP8_WSF_B +
           (uint32_t)(4 * (sh * (ROWS / 32) + mh * (ROWS / 64)));
-      uint32_t const sfb = base + OFF_XSF + c * SF_CHUNK;
+      uint32_t const sfb = base + OFF_XSF + c * FP8_XSF_B;
       // the thread's two output columns (tokens) 2 tig, 2 tig + 1: their 4
       // scale bytes (K 32 groups 0..3) at byte 16 col + j
       uint32_t const sb0w = hop_ld_u32(sfb + 16u * (2 * tig));
@@ -1287,8 +1308,20 @@ __device__ __noinline__ void
         "r"(q0),
         "r"(q1)
         : "memory");
-    uint32_t const chunk = base + OFF_XSF + (2 * st + (kk & 1)) * SF_CHUNK;
+    uint32_t const chunk = base + OFF_XSF + (2 * st + (kk & 1)) * FP8_XSF_B;
     if constexpr (T == 1) {
+#if FP8_XSF128
+      // only lines 0..7 are staged (the sf128 map's 128-B chunk prefix)
+      if (jl < 8) {
+        asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};" ::"r"(
+                         chunk + jl * 16),
+                     "r"(jl == 0 ? s4 : 0u),
+                     "r"(0u),
+                     "r"(0u),
+                     "r"(0u)
+                     : "memory");
+      }
+#else
       // B=1 decode fastpath: scale writes always target row 0.
       if (jl < XQ_LINES) {
         asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};" ::"r"(
@@ -1304,8 +1337,9 @@ __device__ __noinline__ void
                            "r"(chunk + (jl + 16) * 16), "r"(0u) : "memory");
         }
       }
+#endif
     } else if constexpr (TW <= 32) {
-      if (jl < XQ_LINES && t + T * jl < 32) { // T=6: partial final scale-line stripe
+      if (jl < XQ_LINES && t + T * jl < (FP8_XSF128 ? 8 : 32)) { // T=6: partial final scale-line stripe
         asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};" ::"r"(
                          chunk + (t + T * jl) * 16),
                      "r"(jl == 0 ? s4 : 0u),
@@ -1338,16 +1372,16 @@ __device__ __noinline__ void
 // this job's loader fills slots g0 .. g0 + nst - 1 only, and 2 nst <= SMAX
 __device__ __forceinline__ void
     fp8_fused_copy(uint32_t base, int gp, int g0, int nst) {
-  constexpr int TU = 16 * TW, SU = TU + 64; // (TW = 8: 128, 192)
+  constexpr int TU = 16 * TW, SU = TU + (FP8_XSF128 ? 16 : 64); // (TW = 8: 128; 144 / 192)
   for (int k = threadIdx.x; k < nst * SU; k += 256) {
     int const s = k / SU, r = k - s * SU, a = (gp + s) % SMAX,
               b = (g0 + s) % SMAX; // per stage: 2 tiles (16 TW x 16 B), then
-                                   // 2 scale chunks (64 x 16 B)
+                                   // 2 scale chunks (16 / 64 x 16 B)
     uint32_t const src = r < TU ? base + a * FSTAGE + W_STAGE + 16 * r
-                                : base + OFF_XSF + 2 * a * SF_CHUNK +
+                                : base + OFF_XSF + 2 * a * FP8_XSF_B +
                                       16 * (r - TU),
                    dst = r < TU ? base + b * FSTAGE + W_STAGE + 16 * r
-                                : base + OFF_XSF + 2 * b * SF_CHUNK +
+                                : base + OFF_XSF + 2 * b * FP8_XSF_B +
                                       16 * (r - TU);
     uint32_t w0, w1, w2, w3;
     asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
@@ -2050,17 +2084,28 @@ __device__ GF8_RUN_INLINE void run_gemm_fp8_tile(Maps const &maps,
                            (r >> 3) * 128 +
                            (((r & 7) ^ (TW == 8 ? (r >> 3) : ((r >> 3) & 7)))
                             << 4)
-                     : L.base + OFF_XSF + (2 * st + at) * SF_CHUNK +
+                     : L.base + OFF_XSF + (2 * st + at) * FP8_XSF_B +
                            16 * (r - TC);
           unsigned char *const dst =
               r < TC
                   ? tap + (size_t)(r >> 3) * K + kb * 128 + 16 * (r & 7)
                   : tap + (size_t)T * K + (size_t)kb * SF_CHUNK + 16 * (r - TC);
           uint4 v;
-          asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
-                       : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                       : "r"(src)
-                       : "memory");
+          if constexpr (FP8_XSF128) {
+            if (r >= TC + 8) {
+              v = make_uint4(0u, 0u, 0u, 0u); // lines 8..31 are not staged
+            } else {
+              asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
+                           : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                           : "r"(src)
+                           : "memory");
+            }
+          } else {
+            asm volatile("ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "r"(src)
+                         : "memory");
+          }
           *reinterpret_cast<uint4 *>(dst) = v;
         }
       }

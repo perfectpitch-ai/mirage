@@ -898,3 +898,10 @@ Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.
 ### Round 21 addendum 10: opt267 rejected
 
 - opt267 (conn-post-proj21 `02_proj_ws3_nt_cb.patch`, `DSV41_PROJ_FP8_NT=64`, reuse r197 on opt263 config): bit-exact spec (228 tokens), mean 4.8609 / median 4.8708 / 899.5 tok/s; slower than opt263b (4.8575/4.8551), rejected.
+
+### Round 22 addendum 1: opt268 XSF128 fixed — small repeatable NEW BEST 4.849 ms / 903 tok/s
+
+- Root cause found by b1-asf128fix22 agent: warm-step-0 hang was in fused draft-KV-writer module flag mismatch (writer `layer.cu.argv` lacked `-DFP8_XSF128=1` while maps selected sf128; mbarrier tx undercount by 768 B/stage). Fixed patch `01_xsf128_compact_act_scale_fixed.patch` adds `-DFP8_XSF128=1` to DraftKvWriter/FusedDraftKvWriter and gates `_wsf16_flag` T<=8.
+- opt268 (opt263 config + fixed XSF128 patch + `DSV41_XSF128=1`, fresh cache r200): bit-exact spec ids/blocks + 8425 dump md5 all OK; mean **4.8486** / median **4.8524** / **903.1 tok/s**
+- opt268b repeat cached: bit-exact spec + 8425 dump md5; mean **4.8492** / median **4.8479** / **902.8 tok/s**
+- vs opt263/263b avg mean 4.8531 / median 4.8549 / 901.55 tok/s: mean avg −4.2 us, median avg −4.7 us, +1.4 tok/s. Small but repeatable and bit-exact; accepted. ASF128 fixed patch (`02_asf128_rebased_fixed.patch`) remains mutually exclusive and untested.

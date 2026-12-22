@@ -790,9 +790,12 @@ def set_launch_stream() -> None:
 
 
 def _wsf16_flag(flags: list) -> None:
-    """(DSV41_WSCALE16) the weight-scale TMA map sf16 and the matching kernel reader (gemm_fp8_tile.cuh)."""
+    """(DSV41_WSCALE16 / DSV41_XSF128) the scale TMA maps (sf16 / sf128) and the matching kernel readers
+    (gemm_fp8_tile.cuh)."""
     if os.environ.get("DSV41_WSCALE16", "0") == "1" and "-DDSV41_WSCALE16=1" not in flags:
         flags.append("-DDSV41_WSCALE16=1")
+    if os.environ.get("DSV41_XSF128", "0") == "1" and T <= 8 and "-DFP8_XSF128=1" not in flags:
+        flags.append("-DFP8_XSF128=1")
 
 
 def tpb_flag(flags: list, tp: int, pdl: bool, what: str) -> None:

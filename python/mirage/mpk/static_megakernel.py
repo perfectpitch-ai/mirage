@@ -1015,7 +1015,10 @@ class StaticMegakernel(PersistentKernel):
                 raise ValueError("gemm_fp8_tile_layer: DSV41_WSCALE16 excludes warp_mxfp8")
             map_slots = [wmap, self._map(wsf_kind, ("t", weight_scales), ((N // 128) * (K // 128), 2))]
             if not fused:
-                map_slots += [self._map("act8kt", ("t", input), (KA, T, 2)), self._map("sf", ("b", p.info["buf"], T * KA), (KA // 128, 2))]
+                # (DSV41_XSF128) Hopper T <= 8 build: the activation scale map reads only the
+                # first 128 B (lines 0..7) of each 512-B scale chunk (host.cuh map_sf128)
+                xsf_kind = "sf128" if (os.environ.get("DSV41_XSF128", "0") == "1" and T <= 8) else "sf"
+                map_slots += [self._map("act8kt", ("t", input), (KA, T, 2)), self._map(xsf_kind, ("b", p.info["buf"], T * KA), (KA // 128, 2))]
         # the scales: grid x cuts their row blocks; grid y not (its unit of 256 columns does not cut K / 128 chunks), and as a
         # graph input they have no producer to wait for. x_q: a task waits for all of its producer's tasks (its counter), so
         # that it depends on all of them (x_q whole); fused: on the K parts of its own K slice (polled)
