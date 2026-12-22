@@ -795,3 +795,11 @@ Negative results in round 7:
 
 - opt227_s80 (final opt227 config, SPEC=80 cached r171): emitted **354 tokens**, 355-entry output ids identical to opt132_s80; per-block log **4.94 ms**; 80-block non-audit validation passed. Tree clean at 6005616.
 - Round20 final: best opt227/227b (`DSV41_SHARE_MODULES=1 DSV41_SHARE_KINDS=attn,moe` + opt216 WSCALE16 + opt203/199/194 stack) = mean **4.9871–5.0071 ms** / median **4.9872–4.9951 ms** / **874.5–877.8 tok/s**, bit-exact spec + 8425 dumps + 80-block. vs opt62 5.9416/737.5: **−945 us / +139 tok/s**.
+
+### Round 21: opt228 read_gen slot-binding fix restores reset-active/merge — NEW BEST 4.93 ms / 887.7 tok/s
+
+- Bug found by round21 agents: module-sharing v2 changed `StaticKernel.read_gen()` to pass host slot and `py_read_gen` parses `"|i"`, but method table still `METH_NOARGS` (same for finalize). On opt227 `[reset-active] disabled: read_gen failed: TypeError(... takes no arguments (1 given)); the full reset list is kept`, so opt227 silently paid full reset 173.8+14.9 MB (two fills, extra barrier) instead of active 84.16+7.42 MB merged one fill.
+- opt228 (fix `01_static_schedule_read_gen_verbargs.patch`, fresh cache r172, opt227 env): [reset-active] on / [reset-active-draft] on / [reset-merge-fill] confirmed in logs; bit-exact spec + 8425 dump md5:
+  - opt228: mean **4.9311** / median **4.9281** / **887.9 tok/s**, elapsed 0.1194s
+  - opt228b repeat cached: mean **4.9341** / median **4.9278** / **887.5 tok/s**, elapsed 0.1194s
+  - vs opt227/227b avg 4.9971/4.9912, 876.2 tok/s: mean avg −64.5 us, median avg −63.2 us, +11.5 tok/s; vs opt62 5.9416/737.5: −1009 us, +150 tok/s.

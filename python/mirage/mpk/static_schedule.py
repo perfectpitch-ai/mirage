@@ -1731,7 +1731,7 @@ static PyMethodDef StaticMethods[] = {
   {"set_slot_func", py_set_slot, METH_VARARGS,
    "(gpu, slot): point GPU gpu's launch number and arrival count at slot's copy (DSV41_SHARE_MODULES: one slot a layer, "
    "so a shared module's counters advance once a step per layer as they did when each layer owned a module)"},
-  {"read_gen_func", py_read_gen, METH_NOARGS,
+  {"read_gen_func", py_read_gen, METH_VARARGS,
    "the launch number GPU 0's layer has reached: after a replay, how many launches that replay advanced it by"},
   {"rebind_func", py_rebind, METH_VARARGS, "(name, pointer): graph tensor name read at that address from the next launch on (one GPU)"},
   {"get_binding_func", py_get_binding, METH_VARARGS, "(name) -> the address the kernel's slot holds"},
@@ -1739,7 +1739,7 @@ static PyMethodDef StaticMethods[] = {
   {"done_func", py_done, METH_NOARGS, "whether every GPU has finished the last launch (no wait)"},
   {"read_func", py_read, METH_VARARGS, "(gpu, name): an instrumentation buffer's bytes (also while a launch has not finished)"},
   {"layout_func", py_layout, METH_NOARGS, "the sizes of the instrumentation buffers"},
-  {"finalize_func", py_finalize, METH_NOARGS, "free everything"},
+  {"finalize_func", py_finalize, METH_VARARGS, "free everything"},
   {NULL, NULL, 0, NULL}};
 static struct PyModuleDef StaticModuleDef = {PyModuleDef_HEAD_INIT, "__mirage_static_launcher", NULL, -1, StaticMethods, NULL, NULL, NULL, NULL};
 PyMODINIT_FUNC PyInit___mirage_static_launcher(void) { return PyModule_Create(&StaticModuleDef); }
