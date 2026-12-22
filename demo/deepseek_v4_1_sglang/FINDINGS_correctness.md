@@ -29195,3 +29195,35 @@ per the owner rule that a positive B-only result counts.
 
 **Why it could be wrong.** Single qualified B-only run vs default on the new board; the gain is ~14 us block median
 with a large draft-span shift; exactness rests on the unchanged tile/MMA order and the full/strict/8425 gates.
+
+### 13.ar.649 SA_DRAFT_WINDOW_EARLY default on (draft window early rounds), B-only 963.05 tok/s on new board
+
+**What was measured.** `sparse_attn.cuh` (restored default-off candidate from 2026-12-16, compiled with
+`-DSA_DRAFT_WINDOW_EARLY=1`): allow `SA_WINDOW_EARLY`'s early window rounds for the `DRAFT_TAIL==5` window-only
+layers as well (the `sa_early_n` guard keeps the old order for any row written in the launch; verify layers unchanged).
+Tested on new default `b46fcc7` (Markov BF16 + VTD + W2 tail split).
+
+**Timing (B-only, new board, empty board, no A, no repeat).** Reference default b46fcc7: run
+`native_bonly_w2_tail_split_20261222T134319Z` 960.61 tok/s, block median 4.3735 ms, verify 3.8022 ms, draft 0.2909 ms.
+With `-DSA_DRAFT_WINDOW_EARLY=1`: run `native_bonly_sa_draft_window_early_20261222T140313Z` **963.05 tok/s**, block
+median **4.3592 ms**, verify 3.8070 ms, draft **0.2818 ms** (tok/s +2.44 / +0.25 percent, block -14.3 us, draft -9.1 us).
+
+**Correctness (positive timing -> full gates).** Full `e2e40_fmlalink_wn_iwt9j.XVLVEe` rc=0: 560 IDs == serial prefix,
+424/650, 130 blocks, 8425/8425 dumps byte-identical; strict80 `e2e40_fmlalink_wculbdon.csZ3U5` 80/80 all-rank rc=0.
+
+**Verdict: default on (`SA_DRAFT_WINDOW_EARLY`, default 1; 0 disables).**
+
+**Why it could be wrong.** Single qualified B-only run vs default; the verify median moved +4.8 us (noise); exactness
+rests on the unchanged per-element arithmetic and the full/strict/8425 gates.
+
+### 13.ar.650 HCP_SS_STAGGER negative (two B), default off
+
+**What was measured.** `hc_post_combine.cuh` `-DHCP_SS_STAGGER=1` (existing default-off compile flag): warp 0 polls the
+token's four sums of squares instead of the fallback v==0 path. Timing-first on new default `b46fcc7` (no strict gate run
+because timing was negative, per owner timing-first rule). Both B runs: `native_bonly_hcp_ss_stagger_20261222T134833Z`
+958.67 tok/s, block 4.3859 ms, verify 3.8146 ms, draft 0.2894 ms; `native_bonly_hcp_ss_stagger_20261222T140653Z`
+958.53 tok/s, block 4.3853 ms, verify 3.8174 ms, draft 0.2894 ms. Reference default b46fcc7 960.61 tok/s, block
+4.3735 ms, verify 3.8022 ms, draft 0.2909 ms. Both runs -0.20/-0.22 percent, block +12.4/+11.8 us (verify moves with
+block; draft flat). Second B was run because the difference is small; consistent no-gain.
+
+**Verdict: default off (negative).**

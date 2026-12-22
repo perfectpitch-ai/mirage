@@ -171,6 +171,13 @@ constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
 // keeps the original order: the window task checks the tables before its first round (sa_early_n, below).
 #define SA_WINDOW_EARLY 0
 #endif
+#ifndef SA_DRAFT_WINDOW_EARLY
+// (SA_DRAFT_WINDOW_EARLY, default on since 13.ar.649; 0 disables) allow SA_WINDOW_EARLY's early rounds for the DRAFT_TAIL==5
+// window-only layers as well: their window rows are the drafter's own history rows and the guard
+// (sa_early_n) keeps the old order for any row written in this launch. Verify layers unchanged;
+// no other draft-tail change.
+#define SA_DRAFT_WINDOW_EARLY 1
+#endif
 #if SA_WINDOW_EARLY && !defined(KVP_LOC_FROM_POS)
 #define KVP_LOC_FROM_POS 1 // kv_post.cuh's own default, for a translation unit that includes this header first
 #endif
@@ -2022,7 +2029,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // its ring is the drafter's own). One copy of a round's code: the loop runs the early rounds, waits at the top of
   // the first round after them, and a task without rounds (not a window task) takes the wait alone.
   constexpr int SA_EARLY_R =
-      DRAFT_TAIL == 0 ? (SA_WROUND_HALF ? 0 : (key1 - key0) / 32 - 1) : 0;
+      (DRAFT_TAIL == 0 || (SA_DRAFT_WINDOW_EARLY && DRAFT_TAIL == 5))
+          ? (SA_WROUND_HALF ? 0 : (key1 - key0) / 32 - 1)
+          : 0;
   static_assert(T <= 32, "sparse_attn: SA_WINDOW_EARLY, a launch's rows are its first 32 list positions at most");
 #else
   constexpr int SA_EARLY_R = 0;
