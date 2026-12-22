@@ -991,3 +991,10 @@ Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.
   - opt310b repeat cached: bit-exact spec + 8425 dump md5; mean 4.8325 / median 4.8314 / 906.1 tok/s
   - vs opt305/305b avg 4.83255 mean / 4.83945 median / 906.2 tok/s: mean avg −1.8 us, median avg −11.0 us, +0.3 tok/s. Small repeatable bit-exact win; accepted.
 - Other attention-agent (round25) findings: 5 agents completed. mem25 true HBM attention ~0.44 TB/s (L2-level 0.59–0.65), bottleneck serial/task/issue not HBM; wgmma25 bit-exact WGMMA no-go (QGMMA K32 tree differs; golden-gated not worth); task25 draft wo_a rows32 not repeatable; issue25 delivered SA_PV_NOSKIP/ROLL (accepted), gemm_fp8 loader poll/roll + hcp_roll patches untested; algo25 delivered indexer hoist/SA_NOSPLIT/IS_CAND_SKIP (IS_CAND_SKIP rejected).
+
+### Round 25 attention addendum 2: opt311 FP8 loader poll-relaxed + roll NEW BEST 4.810 ms / 910.3 tok/s
+
+- opt311/311b (attn-bw-issue25 `02_gemm_fp8_loader_poll_roll.patch`, EXTRA `-DDSV41_FP8_POLL_RELAXED=1 -DDSV41_FP8_LOADER_ROLL=1` on opt310 config, fresh cache r238):
+  - opt311: bit-exact spec ids/blocks + 8425 dump md5; mean **4.8004** / median **4.8041** / **912.0 tok/s**
+  - opt311b repeat cached: bit-exact spec + 8425 dump md5; mean **4.8193** / median **4.8023** / **908.6 tok/s**
+  - vs opt310/310b avg 4.8308 mean / 4.82845 median / 906.5 tok/s: mean avg **−21.0 us**, median avg **−25.2 us**, **+3.8 tok/s**. Bit-exact repeatable win; accepted.
