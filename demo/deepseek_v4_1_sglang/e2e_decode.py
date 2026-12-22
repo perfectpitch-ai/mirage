@@ -3280,6 +3280,15 @@ _QD6_BUF = None
 # work, and (d) the post-verify graph's position / accepted-count inputs through a pinned pair.
 _EAGER_GRAPHS = os.environ.get("DSV41_SPEC_EAGER_GRAPHS", "3")   # default 3 (13.ar.566): 624-626 tok/s; 1: 611-612; 0: 548-551
 _EAGER_GRAPHS_ON = _EAGER_GRAPHS != "0"
+# DSV41_VERIFY_TAIL_DECOUPLE=1 (default on since 13.ar.646; 0 disables): keep the argmax kernels in the verify graph but issue the
+# 24-byte argmax D2H copy from the host after the replay, after the side reset's completion event is
+# recorded. The side reset does not read the argmax copy; its event now fires at the end of the verify
+# kernels instead of after the copy node (and its graph tail gap). Only the plain level-3 eager serving
+# path, which queues the copy in _block_launch's eager3 branch, is split; other paths keep the graph copy.
+_VERIFY_TAIL_DECOUPLE = os.environ.get("DSV41_VERIFY_TAIL_DECOUPLE", "1") == "1"
+_VERIFY_TAIL_SPLIT = (_VERIFY_TAIL_DECOUPLE and _EAGER_GRAPHS == "3" and _EAGER_GRAPHS_ON
+                      and _DEV_CHAIN_ON and _GEN_N > 0
+                      and os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1") == "-1")
 _EAGER_ARGMAX = None      # (device int64 [rows], pinned int64 [rows]): the verify graph's tail fills both
 _EAGER_ARGMAX_PLAN = None  # DSV41_VERIFY_TAIL_FAST: Triton argmax plan (target_commit_gpu.ArgmaxPlan)
 # "2" adds the two step resets with their rank rendezvous: the draft graph opens with its reset fill and
@@ -3324,6 +3333,11 @@ _SPEC_EARLY_DRAFT = os.environ.get("DSV41_SPEC_EAGER3_EARLY_DRAFT", "1") == "1"
 # _eager3_post_verify (numpy view of the pinned position/k pair, cached main stream and event handles, once-only
 # tables_shared loop, inline replay of an existing per-n graph, numpy reads of the two pinned int lists).
 _POST_SIDE_LATE = os.environ.get("DSV41_POST_SIDE_LATE", "1") == "1"
+# DSV41_BARRIER_STRUCT (default off, 1 enables): (1) the post graph no longer waits the draft reset event (only the
+# full RESET_SIDE_EVENT after it, before _early_draft_launch: the post graph touches none of the draft or target
+# modules' internal reset buffers); (3) barrier(2), the generation bump, the Engram 0xFF fills and barrier(3) are
+# one captured reset-graph replay (removes the eager/graph transition gaps).
+_BAR_STRUCT = os.environ.get("DSV41_BARRIER_STRUCT", "0") == "1"
 
 # DSV41_SPEC_MARKOV_KERNEL (default "3" in this driver since 15 December 2026: B-only 796.09 against 783.09 tok/s,
 # the gain in the draft span; outputs bit-identical). "3": each Markov step's product over the head is the kernel
@@ -3416,11 +3430,13 @@ def _eager_verify_head():
     _reset_step_modules()
 
 
-def _eager_argmax_tail():
+def _eager_argmax_tail(copy_host=True):
     """End of the verify graph: torch.argmax(logits[:rows], dim=1) and its copy to pinned memory, the same
     kernel and values as the host path's torch.argmax(...).cpu().
     DSV41_VERIFY_TAIL_FAST (default on since 13.ar.616; 0 restores the torch path): a two-kernel Triton argmax with torch.argmax's exact order
-    (first maximum; first NaN), same int32 ids copied to pinned memory."""
+    (first maximum; first NaN), same int32 ids copied to pinned memory.
+    DSV41_VERIFY_TAIL_DECOUPLE: capture with copy_host=False; _block_launch queues the copy after the side
+    reset's completion event."""
     _logits, _gpu, _host = _EAGER_ARGMAX
     if os.environ.get("DSV41_VERIFY_TAIL_FAST", "1") == "1":
         global _EAGER_ARGMAX_PLAN
@@ -3430,10 +3446,12 @@ def _eager_argmax_tail():
             _p = ArgmaxPlan(_gpu.shape[0], _logits.shape[1], _gpu)
             _EAGER_ARGMAX_PLAN = _p
         _p.launch(_logits)
-        _host.copy_(_gpu, non_blocking=True)
+        if copy_host:
+            _host.copy_(_gpu, non_blocking=True)
         return
     torch.argmax(_logits[:_gpu.shape[0]], dim=1, out=_gpu)
-    _host.copy_(_gpu, non_blocking=True)
+    if copy_host:
+        _host.copy_(_gpu, non_blocking=True)
 
 
 _QD_TAIL_PLAN = None
@@ -3568,7 +3586,7 @@ def capture_graph() -> None:
                 if _DEV_CHAIN_ON and k == len(_SEGS) - 1:
                     _dev_chain_qd_tail()
                 if _EAGER_GRAPHS_ON and k == len(_SEGS) - 1:
-                    _eager_argmax_tail()
+                    _eager_argmax_tail(copy_host=not _VERIFY_TAIL_SPLIT)
             _G.append(g)
     finally:
         _CAP = False
@@ -5192,7 +5210,7 @@ if _GEN_N > 0:
             with torch.cuda.stream(_rside):
                 _dg.reset_fill()
                 _dg.reset_drain()
-                if _POST_SIDE_LATE:
+                if _POST_SIDE_LATE and not _BAR_STRUCT:
                     globals()["_RESET_SIDE_DRAFT_EVENT"].record(_rside)
                 globals()["_SRST_FILL_PLAN"].launch()
             globals()["_RESET_SIDE_EVENT"].record(_rside)
@@ -5216,6 +5234,33 @@ if _GEN_N > 0:
             the fill is one captured replay of the same launches."""
             if globals().get("_EAGER3_GEN_DONE"):
                 return                                   # already on the stream for this step
+            if _BAR_STRUCT:
+                _side_rst = bool(globals().get("_RESET_SIDE_ACTIVE"))
+                if _side_rst:
+                    _gkey = "_EAGER3_RESET_GRAPH_SIDE"
+                    _g = globals().get(_gkey)
+                    if _g is None:
+                        def _bar_reset_body():
+                            _eager3_draft_rendezvous()
+                            if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
+                                STEP_GEN.add_(1)
+                            if STEP_GEN_OFF is not None:
+                                STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
+                            _EAGER3["reset_fn"](rendezvous=False, target_fill=False)
+                            _eager3_step_rendezvous()
+                        _bar_reset_body()
+                        torch.cuda.synchronize(dev)
+                        _g = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(_g):
+                            _bar_reset_body()
+                        torch.cuda.synchronize(dev)
+                        globals()[_gkey] = _g
+                    else:
+                        _g.replay()
+                    globals()["_EAGER3_GEN_DONE"] = True
+                    globals()["_EAGER3_RESET_DONE"] = True
+                    globals()["_EAGER3_DRAFT_RDV_DONE"] = True
+                    return
             _eager3_draft_rendezvous()                   # every rank's draft graph and tail are complete
             if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
                 STEP_GEN.add_(1)
@@ -5299,7 +5344,8 @@ if _GEN_N > 0:
                     _cs = torch.cuda.current_stream(dev)
                     globals()["_POST_SIDE_CS"] = _cs
                 if _side_rst:
-                    _cs.wait_event(globals()["_RESET_SIDE_DRAFT_EVENT"])
+                    if not _BAR_STRUCT:
+                        _cs.wait_event(globals()["_RESET_SIDE_DRAFT_EVENT"])
                     globals()["_RESET_SIDE_PENDING"] = False
                 _g = _post.graphs.get(_k + 1)
                 if _pn is not None and _g is not None:
@@ -5393,7 +5439,12 @@ if _GEN_N > 0:
                     _eager3_verify_replay()
                 finally:
                     globals()["_SPEC_GPU_TABLES_ACTIVE"] = False
-                if _reset_side_begin():
+                _side_reset = _reset_side_begin()
+                if _VERIFY_TAIL_SPLIT:
+                    # 24-byte argmax D2H copy, queued on the main stream after the side reset's completion
+                    # event so the side chain starts at the verify kernels' end, not after this copy.
+                    _EAGER_ARGMAX[2].copy_(_EAGER_ARGMAX[1], non_blocking=True)
+                if _side_reset:
                     torch.cuda.current_stream(dev).synchronize()
                 else:
                     torch.cuda.synchronize(dev)
@@ -6081,9 +6132,15 @@ if _GEN_N > 0:
             and not (HOP_ON and HOP is not None and HOP_RESET)
             and not os.environ.get("DSV41_E2E_FORCE_POS") and not os.environ.get("DSV41_E2E_FORCE_LOC")
             and not os.environ.get("DSV41_E2E_HEAD_SYNC") and not os.environ.get("DSV41_E2E_BUF_PROBE"))
+        if _VERIFY_TAIL_SPLIT and not (_EAGER3["on"] and not _EAGER3["audit"]):
+            raise RuntimeError("DSV41_VERIFY_TAIL_DECOUPLE: split verify-tail copy requires the plain level-3 "
+                               "eager serving path")
         if RANK == 0:
             log("[eager-graphs] level 3 (early post-verify launch, draft reset in front of the head graph, "
                 "barrier stand-in and step reset behind the draft graph) %s" % ("on" if _EAGER3["on"] else "off"))
+            if _VERIFY_TAIL_SPLIT:
+                log("[verify-tail-decouple] argmax D2H copy moved after the verify replay on the main stream; "
+                    "side reset event is recorded before the copy")
         # DSV41_SPEC_HEAD_IN_POSTVERIFY needs the level-3 path (the post-verify graph is replayed right after the
         # verify graph, from _eager3_post_verify, with the draft head graph); elsewhere it is ignored
         _HEAD_IN_POST["on"] = bool(_SPEC_HEAD_IN_POSTVERIFY and _EAGER3["on"])

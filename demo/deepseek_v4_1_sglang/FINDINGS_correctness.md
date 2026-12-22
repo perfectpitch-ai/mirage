@@ -29108,3 +29108,34 @@ tok/s -14.14 (-1.48 percent), block median +60.5 us, verify median +58.4 us. Neg
 
 **Why it could be wrong.** Single B-only run vs default on a new board; earlier 13.ar.603 only qualified correctness,
 timing never completed; the epilogue publish may lengthen the wo_b critical path when the two K splits finish skewed.
+
+### 13.ar.646 Verify-tail D2H decoupling default on (DSV41_VERIFY_TAIL_DECOUPLE), B-only 955.91 tok/s on new board
+
+**What was measured.** `e2e_decode.py` (single switch, restored onto `fa031b8` after the 2026-12-16 board loss): the
+verify graph keeps the two argmax kernels but omits the 24-byte argmax D2H copy node during capture
+(`_eager_argmax_tail(copy_host=False)`); in `_block_launch`'s eager3 branch `_reset_side_begin()` is called first so the
+side reset's completion event (`_RESET_VERIFY_EVENT`) fires at the end of the verify kernels, and the host queues the
+pinned copy on the main stream right after the replay, before the post graph. The split is guarded to the plain level-3
+eager serving path. The same file also carries the default-off `DSV41_BARRIER_STRUCT` candidate (captured
+barrier2+gen+Engram fill+barrier3 reset graph).
+
+**Correctness (new board, default 6bc09fb Markov BF16 on, `DSV41_VERIFY_TAIL_DECOUPLE=1`).** Full
+`e2e40_fmlalink_8wc_tfl0.xxs6sN` rc=0: 560 IDs == serial prefix, 424/650, 130 blocks, 8425/8425 dumps byte-identical;
+strict80 `e2e40_fmlalink_hk97r76l.BYFaTF` 80/80 all-rank rc=0.
+
+**Timing (B-only, new board, empty board, no A, no repeats).** Reference default 6bc09fb: run
+`native_bonly_markov_bf16_20261222T110312Z` 953.22 tok/s, block median 4.4131 ms, verify 3.8291, draft 0.2943.
+
+| Arm | tok/s | Block median | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: |
+| default 6bc09fb | 953.22 | 4.4131 ms | 3.8291 ms | 0.2943 ms |
+| plus DSV41_VERIFY_TAIL_DECOUPLE=1 (`native_bonly_vtd_20261222T131054Z`) | 955.91 | 4.3873 ms | 3.8267 ms | 0.2469 ms |
+
+tok/s +2.69 (+0.28 percent), block median -25.8 us, verify median -2.4 us, draft median -47.4 us (span shift: the
+argmax copy moved behind the verify graph replay). Promoted per the owner rule that a positive B-only result counts.
+
+**Verdict: default on (`DSV41_VERIFY_TAIL_DECOUPLE`, default "1"; 0 disables).**
+
+**Why it could be wrong.** Single qualified B-only run; the draft median drop (-47 us) is a span shift from moving the
+copy node, so the block-median improvement (-25.8 us) is the meaningful number; exactness relies on the copy reading
+separately allocated `_gpu`, the side event ordering and the full/strict/8425 gates.
