@@ -33,11 +33,6 @@ class DraftKvWriter:
             if name not in attached:
                 attached[name] = mpk.attach_input(torch_tensor=self.w[name],name=name)
             return attached[name]
-        xq = mpk.new_tensor(dims=(self.T,5120),dtype=uint8,name='x_q')
-        mpk.act_quant_layer(input=attach('x'),output=xq)
-        part = mpk.new_tensor(dims=(self.T,512),dtype=float32,name='wkv_part')
-        mpk.gemm_fp8_tile_layer(input=xq,weight=attach('wkv_weight'),weight_scales=attach('wkv_scales'),output=part)
-        mpk.kv_post_layer(input=part,gamma=attach('kv_norm_weight'),positions=attach('positions'),freqs=attach('freqs_cis'),output=attach('window_cache'),window_loc=attach('window_loc'))
         originals = compiler.graph_nodes(stage.info['mpk'])
         original_grids = stage.info['plan']['grids']
         source = {}
@@ -46,6 +41,24 @@ class DraftKvWriter:
                 name = compiler.tname(stage.info['mpk'],n.outputs[0])
                 if name in ('x_q','wkv_part','window_cache'):
                     source[name] = tuple(original_grids.get(n.graph_idx,original_grids.get(str(n.graph_idx),n.grid)))
+        # (r23 draft rows64) accept a stage built with 64-row wkv tiles (DSV41_DRAFT_FP8_ROWS64_NAMES=wkv_part):
+        # the writer's own wkv node must then be built rows64 too (its weight map is w8tm64/w8kt64 and its grid x
+        # is N/64; same per-output arithmetic).  A legacy N/128 stage grid is upgraded when the env asks for it.
+        _Nw = int(self.w['wkv_weight'].shape[0])
+        _g0w = source['wkv_part']
+        _w64 = (os.environ.get("DSV41_DRAFT_KV_WRITER_WKV_ROWS64", "0") == "1"
+                or int(_g0w[0]) == _Nw // 64)
+        if _w64:
+            assert _Nw % 64 == 0 and int(_g0w[0]) in (_Nw // 64, _Nw // 128), (
+                "draft kv writer: wkv grid %s does not match N=%d" % (_g0w, _Nw))
+            source['wkv_part'] = (_Nw // 64, int(_g0w[1]) if len(_g0w) > 1 else 1,
+                                  int(_g0w[2]) if len(_g0w) > 2 else 1)
+        xq = mpk.new_tensor(dims=(self.T,5120),dtype=uint8,name='x_q')
+        mpk.act_quant_layer(input=attach('x'),output=xq)
+        part = mpk.new_tensor(dims=(self.T,512),dtype=float32,name='wkv_part')
+        mpk.gemm_fp8_tile_layer(input=xq,weight=attach('wkv_weight'),weight_scales=attach('wkv_scales'),output=part,
+                                rows64=_w64)
+        mpk.kv_post_layer(input=part,gamma=attach('kv_norm_weight'),positions=attach('positions'),freqs=attach('freqs_cis'),output=attach('window_cache'),window_loc=attach('window_loc'))
         # DSV41_DRAFT_KV_WRITER_WKV_PARTS (default 0 = the stage's own wkv grid, K parts in grid.y): 5 makes the
         # writer's wkv_part grid (N/128, 5) = 20 tasks of K=1024 (nst=4 = SMAX, so every weight stage preloads
         # before the x_q wait) and raises the 26-task module to 12+20+6 = 38 tasks one per SM
@@ -144,13 +157,22 @@ class FusedDraftKvWriter:
         # weight tiles (rows64=True: w8kt64 map, grid x = N / 64 = 8, same K parts y = 2) instead of
         # the 128-row default (grid x = 4).  Same per-row arithmetic (the target attn wkv_part already
         # uses this rows64 path, bit-exact); 24 -> 48 wkv tasks, 54 -> 78 tasks, still <= 132 SMs.
+        # (r23 draft rows64 fix) the stage's own wkv gemm may ALREADY be rows64 when the draft stages are built
+        # with DSV41_DRAFT_FP8_ROWS64_NAMES=wkv_part: its grid x is N/64 instead of N/128.  The writer node below
+        # is built with rows64=_w64, so when either side asks for rows64 both use the N/64 grid (same per-output
+        # arithmetic; only the task split changes, bit-exact).  A grid of neither shape is a real mismatch.
         _w64 = os.environ.get("DSV41_DRAFT_KV_WRITER_WKV_ROWS64", "0") == "1"
+        for k in range(3):
+            g0 = src[k]["wkv_part"]
+            _N = int(w["wkv_weight_%d" % k].shape[0])
+            assert _N % 64 == 0 and int(g0[0]) in (_N // 64, _N // 128), (
+                "DRAFT_KV_WRITER_WKV_ROWS64: wkv grid %s does not match N=%d" % (g0, _N))
+            if int(g0[0]) == _N // 64:
+                _w64 = True
         if _w64:
             for k in range(3):
                 g0 = src[k]["wkv_part"]
                 _N = int(w["wkv_weight_%d" % k].shape[0])
-                assert _N % 64 == 0 and int(g0[0]) == _N // 128, (
-                    "DRAFT_KV_WRITER_WKV_ROWS64: wkv grid %s does not match N=%d" % (g0, _N))
                 src[k]["wkv_part"] = (_N // 64, int(g0[1]) if len(g0) > 1 else 1,
                                       int(g0[2]) if len(g0) > 2 else 1)
         _wkvp = int(os.environ.get("DSV41_DRAFT_KV_WRITER_WKV_PARTS", "0") or 0)

@@ -242,8 +242,16 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
     # restricted to reuse/swa layers: on full/reindex layers wq_b + iwq_b
     # already fill the 72-SM non-sparse pool.
     _r64_names = {s.strip() for s in os.environ.get("DSV41_FP8_ROWS64_NAMES", "").split(",") if s.strip()}
+    # (draft rows64) DSV41_DRAFT_FP8_ROWS64_NAMES: the same bit-exact 64-row M tiles for the draft_full_context
+    # stages (DSV41_FP8_ROWS64_NAMES stays target-only, so the target plan and the draft T=5 stages are tuned
+    # independently).  Bit-exact: each 64-row task keeps the same K-part order and per-output fmaf chain; only
+    # the N split doubles (wq_b 32->64, wkv 4->8, wq_a 10->20 tasks), halving each task's weight bytes.
+    # Names: wq_a_part, wq_b_part, wkv_part.
+    _draft_r64_names = {s.strip() for s in os.environ.get("DSV41_DRAFT_FP8_ROWS64_NAMES", "").split(",") if s.strip()}
     def _r64(name: str) -> bool:
-        return (not draft_full_context) and name in _r64_names
+        if draft_full_context:
+            return name in _draft_r64_names
+        return name in _r64_names
     t = {}
     def a(k):   # one tensor per name: writers and readers
         if k in t:
@@ -255,7 +263,8 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
     x_q, qr_q = nt((T, HID), uint8, "x_q"), nt((T, QL), uint8, "qr_q")
     mpk.act_quant_layer(input=a("x"), output=x_q, ghost=bool(w.pop("xq_ghost", False)))   # x -> e4m3, per 32 (popped: w becomes the kernel's tensors; xq_ghost: the kernel before's post wrote it)
     wq_a_part = nt((T, QL), float32, "wq_a_part")
-    mpk.gemm_fp8_tile_layer(input=x_q, weight=a("wq_a_weight"), weight_scales=a("wq_a_scales"), output=wq_a_part)
+    mpk.gemm_fp8_tile_layer(input=x_q, weight=a("wq_a_weight"), weight_scales=a("wq_a_scales"), output=wq_a_part,
+                            rows64=_r64("wq_a_part"))
     mpk.q_norm_layer(input=wq_a_part, gamma=a("q_norm_weight"), output=qr_q)                       # qr -> e4m3
     wq_b_part = nt((T, NQ), float32, "wq_b_part")                                                  # this GPU's heads
     mpk.gemm_fp8_tile_layer(input=qr_q, weight=a("wq_b_weight"), weight_scales=a("wq_b_scales"), output=wq_b_part,

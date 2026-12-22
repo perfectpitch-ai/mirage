@@ -972,3 +972,10 @@ Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.
 - opt303/303b (r23-graph-host23 `01_post_hot_launch_rebased.patch`, `DSV41_POST_HOT_LAUNCH=1` on opt296 config, reuse r225): replays per-n post graph immediately after verify wait before .tolist snapshots; bit-exact spec ids/blocks + 8425 dump md5.
   - opt303 mean 4.8384 / median 4.8308 / 904.8 tok/s; repeat opt303b mean 4.8379 / median 4.8369 / 905.0 tok/s
   - vs opt296/296b avg 4.8398 mean / 4.8409 median / 904.55 tok/s: mean avg −1.7 us, median avg −7.1 us, +0.35 tok/s. Small repeatable bit-exact win; accepted.
+
+### Round 23 addendum 5: opt304 rejected; opt305 draft rows64 fix small repeatable NEW BEST 4.833 ms / 906.2 tok/s
+
+- opt304/304b (r23-indexer-topk23 `02_indexer_score_full_pages.patch`, `-DIS_FULL_PAGES=1 -DIS_PAGE_PREFETCH=2`, fresh r232): bit-exact spec + 8425; opt304 mean 4.8355 / median 4.8386 / 905.6, repeat opt304b mean 4.8545 / median 4.8346 / 902.0; not repeatable (mean worse), not committed.
+- opt305/305b (r23-draft-spec23 `02_draft_rows64_fix.patch`, `DSV41_DRAFT_FP8_ROWS64_NAMES=wq_a_part,wq_b_part,wkv_part`, fresh r233): fixes FusedDraftKvWriter rows64 assertion; bit-exact spec ids/blocks + 8425 dump md5; opt305 mean 4.8342 / median 4.8385 / 905.8, repeat opt305b mean 4.8309 / median 4.8404 / 906.6.
+  - vs opt303/303b avg 4.83815 mean / 4.83385 median / 904.9 tok/s: mean avg −5.6 us, tok/s +1.3; median slightly worse (+5 us) but mean/tok/s repeatable; bit-exact; accepted as opt305.
+- AF-separation feasibility (5 agents afd-arch/comm/kernel/model/impl): unanimous **NOT VIABLE for B=1** (strict serial attn→MoE chain, no overlap; fewer GPUs per pool increases per-rank bytes; 4+4 MoE floor alone ≥ verify; 2+6 TP6 unsupported/capacity; intra-device 1 CTA/SM no co-residency + SM split slows active phase; PDL overlap 0.75ms lost; FUSE opt293 6.93ms). Only possible future angle B>1 cross-request pipelining; B=1 keep TP8 alternating PDL chain.
