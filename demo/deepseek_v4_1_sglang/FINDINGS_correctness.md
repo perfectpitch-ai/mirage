@@ -29058,3 +29058,53 @@ promoted immediately.
 **Why it could be wrong.** Single qualified B-only run on a different board against a historical default; the verify
 median moved -32.4 us too (board/context difference, not this switch); exactness rests on the setup int32 equality check,
 the kernel's identical FMA order and the full/strict/8425 gates.
+
+### 13.ar.644 QIC (DSV41_STATIC_QUANT_IN_COMBINE) neutral/slightly negative on new board (two B), default off
+
+**What was measured.** Existing switch in `dsv41_static_layer.py`: previous kernel's `hc_post_combine` writes the next
+kernel's `x_q` and the next kernel's `act_quant` node becomes a ghost (removes one opening node per layer). Restored on
+new board after the 2026-12-16 loss and tested on new default `6bc09fb` (13.ar.643 Markov BF16 default on).
+
+**Correctness (`DSV41_STATIC_QUANT_IN_COMBINE=1`).** Full `e2e40_fmlalink_yhz516qu.mN4ZRo` rc=0: 560 IDs == serial prefix,
+424/650, 130 blocks, 8425/8425 dumps byte-identical; strict80 `e2e40_fmlalink_n1um8x1m.bQP4eD` 80/80 all-rank rc=0.
+
+**Timing (B-only, new board, empty board, no A).** Reference default 6bc09fb: run
+`native_bonly_markov_bf16_20261222T110312Z` 953.22 tok/s, block median 4.4131 ms, verify 3.8291, draft 0.2943.
+
+| Arm | tok/s | Block median | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: |
+| default 6bc09fb | 953.22 | 4.4131 ms | 3.8291 ms | 0.2943 ms |
+| plus QIC, B run 1 (`native_bonly_qic_20261222T123848Z`) | 951.47 | 4.4169 ms | 3.8366 ms | 0.3045 ms |
+| plus QIC, B run 2 (`native_bonly_qic_20261222T124541Z`) | 949.74 | 4.4193 ms | 3.8387 ms | 0.2664 ms |
+
+Both B runs slightly lower than the new default (-1.75 / -3.48 tok/s; block +3.8 / +6.2 us). Difference is small so a
+second B was run per owner rule; consistent no-gain. Not promoted; kept default off.
+
+**Verdict: default off (neutral/slightly negative).**
+
+**Why it could be wrong.** Single-board B-only runs, no paired A; host/timing variance ~1-2 tok/s; the earlier
+13.ar.570 measurement on the old board/tree showed -50 us at 6.2 ms block, which does not reproduce on the new default.
+
+### 13.ar.645 WOB_EPI_PUBLISH (DSV41_WOB_EPI_PUBLISH) negative on new board, default off
+
+**What was measured.** Existing switch in `demo/deepseek_v4_1_csa2/demo.py` / `gemm_fp8_tile.cuh`: T=6 verify wo_b's
+last K split publishes the summed bf16 vectors into the peer mailboxes from its epilogue, removing the separate
+`sum_store` node (40 tasks). Tested on new default `6bc09fb` (Markov BF16 on).
+
+**Correctness (`DSV41_WOB_EPI_PUBLISH=1`).** Full `e2e40_fmlalink_lgp07x8h.p9KxPL` rc=0: 560 IDs == serial prefix,
+424/650, 130 blocks, 8425/8425 dumps byte-identical; strict80 `e2e40_fmlalink_y2awoe0a.xgJxUl` 80/80 all-rank rc=0.
+
+**Timing (B-only, new board, empty board, no A, no repeat).** Reference default 6bc09fb (`native_bonly_markov_bf16_...`
+953.22 tok/s, block 4.4131 ms, verify 3.8291, draft 0.2943).
+
+| Arm | tok/s | Block median | Verify median | Draft median |
+| --- | ---: | ---: | ---: | ---: |
+| default 6bc09fb | 953.22 | 4.4131 ms | 3.8291 ms | 0.2943 ms |
+| plus DSV41_WOB_EPI_PUBLISH=1 (`native_bonly_wob_epi_publish_20261222T124236Z`) | 939.08 | 4.4736 ms | 3.8875 ms | 0.3106 ms |
+
+tok/s -14.14 (-1.48 percent), block median +60.5 us, verify median +58.4 us. Negative: kept default off.
+
+**Verdict: default off (negative).**
+
+**Why it could be wrong.** Single B-only run vs default on a new board; earlier 13.ar.603 only qualified correctness,
+timing never completed; the epilogue publish may lengthen the wo_b critical path when the two K splits finish skewed.
