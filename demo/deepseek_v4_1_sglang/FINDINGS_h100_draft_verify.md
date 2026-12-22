@@ -935,3 +935,9 @@ Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.
 - opt287 (b1-indexer22 `01/02/03_indexer_score_batch_*`, `-DDSV41_IS_BATCH=1`, fresh r217): bit-exact spec (228), mean 4.8792 / median 4.8836 / 897.4 tok/s; slower, rejected.
 - opt288 (b1-draftfusion22 `02_draft_rows64.patch`, `DSV41_DRAFT_FP8_ROWS64_NAMES=wq_b_part,wkv_part`, fresh r218): failed assertion in FusedDraftKvWriter (`wkv grid (8,2,1) does not match N=512`); patch conflict, not run.
 - Agent weightbytes22 audit: MoE MXFP4 scales are per-row 512B (cannot use 16-B prefix); `hc_fn_w` trim already active via HC_FN_TRIM; `sgu/sd` partially trimmed; WPROJ trim tested tied; remaining scale/padding savings small and/or already tested.
+
+### Round 22 addendum 4: opt289-290 rejected; round22 final best opt275
+
+- opt289 (b1-sched22 `01_b1_sched22_restricted_passes.patch`, only `DSV41_STATIC_PLAN_DENSE_WQB_KV=1`, fresh r219): bit-exact spec (228), mean 4.8895 / median 4.8891 / 895.6 tok/s; +41 us slower, rejected.
+- opt290 (b1-wgmma22 fixed `01_wgmma_fp8_tile_v2.patch` + `-DDSV41_WGMMA_FP8=1`, fresh r220): no NaN now (sfb FP8_XSF_B stride fixed), but non-bit-exact (emitted 234 vs 228 tokens) and slower mean 4.926 / median 4.9296 / 897.2 tok/s; rejected (WGMMA numeric order differs from mma.sync e4m3 path; also ptxas C7510 serialization risk).
+- Round22 closeout: all 14 agents completed; only repeatable bit-exact gains accepted were opt268 XSF128 fixed (24dc982), opt275 sparse tail clean bundle (45300ee); all other round22 candidates either slower, non-bit-exact, compile/runtime failed, or non-repeatable; best remains **opt275** mean 4.8470–4.8484 ms / median 4.8446–4.8447 / 903.2–903.5 tok/s, bit-exact.
