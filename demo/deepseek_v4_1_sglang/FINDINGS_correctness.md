@@ -29458,3 +29458,19 @@ Candidate run `native_bonly_w2_chq_pf_20261223T022011Z`: 974.257442712676 tok/s,
 `native_bonly_w2_chq_pf_b2_*`: 974.8464553825041 tok/s, block 4.31233399285702 ms, verify 3.756687496206723 ms, draft 0.2678009986993857 ms. Both above previous default, so promoted default on.
 
 **Verdict: positive (promoted default on).**
+
+### 13.ar.664 HOST_TRIM2 (loop env hoist / hash-prefix cache / draft-history defer) negative, reverted
+
+**What was measured.** Experimental source edits in `demo/deepseek_v4_1_sglang/e2e_decode.py` (not env-gated):
+cache `_reset_side_enabled`/`_eager3_draft_reset_queued` env checks, cache `_hash_prefix_list` tail length/assert,
+hoist the per-block loop `os.environ.get` lookups into loop-local constants, and move `_draft_forward_graphed`'s
+history list/assert below the `_EARLY_DRAFT["armed"]` early return. Same values/order, no graph or arithmetic change.
+Timing-first on default 8e350da; no strict gate run (negative).
+
+**Timing (B-only, new board, empty board, no A).** New default (8e350da, W2 CHQ prefetch): two B runs
+`native_bonly_w2_chq_pf_20261223T022011Z` 974.26 tok/s block 4.3117 ms verify 3.7588 ms draft 0.2517 ms and
+`native_bonly_w2_chq_pf_b2_20261223T023014Z` 974.85 tok/s block 4.3123 ms verify 3.7567 ms draft 0.2678 ms.
+Candidate run `native_bonly_host_trim2_20261223T023436Z`: 973.26 tok/s, block 4.3191 ms, verify 3.7625 ms, draft
+0.2804 ms (block +7 / +7 us, verify +3.7 / +5.8 us, draft span higher). Negative; source reverted.
+
+**Verdict: negative (reverted).**
