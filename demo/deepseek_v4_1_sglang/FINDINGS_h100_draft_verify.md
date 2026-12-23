@@ -1090,3 +1090,14 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
   4) head FP8+refine v4 (head-refine26 01_head_fp8_refine md5 98e80c3e...; DSV41_HEAD_FP8=1 DSV41_HEAD_FP8_REFINE=1; K default4; run_e2e40_h100.sh HEAD_FP8 override kept)
   Rejected excluded: ring64 pack, sample-pivot topk, draft WOA/WKV parts, PROJ_FAST, head fp8 no-refine, markov int8 plain-only.
 - **opt374 (clean accepted stack, all env on, fresh r267): hostwall 4.7443 ms / 922.8 tok/s / target_verify 4.6043 ms, 229 IDs prefix exact.** vs opt313 4.7983-4.7992 ms / 912.0-912.5 tok/s: ~-0.054 ms, +10.3 tok/s (+1.1%). Golden-gated output stream matches baseline prefix; internal spec_blocks/dumps differ on adaptive T=4 blocks. ACCEPTED and committed as golden-gated best config (default env still opt313 bit-exact).
+
+### Round 27 addendum 6: opt375-385 follow-ups (80-block gate, ablations, 3-level T=2/T=4/T=6, 04a hoist)
+
+- opt375 (accepted stack opt374 env, SPEC=80 clean, r267): launch avg 4.72 ms/80; profile 4.7486 ms / 922.1 tok/s / tv4.6098; 355 IDs == opt132_s80 baseline exact (no stalls). Confirms ~+1.1% vs opt313.
+- opt376/377 (ablation: DSV41_DRAFT_MOE_E4M3 unset, all else accepted, r268): 4.7675/918.6/tv4.6291 and 4.7921/913.8/tv4.6499, 229 prefix exact; opening E4M3 (opt374/375/378) 4.744-4.757 seems ~10-20us faster though run noise ~±15us; keep E4M3 enabled.
+- opt378 (accepted stack + MARKOV_INT8_BLOCKS=264, r267): 4.7563/920.6/tv4.6135; neutral vs default132, keep default.
+- Added optional conf_min01/conf_mean01 scorer modes + configurable t_low/mid/thresh2 (patch saved locally agents/adapt-3level/03_t2_3level.patch, not committed):
+  - offline 3-level T=2/T=4/T=6 policy conf_min01: T2 if score<=-0.164 (n=7/80), T4 if <=0.10 (n=4/80), else T6, zero calibration token loss; modeled +1.43% at dT2=-0.575ms (measured FORCE_T=2 opt381 tv4.098 vs T6 4.673, delta -0.575; 100 IDs prefix exact), dT4=-0.35ms.
+  - opt381 FORCE_T=2 (runtime rows=2, cap=1) works, prefix exact; opt382 3-level auto DEBUG=1: 4.7355/924.6/tv4.5921, Tdist first48 {6:43,2:3,4:2}, prefix exact. opt383 repeat: 4.7484/922.3/tv4.6157. opt384 SPEC=80 3-level: launch 4.72 avg, profile 4.7742/917.1/tv4.6372 but 355 IDs exact baseline. No clear gain over committed opt374 mean03 policy within run noise; higher T=2 token-loss sensitivity; not committed.
+- opt385 (impl-adapt26b 04a_topk_hoist_rows_ptr.patch on top of accepted stack, fresh r269): 4.762/919.3/tv4.6155, 229 prefix exact; no clear gain vs opt374/375, not committed; experimental changes saved/reverted to committed 4a2c127.
+- Current committed best remains 4a2c127 (opt374/375: 4.744-4.749 ms / 922-923 tok/s, 355 golden IDs exact on 80 blocks).
