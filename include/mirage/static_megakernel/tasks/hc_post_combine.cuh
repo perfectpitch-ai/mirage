@@ -819,8 +819,14 @@ __device__ HC_TASK_INLINE void
           }
 #pragma unroll
           for (int p = 0; p < Q / 4; p++) {
+#if DSV41_VALIDF4_UMAX
+            // every 4-B word written: the same test as valid16w (unsigned max
+            // of the four words != 0xFFFFFFFFu, one VIMNMX tree + ISETP)
+            ok = ok && valid16w(u4[p]);
+#else
             ok = ok && u4[p].x != 0xFFFFFFFFu && u4[p].y != 0xFFFFFFFFu &&
                  u4[p].z != 0xFFFFFFFFu && u4[p].w != 0xFFFFFFFFu;
+#endif
           }
         } while (!ok);
 #pragma unroll

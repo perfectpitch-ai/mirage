@@ -619,16 +619,36 @@ __device__ __forceinline__ void rearm16(
   *reinterpret_cast<uint4 *>(const_cast<void *>(p)) =
       make_uint4(~0u, ~0u, ~0u, ~0u);
 }
+// (DSV41_VALIDF4_UMAX, default off) validf4 tests the four 32-bit words against
+// 0xFFFFFFFF.  Since 0xFFFFFFFF is the maximum uint32, "no word is 0xFFFFFFFF"
+// is exactly "the unsigned maximum of the four words is not 0xFFFFFFFF": two
+// or three VIMNMX(.U32) (ptxas fuses the tree into VIMNMX3) + one ISETP replace
+// the four ISETPs and their predicate chain, and ptxas can combine several
+// validf4 checks in one poll iteration into one max tree.  Bit-exact over every
+// 32-bit pattern (max == 0xFFFFFFFF iff some element == 0xFFFFFFFF).
+#ifndef DSV41_VALIDF4_UMAX
+#define DSV41_VALIDF4_UMAX 1
+#endif
 __device__ __forceinline__ bool validf4(float4 const &v) {
+#if DSV41_VALIDF4_UMAX
+  uint32_t const a = __float_as_uint(v.x), b = __float_as_uint(v.y),
+                 c = __float_as_uint(v.z), d = __float_as_uint(v.w);
+  return max(max(a, b), max(c, d)) != 0xFFFFFFFFu;
+#else
   return validf(v.x) && validf(v.y) && validf(v.z) && validf(v.w);
+#endif
 }
 __device__ __forceinline__ bool valid16(uint4 const &v) {
   return (v.x & v.y & v.z & v.w) != 0xFFFFFFFFu;
 } // written by one 16-B store
 __device__ __forceinline__ bool
     valid16w(uint4 const &v) { // every 4-B word written
+#if DSV41_VALIDF4_UMAX
+  return max(max(v.x, v.y), max(v.z, v.w)) != 0xFFFFFFFFu;
+#else
   return v.x != 0xFFFFFFFFu && v.y != 0xFFFFFFFFu && v.z != 0xFFFFFFFFu &&
          v.w != 0xFFFFFFFFu;
+#endif
 }
 
 // store 16 bytes at offset `off` of the exchange region of EVERY GPU (multicast

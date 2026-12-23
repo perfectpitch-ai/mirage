@@ -590,6 +590,64 @@ __device__ __forceinline__ void it_hist_add_low(uint32_t hbase, uint32_t key,
   asm volatile("red.shared.add.u32 [%0], 1;" ::"r"(addr) : "memory");
 }
 
+// (DSV41_IT_SEL_SLIM, default off) the second radix pass over 8 keys a load:
+// the same increments as two it_hist_add_low calls per 32-bit key pair, with the
+// high-byte compare done on the masked half-word (no shift-out of the high
+// byte) and the low-byte histogram address formed directly as
+// hbase + (byte & 0xFF) * 4 (one IMAD, no separate shift + mask + add) and the
+// high key's low byte extracted by PRMT (no shift).  A non-matching key still
+// increments the dummy bin 256 unconditionally, so ptxas keeps the
+// warp-aggregated ATOMS.POPC.INC.32; hist[256] is overwritten before it is
+// read.  Bit-exact: the same histogram increments per key.
+#ifndef DSV41_IT_SEL_SLIM
+#define DSV41_IT_SEL_SLIM 1
+#endif
+#if DSV41_IT_SEL_SLIM
+__device__ __forceinline__ void it_hist_add_low_pair(uint32_t w, uint32_t pfx8,
+                                                     uint32_t pfx24, uint32_t hbase,
+                                                     uint32_t dummy) {
+  // low key of the word: high byte = (w >> 8) & 0xFF, low byte = w & 0xFF
+  uint32_t a0, a1;
+  asm("mad.lo.u32 %0, %1, 4, %2;" : "=r"(a0) : "r"(w & 0xFFu), "r"(hbase));
+  // high key of the word: low byte = byte 2 of w, extracted to byte 0 (upper
+  // bytes select a zero source: selector 0x4442)
+  uint32_t const zreg = 0u;
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(a1) : "r"(w), "r"(zreg), "r"(0x4442u));
+  asm("mad.lo.u32 %0, %1, 4, %2;" : "=r"(a1) : "r"(a1), "r"(hbase));
+  bool const p0 = (w & 0x0000FF00u) == pfx8;
+  bool const p1 = (w & 0xFF000000u) == pfx24;
+  uint32_t const d0 = p0 ? a0 : dummy;
+  uint32_t const d1 = p1 ? a1 : dummy;
+  asm volatile("red.shared.add.u32 [%0], 1;" ::"r"(d0) : "memory");
+  asm volatile("red.shared.add.u32 [%0], 1;" ::"r"(d1) : "memory");
+}
+#if DSV41_IT_SEL_SLIM >= 2
+// optional arm (not enabled by =1): the non-matching increment is predicated
+// instead of redirected to the dummy bin (one less select per key); validate
+// that ptxas keeps ATOMS.POPC.INC.32 under the predicate before adopting.
+__device__ __forceinline__ void it_hist_add_low_pair_pred(uint32_t w, uint32_t pfx8,
+                                                          uint32_t pfx24, uint32_t hbase) {
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p0, p1;\n\t"
+      ".reg .u32 t0, t1, u0, u1;\n\t"
+      "and.b32 t0, %0, 0x0000ff00;\n\t"
+      "setp.eq.u32 p0, t0, %1;\n\t"
+      "and.b32 u0, %0, 0x000000ff;\n\t"
+      "mad.lo.u32 u0, u0, 4, %3;\n\t"
+      "@p0 red.shared.add.u32 [u0], 1;\n\t"
+      "and.b32 t1, %0, 0xff000000;\n\t"
+      "setp.eq.u32 p1, t1, %2;\n\t"
+      "prmt.b32 u1, %0, %4, 0x4442;\n\t"
+      "mad.lo.u32 u1, u1, 4, %3;\n\t"
+      "@p1 red.shared.add.u32 [u1], 1;\n\t"
+      "}" ::"r"(w),
+      "r"(pfx8), "r"(pfx24), "r"(hbase)
+      : "memory");
+}
+#endif
+#endif
+
 // the k-th largest (1 <= k <= n) of the n keys in shared memory: tk the
 // threshold key, gt the keys above it (k - gt of the keys equal to tk make k).
 // hist: 256 + 2 ints of shared memory. Every thread calls it (barriers)
@@ -630,6 +688,25 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
           atomicAdd(&hist[keys[i] >> 8], 1);
         }
       } else {
+#if DSV41_IT_SEL_SLIM
+        uint32_t const pfx8 = prefix << 8, pfx24 = prefix << 24;
+        uint32_t const dummy = hbase + 256u * 4u;
+#pragma unroll 1
+        for (int wi = tid; wi < nw; wi += 256) {
+          uint4 const v = src[wi];
+#if DSV41_IT_SEL_SLIM >= 2
+          it_hist_add_low_pair_pred(v.x, pfx8, pfx24, hbase);
+          it_hist_add_low_pair_pred(v.y, pfx8, pfx24, hbase);
+          it_hist_add_low_pair_pred(v.z, pfx8, pfx24, hbase);
+          it_hist_add_low_pair_pred(v.w, pfx8, pfx24, hbase);
+#else
+          it_hist_add_low_pair(v.x, pfx8, pfx24, hbase, dummy);
+          it_hist_add_low_pair(v.y, pfx8, pfx24, hbase, dummy);
+          it_hist_add_low_pair(v.z, pfx8, pfx24, hbase, dummy);
+          it_hist_add_low_pair(v.w, pfx8, pfx24, hbase, dummy);
+#endif
+        }
+#else
 #pragma unroll 1
         for (int wi = tid; wi < nw; wi += 256) {
           uint4 const v = src[wi];
@@ -646,6 +723,7 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
 #endif
           }
         }
+#endif
         for (int i = 8 * nw + tid; i < n; i += 256) {
           uint32_t const key = keys[i];
 #if IT_SEL_PRED

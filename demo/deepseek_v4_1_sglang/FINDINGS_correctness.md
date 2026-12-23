@@ -29765,3 +29765,31 @@ block 3.9938304980751127 ms, verify 3.4779345005517825 ms, draft 0.2348980051465
 no A/repeats per policy).
 
 **Verdict: positive (default on; HCP_ROLL_EA + missing tmap prefetch).**
+
+### 13.ar.676 indexer topk IT_SEL_SLIM + validf4 unsigned-max default on, B-only 1056.0813616002017 tok/s
+
+**What changed (batch5 positive half; default on since 13.ar.676).**
+- `include/mirage/static_megakernel/tasks/indexer_topk.cuh` (`vfy-sass-micro30/01_it_sel_slim.patch`,
+  `DSV41_IT_SEL_SLIM` now default 1): the second radix pass processes 8 keys per 32-bit word via
+  `it_hist_add_low_pair` (masked high-byte compare, IMAD byte*4+hbase address, PRMT low byte of high
+  key, unconditional dummy-bin increment to keep warp-aggregated ATOMS.POPC.INC.32). Same histogram
+  increments per key, bit-exact.
+- `include/mirage/static_megakernel/runtime.cuh`, `tasks/hc_post_combine.cuh`
+  (`vfy-sass21/02_validf4_umax.patch`, `DSV41_VALIDF4_UMAX` now default 1): `validf4` / `valid16w`
+  and the hc_post poll use unsigned max of the four words != 0xFFFFFFFF (VIMNMX tree + ISETP) instead
+  of four compares; bit-exact over all 32-bit patterns.
+
+**Pending negative (batch5 other half, reverted):** sum_store prepoll + sparse_attn DIV8 combined
+1044.23 tok/s (block 4.0184 ms, verify 3.5028 ms, draft 0.2375 ms) vs default 1052.79 / 3.9938 /
+3.4779 / 0.2349 — net negative; both patches reverted, not committed (to bisect later if wanted).
+
+**Correctness.** Timing run `runs/e2e40_fmlalink_07vuxb7e.t7cTwt`: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650;
+8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0. Strict80 skipped under the 2026-12-23
+batching policy (2nd positive since 13.ar.674 strict80; countdown now 3).
+
+**Timing (B-only, new board, empty board, no A).** Previous default (e0f5bbd, batch4): 1052.7883349652498 tok/s,
+block 3.9938304980751127 ms, verify 3.4779345005517825 ms, draft 0.23489800514653325 ms (p90 4.0405 ms). Candidate run: 1056.0813616002017 tok/s, block 3.97304400394205 ms,
+verify 3.464605499175377 ms, draft 0.1891745050670579 ms (p90 4.0140 ms). Single B-only run (gain larger than noise; no A/repeats per
+policy).
+
+**Verdict: positive (default on; IT_SEL_SLIM + VALIDF4_UMAX).**
