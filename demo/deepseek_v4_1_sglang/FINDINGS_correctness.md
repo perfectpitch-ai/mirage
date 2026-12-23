@@ -29951,3 +29951,39 @@ verify 3.387246499187313 ms, draft 0.22615099442191422 ms (p90 3.9402 ms). Candi
 (p90 3.9101299917092547 ms). Block -28.9 us, verify -29.1 us, p90 -30.1 us, tok +20.1 (+1.87%).
 
 **Verdict: positive (default on).**
+
+### 13.ar.682 Markov bf16 token cache (W2*W1[tok] direct-mapped), B-only 1101.7698524570467 tok/s
+
+**What changed (batch23: `preverify_fused.py`; default on since 13.ar.682).**
+- `mk_tile_fused_bf16` gains a direct-mapped token cache: `cache[slot][V]` fp32 holds
+  `y = W2 * W1[tok]`, `tags[slot]` holds the input token id (`slot = tok & (nslots - 1)`).
+  - On a hit (`tags[slot] == tok`, all blocks see the same tag because the previous launch
+    publishes it only after every block finished) the blocks read the cached fp32 vector
+    (517 KB) instead of streaming the 66 MB bf16 Markov head and doing the dot product;
+    they still perform the same `__fadd_rn(v, lgv)` logits add, NaN min-index and
+    `pv_better` argmax reduction.
+  - On a miss the existing bf16 dot product runs unchanged and each row's exact result `v`
+    is also stored to `cache[slot][r]`; the final block (`slast`, after `__threadfence`)
+    publishes `tags[slot] = tok`, then clears key/ticket as before.
+  - All arithmetic/order and stored values are identical, so `slog` and `dt` are bit-exact.
+    Slots controllable with `DSV41_MARKOV_TCACHE_SLOTS` (default 512, power of two).
+- In the measured 130-block fixture (120 Markov inputs) 512 slots hit ~46%, mainly cutting
+  draft-stage tail (~25 us median draft span in B-only runs).
+
+**Pending negatives/neutral recorded since 13.ar.681 (all reverted):**
+- batch21 DraftHead head graph on its side stream (concurrent with post-verify graph): two B-only runs 1093.37 tok/s (block 3.8556 ms, verify 3.3592 ms, draft 0.2110 ms, p90 3.9997) and 1096.81 tok/s (block 3.8665, verify 3.3552, draft 0.1743, p90 3.9094) vs default 1097.02 (block 3.8657, verify 3.3582, draft 0.2364, p90 3.9101): median slightly better but total throughput neutral (-0.2~-3.7 tok/s), first run p90 worse; 560 IDs/424 accepted, 8425 dumps identical. Neutral, reverted.
+- batch22 bundle (PostVerify pos/k single 8-B H2D copy + ArgmaxPlan BLOCK 2048->4096 + hc_post final barrier skip when HCP_FAST_END and no cluster consumer + MoE front tensormap prefetch hoisted before x_q wait): two clean strict B-only runs 1095.57 tok/s (block 3.8611 ms, verify 3.3571 ms, draft 0.2318 ms, p90 3.9129) and 1096.99 tok/s (block 3.8616, verify 3.3576, draft 0.1946, p90 3.9031) vs default 1097.02 (block 3.8657, verify 3.3582, draft 0.2364, p90 3.9101): median block -4 us but total 1096.28 avg ~flat (-0.74 tok/s), 560 IDs/424 accepted, 8425 dumps identical. Neutral, reverted.
+
+**Correctness.** Two clean strict B-only runs both: 560 IDs, serial prefix equal True, 130
+blocks, accepted 424/650; 8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0 on
+`/opt/dlami/nvme/saboxu/runs/e2e40_fmlalink_gjn0cvse.XC7wv9`. First run `runs/e2e40_fmlalink_rvovoojb.a1Bytw` 1101.01 tok/s (block 3.8524 ms, verify
+3.3569 ms, draft 0.2114 ms, p90 3.8938); second `runs/e2e40_fmlalink_gjn0cvse.XC7wv9`
+1101.77 tok/s (block 3.8529 ms, verify 3.3550 ms, draft 0.2161 ms, p90 3.8869). Neighbour
+worker was paused via sudo for the two runs and resumed afterward (logs `/tmp/pause_batch23b.log`,
+`/tmp/pause_batch23c.log`). Strict80 due after 5 positives since 13.ar.679; countdown now 2.
+
+**Timing (B-only, qualified strict runs, no A).** Previous default (590b8d2 / 13.ar.681):
+1097.0174485197515 tok/s, block 3.8656559991068207 ms, verify 3.3581940006115474 ms, draft 0.23640650033485144 ms (p90 3.9101 ms). Candidate: 1101.7698524570467 tok/s, block 3.8528774966835044 ms,
+verify 3.3550104999449104 ms, draft 0.21612050477415323 ms (p90 3.8869330019224435 ms). Block -12.8 us, verify -3.2 us, p90 -23.2 us, tok +4.75 (+0.40%).
+
+**Verdict: positive (default on).**

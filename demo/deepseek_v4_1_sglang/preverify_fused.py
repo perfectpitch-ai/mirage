@@ -911,6 +911,7 @@ __global__ void __launch_bounds__(MKBF_T) mk_tile_fused_bf16(
     const __nv_bfloat16* __restrict__ A, const float* __restrict__ MW1, const int64_t* __restrict__ idx_ptr,
     const void* __restrict__ lg, float* __restrict__ slog, int64_t* __restrict__ dt,
     float* __restrict__ mv, unsigned long long* __restrict__ key, int* __restrict__ ticket,
+    float* __restrict__ cache, int* __restrict__ tags, int nslots,
     int V, int K, int lg_f32) {
   extern __shared__ __align__(16) unsigned char smem[];
   __shared__ float sv[4];
@@ -931,6 +932,17 @@ __global__ void __launch_bounds__(MKBF_T) mk_tile_fused_bf16(
   const int r_lo = min(V, (int)blockIdx.x * per), r_hi = min(V, r_lo + per);
   const int nslab = (r_hi - r_lo + MKBF_SLAB - 1) / MKBF_SLAB;
   const unsigned char* sbase = smem;
+  // MARKOV_TCACHE: a direct-mapped cache of y = W2 * W1[tok] keyed by the input token.
+  // All blocks of a launch see the same tag (the previous launch publishes it only after
+  // every block has finished), so they agree on hit/miss; the hit path reads the cached
+  // fp32 vector instead of streaming the bf16 head. Same y bits, same logits add and argmax.
+  __shared__ int sh_tok, sh_slot, sh_hit;
+  if (tid == 0) {
+    sh_tok = (int)idx_ptr[0];
+    sh_slot = (nslots > 0) ? (sh_tok & (nslots - 1)) : 0;
+    sh_hit = (nslots > 0 && cache != nullptr && tags != nullptr && tags[sh_slot] == sh_tok) ? 1 : 0;
+  }
+  __syncthreads();
   auto issue = [&](int s) {
     const int buf = s % MKBF_NBUF;
     const int r0 = r_lo + s * MKBF_SLAB, rows = min(MKBF_SLAB, r_hi - r0);
@@ -950,14 +962,26 @@ __global__ void __launch_bounds__(MKBF_T) mk_tile_fused_bf16(
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
   };
-  int issued = 0;
-  for (; issued < nslab && issued < MKBF_NBUF; ++issued) issue(issued);
   const float4* x4 = reinterpret_cast<const float4*>(xs) + half;
   float4 xr[32];
 #pragma unroll
   for (int m = 0; m < 32; ++m) xr[m] = x4[2 * m];
   float bv = NEG_INF;
   int bi = 0, nn = V;
+  if (sh_hit) {
+    const float* __restrict__ cr = cache + (size_t)sh_slot * V;
+    for (int r = r_lo + tid; r < r_hi; r += MKBF_T) {
+      float const v = cr[r];
+      if (mv != nullptr) mv[r] = v;
+      const float lgv = lg_f32 ? ((const float*)lg)[r] : pv_lg(lg, r, 0);
+      const float ss = __fadd_rn(v, lgv);
+      slog[r] = ss;
+      if (isnan(ss)) nn = min(nn, r);
+      if (pv_better(ss, r, bv, bi)) { bv = ss; bi = r; }
+    }
+  } else {
+  int issued = 0;
+  for (; issued < nslab && issued < MKBF_NBUF; ++issued) issue(issued);
   for (int done = 0; done < nslab; ++done) {
     if (done + MKBF_NBUF <= nslab) asm volatile("cp.async.wait_group 1;" ::: "memory");
     else asm volatile("cp.async.wait_group 0;" ::: "memory");
@@ -993,6 +1017,7 @@ __global__ void __launch_bounds__(MKBF_T) mk_tile_fused_bf16(
       const float v = __fadd_rn(__fadd_rn(tt[0], tt[2]), __fadd_rn(tt[1], tt[3]));
       if (half == 0 && row0 < rows) {
         const int r = r0 + row0;
+        if (nslots > 0 && cache != nullptr) cache[(size_t)sh_slot * V + r] = v;
         if (mv != nullptr) mv[r] = v;
         const float lgv = lg_f32 ? slg[buf][row0] : pv_lg(lg, r, 0);
         const float ss = __fadd_rn(v, lgv);
@@ -1006,6 +1031,7 @@ __global__ void __launch_bounds__(MKBF_T) mk_tile_fused_bf16(
       issue(issued);
       ++issued;
     }
+  }
   }
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
@@ -1043,6 +1069,7 @@ __global__ void __launch_bounds__(MKBF_T) mk_tile_fused_bf16(
     unsigned long long k = *key;
     int i = (int)(0xFFFFFFFFu - (unsigned int)k);
     dt[0] = (int64_t)i;
+    if (nslots > 0 && tags != nullptr && cache != nullptr) tags[sh_slot] = sh_tok;
     *key = 0ULL;
     *ticket = 0;
   }
@@ -1073,10 +1100,12 @@ int mk_tile_fused_bf16_init(void) {
 
 int mk_tile_fused_bf16_launch(const void* A, const void* MW1, const void* idx, const void* lg,
                               void* slog, void* dt, void* mv, void* key, void* ticket,
+                              void* cache, void* tags, int nslots,
                               int V, int K, int blocks, int lg_f32, const void* stream) {
   mk_tile_fused_bf16<<<blocks, MKBF_T, (size_t)MKBF_SMEM, (cudaStream_t)stream>>>(
       (const __nv_bfloat16*)A, (const float*)MW1, (const int64_t*)idx, lg, (float*)slog, (int64_t*)dt,
-      (float*)mv, (unsigned long long*)key, (int*)ticket, V, K, lg_f32);
+      (float*)mv, (unsigned long long*)key, (int*)ticket, (float*)cache, (int*)tags, nslots,
+      V, K, lg_f32);
   return (int)cudaGetLastError();
 }
 
@@ -1290,7 +1319,7 @@ def build(verbose=False):
     lib.mk_tile_fused_launch.restype = i
     lib.mk_tile_fused_bf16_init.argtypes = []
     lib.mk_tile_fused_bf16_init.restype = i
-    lib.mk_tile_fused_bf16_launch.argtypes = [v] * 9 + [i] * 4 + [v]
+    lib.mk_tile_fused_bf16_launch.argtypes = [v] * 11 + [i] * 5 + [v]
     lib.mk_tile_fused_bf16_launch.restype = i
     if lib.mk_tile_init() != 0:
         raise RuntimeError("preverify_fused: mk_tile_init failed")
@@ -1349,6 +1378,9 @@ class PreVerifyFused:
         self.markov_bf16 = False
         self.mw2_bf = None
         self.mk_blocks_bf16 = 0
+        self.mk_bf_slots = 0
+        self.mk_bf_cache = None
+        self.mk_bf_tags = None
         self.markov_tile = False
         if self.markov_kernel:
             assert self.K == 256, "mk_step and mk_exact are written for a 256-wide markov embedding"
@@ -1376,8 +1408,15 @@ class PreVerifyFused:
                                 self.mk_blocks_bf16 = max(1, min(-(-self.V // 128),
                                                                  2 * torch.cuda.get_device_properties(dev).multi_processor_count))
                                 self.markov_bf16 = True
+                                _slots = int(os.environ.get("DSV41_MARKOV_TCACHE_SLOTS", "512"))
+                                self.mk_bf_slots = _slots if _slots > 1 and (_slots & (_slots - 1)) == 0 else 0
+                                self.mk_bf_cache = (torch.empty((self.mk_bf_slots, self.V), dtype=torch.float32, device=dev)
+                                                    if self.mk_bf_slots else None)
+                                self.mk_bf_tags = (torch.full((self.mk_bf_slots,), -1, dtype=torch.int32, device=dev)
+                                                   if self.mk_bf_slots else None)
                                 print("[preverify-fused] markov bf16 exact: head stored bf16, grid %d "
-                                      "(DSV41_SPEC_MARKOV_BF16=1)" % self.mk_blocks_bf16, flush=True)
+                                      "(DSV41_SPEC_MARKOV_BF16=1), token cache slots %d" %
+                                      (self.mk_blocks_bf16, self.mk_bf_slots), flush=True)
                             else:
                                 print("[preverify-fused] markov bf16 exact: head is not bf16-exact; keeping fp32",
                                       flush=True)
@@ -1489,8 +1528,10 @@ class PreVerifyFused:
                     _check(lib.mk_tile_fused_bf16_launch(
                         self._p(self.mw2_bf), self._p(pre.mw1), self._p(idx), self._p(logits[j]),
                         self._p(pre.slog[j]), self._p(pre.dt[j:j + 1]), ctypes.c_void_p(0),
-                        self._p(self.mkey[j:j + 1]), self._p(self.mticket[j:j + 1]), V, K,
-                        self.mk_blocks_bf16, self.lg_f32, stream), "markov fused bf16")
+                        self._p(self.mkey[j:j + 1]), self._p(self.mticket[j:j + 1]),
+                        self._p(self.mk_bf_cache) if self.mk_bf_slots else ctypes.c_void_p(0),
+                        self._p(self.mk_bf_tags) if self.mk_bf_slots else ctypes.c_void_p(0),
+                        self.mk_bf_slots, V, K, self.mk_blocks_bf16, self.lg_f32, stream), "markov fused bf16")
                 else:
                     _check(lib.mk_tile_fused_launch(
                         self._p(pre.mw2), self._p(pre.mw1), self._p(idx), self._p(logits[j]), self._p(pre.slog[j]),
@@ -2045,7 +2086,7 @@ def _selftest_markov_bf16(lib):
         ticket.zero_(); key.zero_(); mv.zero_()
         _check(lib.mk_tile_fused_bf16_launch(P(A_bf.data_ptr()), P(MW1.data_ptr()), P(idx.data_ptr()),
             P(lg_in.data_ptr()), P(slog.data_ptr()), P(dt.data_ptr()), P(mv.data_ptr()), P(key.data_ptr()),
-            P(ticket.data_ptr()), V, K, blocks, t % 2, P(s)), "mk_tile_fused_bf16", sync=True)
+            P(ticket.data_ptr()), P(0), P(0), 0, V, K, blocks, t % 2, P(s)), "mk_tile_fused_bf16", sync=True)
         words += int((slog.view(torch.int32) != ref.view(torch.int32)).sum()); total += V
         bad_mv += int((mv.view(torch.int32) != torch.mv(A, MW1[idx[0]]).view(torch.int32)).sum() != 0)
         bad_arg += int(dt[0]) != int(torch.argmax(ref))
@@ -2072,7 +2113,7 @@ def _selftest_markov_bf16(lib):
         ticket.zero_(); key.zero_(); mv.zero_()
         _check(lib.mk_tile_fused_bf16_launch(P(A_bf.data_ptr()), P(MW1.data_ptr()), P(idx2.data_ptr()),
             P(lg2.data_ptr()), P(slog2.data_ptr()), P(dt2.data_ptr()), P(mv.data_ptr()), P(key.data_ptr()),
-            P(ticket.data_ptr()), V, K, blocks, 1, P(s)), "mk_tile_fused_bf16 edge", sync=True)
+            P(ticket.data_ptr()), P(0), P(0), 0, V, K, blocks, 1, P(s)), "mk_tile_fused_bf16 edge", sync=True)
         if name.startswith("nan"):
             sl_ok = bool((torch.isnan(slog2) == torch.isnan(ref2)).all())
             fin = ~torch.isnan(ref2)
