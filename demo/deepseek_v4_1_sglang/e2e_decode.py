@@ -3333,6 +3333,9 @@ _SPEC_EARLY_DRAFT = os.environ.get("DSV41_SPEC_EAGER3_EARLY_DRAFT", "1") == "1"
 # _eager3_post_verify (numpy view of the pinned position/k pair, cached main stream and event handles, once-only
 # tables_shared loop, inline replay of an existing per-n graph, numpy reads of the two pinned int lists).
 _POST_SIDE_LATE = os.environ.get("DSV41_POST_SIDE_LATE", "1") == "1"
+# DSV41_HOST_TRIM=1 (default on since 13.ar.660; 0 disables): cache the fixed main/launch stream
+# objects on the eager3 verify hot path and skip the two unused per-block diagnostic CUDA events.
+_HOST_TRIM = os.environ.get("DSV41_HOST_TRIM", "1") == "1"
 # DSV41_BARRIER_STRUCT (default off, 1 enables): (1) the post graph no longer waits the draft reset event (only the
 # full RESET_SIDE_EVENT after it, before _early_draft_launch: the post graph touches none of the draft or target
 # modules' internal reset buffers); (3) barrier(2), the generation bump, the Engram 0xFF fills and barrier(3) are
@@ -5205,7 +5208,14 @@ if _GEN_N > 0:
                 if _POST_SIDE_LATE:
                     globals()["_RESET_SIDE_DRAFT_EVENT"] = torch.cuda.Event()
             _vev = globals()["_RESET_VERIFY_EVENT"]
-            _vev.record(torch.cuda.current_stream(dev))
+            if _HOST_TRIM:
+                _ms = globals().get("_HOST_TRIM_MAIN_STREAM")
+                if _ms is None:
+                    _ms = torch.cuda.current_stream(dev)
+                    globals()["_HOST_TRIM_MAIN_STREAM"] = _ms
+                _vev.record(_ms)
+            else:
+                _vev.record(torch.cuda.current_stream(dev))
             _rside.wait_event(_vev)
             with torch.cuda.stream(_rside):
                 _dg.reset_fill()
@@ -5343,6 +5353,10 @@ if _GEN_N > 0:
                 if _cs is None:
                     _cs = torch.cuda.current_stream(dev)
                     globals()["_POST_SIDE_CS"] = _cs
+                if _HOST_TRIM:
+                    _ms = globals().get("_HOST_TRIM_MAIN_STREAM")
+                    if _ms is not None:
+                        _cs = _ms
                 if _side_rst:
                     if not _BAR_STRUCT:
                         _cs.wait_event(globals()["_RESET_SIDE_DRAFT_EVENT"])
@@ -5418,8 +5432,18 @@ if _GEN_N > 0:
             _eager3_take("_EAGER3_DRAFT_RDV_DONE")
             _eager3_take("_EAGER3_RESET_DONE")
             _STEP_NO[0] += 1
-            Lm.set_launch_stream()
-            _fe0, _fe1 = torch.cuda.Event(True), torch.cuda.Event(True)
+            if _HOST_TRIM:
+                _ms = globals().get("_HOST_TRIM_MAIN_STREAM")
+                if _ms is None:
+                    _ms = torch.cuda.current_stream(dev)
+                    globals()["_HOST_TRIM_MAIN_STREAM"] = _ms
+                    Lm.set_launch_stream()
+                    globals()["_HOST_TRIM_LAUNCH_STREAM"] = Lm._STREAM[0]
+                else:
+                    Lm._STREAM[0] = globals()["_HOST_TRIM_LAUNCH_STREAM"]
+            else:
+                Lm.set_launch_stream()
+                _fe0, _fe1 = torch.cuda.Event(True), torch.cuda.Event(True)
             for _g in _G:
                 _g.replay()
 
@@ -5445,7 +5469,14 @@ if _GEN_N > 0:
                     # event so the side chain starts at the verify kernels' end, not after this copy.
                     _EAGER_ARGMAX[2].copy_(_EAGER_ARGMAX[1], non_blocking=True)
                 if _side_reset:
-                    torch.cuda.current_stream(dev).synchronize()
+                    if _HOST_TRIM:
+                        _ms = globals().get("_HOST_TRIM_MAIN_STREAM")
+                        if _ms is None:
+                            _ms = torch.cuda.current_stream(dev)
+                            globals()["_HOST_TRIM_MAIN_STREAM"] = _ms
+                        _ms.synchronize()
+                    else:
+                        torch.cuda.current_stream(dev).synchronize()
                 else:
                     torch.cuda.synchronize(dev)
                 if _POST_SIDE_LATE:

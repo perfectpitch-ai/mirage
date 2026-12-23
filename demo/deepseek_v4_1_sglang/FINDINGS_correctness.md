@@ -29374,3 +29374,26 @@ tok/s -11.87 (-1.22 percent), block +42.9 us, verify +19.7 us, draft +32.0 us. N
 with verify/draft streams outweighed any cross-block reuse). Candidate reverted; default off.
 
 **Verdict: negative (reverted).**
+
+### 13.ar.660 DSV41_HOST_TRIM (eager3 host hot-path trim), default on since 13.ar.660
+
+**What changed.** `demo/deepseek_v4_1_sglang/e2e_decode.py`: env switch `DSV41_HOST_TRIM` (now default 1). On the
+eager3 verify hot path cache the fixed main/launch stream objects (`torch.cuda.current_stream(dev)` and
+`Lm.set_launch_stream()`) instead of resolving them every block, reuse the cached stream object in
+`_reset_side_begin`, `_eager3_post_verify` and `_block_launch`'s side-reset synchronize, and skip the two unused
+per-block diagnostic `torch.cuda.Event(True)` allocations in `_eager3_verify_replay`. No numerical, graph or stream
+ordering change: the same fixed main stream is recorded/waited/synchronized as before, and the removed events were
+never recorded or queried.
+
+**Correctness (candidate `DSV41_HOST_TRIM=1`).** Full gate `runs/e2e40_fmlalink_vi57hths.saKz9H`: 560 IDs, serial
+prefix equal True, 130 blocks, accepted 424/650; 8425-file golden dump compare `ok=8425 missing=0 mismatch=0
+extra=0`; strict gate `runs/e2e40_fmlalink_kmfcpijg.XeaDsT`: `strict80: 80/80 all-rank blocks pass`. Logs:
+`logs/cand_host_trim_{full,dump,strict}.log`.
+
+**Timing (B-only, new board, empty board, no A).** Reference default: run `native_bonly_attn_plan1_20261222T141805Z`
+969.52 tok/s, block 4.3312 ms, verify 3.7788 ms, draft 0.2726 ms. Candidate runs:
+`native_bonly_host_trim_20261223T003009Z`: 971.7683033928466 tok/s, block 4.322764001699397 ms, verify 3.7685919996874873 ms, draft 0.2694650029297918 ms;
+`native_bonly_host_trim_b2_*`: 970.9528651476534 tok/s, block 4.326042995671742 ms, verify 3.7689804958063178 ms, draft 0.2722709978115745 ms. Both B runs are above the
+reference default (block 4.322764001699397 / 4.326042995671742 ms), so the candidate is promoted to default.
+
+**Verdict: positive (promoted default on).**
