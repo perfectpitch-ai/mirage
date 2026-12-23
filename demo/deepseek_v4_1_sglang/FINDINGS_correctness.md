@@ -29614,3 +29614,32 @@ block 4.1954 ms, verify 3.6466 ms, draft 0.2735 ms (p90 4.2586 ms). Candidate ru
 Single B-only run (gain larger than noise; no A/repeats per policy).
 
 **Verdict: positive (default on; MoE hc_mix TP shard enabled for T=6 E=384 main layers).**
+
+### 13.ar.670 FusedDraftKvWriter (3 prefix-KV writers as one module) default on, B-only 1012.5271738813143 tok/s
+
+**What changed (H100 fused-writer port; default on since 13.ar.670, `DSV41_DRAFT_KV_WRITER_FUSED=0`
+disables).**
+- `demo/deepseek_v4_1_sglang/draft_kv_writer.py`: `FusedDraftKvWriter` builds the three prefix-KV
+  stages as one static module: one shared `act_quant` over x [T,5120] plus three `gemm_fp8_tile` nodes
+  and three `kv_post` nodes (54 tasks at T=6), with per-node grids copied from the original stage plans,
+  same task bodies / reset semantics / arithmetic as DraftKvWriter x3 (bit-exact). The module compiles
+  with the stage 0 flags (`-DSTATIC_RESET_IN_KERNEL -DKVP_LOC_FROM_POS=0` + stage flags) and
+  `-DFP8_PREFETCH_LATE=2` default (env `DSV41_DRAFT_KV_WRITER_PREFETCH_LATE` overrides), carries the
+  three window caches, and runs all three prefix writers in one launch/reset.
+- `demo/deepseek_v4_1_sglang/e2e_decode.py`: constructs the fused module when there are three draft KV
+  stages, routes PrefixKvGraph and PostVerify through it, keeps the per-stage writers for the warmup
+  loops. Same tensors/table semantics as before.
+
+**Correctness.** Full gate runs/e2e40_fmlalink_v1oj1n3e.N493q8: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650; 8425-file
+dump compare ok=8425 missing=0 mismatch=0 extra=0. Strict80 skipped under the 2026-12-23 batching policy
+(1st positive since 13.ar.669 strict80; countdown now 4). Logs `logs/cand_fused_kv_{full,dump}.log`.
+
+**Pending negatives (since last FINDINGS):** hc_fn_w 48-row TMA trim (Python map valid_rows=48) two B-only
+runs 1006.50 (4.1674/3.6132/0.2752) and 1006.35 (4.1723/3.6168/0.2611) vs default 1006.38/4.1687/3.6179/0.2742:
+within noise after TP8 hc_mix sharding, reverted.
+
+**Timing (B-only, new board, empty board, no A).** Previous default: 1006.378344936382 tok/s, block 4.16868100001011 ms, verify 3.6179404996801168 ms,
+draft 0.2741765056271106 ms. Candidate run: 1012.5271738813143 tok/s, block 4.141293007705826 ms, verify 3.618517999711912 ms, draft 0.2408500004094094 ms (p90 4.2038 ms). Single B-only
+run (gain larger than noise; no A/repeats per policy).
+
+**Verdict: positive (default on; fused 3-stage draft KV writer module).**

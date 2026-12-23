@@ -1447,6 +1447,7 @@ for L in range(a.layers):
         _draft_kv_mode = os.environ.get("DSV41_DRAFT_KV_WRITER", "full")
         assert _draft_kv_mode in ("full", "audit", "writer")
         _DRAFT_KV_WRITERS = []
+        _FUSED_KV_WRITER = None
         # DSV41_SPEC_DRAFT_SMALL_GRID: the tables of the prefix-KV path go to what its writers read -- the stages
         # themselves, or (five-row stages) their six-row stand-ins (draft_small_grid.KvWriterStage)
         _DRAFT_KV_TABLES = DRAFT
@@ -1463,8 +1464,14 @@ for L in range(a.layers):
                         % (len(_DRAFT_KV_TABLES), _DRAFT_KV_TABLES[0].T))
             for _st, _d in enumerate(_DRAFT_KV_TABLES):
                 _DRAFT_KV_WRITERS.append(DraftKvWriter(_d, os.path.join(a.out,"draft_kv_writer","rank%d" % RANK,"stage%d" % _st), dev))
+            if os.environ.get("DSV41_DRAFT_KV_WRITER_FUSED", "1") == "1" and len(_DRAFT_KV_TABLES) == 3:
+                from draft_kv_writer import FusedDraftKvWriter
+                _FUSED_KV_WRITER = FusedDraftKvWriter(
+                    _DRAFT_KV_TABLES, os.path.join(a.out, "draft_kv_writer", "rank%d" % RANK, "fused"), dev)
             if RANK == 0:
-                log("[draft-kv-writer] exact projection grids %s" % [w.grid_contract for w in _DRAFT_KV_WRITERS])
+                log("[draft-kv-writer] exact projection grids %s%s" % (
+                    [w.grid_contract for w in _DRAFT_KV_WRITERS],
+                    " (fused 3-writer module %s)" % (_FUSED_KV_WRITER.grid_contract,) if _FUSED_KV_WRITER is not None else ""))
 
         def _draft_prefix_kv(_P, _rows):
             """(13.ar.296) the accepted rows' prefix KV: main_x from the target layers' INPUT streams, fed through
@@ -1502,7 +1509,7 @@ for L in range(a.layers):
                 _pkv_graph = globals().get("_PKV_GRAPH_OBJ")
                 if _pkv_graph is None:
                     from prefix_kv_graph import PrefixKvGraph
-                    _pkv_graph = PrefixKvGraph(_DRAFT_KV_WRITERS, _xf, _pos, dev)
+                    _pkv_graph = PrefixKvGraph(([_FUSED_KV_WRITER] if _FUSED_KV_WRITER is not None else _DRAFT_KV_WRITERS), _xf, _pos, dev)
                     globals()["_PKV_GRAPH_OBJ"] = _pkv_graph
             for _st in range(3):
                 # (13.ar.346) THE PREFIX FILL MUST REBUILD THE TABLES: _draft_forward sets tables_shared and the
@@ -5867,12 +5874,14 @@ if _GEN_N > 0:
             for _L in (37, 38, 39):
                 _w = moe[_L - 1].w
                 _sources.append(_w["streams_eg"] if "streams_eg" in _w else _w["streams_out"])
-            _kv = PrefixKvGraph(_DRAFT_KV_WRITERS,
+            _kv = PrefixKvGraph(([_FUSED_KV_WRITER] if _FUSED_KV_WRITER is not None else _DRAFT_KV_WRITERS),
                                 torch.empty(T, HID, dtype=torch.bfloat16, device=dev),
                                 torch.empty(T, dtype=torch.int32, device=dev), dev)
             _pre = PreVerify(_spec_eg, EG_EMB, a.layers, globals()["_MW1"], globals()["_MW2"],
                              DRAFT_MOE[-1].w["logits"], T, prep, prep.pos)
-            _post = PostVerify(_gpu_commit, _DRAFT_KV_TABLES, _DRAFT_KV_WRITERS, _kv, W_PROJ, MN_W, cfg["norm_eps"],
+            _post = PostVerify(_gpu_commit, _DRAFT_KV_TABLES,
+                               ([_FUSED_KV_WRITER] if _FUSED_KV_WRITER is not None else _DRAFT_KV_WRITERS),
+                               _kv, W_PROJ, MN_W, cfg["norm_eps"],
                                T, _W_TAB, globals().get("_QD6_BUF"), _sources, pinned=_EAGER_GRAPHS_ON,
                                proj=globals().get("PROJ_FP8"))
             _c = SimpleNamespace(pre=_pre, post=_post)
