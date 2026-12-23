@@ -29397,3 +29397,20 @@ extra=0`; strict gate `runs/e2e40_fmlalink_kmfcpijg.XeaDsT`: `strict80: 80/80 al
 reference default (block 4.322764001699397 / 4.326042995671742 ms), so the candidate is promoted to default.
 
 **Verdict: positive (promoted default on).**
+
+### 13.ar.661 proj_fp8 split-K two-ahead weight software prefetch negative, reverted
+
+**What was measured.** Candidate env switch `DSV41_PROJ_PREFETCH=1` in `proj_fp8.py/.cu`: compile macro
+`-DPROJ_PF=1` adds a two-slot software prefetch ring (`uint4 v_pf0/v_pf1`) of upcoming weight chunks in
+`proj_split_kernel`, loading `kt+2` while consuming `kt`, with identical kt order, block scales and `__fmaf_rn`
+chain. Follow-up to 13.ar.654's negative one-ahead `DSV41_PROJ_PIPE`. Timing-first on default 0a53c4c; no strict
+gate run (not positive).
+
+**Timing (B-only, new board, empty board, no A).** New default (0a53c4c, HOST_TRIM): two B runs
+`native_bonly_host_trim_20261223T003009Z` 971.77 tok/s block 4.3228 ms verify 3.7686 ms draft 0.2695 ms and
+`native_bonly_host_trim_b2_20261223T014716Z` 970.95 tok/s block 4.3260 ms verify 3.7690 ms draft 0.2723 ms.
+Candidate run `native_bonly_proj_pf_20261223T015047Z`: 968.71 tok/s, block 4.3373 ms, verify 3.7665 ms, draft
+0.2863 ms (block +11 / +13 us vs new default, draft span +14 us; verify flat). Negative/neutral; candidate reverted,
+default off.
+
+**Verdict: negative (reverted).**
