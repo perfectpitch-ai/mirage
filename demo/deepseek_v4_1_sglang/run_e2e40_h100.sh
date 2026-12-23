@@ -145,7 +145,7 @@ fi
 SWIGLU_COARSE=${SWIGLU_COARSE:-5}
 case "${EXTRA:-}" in *STATIC_SWIGLU_*) SWGLU_FLAG=;; *) SWGLU_FLAG="-DSTATIC_SWIGLU_COARSE=${SWIGLU_COARSE}";; esac
 export DSV41_STATIC_FLAGS="-DSTATIC_RING_STAGES_T16=${RING:-4} ${HTFLAG} ${SWGLU_FLAG} ${DSV41_NBAR_FLAG} ${DSV41_XSETS_FLAG} ${EXTRA:-}"
-export DSV41_E2E_TEARDOWN_S=30 DSV41_HEAD_FP8=0 DSV41_MOE_XQ_Y=1
+export DSV41_E2E_TEARDOWN_S=30 DSV41_HEAD_FP8=${DSV41_HEAD_FP8:-0} DSV41_HEAD_FP8_REFINE=${DSV41_HEAD_FP8_REFINE:-0} DSV41_MOE_XQ_Y=1
 # SMS: the SMs left out of the attention-side plan. 0 gives the attention launch all 148 CTAs; SMS=28 restores the
 # 120-CTA plan, which a cluster-8 slot needs to stay inside the device's 15 resident clusters.
 # The attention slot no longer needs a cluster: with cluster widths 1 the launch is 148 independent CTAs and the

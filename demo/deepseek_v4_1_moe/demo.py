@@ -79,7 +79,7 @@ HQ, HQ_SF = "swiglu_moe_experts.h_q", "swiglu_moe_experts.h_q_scales"   # the ex
 
 
 def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=None, mhc: bool = True,
-                *, mega_w2_pack: bool = False) -> None:
+                *, mega_w2_pack: bool = False, runtime_rows: bool = False) -> None:
     """Declare the layer calls on the tensors of w (load_weights and the inputs). valid_rows < T (11-21): a decode build of
     that many live rows (the others idle: not routed, their pairs row 0's experts at weight 0).
 
@@ -103,8 +103,12 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     logit_part, pairs = nt((T, E_), float32, "logit_part"), nt((T, K_), int64, "pairs")
     mpk.gemm_tile_layer(input=a("x"), weight=a("gate_weight"), output=logit_part)                    # logits, fp32 K parts
     rows = valid_rows if valid_rows is not None and valid_rows < T else None
-    mpk.topk_route_layer(input=logit_part, bias=a("gate_bias"), output=pairs, routed_scaling_factor=ROUTE_SCALE,
-                         score_func="sqrtsoftplus", valid_rows=rows, idle_row0=rows is not None)   # top 6, sorted by id
+    if runtime_rows:   # (patch 03) live rows from the device scalar w["valid_rows"] (topk_route RT_ROWS/COPY0)
+        mpk.topk_route_layer(input=logit_part, bias=a("gate_bias"), output=pairs, routed_scaling_factor=ROUTE_SCALE,
+                             score_func="sqrtsoftplus", runtime_rows=True, rows=a("valid_rows"))   # top 6, sorted by id
+    else:
+        mpk.topk_route_layer(input=logit_part, bias=a("gate_bias"), output=pairs, routed_scaling_factor=ROUTE_SCALE,
+                             score_func="sqrtsoftplus", valid_rows=rows, idle_row0=rows is not None)   # top 6, sorted by id
     x_q = nt((T, HID), uint8, "x_q")
     mpk.act_quant_layer(input=a("x"), output=x_q, ghost=bool(w.pop("xq_ghost", False)))   # x -> e4m3, per 32 (popped: w becomes the kernel's tensors; xq_ghost: the kernel before's post wrote it)
     sgu_part = nt((T, 2 * I), float32, "sgu_part")
@@ -206,7 +210,17 @@ def head_nodes(mpk: StaticMegakernel, a, w: dict, x: str = "x") -> None:
         mpk.gemm_tile_layer(input=a(x), weight=a("head_w"), output=part)
     sent = nt((T, Vp), bf16, "head_sent")
     mpk.allreduce_send_layer(input=part, output=sent, num_tasks=HEAD_SEND)
-    mpk.gather_f32_layer(input=sent, output=a("logits"), parts=HEAD_GQ, ids=a("head_ids") if "head_ids" in w else None)
+    # (head-refine26, default off) DSV41_HEAD_FP8_REFINE=1: the FP8 head's approximate logits are refined with exact bf16
+    # dots for each rank's top-K (StaticMegakernel.head_fp8_refine_nodes; tasks/residual_add.cuh). The reduce node writes
+    # the exact winner's value into logits so the existing argmax path returns the bf16-head greedy token unchanged.
+    _rk = int(w["head_refine_k"][0].item()) if "head_refine_k" in w else 0
+    if _rk and "head_w_q" in w:
+        if "head_ids" in w:
+            raise ValueError("DSV41_HEAD_FP8_REFINE: DSV41_HEAD_ARGMAX must be off")
+        mpk.gather_f32_layer(input=sent, output=a("logits"), parts=HEAD_GQ, ids=None, refine_wait=True)
+        mpk.head_fp8_refine_nodes(a(x), sent, a("logits"), a("head_w"), k=_rk)
+    else:
+        mpk.gather_f32_layer(input=sent, output=a("logits"), parts=HEAD_GQ, ids=a("head_ids") if "head_ids" in w else None)
 
 
 EG_ROWS_STRIDE = 48   # (11-20, DSV41_EG_ROWS=1) the hash ids' row stride: [T, Engram layers 2, columns 24] int64
@@ -316,6 +330,9 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
                      "logits_am": (HEAD_GQ, T, 1)})   # (logits_am: the gather with the argmax)
         if "hx_q" in names.values():   # (12.62.109) DSV41_HEAD_FP8: the head's act_quant, one task a token
             grid["hx_q"] = (T, 1, 1)
+        if "head_topk" in names.values():   # (head-refine26) DSV41_HEAD_FP8_REFINE: top-K, refine, reduce
+            grid.update({"head_topk": (T, 1, 1), "head_cand": (T, int(os.environ.get("DSV41_HEAD_REFINE_K", "4")), 1),
+                         "head_refine_ids": (T, 1, 1)})
     grids = {idx: grid[name] for idx, name in names.items()}
     # T > 8 (11-21): a node whose tasks of one token run at once (concurrent along x: the post with the next input, the
     # Engram gate) dealt token by token, so that a token's tasks land on different SMs in the same order on every SM
@@ -394,7 +411,10 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
         busy = len(ys) + len(tasks("streams_out"))
         turn = list(range(busy, sms)) + list(range(busy))
         k = 0
-        for name in ("hx_q", "head_part", "head_sent", "logits", "logits_am"):
+        # (head-refine26) the refine nodes interleave with the gathers: head_topk polls head_sent, head_cand refines
+        # (waiting on head_topk's counter), logits gathers in parallel, head_refine_ids waits the gather counter and
+        # all ranks' candidates; a name with no tasks (refine off) leaves the baseline order unchanged.
+        for name in ("hx_q", "head_part", "head_sent", "head_topk", "logits", "logits_am", "head_cand", "head_refine_ids"):
             for tk in tasks(name):
                 lists[turn[k % sms]].append(tk)
                 k += 1
@@ -427,7 +447,8 @@ def x_flag_modes(mpk: StaticMegakernel, prefill: bool = False) -> dict:
 
 def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, plan: str = "hand", search: list = None,
           costs_code: str = "current", time_limit_s: float = 300, device: int = 0, num_gpus: int = None, rank: int = None,
-          exchange_pool=None, x_flag: bool = False, x_flag_prefill: bool = False, valid_rows: int = None):
+          exchange_pool=None, x_flag: bool = False, x_flag_prefill: bool = False, valid_rows: int = None,
+          runtime_rows: bool = False):
     """Build the graph on len(ws) GPUs (ws: each GPU's tensors), compile its plan (plan "hand": hand_plan; else a plan file;
     search: the solver's plan from these cost record files, starting from that plan -> <out>/plan.json) and load the kernel.
     Return the kernel, each GPU's node buffers (by output tensor name) and the information from compile_plan, with "paths",
@@ -485,7 +506,8 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
     mpk.moe_stage_slot = os.environ.get("DSV41_MOE_SLOT", "0") == "1"
     if mpk.moe_stage_slot and (x_flag or "-DSTATIC_RESET_IN_KERNEL" not in (extra_flags or [])):
         raise ValueError("a dedicated MoE stage requires in-kernel resets and XFLAG off")
-    build_graph(mpk, w, valid_rows=valid_rows, mega_w2_pack=mega_w2_pack_enabled(extra_flags or []))
+    build_graph(mpk, w, valid_rows=valid_rows, mega_w2_pack=mega_w2_pack_enabled(extra_flags or []),
+                runtime_rows=runtime_rows)
     mpk._la_w = w  # (13.ar.213) lookahead prefetch sees _la_experts
     if split:
         # The Lamport mailbox is read by mHC (or by an explicit graph

@@ -331,7 +331,8 @@ template <int HQ_,
           bool MEGA_W2_PACK_,
           int W13T_,
           int W13TX2_,
-          int W2T_>
+          int W2T_,
+          bool W_E4M3_ = false>
 struct Slots : ExpertSlots<HQ_,
                            HSF_,
                            CNT_,
@@ -356,6 +357,15 @@ struct Slots : ExpertSlots<HQ_,
   static constexpr int HQ_A8 = HQ_A8_, HQ_SF2 = HQ_SF2_, I = I_,
                        IRP = (I_ + 127) / 128 * 128, LIMIT_BITS = LIMIT_BITS_;
   static constexpr int W13T = W13T_, W13TX2 = W13TX2_, W2T = W2T_;
+  // (DSV41_DRAFT_MOE_E4M3) the routed weights are pre-expanded e4m3 bytes in
+  // weights.py's fragment order (16 KB full pieces, 8 KB W13 / 4 KB W2 compact
+  // trim prefixes) instead of packed e2m1 nibbles: the issuers run
+  // hop_mx_gemm_e4m3_w13 / _w2 (same values, MMA order and fp32 fmaf order).
+  static constexpr bool W_E4M3 = W_E4M3_;
+  static_assert(!W_E4M3 || !MEGA_W2_PACK_,
+                "e4m3 routed weights: the plain piece layout only");
+  static_assert(!W_E4M3 || (I_ == 320 && IRP == 384),
+                "DSV41_DRAFT_MOE_E4M3: the draft TP8 routed shape only (I=320, IRP=384)");
   static constexpr int MT13 = I_ / 64;         // W13 items per expert
   // (DSV41_SWIGLU_I_TRUE) zero-pad trim of the W13/W2 issuers (compute skip)
   static constexpr int I_TRUE =
@@ -621,9 +631,10 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
       constexpr int H_BYTES = TW * 128 + HOP_MOE_SF_B;
 #if HOP_MOE_TRIM
       bool const wtrim = RES::PAD_SKIP && na == 1 && (2 * s) == KT2 - 1;
-      int const W_BYTES = (wtrim ? 2048 : 8192) + SF_CHUNK;
+      int const W_BYTES = (RES::W_E4M3 ? (wtrim ? 4096 : 16384)
+                                       : (wtrim ? 2048 : 8192)) + SF_CHUNK;
 #else
-      constexpr int W_BYTES = 8192 + SF_CHUNK;
+      constexpr int W_BYTES = (RES::W_E4M3 ? 16384 : 8192) + SF_CHUNK;
 #endif
       // The paired arrivals also prevent completion if either producer is
       // delayed, even when the other's TMA transactions have all landed.
@@ -728,17 +739,47 @@ __device__ __forceinline__ int
                       "HOP_MOE_TRIM: the trimmed W2 atom is alone in its stage");
         int const atom = 2 * s + at;
         bool const wtrim = (atom == RES::KT2 - 1);
-        uint32_t const wt_addr =
-            base + st * FSTAGE +
-            (uint32_t)(wtrim ? at * 2048u : at * 8192u) + (uint32_t)(mh * 1024);
-        if (wtrim) {
-          hop_mx_gemm_v2<4, RES::W2_TRIM_CHUNKS, 0xFu, 1>(acc, wt_addr, sfa, baddr, sfb);
+        if constexpr (RES::W_E4M3) {
+          uint32_t const wt_addr =
+              base + st * FSTAGE +
+              (uint32_t)(wtrim ? at * 4096u : at * 16384u) + (uint32_t)(mh * 2048);
+          if (wtrim) {
+            hop_mx_gemm_e4m3_w2<4, RES::W2_TRIM_CHUNKS, 0xFu>(acc, wt_addr, sfa, baddr, sfb);
+          } else {
+            hop_mx_gemm_e4m3_w2<4, 4, 0xFu>(acc, wt_addr, sfa, baddr, sfb);
+          }
         } else {
-          hop_mx_gemm_v2<4, 4, 0xFu, 1>(acc, wt_addr, sfa, baddr, sfb);
+          uint32_t const wt_addr =
+              base + st * FSTAGE +
+              (uint32_t)(wtrim ? at * 2048u : at * 8192u) + (uint32_t)(mh * 1024);
+          if (wtrim) {
+            hop_mx_gemm_v2<4, RES::W2_TRIM_CHUNKS, 0xFu, 1>(acc, wt_addr, sfa, baddr, sfb);
+          } else {
+            hop_mx_gemm_v2<4, 4, 0xFu, 1>(acc, wt_addr, sfa, baddr, sfb);
+          }
         }
       }
 #else
-      if constexpr (RES::PAD_SKIP) {
+      if constexpr (RES::W_E4M3) {
+        uint32_t const wae = base + st * FSTAGE + (uint32_t)at * 16384u +
+                             (uint32_t)(mh * 2048);
+        if constexpr (RES::PAD_SKIP) {
+          int const atom = 2 * s + at;
+          if (atom * 128 >= RES::I_TRUE) continue;
+          int const rem = RES::I_TRUE - atom * 128;
+          if (rem >= 128) {
+            hop_mx_gemm_e4m3_w2<4, 4>(acc, wae, sfa, baddr, sfb);
+          } else if (rem <= 32) {
+            hop_mx_gemm_e4m3_w2<4, 1>(acc, wae, sfa, baddr, sfb);
+          } else if (rem <= 64) {
+            hop_mx_gemm_e4m3_w2<4, 2>(acc, wae, sfa, baddr, sfb);
+          } else {
+            hop_mx_gemm_e4m3_w2<4, 3>(acc, wae, sfa, baddr, sfb);
+          }
+        } else {
+          hop_mx_gemm_e4m3_w2<4, 4>(acc, wae, sfa, baddr, sfb);
+        }
+      } else if constexpr (RES::PAD_SKIP) {
         int const atom = 2 * s + at;
         if (atom * 128 >= RES::I_TRUE) continue;
         int const rem = RES::I_TRUE - atom * 128;
@@ -1613,12 +1654,12 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #endif
           if (w13mk && !w13mk[2]) w13mk[0] = gtime();
 #if SWIGLU_STAGE1_LATE_CLAIM && SWIGLU_STAGE1_SPREAD
-          load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, 0);
+          load_job<128, (RES::W_E4M3 ? 16384 : 8192), true, RES::MEGA_GEMM2_PIPE, RES::W_E4M3>(j, base, gl, 0, 0);
           take(en);
 #else
-                    load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, 0, W13_TAKE_AT);
+                    load_job<128, (RES::W_E4M3 ? 16384 : 8192), true, RES::MEGA_GEMM2_PIPE, RES::W_E4M3>(j, base, gl, 0, 0, W13_TAKE_AT);
           take(en);
-          load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, W13_TAKE_AT);
+          load_job<128, (RES::W_E4M3 ? 16384 : 8192), true, RES::MEGA_GEMM2_PIPE, RES::W_E4M3>(j, base, gl, 0, W13_TAKE_AT);
 #endif
           if (w13mk && !w13mk[2]) w13mk[1] = gtime();
 #ifdef WS_ON
@@ -1702,7 +1743,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         } else {
           TileJob j;
           w13_job(e, j);
-          gi = issue_job_warp<RES::PAD_SKIP, RES::PAD_M_MASK>(
+          gi = issue_job_warp<RES::W_E4M3, RES::PAD_SKIP, RES::PAD_M_MASK>(
                          j,
                          baseu,
                          tbu,
@@ -1751,7 +1792,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         TileJob j;
         w13_job(e, j);
         if (lane == 0) {
-          load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 1);
+          load_job<128, (RES::W_E4M3 ? 16384 : 8192), true, RES::MEGA_GEMM2_PIPE, RES::W_E4M3>(j, base, gl, 1);
         } else {
           gl += j.nst;
         }
@@ -2244,7 +2285,8 @@ using SwigluSlotsOf = swiglu_moe::Slots<slot_at<BUF_SLOTS, 0>(),
                                         param_or0<PARAMS, 2>() != 0,
                                         slot_or<MAP_SLOTS, 15, -1>(),
                                         slot_or<MAP_SLOTS, 16, -1>(),
-                                        slot_or<MAP_SLOTS, 17, -1>()>;
+                                        slot_or<MAP_SLOTS, 17, -1>(),
+                                        param_or0<PARAMS, 3>() != 0>;
 
 // swiglu_moe_experts task (one per SM, task x on SM x): wait for x_q (its
 // node's counter: all of act_quant's tasks), phase switch, routing table, then

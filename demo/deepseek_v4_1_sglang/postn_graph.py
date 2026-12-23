@@ -67,10 +67,18 @@ extern "C" __global__ void postn_state_kernel(
     int32_t* __restrict__ pin_dev,
     int32_t* __restrict__ dbg,
     int T, int n_draft,
+    const int32_t* __restrict__ cap_ptr, int max_draft,
     uint64_t handle, int use_handle) {
   if (blockIdx.x != 0 || threadIdx.x != 0) return;
+  int md = max_draft;
+  if (cap_ptr) {
+    int c0 = cap_ptr[0];
+    if (c0 >= 0 && c0 < md) md = c0;
+  }
+  if (md < 0) md = 0;
+  if (md > n_draft) md = n_draft;
   int k = 0;
-  while (k < n_draft && (int64_t)out_ids[k] == dt_ids[k]) ++k;
+  while (k < md && (int64_t)out_ids[k] == dt_ids[k]) ++k;
   int n = k + 1;
   if (n > T) n = T;
   int P = p_ptr ? p_ptr[0] : 0;
@@ -85,10 +93,12 @@ extern "C" __global__ void postn_state_kernel(
 extern "C" int postn_state_launch(
     const void* out_ids, const void* dt_ids, const void* p_ptr,
     void* pin_dev, void* dbg, int T, int n_draft,
+    const void* cap_ptr, int max_draft,
     uint64_t handle, int use_handle, void* stream) {
   postn_state_kernel<<<1, 1, 0, (cudaStream_t)stream>>>(
       (const int32_t*)out_ids, (const int64_t*)dt_ids, (const int32_t*)p_ptr,
-      (int32_t*)pin_dev, (int32_t*)dbg, T, n_draft, handle, use_handle);
+      (int32_t*)pin_dev, (int32_t*)dbg, T, n_draft,
+      (const int32_t*)cap_ptr, max_draft, handle, use_handle);
   return (int)cudaGetLastError();
 }
 """
@@ -145,7 +155,7 @@ def build(verbose=False):
         print("[postn] kernel lib", so, flush=True)
     lib = ctypes.CDLL(so)
     v, i = ctypes.c_void_p, ctypes.c_int
-    lib.postn_state_launch.argtypes = [v, v, v, v, v, i, i, ctypes.c_uint64, i, v]
+    lib.postn_state_launch.argtypes = [v, v, v, v, v, i, i, v, i, ctypes.c_uint64, i, v]
     lib.postn_state_launch.restype = i
     _LIB = lib
     return lib
@@ -273,6 +283,9 @@ class PostNState:
         # exactly the layout PostVerify.pos_dev / k_dev expect (two int32 scalars)
         self.post_pin = torch.zeros(2, dtype=torch.int32, device=dev)
         self.dbg = torch.zeros(2, dtype=torch.int32, device=dev)
+        # (adapt-t) per-block cap on the accepted drafts (T_eff - 1): read by the state kernel on device.
+        # Default n_draft == the existing uncapped behaviour; set_cap(md) writes it on the current stream.
+        self.cap_dev = torch.full((1,), int(n_draft), dtype=torch.int32, device=dev)
         self._dbg = bool(dbg)
         self.lib = None
         self.driver = None
@@ -290,10 +303,16 @@ class PostNState:
             ctypes.c_void_p(self.p_pos.data_ptr()) if self.p_pos is not None else ctypes.c_void_p(0),
             ctypes.c_void_p(self.post_pin.data_ptr()),
             ctypes.c_void_p(self.dbg.data_ptr()) if self._dbg else ctypes.c_void_p(0),
-            self.rows, self.n_draft, int(handle), int(use_handle),
+            self.rows, self.n_draft,
+            ctypes.c_void_p(self.cap_dev.data_ptr()), self.n_draft,
+            int(handle), int(use_handle),
             ctypes.c_void_p(int(s)))
         if rc != 0:
             raise RuntimeError("postn_state_launch failed rc=%d" % rc)
+
+    def set_cap(self, max_draft):
+        """(adapt-t) cap the accepted-draft count on device (T_eff - 1; <= n_draft)."""
+        self.cap_dev.fill_(int(max_draft))
 
     def _capture_state(self, handle):
         # warm launch (also loads the kernel) without touching the handle

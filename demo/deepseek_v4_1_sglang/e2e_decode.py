@@ -22,6 +22,7 @@ The prompts are bench32k's (data/long-code-arena/bench32k/*.jsonl), so the posit
 import argparse
 import glob
 import json
+import math
 import os
 import ctypes
 import sys
@@ -1035,6 +1036,576 @@ if _dbg_x0r:
 log(f"decode token {dec_tok}{' (golden ids[0])' if dec_tok != ids[-1] else ''}; "
     f"x0 norm {X0.float().norm():.3f} (normed), stream0 norm {emb.float().norm():.3f}")
 
+# =====================================================================================
+# Adaptive verify T in {4, 6} -- default OFF (DSV41_ADAPT_VERIFY=1).
+#
+# The T=4 verify graph reuses the T=6 attention modules (T=6 build) and swaps in a
+# rows_variant(4) MoE per target layer (existing StaticMoE.rows_variant: topk_route
+# valid_rows=4 + idle_row0/COPY0, so rows 4,5 stream no expert of their own).  It is
+# captured beside the main verify graph, selected per block from the checkpoint's
+# mtp.2.confidence_head.proj score (reading the draft stage-2 h_pre/streams_out and
+# the markov embeds of [anchor, d0, d1, d2]), and replayed by the host after waiting
+# the draft tail.  Acceptance is capped at T-1 drafts; rejected rows are never
+# emitted, so the emitted ids stay on the target-greedy golden prefix for every
+# decision (the golden-token invariant).  Reset/exchange: the variant modules live in
+# their own ExchangePool and their own 3 active-set reset plans; target reset plans
+# are split into attention vs T=6 MoE groups because the T=6 attention launches in
+# both verify graphs while the T=6 MoE modules launch only on T=6 blocks.
+# =====================================================================================
+def _adapt_auto_threshold(mode):
+    # (patch 03) calibrated 80-block threshold on the checkpoint confidence-head score scale
+    return {"conf3": 0.186, "conf_min03": 0.172, "conf_mean03": 1.0}.get(mode, 0.186)
+
+_ADAPT_THR_RAW = os.environ.get("DSV41_ADAPT_CONF_THRESH", "auto").strip().lower()
+_ADAPT_SCORE_MODE = (os.environ.get("DSV41_ADAPT_SCORE", "conf3") or "conf3").strip()
+if _ADAPT_THR_RAW in ("", "auto"):
+    _ADAPT_THR, _ADAPT_THR_AUTO = _adapt_auto_threshold(_ADAPT_SCORE_MODE), True
+else:
+    try:
+        _ADAPT_THR, _ADAPT_THR_AUTO = float(_ADAPT_THR_RAW), False
+    except ValueError:
+        _ADAPT_THR, _ADAPT_THR_AUTO = _adapt_auto_threshold(_ADAPT_SCORE_MODE), True
+_ADAPT = {
+    "on": os.environ.get("DSV41_ADAPT_VERIFY", "0") == "1",
+    "runtime": os.environ.get("DSV41_ADAPT_RUNTIME_ROWS", "0") == "1",   # patch 03: device runtime-rows dispatch
+    "host_wait": False,                         # host-decided mode (patch 01) forces the draft-tail wait
+    "t_low": 4,                                  # the variant verify row count (runtime rows / rows_variant(4))
+    "force": int(os.environ.get("DSV41_ADAPT_FORCE_T", "0") or 0),   # 0 auto, 4, 6 (A/B + bring-up)
+    "score_mode": _ADAPT_SCORE_MODE,
+    "thresh": _ADAPT_THR, "thresh_auto": _ADAPT_THR_AUTO,
+    "debug": os.environ.get("DSV41_ADAPT_DEBUG", "0") == "1",
+    "check_decision": os.environ.get("DSV41_ADAPT_CHECK_DECISION", "0") == "1",
+    "enabled": False, "pre_ok": False, "built": False, "G4": None,
+    "moe_r4": None, "vpool": None, "scorer": None, "pin_score_np": None, "wconf": None,
+    "t_cur": int(T),
+    "rows_dev": None, "cap_dev": None, "t_host": None, "t_host_np": None, "t_host_ptr_t": None,
+    "decision_obj": None,
+    "vplans": None, "v_gen": 0, "aplan": None, "mplan": None, "p_cache": None, "mp_cache": None,
+    "moe6_gen": None, "moe6_next_set": None, "plans_ready": False, "err": None,
+    "stats": {"n": 0, "t4": 0},
+}
+_ADAPT["pre_ok"] = bool(
+    _ADAPT["on"] and int(T) == 6 and GRAPH and MHC
+    and not FUSE and not HOP_ON and not WO_B_LL and not SA_FLASHMLA
+    and not MEGA_PROJECTION_SLOTS and not MEGA_HOP_B_SPLIT and not NO_MOE_POST
+    and (not EG_ON or EG_NX_INK or EG_X_ON)
+    and int(os.environ.get("DSV41_E2E_SPEC", "0") or 0) > 0
+    and os.environ.get("DSV41_E2E_DRAFT", "0") not in ("", "0")
+    and os.environ.get("DSV41_DRAFT_GRAPH", "0") == "1"
+    and os.environ.get("DSV41_DRAFT_FULL_CONTEXT", "0") == "1"
+    and os.environ.get("DSV41_SPEC_EAGER_GRAPHS", "3") == "3"
+    and os.environ.get("DSV41_SPEC_BATCH_ARGMAX", "0") == "1"
+    and os.environ.get("DSV41_DRAFT_DEVICE_RESET", "0") == "1"
+    and os.environ.get("DSV41_E2E_STEP_BARRIER", "") not in ("", "0")
+    and os.environ.get("DSV41_DEVICE_CHAIN_MERGE_DRAFT", "1") == "1"
+    and os.environ.get("DSV41_DRAFT_PREP_KERNEL", "1") == "1"
+    and os.environ.get("DSV41_DRAFT_TABLES_GPU", "1") == "1"
+    and os.environ.get("DSV41_E2E_STEP_RESET", "1") != "0"
+    and os.environ.get("DSV41_RESET_SIDE_EARLY", "1") == "1"
+    and os.environ.get("DSV41_P2P_BARRIER", "1") == "1"
+    and os.environ.get("DSV41_RESET_ACTIVE_SET", "0") == "1"
+    and os.environ.get("DSV41_RESET_MERGE_FILL", "0") == "1"
+    and os.environ.get("DSV41_AFTER_TAIL_SIDE", "0") == "1"
+    and os.environ.get("DSV41_RESET_WAIT_LATE", "0") == "1"
+    and os.environ.get("DSV41_RESET_ACTIVE_DRAFT", "0") == "1"
+    and os.environ.get("DSV41_RESET_ACTIVE_CHECK", "0") != "1"
+    and os.environ.get("DSV41_POST_SIDE_LATE", "1") == "1"
+    and os.environ.get("DSV41_SPEC_EAGER3_EARLY_DRAFT", "1") == "1"
+    and os.environ.get("DSV41_STATIC_MOE_READY_SEND", "0") != "1"
+    and os.environ.get("DSV41_MOE_SLOT", "0") != "1"
+    and os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1") == "-1"
+    and os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") != "1"
+    and os.environ.get("DSV41_DRAFT_AUDIT", "0") != "1"
+    and not os.environ.get("DSV41_E2E_DUMPS")
+    and os.environ.get("DSV41_SPEC_DRAFT_RANK", "") in ("", None)
+    and os.environ.get("DSV41_SPEC_LOGIT_AUDIT", "") in ("", None)
+    and os.environ.get("DSV41_SPEC_GRAPH_ARGMAX", "0") != "1"
+    and os.environ.get("DSV41_E2E_VERIFY_GPU_EVENTS", "0") != "1"
+    and os.environ.get("DSV41_E2E_TFORCE", "0") == "0"
+    and float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0") or 0) == 0.0
+    and _ADAPT["force"] in (0, 4, 6)
+    and _ADAPT["score_mode"] in ("conf3", "conf_min03", "conf_mean03")
+)
+if _ADAPT["on"] and _ADAPT["runtime"] and int(T) == 6:
+    # (patch 03) device scalars: live rows for topk_route RT_ROWS and max_draft for the postn cap
+    _ADAPT["rows_dev"] = torch.full((1,), int(T), dtype=torch.int32, device=dev)
+    _ADAPT["cap_dev"] = torch.full((1,), int(T) - 1, dtype=torch.int32, device=dev)
+
+
+def _adapt_build_variants():
+    """Build one rows_variant(t_low) MoE per target layer (own ExchangePool + own kernels)."""
+    if _ADAPT.get("runtime"):
+        return   # patch 03: the T=6 build carries runtime live rows; no variant modules / exchange pool
+    if not _ADAPT.get("pre_ok") or _ADAPT.get("built"):
+        return
+    try:
+        _tlo = int(_ADAPT["t_low"])
+        _slot = int(getattr(pool, "slot", 0) or 0)
+        _vpool = Lm.ExchangePool(GROUP, dev, int(a.layers), slot_bytes=_slot)
+        _r4 = [m.rows_variant(_tlo, _vpool) for m in moe]
+        _ADAPT.update(moe_r4=_r4, vpool=_vpool, built=True)
+        if RANK == 0:
+            log("[adapt-t] built %d MoE variants (rows=%d, StaticMoE.rows_variant, own exchange pool slot=%d)"
+                % (len(_r4), _tlo, _slot))
+    except Exception as _e:
+        _ADAPT.update(built=False, pre_ok=False, moe_r4=None, vpool=None, err="variant build: %r" % (_e,))
+        if RANK == 0:
+            log("[adapt-t] disabled at variant build: %r" % (_e,))
+
+
+class _AdaptScorer:
+    """Confidence-head score of the block's drafts, appended to the captured draft tail graph.
+
+    Reference (checkpoint inference/model.py forward_head / patch 01's torch ops):
+        x   = hc_pre(streams_out_stage2, h_pre_stage2)            # fp32 sum -> bf16 -> fp32
+        emb = markov_head.embed([anchor, d0, d1, d2, d3])         # fp32 (markov_head.embed is fp32 here)
+        conf = confidence_head.proj(cat(x, emb))                  # fp32, 5 values
+    score = conf[3] (or a configurable aggregate of conf[0..3]).
+
+    Patch 04: `run()` launches ONE fused Triton kernel (adapt_t_graph._adapt_fused_kernel) that does the
+    whole chain above plus, in runtime-rows mode, the patch-03 threshold/force decision (rows_dev,
+    cap_dev, mapped-pinned t_host).  Only preallocated tensors are touched: the kernel is captured in
+    the draft tail graph, and the score is written straight to a mapped-pinned host scalar when
+    available (no D2H copy node; falls back to a pinned D2H copy if mapped allocation fails)."""
+
+    def __init__(self, _c, wconf, mw1, dm, dev):
+        pre = _c.pre
+        nrow = int(pre.n_draft)
+        if nrow != 5:
+            raise ValueError("adapt scorer expects n_draft == 5, got %r" % (nrow,))
+        if int(mw1.shape[1]) != 256:
+            raise ValueError("markov embed width %r != 256" % (int(mw1.shape[1]),))
+        if int(HC) != 4:
+            raise ValueError("adapt fused scorer expects HC == 4, got %r" % (int(HC),))
+        hdim = int(HID)
+        if hdim <= 0 or hdim % 1024 != 0:
+            raise ValueError("adapt fused scorer expects HID divisible by BLOCK=1024, got %r" % (hdim,))
+        self.pre = pre
+        self.nrow = nrow
+        self.mode = _ADAPT["score_mode"]
+        self._mode_id = {"conf3": 0, "conf_min03": 1, "conf_mean03": 2}[self.mode]
+        self.h_pre = dm["h_pre"][:nrow]
+        if (not self.h_pre.is_contiguous() or tuple(self.h_pre.shape) != (nrow, int(HC))
+                or self.h_pre.dtype != torch.float32):
+            raise ValueError("draft stage-2 h_pre shape/dtype %s %s"
+                             % (tuple(self.h_pre.shape), self.h_pre.dtype))
+        self.so5 = dm["streams_out"].view(-1)[:nrow * int(HC) * hdim].view(nrow, int(HC), hdim)
+        if self.so5.dtype != torch.bfloat16 or not self.so5.is_contiguous():
+            raise ValueError("draft stage-2 streams_out view %s %s" % (tuple(self.so5.shape), self.so5.dtype))
+        self.anchor = pre.anchor
+        self.dt = pre.dt[:4]
+        if (self.anchor.dtype != torch.int64 or self.dt.dtype != torch.int64
+                or self.anchor.shape != (1,) or self.dt.shape != (4,) or not self.dt.is_contiguous()):
+            raise ValueError("draft anchor/dt shape/dtype unexpected: %s %s / %s %s"
+                             % (tuple(self.anchor.shape), self.anchor.dtype,
+                                tuple(self.dt.shape), self.dt.dtype))
+        self.wconf = wconf
+        self.mw1 = mw1
+        if (self.wconf.dtype != torch.float32 or not self.wconf.is_contiguous()
+                or tuple(self.wconf.shape) != (hdim + 256,)):
+            raise ValueError("confidence_head.proj shape/dtype %s %s"
+                             % (tuple(self.wconf.shape), self.wconf.dtype))
+        if self.mw1.dtype != torch.float32 or not self.mw1.is_contiguous():
+            raise ValueError("markov embed dtype/contiguity %s %s" % (tuple(self.mw1.shape), self.mw1.dtype))
+        self.score_dev = torch.empty((1,), dtype=torch.float32, device=dev)
+        # mapped-pinned host float32 scalar: the fused kernel writes it directly (same bits as score_dev),
+        # avoiding a D2H copy node in the captured tail graph.  alloc_mapped_pinned only builds int32/int64
+        # views, so reinterpret its int32 word as float32.
+        self.pin_score = torch.full((1,), float("nan"), dtype=torch.float32, pin_memory=True)
+        self.score_host_ptr_t = None
+        self._score_keep = None
+        try:
+            from target_commit_gpu import alloc_mapped_pinned
+            _hi, _hd = alloc_mapped_pinned(1, torch.int32)
+            if _hi is not None and _hd:
+                _hi[0] = 0x7FC00000                 # float32 quiet NaN bits
+                self.pin_score = _hi.view(torch.float32)
+                self.score_host_ptr_t = torch.tensor([int(_hd)], dtype=torch.int64, device=dev)
+                self._score_keep = _hi              # keep the host allocation alive
+        except Exception:
+            self.score_host_ptr_t = None
+        # dummy pointer-typed tensors for unused kernel arguments (host mode has no decision tensors)
+        self._dummy_i32 = torch.zeros((1,), dtype=torch.int32, device=dev)
+        self._dummy_i64 = torch.zeros((1,), dtype=torch.int64, device=dev)
+        self._decide = False
+        self._dec_rows = None
+        self._dec_cap = None
+        self._dec_thost = None
+        self._thr = 0.0
+        self._force = 0
+        self._t_high = int(T)
+        self._t_low = int(_ADAPT.get("t_low", 4))
+        from adapt_t_graph import launch_fused_scorer
+        self._launch_fn = launch_fused_scorer
+
+    def set_decision(self, rows_dev, cap_dev, t_host_ptr_t, thresh, force,
+                     t_high, t_low):
+        """(patch 04) fold the patch-03 threshold/force decision into the fused scorer launch."""
+        if rows_dev is None or cap_dev is None or t_host_ptr_t is None:
+            raise ValueError("fused decision needs rows_dev/cap_dev/t_host_ptr_t")
+        self._dec_rows = rows_dev
+        self._dec_cap = cap_dev
+        self._dec_thost = t_host_ptr_t
+        self._thr = float(thresh)
+        self._force = int(force)
+        self._t_high = int(t_high)
+        self._t_low = int(t_low)
+        self._decide = True
+
+    def run(self):
+        self._launch_fn(
+            self.h_pre, self.so5, self.mw1, self.wconf, self.anchor, self.dt,
+            self.score_dev,
+            self.score_host_ptr_t if self.score_host_ptr_t is not None else self._dummy_i64,
+            self._dec_rows if self._dec_rows is not None else self._dummy_i32,
+            self._dec_cap if self._dec_cap is not None else self._dummy_i32,
+            self._dec_thost if self._dec_thost is not None else self._dummy_i64,
+            hid=int(HID), hc=int(HC), emb=256, mode=self._mode_id,
+            decide=(1 if self._decide else 0),
+            write_score_host=(1 if self.score_host_ptr_t is not None else 0),
+            thresh=self._thr, force=self._force,
+            t_high=self._t_high, t_low=self._t_low)
+        if self.score_host_ptr_t is None:
+            self.pin_score.copy_(self.score_dev, non_blocking=True)
+
+
+def _adapt_get_scorer(_c):
+    sc = _ADAPT.get("scorer")
+    if sc is not None:
+        return sc
+    sc = _AdaptScorer(_c, _ADAPT["wconf"], globals()["_MW1"], DRAFT_MOE[-1].w, dev)
+    _ADAPT["scorer"] = sc
+    _ADAPT["pin_score_np"] = sc.pin_score.numpy()
+    return sc
+
+
+def _adapt_prepare_plans_and_capture():
+    """capture_graph hook (after the T=6 graphs): parse the variant + per-group reset blobs,
+    pre-bind the variant modules, capture the T=4 verify graph (no execution) and enable it."""
+    global _SX, _SR
+    if _ADAPT.get("runtime"):
+        return   # patch 03: single T=6 verify graph, runtime live rows
+    if not (_ADAPT.get("pre_ok") and _ADAPT.get("built") and _ADAPT.get("moe_r4")):
+        return
+    try:
+        from target_commit_gpu import ResetFillPlan
+        if len(_SEGS) != 1:
+            raise RuntimeError("adapt-t needs one verify segment, got %r" % (_SEGS,))
+        torch.cuda.synchronize(dev)
+        _r4 = _ADAPT["moe_r4"]
+        _vp = []
+        for _m in _r4:
+            _pr = _reset_parse_module(_m.sk.reset_export(0), _RESET_TRIM_FLAG, _RESET_SKIP_ROUTED_FLAG,
+                                      _RESET_SKIP_SA_PART_FLAG, _RESET_SKIP_ATTN_HCMIX_FLAG)
+            if _pr is None:
+                raise RuntimeError("variant reset blob layout unexpected")
+            _vp.append(_pr)
+        _vgen = [int(_m.sk.read_gen()) for _m in _r4]
+        if len(set(_vgen)) != 1:
+            raise RuntimeError("variant launch gens differ: %s" % (sorted(set(_vgen))[:8],))
+        _vplans = []
+        for _s in range(3):
+            _recs = []
+            for _pr2 in _vp:
+                _recs.extend(_pr2[0])
+                _recs.extend(_pr2[1][_s])
+            _vplans.append(ResetFillPlan(_reset_record_blob(_recs), dev))
+        # target reset groups: attention (launches in both verify graphs) vs T=6 MoE (T=6 blocks only)
+        _mods = globals().get("_STEP_RESET_MODS") or []
+        _mids = {id(x) for x in moe}
+        _apr, _mpr = [], []
+        for _m in _mods:
+            _pr = _reset_parse_module(_m.sk.reset_export(0), _RESET_TRIM_FLAG, _RESET_SKIP_ROUTED_FLAG,
+                                      _RESET_SKIP_SA_PART_FLAG, _RESET_SKIP_ATTN_HCMIX_FLAG)
+            if _pr is None:
+                raise RuntimeError("target reset blob layout unexpected")
+            (_mpr if id(_m) in _mids else _apr).append(_pr)
+        if not _apr or not _mpr:
+            raise RuntimeError("adaptive reset groups empty (attn=%d moe=%d)" % (len(_apr), len(_mpr)))
+        _aplans, _mplans = [], []
+        for _s in range(3):
+            _ra, _rm = [], []
+            for _pr2 in _apr:
+                _ra.extend(_pr2[0])
+                _ra.extend(_pr2[1][_s])
+            for _pr2 in _mpr:
+                _rm.extend(_pr2[0])
+                _rm.extend(_pr2[1][_s])
+            _aplans.append(ResetFillPlan(_reset_record_blob(_ra), dev))
+            _mplans.append(ResetFillPlan(_reset_record_blob(_rm), dev))
+        _ADAPT.update(vplans=_vplans, v_gen=int(_vgen[0]), aplan=_aplans, mplan=_mplans,
+                      p_cache={}, mp_cache={}, plans_ready=True)
+        # pre-bind the variant MoE modules to the shared chain tensors (host only; capture stays launch-only)
+        for _i, _v in enumerate(_r4):
+            _v._serving = bool(_v.sk.layout().get("serving"))
+            Lm._bind_x(_v, attn[_i].w["x_out"])
+            _v.bind_streams(attn[_i].w["streams_out"].view(T, HC, HID))
+            # mirror _sublayer's emb argument: under (GATE_ON or EG_NX_INK) the Engram-host MoE gets emb=None
+            # (the attention gathers the kv and the MoE gate reads eg_kv), so its graph has no eg_emb tensor
+            # map; rebinding eg_emb there raises KeyError.  Only the legacy path passes EG_EMB to the MoE.
+            _emb = (None if ((GATE_ON or EG_NX_INK) and EG_ON and _i in EG_HOST) else EG_EMB.get(_i))
+            if _emb is not None and _v.binds.get("eg_emb") != _emb.data_ptr():
+                _v._rb("eg_emb", _emb.data_ptr())
+        _old_sub = list(SUB)
+        _old_sx, _old_sr = _SX, _SR
+        _prepare_sublayers(moe_list=_r4)
+        try:
+            _g4 = torch.cuda.CUDAGraph()
+            if GRAPH_PDL:
+                _g4.register_capture_end_hook(
+                    lambda graph, _n=a.layers: _pdl_edges(graph, cross_layer_edges=_n, verify_argmax=False))
+            with torch.cuda.graph(_g4):
+                _SX, _SR = _seg_entry(0)
+                _segment(0, a.layers - 1)
+                if _DEV_CHAIN_ON:
+                    _dev_chain_qd_tail()
+                if _EAGER_GRAPHS_ON:
+                    _eager_argmax_tail()
+            _ADAPT["G4"] = _g4
+        finally:
+            SUB[:] = _old_sub
+            _SX, _SR = _old_sx, _old_sr
+        if RANK == 0:
+            log("[adapt-t] %d MoE variants ready; T=%d verify graph captured; variant reset plans ready "
+                "(v_gen=%d); target reset groups attn=%d moe=%d"
+                % (len(_r4), int(_ADAPT["t_low"]), int(_vgen[0]), len(_apr), len(_mpr)))
+    except Exception as _e:
+        _ADAPT.update(pre_ok=False, built=False, G4=None, plans_ready=False,
+                      vplans=None, aplan=None, mplan=None, p_cache=None, mp_cache=None,
+                      err="plan/capture: %r" % (_e,))
+        if RANK == 0:
+            log("[adapt-t] disabled at plan/capture: %r" % (_e,))
+
+
+def _adapt_target_plan(sa, s6):
+    from target_commit_gpu import ResetFillPlan
+    key = (int(sa) % 3, int(s6) % 3)
+    cache = _ADAPT.setdefault("p_cache", {})
+    p = cache.get(key)
+    if p is None:
+        p = ResetFillPlan.concat([_ADAPT["aplan"][key[0]], _ADAPT["mplan"][key[1]]])
+        cache[key] = p
+    return p
+
+
+def _adapt_merged_fill_plan(dg):
+    from target_commit_gpu import ResetFillPlan
+    sa = _RESET_ACTIVE["next_set"] % 3
+    s6 = _ADAPT.get("moe6_next_set")
+    s6 = sa if s6 is None else int(s6) % 3
+    aligned = globals().get("_DRAFT_RESET_ALIGNED")
+    if aligned is not None:
+        dplan = aligned[sa]
+    else:
+        dplan = getattr(dg, "_reset_plan", None)
+    if dplan is None or not getattr(dplan, "n_chunks", 0):
+        return None
+    key = (sa, s6, id(dplan))
+    cache = _ADAPT.setdefault("mp_cache", {})
+    ent = cache.get(key)
+    if ent is None:
+        ent = ResetFillPlan.concat([_ADAPT["aplan"][sa], _ADAPT["mplan"][s6], dplan])
+        cache.clear()
+        cache[key] = ent
+    return ent
+
+
+def _adapt_reset_variants():
+    """Reset the variant modules' non-exchange entries + the exchange set the upcoming T=4 launch
+    reads/writes (their own launch gen parity), then order every rank's fill before any launch."""
+    plans = _ADAPT.get("vplans")
+    if not plans:
+        raise RuntimeError("adapt-t: variant reset plans missing")
+    _ADAPT["vplans"][(_ADAPT["v_gen"] + 1) % 3].launch()
+    if WORLD > 1:
+        _p2p_barrier().barrier(5)
+
+
+def _adapt_decide(_P=None):
+    if _ADAPT.get("runtime", False):
+        return int(_ADAPT["t_cur"])
+    if not _ADAPT.get("enabled", False) or _ADAPT.get("G4") is None:
+        _ADAPT["t_cur"] = int(T)
+        return int(T)
+    t = int(T)
+    _force = int(_ADAPT.get("force", 0) or 0)
+    _s = float("nan")
+    _pn = _ADAPT.get("pin_score_np")
+    if _pn is not None:
+        _s = float(_pn[0])   # read even under force: debug logs the real score (patch 03)
+    if _force in (4, 6):
+        t = _force
+    else:
+        if math.isfinite(_s) and _s <= float(_ADAPT["thresh"]):
+            t = int(_ADAPT["t_low"])
+    _ADAPT["t_cur"] = t
+    _st = _ADAPT["stats"]
+    _st["n"] = int(_st["n"]) + 1
+    if t != int(T):
+        _st["t4"] = int(_st["t4"]) + 1
+    if _ADAPT.get("check_decision", False):
+        _all = [None] * WORLD
+        dist.all_gather_object(_all, int(t), group=GROUP)
+        if len(set(_all)) != 1:
+            raise RuntimeError("adapt-t: ranks disagree on verify T: %s" % (_all,))
+    if _ADAPT.get("debug", False) and RANK == 0:
+        log("[adapt-t] P=%s score=%s thr=%+.4f%s -> T=%d%s"
+            % (_P, ("%.5f" % _s) if math.isfinite(_s) else str(_s), float(_ADAPT["thresh"]),
+               " auto" if _ADAPT.get("thresh_auto", False) else "", t,
+               " (force)" if _force else ""))
+    return t
+
+
+def _adapt_get_decision(_sc):
+    """(patch 03/04) runtime rows: the fused scorer launch performs the decision too, so DeviceDecision is
+    a no-op placeholder (launched right after _sc.run() by the tail wrapper, keeping its pointer semantics)."""
+    dec = _ADAPT.get("decision_obj")
+    if dec is not None:
+        return dec
+    from adapt_t_graph import DeviceDecision
+    fused = bool(_ADAPT.get("runtime", False))
+    if fused:
+        _sc.set_decision(_ADAPT["rows_dev"], _ADAPT["cap_dev"], _ADAPT["t_host_ptr_t"],
+                         _ADAPT["thresh"], _ADAPT["force"], int(T), int(_ADAPT["t_low"]))
+    dec = DeviceDecision(_sc.score_dev, _ADAPT["rows_dev"], _ADAPT["cap_dev"],
+                         _ADAPT["t_host_ptr_t"], _ADAPT["thresh"], _ADAPT["force"],
+                         int(T), int(_ADAPT["t_low"]), fused=fused)
+    _ADAPT["decision_obj"] = dec
+    return dec
+
+
+def _adapt_read_decision(_P=None):
+    """(patch 03) after the verify synchronize: read the device-written T (mapped pinned, no copy/sync)."""
+    if not (_ADAPT.get("enabled", False) and _ADAPT.get("runtime", False)):
+        return int(_ADAPT["t_cur"])
+    t = int(T)
+    try:
+        _tnp = _ADAPT.get("t_host_np")
+        if _tnp is not None:
+            t = int(_tnp[0])
+        else:
+            t = int(_ADAPT["rows_dev"].item())
+    except Exception:
+        t = int(T)
+    if t not in (int(_ADAPT["t_low"]), int(T)):
+        t = int(T)
+    _ADAPT["t_cur"] = t
+    _st = _ADAPT["stats"]
+    _st["n"] = int(_st["n"]) + 1
+    if t != int(T):
+        _st["t4"] = int(_st["t4"]) + 1
+    if _ADAPT.get("check_decision", False):
+        _all = [None] * WORLD
+        dist.all_gather_object(_all, int(t), group=GROUP)
+        if len(set(_all)) != 1:
+            raise RuntimeError("adapt-t: ranks disagree on verify T: %s" % (_all,))
+    if _ADAPT.get("debug", False) and RANK == 0:
+        _s = float("nan")
+        try:
+            _sc = _ADAPT.get("scorer")
+            if _sc is not None:
+                _s = float(_sc.pin_score.numpy()[0])
+        except Exception:
+            pass
+        log("[adapt-t] P=%s score=%s thr=%+.4f%s -> T=%d (device%s)"
+            % (_P, ("%.5f" % _s) if math.isfinite(_s) else str(_s), float(_ADAPT["thresh"]),
+               " auto" if _ADAPT.get("thresh_auto", False) else "", t,
+               " force" if int(_ADAPT.get("force", 0) or 0) else ""))
+    return t
+
+
+def _adapt_activate():
+    """Called in the spec setup after _EAGER3 / _HEAD_IN_POST are resolved: final guards + weights."""
+    _ADAPT["enabled"] = False
+    _ADAPT["host_wait"] = False
+    _ADAPT["t_cur"] = int(T)
+    if not _ADAPT.get("on"):
+        return
+    if _ADAPT.get("runtime", False):
+        # (patch 03) device runtime-rows dispatch: one T=6 verify graph, decision kernel in the draft tail
+        _rwhy = None
+        if not _ADAPT.get("pre_ok"):
+            _rwhy = _ADAPT.get("err") or "preconditions (see build log)"
+        elif not _EAGER3["on"] or _EAGER3["audit"]:
+            _rwhy = "needs the level-3 eager-graphs path (non-audit)"
+        elif _HEAD_IN_POST["on"]:
+            _rwhy = "not with DSV41_SPEC_HEAD_IN_POSTVERIFY"
+        elif not (_DEV_CHAIN and _DEV_CHAIN_ON and _EAGER_GRAPHS_DRAFT):
+            _rwhy = "needs the device chain with the draft head graph"
+        elif _ADAPT.get("rows_dev") is None or _ADAPT.get("cap_dev") is None:
+            _rwhy = "rows_dev/cap_dev missing (T != 6?)"
+        elif not math.isfinite(float(_ADAPT["thresh"])):
+            _rwhy = "non-finite threshold"
+        if _rwhy is None:
+            try:
+                from target_commit_gpu import alloc_mapped_pinned
+                _th, _td = alloc_mapped_pinned(1, torch.int32)
+                if _th is None or not _td:
+                    raise RuntimeError("alloc_mapped_pinned failed")
+                _th.zero_()
+                _ADAPT["t_host"] = _th
+                _ADAPT["t_host_np"] = _th.numpy()
+                _ADAPT["t_host_ptr_t"] = torch.tensor([int(_td)], dtype=torch.int64, device=dev)
+                with safe_open(os.path.join(a.checkpoint, idx["mtp.2.confidence_head.proj.weight"]), "pt") as _h:
+                    _wc = _h.get_tensor("mtp.2.confidence_head.proj.weight")
+                _wc = _wc.to(dev, dtype=torch.float32).reshape(-1).contiguous()
+                if tuple(_wc.shape) != (HID + 256,):
+                    raise ValueError("confidence_head.proj shape %s" % (tuple(_wc.shape),))
+                _ADAPT["wconf"] = _wc
+            except Exception as _e:
+                _rwhy = "runtime init failed: %r" % (_e,)
+        if _rwhy is not None:
+            if RANK == 0:
+                log("[adapt-t] requested (DSV41_ADAPT_VERIFY=1 runtime_rows) but disabled: %s" % _rwhy)
+            return
+        _ADAPT["enabled"] = True
+        if RANK == 0:
+            log("[adapt-t] ENABLED (runtime rows): verify T in {%d,%d} via fused scorer+decision kernel in the draft tail "
+                "(score %s, thr=%+.4f%s, force=%s); single T=6 verify graph, topk_route runtime rows; no host draft-tail wait"
+                % (int(_ADAPT["t_low"]), int(T), _ADAPT["score_mode"], float(_ADAPT["thresh"]),
+                   " auto" if _ADAPT.get("thresh_auto", False) else "", str(_ADAPT["force"] or "auto")))
+        return
+    _why = None
+    if not _ADAPT.get("pre_ok"):
+        _why = _ADAPT.get("err") or "preconditions (see build log)"
+    elif not (_ADAPT.get("built") and _ADAPT.get("plans_ready") and _ADAPT.get("G4") is not None):
+        _why = "variant build / G4 capture / reset plans"
+    elif not _EAGER3["on"] or _EAGER3["audit"]:
+        _why = "needs the level-3 eager-graphs path (non-audit)"
+    elif _HEAD_IN_POST["on"]:
+        _why = "not with DSV41_SPEC_HEAD_IN_POSTVERIFY"
+    # (patch 02) DSV41_POSTN_DEV is allowed: PostNState.set_cap caps the device accept count per block.
+    elif not (_DEV_CHAIN and _DEV_CHAIN_ON and _EAGER_GRAPHS_DRAFT):
+        _why = "needs the device chain with the draft head graph"
+    elif not _POST_SIDE_LATE or not _RESET_WAIT_LATE_ON:
+        _why = "needs DSV41_POST_SIDE_LATE + DSV41_RESET_WAIT_LATE"
+    elif not _reset_side_enabled():
+        _why = "needs DSV41_RESET_SIDE_EARLY"
+    elif not math.isfinite(float(_ADAPT["thresh"])):
+        _why = "non-finite threshold"
+    if _why is None:
+        try:
+            with safe_open(os.path.join(a.checkpoint, idx["mtp.2.confidence_head.proj.weight"]), "pt") as _h:
+                _wc = _h.get_tensor("mtp.2.confidence_head.proj.weight")
+            _wc = _wc.to(dev, dtype=torch.float32).reshape(-1).contiguous()
+            if tuple(_wc.shape) != (HID + 256,):
+                raise ValueError("confidence_head.proj shape %s" % (tuple(_wc.shape),))
+            _ADAPT["wconf"] = _wc
+        except Exception as _e:
+            _why = "confidence head load failed: %r" % (_e,)
+    if _why is not None:
+        if RANK == 0:
+            log("[adapt-t] requested (DSV41_ADAPT_VERIFY=1) but disabled: %s" % _why)
+        return
+    _ADAPT["enabled"] = True
+    _ADAPT["host_wait"] = True   # patch 01 host-decided path waits the draft tail for the pinned score
+    if RANK == 0:
+        log("[adapt-t] ENABLED: verify T in {%d,%d} via mtp.2.confidence_head (%s, thr=%+.4f%s, force=%s); "
+            "G4 verify graph captured; variant exchange pool + per-group reset plans ready"
+            % (int(_ADAPT["t_low"]), int(T), _ADAPT["score_mode"], float(_ADAPT["thresh"]),
+               " auto" if _ADAPT.get("thresh_auto", False) else "", str(_ADAPT["force"] or "auto")))
+
+
 # one region per layer kernel (attention, MoE) that has an exchange; the first take sets the slot size
 pool = Lm.ExchangePool(GROUP, dev, 2 * a.layers + 4 + (3 * a.layers + 8 if FUSE else 0) + (a.layers if (WO_B_LL and WO_B_POST) else 0) + (a.layers if (WO_B_LL and WO_B_FUSE_POST) else 0) + (a.layers if SA_FLASHMLA_OQ else 0), slot_bytes=(10 << 20) if FUSE else int(os.environ.get("DSV41_E2E_POOL_SLOT", "0")))   # DSV41_E2E_POOL_SLOT: larger regions for steps of more than six tokens
 pool.take(int(a.pool_mb * 2**20))
@@ -1667,6 +2238,7 @@ for L in range(a.layers):
                 _skip_wait = (_SPEC_SKIP_DRAFT_WAIT and _EARLY_DRAFT.get("unwaited", False)
                               and _EAGER3["on"] and not _EAGER3["audit"] and not _HEAD_IN_POST["on"]
                               and _DEV_CHAIN_ON and _SPEC_EARLY_DRAFT
+                              and not _ADAPT.get("host_wait", False)
                               and not _GEN_PENDING[0] and not _POS_ADV
                               and (TABLES is None or _gpu_verify_tables is not None)
                               and bool(globals().get("_EAGER3_RESET_DONE"))
@@ -2019,7 +2591,8 @@ for L in range(a.layers):
                       mhc=MHC, stats=False, engram=en, gamma_name="norm.weight" if head else None,
                       engram_kv=_kv, head=head,
                       step_gen=(STEP_GEN if _kv is not None else None),
-                      prefetched=(_pf_fut.get(L).result() if _pf_fut else None))
+                      prefetched=(_pf_fut.get(L).result() if _pf_fut else None),
+                      rows_tensor=(_ADAPT["rows_dev"] if (_ADAPT.get("pre_ok") and _ADAPT.get("runtime")) else None))
     if MEGA_GRAPH_SLOTS:
         ac, mc = sa.info["cluster_size"], sm.info["cluster_size"]
         attn_lists = {len(lists) for lists in sa.info["plan"]["lists"]}
@@ -2039,6 +2612,7 @@ for L in range(a.layers):
 log(f"built {a.layers} layers in {(time.perf_counter() - t0) / 60:.1f} min on rank {RANK}")
 if _pf_pool is not None:
     _pf_pool.shutdown()
+_adapt_build_variants()
 if os.environ.get("MIRAGE_BUILD_TIMING") == "1":
     tot = sum(_phase_t.values()) or 1.0
     for k, v in sorted(_phase_t.items(), key=lambda kv: -kv[1]):
@@ -2374,7 +2948,7 @@ FSUB = []           # (--fuse-sublayers) per layer: (fused, R'' view, x_out or N
 XIN = []            # (--dump + DSV41_E2E_DUMPX) per layer: the (x, R) it was launched with, for the divergence hunt
 
 
-def _prepare_sublayers() -> None:
+def _prepare_sublayers(moe_list=None) -> None:
     """The per-layer tensors _sublayer binds, resolved once.
 
     Every one of them is an address that does not change from step to step (a node's own output buffer, rebound once by
@@ -2382,6 +2956,7 @@ def _prepare_sublayers() -> None:
     a step for values that are constant after the first step. BIT-NEUTRAL BY CONSTRUCTION: nothing here computes, it
     only remembers the same tensors _sublayer would have looked up."""
     SUB.clear()
+    _ml = moe if moe_list is None else moe_list
     for i in range(a.layers):
         aR = attn[i].w["streams_out"].view(T, HC, HID)
         aX = attn[i].w["x_out"]
@@ -2389,9 +2964,9 @@ def _prepare_sublayers() -> None:
         # otherwise -- full_decode.py:498 takes the same branch. Using streams_out here was the harness's one real
         # divergence from the reference chain: bit-exact at L0, 56% off at L1, and 1.35x of the logits band instead
         # of 0.87x (FINDINGS 12.45.1).
-        mR = (moe[i].w["streams_eg"] if "streams_eg" in moe[i].w else moe[i].w["streams_out"]).view(T, HC, HID)
-        mX = moe[i].w.get("x_out")
-        SUB.append((attn[i], aR, aX, moe[i], mR, mX))
+        mR = (_ml[i].w["streams_eg"] if "streams_eg" in _ml[i].w else _ml[i].w["streams_out"]).view(T, HC, HID)
+        mX = _ml[i].w.get("x_out")
+        SUB.append((attn[i], aR, aX, _ml[i], mR, mX))
     FSUB.clear()
     for i in range(len(fused)):
         # the same two addresses the two-kernel path reads, from the fused kernel's MoE (which is the same w dict): R''
@@ -3272,6 +3847,29 @@ _RESET_ACTIVE = {"enabled": False, "init": False, "next_set": 0, "checked": 0, "
 _RESET_ENTRY_STRUCT = None
 _RESET_EXCHANGE_BYTES = (491520, 1560576, 98304, 409600, 1300480)        # y_sent, head_sent, hc_mix_x (TP shard, DSV41_TP_SHARD; T = 6 build); draft T=5 y_sent/head_sent
 _RESET_EXCHANGE_SET_BYTES = (495616, 987136, 2056192, 2547712, 593920, 1085440, 2154496, 2646016, 413696, 1716224)    # STATIC_EXCHANGE_SET: standalone y_sent / y_sent+head_sent; fused a+m y_sent / +head_sent; +hc_mix_x (98304 B); draft T=5 sets
+# (head-refine26) DSV41_HEAD_FP8_REFINE=1 adds the candidate exchange buffer (GPUS x T x K x 16 B) to the target head's
+# MoE layer (the L39 layer of the L39 head graph): its exchange triple's size and the layer's new exchange-set stride
+# must be recognized by _reset_parse_module or the reset-active/trim plan falls back to the full reset.
+def _head_refine_exchange_sizes():
+    if os.environ.get("DSV41_HEAD_FP8", "0") == "0" or os.environ.get("DSV41_HEAD_FP8_REFINE", "0") in ("", "0"):
+        return None
+    _k = int(os.environ.get("DSV41_HEAD_REFINE_K", "4"))
+    assert WORLD == 8 and 1 <= _k <= 63, "DSV41_HEAD_FP8_REFINE: TP8 and K in 1..63"
+    _buf = WORLD * T * _k * 16
+    _vp = -(-(129280 // WORLD) // 128) * 128      # the head's padded vocab shard (16256)
+    _ys, _hs = WORLD * T * 5120 * 2, WORLD * T * _vp * 2
+    _align = lambda v: (v + 4095) // 4096 * 4096
+    _end, _hello = 0, None
+    for _s in sorted((_ys, _hs, _buf)):
+        if _hello is None and _s >= 256 * 1024:
+            _hello = _end
+            _end = _align(_end + WORLD * 16)
+        _end = _align(_end + _s)
+    return _buf, _end
+if _head_refine_exchange_sizes() is not None:
+    _hre_buf, _hre_set = _head_refine_exchange_sizes()
+    _RESET_EXCHANGE_BYTES = tuple(_RESET_EXCHANGE_BYTES) + (_hre_buf,)
+    _RESET_EXCHANGE_SET_BYTES = tuple(_RESET_EXCHANGE_SET_BYTES) + (_hre_set,)
 # DSV41_RESET_ACTIVE_DRAFT=1 (requires DSV41_RESET_ACTIVE_SET=1 + DSV41_RESET_MERGE_FILL=1): the draft
 # modules' reset plan in the merged side fill uses the same one-of-three active exchange-set rotation as
 # the 80 target modules instead of its full 3-generation plan (12.50 MB -> 4.17 MB of exchange fills,
@@ -3539,6 +4137,46 @@ def _reset_active_begin_verify():
     if not _RESET_ACTIVE_FLAG or _RESET_ACTIVE["init"]:
         return
     _RESET_ACTIVE["init"] = True
+    if _ADAPT.get("enabled", False) and not _ADAPT.get("runtime", False):
+        # (adapt-t) attention modules launch in BOTH verify graphs (T=6 attention reused) while the
+        # T=6 MoE modules launch only on T=6 blocks: the two groups' exchange-set parity diverges.
+        if not (_ADAPT.get("plans_ready") and _EAGER3["on"] and not _EAGER3["audit"]
+                and _reset_side_enabled() and _POST_SIDE_LATE):
+            _RESET_ACTIVE["disabled"] = "adapt-t needs the steady side-reset path"
+        else:
+            mods = globals().get("_STEP_RESET_MODS") or []
+            _mids = {id(x) for x in moe}
+            try:
+                torch.cuda.synchronize(dev)
+                _ga = [int(m.sk.read_gen()) for m in mods if id(m) not in _mids]
+                _gm = [int(m.sk.read_gen()) for m in mods if id(m) in _mids]
+            except Exception as e:
+                _ga = _gm = None
+                _RESET_ACTIVE["disabled"] = "read_gen failed: %r" % (e,)
+            if _ga is not None:
+                if not _ga or not _gm or len(set(_ga)) != 1 or len(set(_gm)) != 1:
+                    _RESET_ACTIVE["disabled"] = ("gen mismatch attn=%s moe=%s"
+                                                 % (sorted(set(_ga))[:8], sorted(set(_gm))[:8]))
+                else:
+                    _RESET_ACTIVE["next_set"] = (_ga[0] + 1) % 3
+                    _ADAPT["moe6_gen"] = int(_gm[0])
+                    _ADAPT["moe6_next_set"] = (_gm[0] + 1) % 3
+                    _RESET_ACTIVE["enabled"] = True
+                    if RANK == 0:
+                        log("[adapt-t] reset groups: attn gen %d -> next set %d; T6-MoE gen %d -> next set %d"
+                            % (_ga[0], _RESET_ACTIVE["next_set"], _gm[0], _ADAPT["moe6_next_set"]))
+                    try:
+                        _reset_prepare_draft_active_plans(dev, _ga[0])
+                    except Exception as _e:
+                        globals()["_DRAFT_RESET_ALIGNED"] = None
+                        if RANK == 0:
+                            log("[adapt-t] draft active plans unavailable: %r" % (_e,))
+        if not _RESET_ACTIVE["enabled"]:
+            _ADAPT["enabled"] = False
+            _ADAPT["t_cur"] = int(T)
+            if RANK == 0 and _RESET_ACTIVE["disabled"]:
+                log("[adapt-t] disabled: %s; verify T pinned to %d" % (_RESET_ACTIVE["disabled"], int(T)))
+        return
     if not (_EAGER3["on"] and not _EAGER3["audit"] and _reset_side_enabled() and _POST_SIDE_LATE):
         _RESET_ACTIVE["disabled"] = "requires the steady POST_SIDE_LATE + side-reset path"
     elif not globals().get("_SRST_FILL_PLANS"):
@@ -3595,7 +4233,12 @@ def _srst_launch():
     """Launch the target reset fill: the active exchange-set plan on the steady side path when
     DSV41_RESET_ACTIVE_SET is enabled, else the full plan."""
     plans = globals().get("_SRST_FILL_PLANS")
-    if _RESET_ACTIVE["enabled"] and plans:
+    if _ADAPT.get("enabled", False) and not _ADAPT.get("runtime", False) and _ADAPT.get("plans_ready"):
+        _sa = _RESET_ACTIVE["next_set"] % 3
+        _s6 = _ADAPT.get("moe6_next_set")
+        _s6 = _sa if _s6 is None else int(_s6) % 3
+        plan = _adapt_target_plan(_sa, _s6)
+    elif _RESET_ACTIVE["enabled"] and plans:
         plan = plans[_RESET_ACTIVE["next_set"] % 3]
     else:
         plan = globals().get("_SRST_FILL_PLAN")
@@ -3610,6 +4253,8 @@ def _merged_fill_plan(dg):
     DSV41_RESET_ACTIVE_DRAFT: the draft side is its aligned active exchange-set plan instead of
     the full 3-generation blob, indexed with the same _RESET_ACTIVE["next_set"]."""
     from target_commit_gpu import ResetFillPlan
+    if _ADAPT.get("enabled", False) and not _ADAPT.get("runtime", False) and _ADAPT.get("plans_ready"):
+        return _adapt_merged_fill_plan(dg)
     plans = globals().get("_SRST_FILL_PLANS")
     aligned = globals().get("_DRAFT_RESET_ALIGNED")
     if aligned is not None:
@@ -4239,6 +4884,8 @@ def capture_graph() -> None:
                 if _EAGER_GRAPHS_ON and k == len(_SEGS) - 1:
                     _eager_argmax_tail()
             _G.append(g)
+        if _ADAPT.get("pre_ok") and _ADAPT.get("built"):
+            _adapt_prepare_plans_and_capture()
     finally:
         _CAP = False
     if RANK == 0:
@@ -5455,6 +6102,11 @@ def _graceful_teardown(timeout_s=None):
         _G.clear()
     except Exception:
         pass
+    try:
+        if _ADAPT.get("G4") is not None:
+            _ADAPT["G4"] = None
+    except Exception:
+        pass
     gc.collect()
     seen = set()
     for name in ("fused", "attn", "moe"):
@@ -6046,7 +6698,8 @@ if _GEN_N > 0:
             _pre_k = globals().pop("_EAGER3_POST_K", None)
             if _pre_k is None:
                 _k = 0
-                while _k < len(_draft) and _out[_k] == _draft[_k]:
+                _kn = min(len(_draft), int(_ADAPT["t_cur"]) - 1)
+                while _k < _kn and _out[_k] == _draft[_k]:
                     _k += 1
             else:
                 _k = int(_pre_k)
@@ -6187,9 +6840,21 @@ if _GEN_N > 0:
             _STEP_NO[0] += 1
             Lm.set_launch_stream()
             _reset_active_begin_verify()
-            for _g in _G:
+            _adapt_host = bool(_ADAPT.get("enabled", False) and not _ADAPT.get("runtime", False))
+            _adapt_t = int(_ADAPT["t_cur"]) if _adapt_host else int(T)
+            _adapt_low = int(_ADAPT["t_low"])
+            if _adapt_host and _adapt_t == _adapt_low:
+                _adapt_reset_variants()
+            _gs = ([_ADAPT["G4"]] if (_adapt_host and _adapt_t == _adapt_low) else _G)
+            for _g in _gs:
                 _g.replay()
             _reset_active_advance()
+            if _adapt_host:
+                if _adapt_t == _adapt_low:
+                    _ADAPT["v_gen"] = int(_ADAPT["v_gen"]) + 1
+                elif _adapt_t == int(T) and _ADAPT.get("moe6_gen") is not None:
+                    _ADAPT["moe6_gen"] = int(_ADAPT["moe6_gen"]) + 1
+                    _ADAPT["moe6_next_set"] = (_ADAPT["moe6_gen"] + 1) % 3
 
         def _block_launch(_toks, _P):
             """One launch verifying _toks (rows 0.._NB-1) at positions _P..: returns the rows' argmax."""
@@ -6203,6 +6868,8 @@ if _GEN_N > 0:
                 # the step reset with its rendezvous and the barrier are on the stream ahead (the loop put them
                 # there); a drain here would only wait for the reset fill
                 _pt_add("pre_replay", _pre_t)
+                if not _ADAPT.get("runtime", False):
+                    _adapt_decide(_P)
                 globals()["_SPEC_GPU_TABLES_ACTIVE"] = _gpu_verify_tables is not None
                 _t_rp = _pt_t0()
                 try:
@@ -6230,6 +6897,8 @@ if _GEN_N > 0:
                         _ev = torch.cuda.Event()
                         globals()["_POSTN_VERIFY_EVT"] = _ev
                     _st = torch.cuda.current_stream(dev)
+                    if _ADAPT.get("enabled", False) and not _ADAPT.get("runtime", False):
+                        _pn_obj.set_cap(int(_ADAPT["t_cur"]) - 1)
                     _ev.record(_st)
                     _pn_obj.launch(_st.cuda_stream)
                     globals()["_POSTN_PREQUEUED"] = True
@@ -6241,6 +6910,7 @@ if _GEN_N > 0:
                 else:
                     torch.cuda.synchronize(dev)
                 _pt_add("sync_wait", _t_sy)
+                _adapt_read_decision(_P)   # patch 03: device-written T (mapped pinned; no copy/sync)
                 _reset_active_check()
                 if _POST_SIDE_LATE:
                     _a = globals().get("_EAGER_ARGMAX_NP")
@@ -6264,7 +6934,7 @@ if _GEN_N > 0:
                             _hvd = globals()["_DEV_CHAIN_OBJ"].pre.pin_dt.numpy()
                             globals()["_PIN_DT_NP"] = _hvd
                         _hk = 0
-                        _hnd = int(_hvd.shape[0])
+                        _hnd = min(int(_hvd.shape[0]), int(_ADAPT["t_cur"]) - 1)
                         while _hk < _hnd and int(_a[_hk]) == int(_hvd[_hk]):
                             _hk += 1
                         _hg = _hpost.graphs.get(_hk + 1)
@@ -6755,10 +7425,47 @@ if _GEN_N > 0:
                                       attn[0], _gpu_verify_tables, dev, T, HC, HID)
                 globals()["_VERIFY_PREP_GRAPH"] = _pg
             _c = _get_device_chain(_pg)
+            if _ADAPT.get("enabled", False) and _ADAPT.get("runtime", False):
+                _pn0 = globals().get("_POSTN_OBJ")
+                if _pn0 is not None:
+                    if hasattr(_pn0, "cap_dev"):
+                        _pn0.cap_dev = _ADAPT["cap_dev"]   # patch 03: decision kernel writes max_draft = T-1
+                    else:
+                        _ADAPT["enabled"] = False
+                        _ADAPT["host_wait"] = False
+                        _ADAPT["t_cur"] = int(T)
+                        if RANK == 0:
+                            log("[adapt-t] runtime disabled: POSTN_DEV PostNState lacks cap_dev (apply patch 02)")
             if _EAGER_GRAPHS_DRAFT:
                 if _SPEC_PREVERIFY_FUSED or _SPEC_MARKOV_KERNEL != "0":
-                    return _preverify_fused_launch(_c)
-                return _c.pre._launch   # DSV41_SPEC_EAGER_GRAPHS: the draft graph's head (DraftHead) writes these inputs
+                    _tail = _preverify_fused_launch(_c)
+                else:
+                    _tail = _c.pre._launch   # DSV41_SPEC_EAGER_GRAPHS: the draft graph's head (DraftHead) writes these inputs
+                if _ADAPT.get("enabled", False):
+                    _dec = None
+                    try:
+                        _sc = _adapt_get_scorer(_c)
+                        if _ADAPT.get("runtime", False):
+                            _dec = _adapt_get_decision(_sc)
+                    except Exception as _e:
+                        _ADAPT["enabled"] = False
+                        _ADAPT["host_wait"] = False
+                        _ADAPT["t_cur"] = int(T)
+                        if RANK == 0:
+                            log("[adapt-t] disabled at scorer init: %r" % (_e,))
+                        return _tail
+                    if _dec is not None:
+                        def _tail_adapt(_base=_tail, _sc=_sc, _dec=_dec):
+                            _base()
+                            _sc.run()
+                            _dec.launch()   # patch 03: rows_dev/cap_dev/t_host = decided T
+                    else:
+                        def _tail_adapt(_base=_tail, _sc=_sc):
+                            _base()
+                            _sc.run()
+                    globals()["__PV_FUSED_LAUNCH"] = _tail_adapt
+                    return _tail_adapt
+                return _tail
             _pg.pos.fill_(_P)
             _c.pre.set_inputs(_DEV_INPUT["anchor"], _DEV_INPUT["prefix"])
             return _c.pre._launch
@@ -7146,6 +7853,7 @@ if _GEN_N > 0:
         # DSV41_SPEC_HEAD_IN_POSTVERIFY needs the level-3 path (the post-verify graph is replayed right after the
         # verify graph, from _eager3_post_verify, with the draft head graph); elsewhere it is ignored
         _HEAD_IN_POST["on"] = bool(_SPEC_HEAD_IN_POSTVERIFY and _EAGER3["on"])
+        _adapt_activate()
         if _SPEC_HEAD_IN_POSTVERIFY and RANK == 0:
             log("[head-in-postverify] requested (DSV41_SPEC_HEAD_IN_POSTVERIFY=1): %s"
                 % ("on" if _HEAD_IN_POST["on"] else "ignored: this configuration does not run the eager graphs at "
@@ -7715,7 +8423,8 @@ if _GEN_N > 0:
                     else:
                         _bonus = int(torch.argmax(_vl[_k].float()))
                 else:
-                    while _k < len(_draft) and _out[_k] == _draft[_k]:
+                    _kn = min(len(_draft), int(_ADAPT["t_cur"]) - 1)
+                    while _k < _kn and _out[_k] == _draft[_k]:
                         _k += 1
                     _bonus = _out[_k]
                 _t1 = time.perf_counter()

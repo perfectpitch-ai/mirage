@@ -303,7 +303,8 @@ class StaticMegakernel(PersistentKernel):
         """A tensor map slot (Maps::m; the same map again: the same slot). source: ("t", tensor) a graph tensor or a node's output
         by its tensor; ("b", buffer slot, byte offset); ("x", exchange buffer slot, byte offset, set) in the exchange region's set.
         kind and dims as host.cuh reads them: bf16 (rows, K, box rows), wblk (MXFP4 pieces, box pieces), wblk8 (e4m3 pieces, box
-        pieces), sf (chunks, box chunks), act8 (K bytes, rows), act8kt (K bytes, rows, K tiles; box 8 rows), w8kt (K bytes, rows,
+        pieces), wblk8p / wblk8t (Hopper DSV41 draft e4m3 pre-packed pieces: 16 KB full, trimmed box rows),
+        sf (chunks, box chunks), act8 (K bytes, rows), act8kt (K bytes, rows, K tiles; box 8 rows), w8kt (K bytes, rows,
         K tiles[, valid rows, valid K tiles]; box 128 rows), w8kt64 (the same, box 64 rows); the optional pair narrows the TMA
         global dims for OOB zero fill). Returns the slot."""
         key = (kind, (source[0], source[1].guid) + tuple(source[2:]) if source[0] == "t" else tuple(source), tuple(dims))
@@ -681,6 +682,9 @@ class StaticMegakernel(PersistentKernel):
         block_dim: tuple = (256, 1, 1),
         idle_row0: bool = False,   # (11-21, with valid_rows < T, no shared experts) an idle row's pairs: row 0's experts at
                                    # weight 0, not expert 0 (params[7] = 1: tasks/topk_route.cuh COPY0)
+        runtime_rows: bool = False,  # (patch 03) live rows read at run time from a device int32 graph tensor `rows`
+                                   # ([1], params[8] = 1, COPY0=1; one T build serves T and a shorter verify)
+        rows: DTensor = None,        # [1] int32 graph tensor: live row count (1..T), buffer slot 1 of topk_route
     ):
         """Task t = token t: adds the router's partial sums of row t, top K ((output.dim(1) - shared_experts) / sub_experts)
         of the E experts (bias.dim(0)). params = [E, K], [E, K, the routed scaling factor as fp32 bits], with sub-experts [E, K,
@@ -693,6 +697,11 @@ class StaticMegakernel(PersistentKernel):
         self._dtypes("topk_route_layer", input=(input, float32), bias=(bias, float32), output=(output, int64))
         assert input.num_dims == 2 and input.dim(1) >= E and input.dim(1) % 4 == 0 and bias.num_dims == 1
         assert output.num_dims == 2 and output.dim(0) == T and DUP >= 1 and SH >= 0 and (output.dim(1) - SH) % DUP == 0
+        if runtime_rows:
+            assert rows is not None and SH == 0 and valid_rows is None and not idle_row0, \
+                "runtime_rows: needs rows, no shared_experts/valid_rows/idle_row0"
+            self._dtypes("topk_route_layer", rows=(rows, int32))
+            assert rows.num_dims == 1 and rows.dim(0) == 1, "topk_route_layer: runtime_rows rows must be [1]"
         K = (output.dim(1) - SH) // DUP
         if routed_scaling_factor is not None and not (math.isfinite(routed_scaling_factor) and routed_scaling_factor > 0):
             # the kernel reads the fp32 bits 0 as "no scaling": 0.0 would not scale
@@ -717,14 +726,20 @@ class StaticMegakernel(PersistentKernel):
         if idle_row0:
             assert valid_rows is not None and valid_rows < T and SH == 0, "idle_row0: valid_rows < T, no shared experts"
             params = params + [0] * (7 - len(params)) + [1]
+        if runtime_rows:
+            params = params + [0] * (7 - len(params)) + [1]   # params[7] = 1: COPY0 idle rows
+            params = params + [0] * (8 - len(params)) + [1]   # params[8] = 1: RT_ROWS (read rows slot at run time)
         _pairs_bytes = T * (K * DUP + SH) * 8 + (-T * (K * DUP + SH) * 8) % 16
-        self._add_node("topk_route", (output.dim(0), 1, 1), block_dim, [input, bias, output],
-                       [(0, -1, -1), (-1, -1, -1), (0, -1, -1)], params,
+        _rt = bool(runtime_rows)
+        self._add_node("topk_route", (output.dim(0), 1, 1), block_dim,
+                       [input, bias, output] + ([rows] if _rt else []),
+                       [(0, -1, -1), (-1, -1, -1), (0, -1, -1)] + ([(-1, -1, -1)] if _rt else []), params,
                        # the pairs, u64, polled by every moe_experts task. (DSV41_SPEC_DRAFT_SMALL_GRID) a row count whose pairs are
                        # not whole 16-B words (T = 5, K = 3: 120 bytes): the host reset list takes only whole 16-B words (host.cuh
                        # static_host_reset), so the buffer is padded to the next one; the pairs themselves are the first T (K DUP + SH)
                        out_buffer=lambda n: (_pairs_bytes, 0xFF, False),
-                       buf_slots=[self._tensor_slot(bias)], dry=True, cost_inputs=[0])   # adds the router's K parts
+                       buf_slots=[self._tensor_slot(bias)] + ([self._tensor_slot(rows)] if _rt else []),
+                       dry=True, cost_inputs=[0])   # adds the router's K parts
 
     def sum_quant_send_layer(
         self,
@@ -1961,9 +1976,13 @@ class StaticMegakernel(PersistentKernel):
           w13_scales [E, 2 I, L / 32] the chunks in the same order;
           w2 [E, L, IRP / 2]: per expert L / 128 output tiles, each in IRP / 128 K pieces (columns [I, IRP) zero);
           w2_scales [E, L, IRP / 32].
+        (DSV41_DRAFT_MOE_E4M3, Hopper draft only) pre-expanded e4m3 weights: the same pieces at 16 KB each
+        (w13 [E, 2 I, L], w2 [E, L, IRP]) in hop_mx_gemm_e4m3_w13/_w2's pre-packed fragment order (weights.py e4m3=True);
+        the scale chunks are unchanged. Detected from w13's width (L instead of L / 2) and passed to the kernel as
+        params[3] = 1 (params[2] = 0 fills the optional W2 layout slot).
         mega_w2_pack selects FlashInfer's row-major shuffled W2 and the matching ordered 128x8 MMA path. Its scale
         chunks use the same piece order, with the 32-row shuffle applied before interleave.
-        params = [I, clamp's fp32 bits, optional W2 layout]."""
+        params = [I, clamp's fp32 bits, optional W2 layout[, e4m3 weights]]."""
         from .compiler import graph_nodes, producer_of
         T, K, L = self._tokens(pairs.dim(0)), pairs.dim(1), x_q.dim(1)
         E, I = w13.dim(0), w13.dim(1) // 2
@@ -1973,8 +1992,14 @@ class StaticMegakernel(PersistentKernel):
                      w13_scales=(w13_scales, uint8), w2=(w2, uint8), w2_scales=(w2_scales, uint8), output=(output, float32))
         dims = lambda t: tuple(t.dim(i) for i in range(t.num_dims))
         assert I % 64 == 0 and L % 128 == 0 and KT2 >= 3, "whole 64-feature items; W2 in at least 2 ring stages"
-        assert dims(w13) == (E, 2 * I, L // 2) and dims(w13_scales) == (E, 2 * I, L // 32)
-        assert dims(w2) == (E, L, IRP // 2) and dims(w2_scales) == (E, L, IRP // 32)
+        w_e4m3 = w13.dim(2) == L   # e4m3 byte pieces (Hopper pre-expanded) vs packed e2m1 pairs (L // 2)
+        if w_e4m3:
+            assert dims(w13) == (E, 2 * I, L) and dims(w13_scales) == (E, 2 * I, L // 32), "e4m3 routed weights (w13)"
+            assert dims(w2) == (E, L, IRP) and dims(w2_scales) == (E, L, IRP // 32), "e4m3 routed weights (w2)"
+            assert not mega_w2_pack, "e4m3 routed weights: the plain piece layout (no FlashInfer W2 pack)"
+        else:
+            assert dims(w13) == (E, 2 * I, L // 2) and dims(w13_scales) == (E, 2 * I, L // 32)
+            assert dims(w2) == (E, L, IRP // 2) and dims(w2_scales) == (E, L, IRP // 32)
         assert dims(output) == (T * K, L)
         assert math.isfinite(swiglu_limit) and swiglu_limit > 0
         nodes = graph_nodes(self)
@@ -1985,8 +2010,11 @@ class StaticMegakernel(PersistentKernel):
         if xq is None or xq.name != "act_quant" or list(xq.params) != [L]:
             raise ValueError("swiglu_moe_experts_layer: x_q must be an act_quant node's output of x (a graph input)")
         route = producer_of(pairs, nodes)
-        if route is None or route.name != "topk_route" or len(route.params) not in (7, 8) or \
-                list(route.params[:2]) != [E, K] or route.params[6] != 1:   # (8: + idle rows on row 0's experts)
+        _rlen = len(route.params) if route is not None else 0
+        # (patch 03) 9 = + params[8]=1 RT_ROWS (runtime live rows, COPY0 params[7]=1)
+        if route is None or route.name != "topk_route" or _rlen not in (7, 8, 9) or \
+                list(route.params[:2]) != [E, K] or route.params[6] != 1 or \
+                (_rlen == 9 and (route.params[7] != 1 or route.params[8] != 1)):   # (8: + idle rows on row 0's experts)
             raise ValueError(f"swiglu_moe_experts_layer: the pairs must be a topk_route node's with the DeepSeek-V4 gate "
                              f"(score_func 'sqrtsoftplus') over the {E} experts of w13")
         if mega_w2_pack and T > 8:
@@ -2002,11 +2030,11 @@ class StaticMegakernel(PersistentKernel):
         hsf = self._scratch("swiglu_moe_experts.h_q_scales", NSLOT * KT2 * SF_CHUNK)   # the chunks' unused bytes stay 0
         maps = []
         for down, (weight, scales) in enumerate(((w13, w13_scales), (w2, w2_scales))):
-            pieces = weight.dim(0) * weight.dim(1) * weight.dim(2) // 8192
+            pieces = weight.dim(0) * weight.dim(1) * weight.dim(2) // (16384 if w_e4m3 else 8192)
             if down and mega_w2_pack:
                 maps += [self._map("mega_w2", ("t", weight), (E, L, IRP, n)) for n in (1, 2)]
             else:
-                maps += [self._map("wblk", ("t", weight), (pieces, n)) for n in (1, 2)]
+                maps += [self._map("wblk8p" if w_e4m3 else "wblk", ("t", weight), (pieces, n)) for n in (1, 2)]
             maps += [self._map("sf", ("t", scales), (pieces, n)) for n in (1, 2)]
         # (DSV41_MOE_XSF128) Hopper T <= 8: the x_q and h_q scale maps read only the first 128 B of each
         # 512-B scale chunk (host.cuh map_sf128), the bytes the Hopper issuer reads (kernel flag -DSWIGLU_MOE_XSF128=1,
@@ -2021,11 +2049,13 @@ class StaticMegakernel(PersistentKernel):
             m_rem = i_true - (I // 64 - 1) * 64        # valid feature rows in the last W13 item
             k_rem = i_true - (KT2 - 1) * 128           # valid K columns in the last W2 atom
             assert 0 < m_rem <= 64 and m_rem % 16 == 0 and 0 < k_rem <= 128 and k_rem % 32 == 0
-            n13 = w13.dim(0) * w13.dim(1) * w13.dim(2) // 8192
-            n2 = w2.dim(0) * w2.dim(1) * w2.dim(2) // 8192
-            maps += [self._map("wblkt", ("t", w13), (n13, 1, 32 * (m_rem // 16))),
-                     self._map("wblkt", ("t", w13), (n13, 2, 32 * (m_rem // 16))),
-                     self._map("wblkt", ("t", w2), (n2, 1, (k_rem // 32) * 32))]
+            _pbytes = 16384 if w_e4m3 else 8192
+            n13 = w13.dim(0) * w13.dim(1) * w13.dim(2) // _pbytes
+            n2 = w2.dim(0) * w2.dim(1) * w2.dim(2) // _pbytes
+            _tk = "wblk8t" if w_e4m3 else "wblkt"
+            maps += [self._map(_tk, ("t", w13), (n13, 1, 32 * (m_rem // 16))),
+                     self._map(_tk, ("t", w13), (n13, 2, 32 * (m_rem // 16))),
+                     self._map(_tk, ("t", w2), (n2, 1, (k_rem // 32) * 32))]
         tensors = [x_q, pairs, w13, w2, output]
         # (DSV41_MOE_SLOT) the node's own launch: grid = the plan's entry upper bound, min(E, T K) experts x (MT13 + OT2)
         # entries -- a bound from the routing's shape, as Mega's max_ctas is, not from the SM count. Without the flag the
@@ -2033,7 +2063,8 @@ class StaticMegakernel(PersistentKernel):
         entries = (min(E, T * K) * (I // 64 + L // 128)) if getattr(self, "moe_stage_slot", False) else None
         self._add_node("swiglu_moe_experts", (entries, 1, 1) if entries else (self._num_sms(), 1, 1), block_dim,
                        tensors, [(-1, -1, -1)] * len(tensors),
-                       [I, float_bits(swiglu_limit)] + ([1] if mega_w2_pack else []),
+                       [I, float_bits(swiglu_limit)]
+                       + ([1] if mega_w2_pack else ([0, 1] if w_e4m3 else [])),
                        one_task_per_sm=entries is None,
                        out_buffer=(lambda n: (T * K * L * 4, 0xFF, True)) if self.moe_rows_poll else   # (C12: polled, re-armed)
                        # (DSV41_HOP_GRAPH) reset even when not polled: the graph replay read a stale routed_rows at
@@ -2904,10 +2935,12 @@ class StaticMegakernel(PersistentKernel):
         parts: int = 16,        # tasks per token
         block_dim: tuple = (256, 1, 1),
         ids: DTensor = None,    # [T] int32 (a graph tensor): also each token's torch.argmax of its row (DSV41_HEAD_ARGMAX)
+        refine_wait: bool = False,  # (head-refine26) count the gather's tasks so the refine reduce node can wait for logits
     ):
         """(11-20, the DeepSeek-V4.1 LM head) task (x, y): part x of token y's gathered row: the GPUs' rows as sent (polled per
         16 B, re-armed), as fp32 into the output. params = [N] (+ [1] with ids: the parts' (value, index) in the node's buffer
-        [T][parts] u64, a counter a token, the last part's task reduces them)."""
+        [T][parts] u64, a counter a token, the last part's task reduces them). refine_wait (ids must be None): the node counts
+        its tasks (a counter line, one add per task); tasks/gather_f32.cuh adds the count after the stores."""
         from .compiler import graph_nodes, producer_of
         s = producer_of(input, graph_nodes(self))
         if s is None or s.name != "allreduce_send":
@@ -2919,8 +2952,9 @@ class StaticMegakernel(PersistentKernel):
         self._dtypes("gather_f32_layer", input=(input, bfloat16), output=(output, float32))
         if ids is None:
             self._add_node("gather_f32", (parts, T, 1), block_dim, [input, output], [(-1, -1, -1), (1, 0, -1)], [N],
-                           buf_slots=[self._tensor_slot(output)])
+                           buf_slots=[self._tensor_slot(output)], counters=1 if refine_wait else 0)
             return
+        assert not refine_wait, "gather_f32_layer: refine_wait needs ids None"
         assert ids.num_dims == 1 and ids.dim(0) == T, "gather_f32_layer: ids [T] int32"
         self._dtypes("gather_f32_layer", ids=(ids, int32))
         # the node's own output: the parts (its buffer, named logits_am: not a graph tensor's name), then the two graph tensors
@@ -2929,6 +2963,64 @@ class StaticMegakernel(PersistentKernel):
                        [(-1, -1, -1), (1, 0, -1), (1, 0, -1), (-1, 0, -1)], [N, 1],
                        buf_slots=[self._tensor_slot(output), self._tensor_slot(ids)], counters=T,
                        out_buffer=lambda n: (T * parts * 8, -1, False))
+
+    def head_fp8_refine_nodes(self, x: DTensor, sent: DTensor, logits: DTensor, head_w: DTensor, k: int = 4):
+        """(head-refine26, default off, DSV41_HEAD_FP8_REFINE=1) the exact bf16 top-K refine of an FP8 LM head.
+
+        x [T, HID] bf16 (the head input), sent [T, W] bf16 (the allreduce_send node's output: every GPU has every rank's
+        first N columns of approximate bf16 logits in its exchange buffer), logits [T, GPUS N] fp32 (the gather's output,
+        a graph tensor), head_w [W, HID] bf16 (this rank's logical row-major bf16 head weight shard; the FP8 main pass
+        used head_w_q). Adds three nodes, each reusing the registered residual_add task type with a packed sentinel param
+        (tasks/residual_add.cuh's head-refine branch; no C++ task registration change needed):
+          1. head_topk  grid (T, 1): each task polls its token's local shard of the sent exchange buffer (columns [0, N)),
+                        selects the K best approximate logits (value desc, index asc) and writes {float val, int id} pairs
+                        into its output buffer; its counter counts the T tasks.
+          2. head_cand  grid (T, K): waits for head_topk, reads the candidate id/approx, computes the exact bf16 dot
+                        x[t] . head_w[id - rank N] in fp32 (bf16-rounded), and multicasts 16 B {exact, id, approx, 0} into
+                        the new exchange buffer (this rank's slot [rank][T][K]).
+          3. head_refine_ids grid (T, 1): waits for the gather's counter, polls every rank's candidates for its token, picks
+                        the exact maximum (tie: smaller id), and writes max(exact, nextafter(max_approx, +inf)) into
+                        logits[t][winner] so the existing argmax tail emits the bf16-head greedy token; the winner id is
+                        also stored in its own buffer. The other logits stay the FP8 values.
+        The task param packs the mode (0 topk, 1 refine, 2 reduce), the candidate exchange buffer slot (reduce), K and N:
+        0xA0000000 | mode<<26 | slot<<20 | k<<14 | N (N < 16384, k, slot < 64)."""
+        from .compiler import graph_nodes, producer_of
+        T, GPUS = self._tokens(x.dim(0)), self.num_gpus
+        assert GPUS == 8 and x.dim(1) == 5120 and head_w.dim(1) == 5120, \
+            "head_fp8_refine_nodes: TP8 and HID 5120 (the kernel's HID constant)"
+        W, N = sent.dim(1), logits.dim(1) // GPUS
+        assert logits.dim(0) == T and logits.dim(1) == GPUS * N and sent.dim(0) == T and head_w.dim(0) == W
+        assert N % 8 == 0 and 0 < N < (1 << 14) and 1 <= k <= 63, "head_fp8_refine_nodes: N < 16384, k in 1..63"
+        nodes = graph_nodes(self)
+        s = producer_of(sent, nodes)
+        g = producer_of(logits, nodes)
+        assert s is not None and s.name == "allreduce_send", "head_fp8_refine_nodes: sent from allreduce_send"
+        assert g is not None and g.name == "gather_f32" and g.info.get("counter", -1) >= 0, \
+            "head_fp8_refine_nodes: logits from a gather_f32 node with refine_wait's counter"
+        nt = lambda dims, dtype, name: self.new_tensor(dims=dims, dtype=dtype, name=name)
+        topk = nt((T, 1), int32, "head_topk")
+        cand = nt((T, 1), float32, "head_cand")
+        ids = nt((T, 1), int32, "head_refine_ids")
+
+        def pack(mode, slot, kk, nn):
+            v = 0xA0000000 | (mode << 26) | (slot << 20) | (kk << 14) | nn
+            return struct.unpack("<i", struct.pack("<I", v))[0]
+
+        # 1. head_topk: T tasks, each top-K of its token's local shard; {float val, int id} pairs in its output buffer.
+        self._add_node("residual_add", (T, 1, 1), (256, 1, 1), [sent, x, topk], [(-1, -1, -1)] * 3,
+                       [pack(0, 0, k, N)], out_buffer=lambda n: (T * k * 8, -1, False), counters=1)
+        # 2. head_cand: T*K exact bf16 dots -> one 16-B multicast entry per (rank, token, candidate).
+        self._add_node("residual_add", (T, k, 1), (256, 1, 1), [topk, x, cand], [(-1, -1, -1)] * 3,
+                       [pack(1, 0, k, N)], out_buffer=lambda n: (GPUS * T * k * 16, 0xFF, True),
+                       exchange=True, buf_slots=[self._tensor_slot(x), self._tensor_slot(head_w)])
+        cslot = self._static_nodes[self.kn_graph.get_num_operators() - 1]["buf"]
+        assert 0 <= cslot < 64, "head_fp8_refine_nodes: exchange buffer slot outside the packed 6 bits"
+        # 3. head_refine_ids: T tasks, exact global argmax over all ranks' candidates + logits winner patch. Its two
+        # inputs (logits, cand) give the plan both the gather -> reduce and refine -> reduce dependencies; the runtime
+        # waits are the gather's counter (in the task) and the per-entry sentinels.
+        self._add_node("residual_add", (T, 1, 1), (256, 1, 1), [logits, cand, ids], [(-1, -1, -1)] * 3,
+                       [pack(2, cslot, k, N)], out_buffer=lambda n: (T * 4, -1, False),
+                       buf_slots=[self._tensor_slot(logits)])
 
     def dsv41_mhc_nodes(self, a, w: dict, sent: DTensor, cluster: bool = False, shard_mix: bool = False):
         """The mHC nodes of a DeepSeek-V4.1 sublayer whose tensors w holds them (the sublayer's sum_store only sends): a(name) =

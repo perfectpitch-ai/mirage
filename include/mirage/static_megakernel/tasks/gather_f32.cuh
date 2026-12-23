@@ -209,6 +209,14 @@ __device__ __forceinline__ void run_gather_f32(Maps const &,
       AM ? buf_at<unsigned long long>(g, AM ? SELF::buf : 0) : nullptr,
       AM ? cnt_now(g) + (AM ? SELF::counter : 0) + tk.y : nullptr,
       AM ? buf_at<int>(g, slot_at<BUF_SLOTS, AM ? 1 : 0>()) : nullptr);
+  // (head-refine26) DSV41_HEAD_FP8_REFINE: the gather's counter lets the refine reduce node wait for the logits.
+  // Only the no-ids gather (AM off) takes it; the AM path already counts per token above.
+  if constexpr (!AM && SELF::counter >= 0) {
+    if (threadIdx.x == 0) {
+      cnt_add(cnt_now(g) + SELF::counter, 1);
+    }
+    __syncthreads();
+  }
 }
 
 template <class SELF,

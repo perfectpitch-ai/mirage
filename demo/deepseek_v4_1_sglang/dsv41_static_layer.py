@@ -367,6 +367,14 @@ def _routed_weights(read, layer, tp, rank, dev, name_prefix=None, experts=384, b
     _htrim = _trim_row_pad and os.environ.get("DSV41_HOP_MOE_TRIM", "0") == "1"
     _ctrim = os.environ.get("DSV41_STATIC_MOE_TRIM", "0") == "1"
     _w64 = os.environ.get("DSV41_HOP_MOE_WPACK64", "0") == "1"
+    # (DSV41_DRAFT_MOE_E4M3) the three DSpark draft stages' routed experts only
+    # (mtp.0 .. mtp.2, plain TP8, E=128, topk=3): pre-expand the MXFP4 nibbles to
+    # exact e4m3 bytes (weights.py e4m3=True; 16 KB pieces in the fragment order
+    # of hop_mx_gemm_e4m3_w13/_w2, 8 KB / 4 KB compact trim prefixes). The
+    # target layers L0..L39 keep the packed MXFP4 path. Bit-identical values and
+    # arithmetic; the target kernel is untouched.
+    _e4m3 = (os.environ.get("DSV41_DRAFT_MOE_E4M3", "0") == "1"
+             and str(name_prefix or "").startswith("mtp.") and tp == 8)
     return moe_weights.routed_tensors(
         read, layer, tp, [rank], dev,
         mega_w13_pack=moe_weights.mega_w13_pack_enabled(flags),
@@ -375,6 +383,7 @@ def _routed_weights(read, layer, tp, rank, dev, name_prefix=None, experts=384, b
         hop_wpack=os.environ.get("DSV41_HOP_WPACK", "0") == "1" or _htrim or _ctrim or _w64,
         hop_trim=_htrim,
         hop_wpack64=_w64,
+        e4m3=_e4m3,
     )[0]
 
 
@@ -1288,7 +1297,7 @@ class StaticMoE(MhcMixin):
                  exchange_pool: ExchangePool = None, mhc: bool = False, norm_next: bool = False, stats: bool = False,
                  engram: bool = False, gamma_name: str = None, engram_kv: torch.Tensor = None, head: bool = False,
                  weights_from=None, step_gen: torch.Tensor = None, prefetched=None, name_prefix: str = None,
-                 experts: int = 384, topk: int = None, balanced_ep: bool = None):
+                 experts: int = 384, topk: int = None, balanced_ep: bool = None, rows_tensor=None):
         """(13.ar.293) name_prefix: the DSpark draft stages' ffn tensors live under "mtp.<stage>.ffn.*"."""
         """engram (11-20, DSV41_ENGRAM=1, with mHC and no next input): the next layer's Engram in this kernel after the post
         (moe_demo.engram_nodes); SGLang then takes R'' (hc_state) and skips its own (dsv41_static_hook). weights_from (11-21,
@@ -1344,8 +1353,14 @@ class StaticMoE(MhcMixin):
             # the target head (name_prefix None) keeps the module's DSV41_HEAD_FP8 (0 = bf16, bit-exact).
             _dfp8 = (os.environ.get("DSV41_DRAFT_HEAD_FP8", "0") == "1"
                      if (name_prefix or "").startswith("mtp.") else None)
-            hw = head_demo.head_tensors(read, tp, rank, dev, sw, fp8=_dfp8)
-            w.update({k: hw[k] for k in ("head_w", "logits", "head_ids", "head_w_q", "head_w_scales") if k in hw})
+            # (head-refine26) DSV41_HEAD_FP8_REFINE=1: the TARGET head's exact top-K bf16 refine (not the draft stages)
+            _fref = (os.environ.get("DSV41_HEAD_FP8_REFINE", "0") not in ("", "0")
+                     if not (name_prefix or "").startswith("mtp.") else False)
+            hw = head_demo.head_tensors(read, tp, rank, dev, sw, fp8=_dfp8, refine=_fref)
+            w.update({k: hw[k] for k in ("head_w", "logits", "head_ids", "head_w_q", "head_w_scales", "head_refine_k")
+                      if k in hw})
+        if rows_tensor is not None:   # (patch 03) [1] int32 live-row scalar read by topk_route (runtime COPY0)
+            w["valid_rows"] = rows_tensor
         if step_gen is not None:   # (FINDINGS 12.59.6) the Engram kv's generation for the gate in this kernel
             w["step_gen"] = step_gen
         # (13.ar.213) speculative expert L2 prefetch for this layer from u_{L-1} prediction
@@ -1514,6 +1529,7 @@ class StaticMoE(MhcMixin):
         self.sk, self.bufs, self.info, self.shared = _build_shared(moe_demo.build, [w], out, extra_flags=flags, device=dev.index,
                                                                    profile=_timing_profile(name_prefix),
                                                                    x_flag=XFLAG, x_flag_prefill=XFLAG_PREFILL,
+                                                                   runtime_rows=(rows_tensor is not None),
                                                                    **rk)   # (bufs: as StaticAttn)
         _xq_link(self, "moe", _xq_from, w)
         if _moe_mb_old is None:

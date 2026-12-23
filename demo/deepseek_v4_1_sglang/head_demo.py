@@ -28,7 +28,12 @@ ARGMAX = os.environ.get("DSV41_HEAD_ARGMAX", "0") != "0"   # (11-20) the gather 
 # checkpoint keeps head.weight in bf16). A numerics change: the codes are the bf16 values rounded to 8 bits of mantissa, so
 # the logits move in their last bits; the greedy next token is what the runs check. 0 = the bf16 GEMM (the recorded arm).
 HEAD_FP8 = os.environ.get("DSV41_HEAD_FP8", "0") != "0"
-
+# (head-refine26, default off) DSV41_HEAD_FP8_REFINE=1, with DSV41_HEAD_FP8=1: keep the e4m3 head (half the weight bytes)
+# and restore the exact greedy token by refining each GPU's top-K approximate logits with the original bf16 weight rows
+# (moe_demo.head_nodes -> StaticMegakernel.head_fp8_refine_nodes, tasks/residual_add.cuh's head-refine branch). The
+# original bf16 head_w stays logical row-major in HBM for the refine reads; only K rows a block are read.
+HEAD_FP8_REFINE = os.environ.get("DSV41_HEAD_FP8_REFINE", "0") not in ("", "0")
+HEAD_REFINE_K = int(os.environ.get("DSV41_HEAD_REFINE_K", "4"))
 
 
 def _mxfp8(w: torch.Tensor):
@@ -46,11 +51,18 @@ def _mxfp8(w: torch.Tensor):
     return codes.contiguous(), w8_scale_chunks(s8.contiguous())
 
 
-def head_tensors(read, tp: int, rank: int, dev, shared: dict = None, fp8: bool = None) -> dict:
+def head_tensors(read, tp: int, rank: int, dev, shared: dict = None, fp8: bool = None, refine: bool = None) -> dict:
     """GPU rank's tensors: its vocab rows of head.weight (bf16, zero rows to whole 128-row blocks), x and the logits. shared
     (11-21: a layer of another T): its head_w and logits' width instead of reading head.weight. fp8 (DSV41_DRAFT_HEAD_FP8):
-    None = the module's HEAD_FP8 (DSV41_HEAD_FP8, target head); True/False = this call only (draft mtp.2 head)."""
+    None = the module's HEAD_FP8 (DSV41_HEAD_FP8, target head); True/False = this call only (draft mtp.2 head). refine
+    (DSV41_HEAD_FP8_REFINE): None = the module's HEAD_FP8_REFINE; True = keep the bf16 head_w logical row-major and set
+    head_refine_k so moe_demo.head_nodes adds the exact top-K refine nodes (requires use_fp8, one GPU's vocab < 16384, no
+    HEAD_ARGMAX)."""
     use_fp8 = HEAD_FP8 if fp8 is None else bool(fp8)
+    refine = (HEAD_FP8_REFINE if refine is None else bool(refine)) and use_fp8 and shared is None
+    if refine:
+        assert not ARGMAX, "DSV41_HEAD_FP8_REFINE requires DSV41_HEAD_ARGMAX=0"
+        assert 1 <= HEAD_REFINE_K <= 63, "DSV41_HEAD_REFINE_K must be in 1 .. 63"
     if shared is not None:
         hw, n = shared["head_w"], shared["logits"].shape[1]
         hw_logical = hw
@@ -68,6 +80,12 @@ def head_tensors(read, tp: int, rank: int, dev, shared: dict = None, fp8: bool =
         hw_logical = hw
     w = {"head_w": hw, "x": torch.zeros(T, HID, dtype=torch.bfloat16, device=dev),
          "logits": torch.zeros(T, n, dtype=torch.float32, device=dev)}
+    if refine:
+        _V = n // tp
+        assert tp == 8 and _V < (1 << 14) and _V % 8 == 0, \
+            "DSV41_HEAD_FP8_REFINE: TP8 and a vocabulary shard < 16384 rows, multiple of 8"
+        # a GPU tensor (the kernel tensor table only holds tensors); head_nodes reads its single value at build
+        w["head_refine_k"] = torch.full((1,), HEAD_REFINE_K, dtype=torch.int32, device=dev)
     if use_fp8:
         hq, hs = _mxfp8(hw_logical)
         # (DSV41_W8_TILEMAJOR) K-tile-major layout for the w8tm gemm_fp8_tile weight map
@@ -75,8 +93,9 @@ def head_tensors(read, tp: int, rank: int, dev, shared: dict = None, fp8: bool =
             from mirage.mpk.static_megakernel import tm_fp8_pack
             hq = tm_fp8_pack(hq)
         w["head_w_q"], w["head_w_scales"] = hq, hs
-    # (DSV41_BF16_TILEMAJOR) K64-chunk-major layout for the bf16tm gemm_tile weight map
-    if shared is None and os.environ.get("DSV41_BF16_TILEMAJOR", "0") == "1" and \
+    # (DSV41_BF16_TILEMAJOR) K64-chunk-major layout for the bf16tm gemm_tile weight map. With the refine the bf16
+    # head_w is read row-wise by the refine task, so keep it logical row-major (the FP8 main pass uses head_w_q).
+    if shared is None and not refine and os.environ.get("DSV41_BF16_TILEMAJOR", "0") == "1" and \
             hw.shape[0] % 128 == 0 and hw.shape[1] % 128 == 0:
         from mirage.mpk.static_megakernel import tm_bf16_pack
         w["head_w"] = tm_bf16_pack(hw)
@@ -102,12 +121,14 @@ def hand_plan(mpk, sms: int) -> dict:
     grid = {"head_part": (Vp // 128, KP, 1), "head_sent": (SEND, 1, 1), "logits": (GQ, T, 1), "logits_am": (GQ, T, 1)}
     if "hx_q" in names.values():   # (12.62.109) DSV41_HEAD_FP8: the head's act_quant
         grid["hx_q"] = (T, 1, 1)
+    if "head_topk" in names.values():   # (head-refine26) DSV41_HEAD_FP8_REFINE: top-K, exact bf16 refine, reduce
+        grid.update({"head_topk": (T, 1, 1), "head_cand": (T, HEAD_REFINE_K, 1), "head_refine_ids": (T, 1, 1)})
     grids = {idx: grid[name] for idx, name in names.items()}
     tasks = lambda name: [(idx, (x, y, 0)) for idx in grids if names[idx] == name
                           for x in range(grids[idx][0]) for y in range(grids[idx][1])]
     lists = [[] for _ in range(sms)]
     k = 0
-    for name in ("hx_q", "head_part", "head_sent", "logits", "logits_am"):
+    for name in ("hx_q", "head_part", "head_sent", "head_topk", "logits", "logits_am", "head_cand", "head_refine_ids"):
         for tk in tasks(name):
             lists[k % sms].append(tk)
             k += 1

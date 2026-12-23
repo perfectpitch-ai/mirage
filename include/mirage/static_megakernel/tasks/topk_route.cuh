@@ -26,6 +26,10 @@
 // no expert outside the live rows' is streamed. Row 0 waits for nothing in the
 // node; the plan must not put row 0's task behind another row's on its SM
 // (moe_demo.hand_plan asserts it).
+// RT_ROWS (params[8] = 1; patch 03, with COPY0): the live row count is read at run
+// time from a device int32 scalar in buffer slot 1 (BUF_SLOTS: bias, rows),
+// so one T-row build serves both T=6 and a shorter verify (rows T_LOW):
+// a row t >= rows takes the COPY0 idle branch (row 0's experts, weight 0).
 // SCORE selects the gate: 0 the sigmoid one above (K3, GLM); 1 DeepSeek-V4's
 // Gate.forward (inference/model.py), as torch computes it: scores =
 // sqrt(softplus(logit)) (softplus's threshold 20; IEEE expf, log1pf, sqrtf),
@@ -186,47 +190,55 @@ template <int NSPLIT,
           int SHARED = 0,
           int ROWS = T,
           int SCORE = 0,
-          bool COPY0 = false>
+          bool COPY0 = false,
+          bool RT_ROWS = false>
 __device__ TR_TASK_INLINE void topk_route_task(float const *bias,
                                                 float *lpart,
                                                 unsigned long long *pairs,
                                                 int t,
+                                                int const *rows_ptr,
                                                 char *sm,
                                                 bool warm STAGE_STAMP_PARAM WS_PARAM) {
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   __syncthreads(); // the scratch below is in the ring area: the previous tile's
                    // epilogue must have read every landed stage
   static_assert(ROWS >= 1 && ROWS <= T, "topk_route: 1 .. T live rows");
-  if constexpr (ROWS < T) {
-    if (t >= ROWS) { // an idle row (the header comment): no expert of its own
-      if constexpr (COPY0) {
-        static_assert(SHARED == 0, "topk_route COPY0: no shared bank experts");
-        if (threadIdx.x < K * DUP) { // row 0's expert at the same place, weight 0
-          unsigned long long r0;
-          do {
-            asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];"
-                         : "=l"(r0)
-                         : "l"(pairs + threadIdx.x)
-                         : "memory");
-          } while (r0 == ~0ull);
-          pairs[t * K * DUP + threadIdx.x] =
-              (r0 & 0xFFFFFFFF00000000ull) |
-              (unsigned long long)__float_as_uint(0.f);
-        }
-        return;
-      }
-      if (threadIdx.x < K * DUP + SHARED) {
-        int const i = threadIdx.x;
-        unsigned const e =
-            i < K * DUP
-                ? (SHARED > 0 ? NE * DUP + i % (SHARED > 0 ? SHARED : 1) : 0u)
-                : NE * DUP + (i - K * DUP);
-        pairs[t * (K * DUP + SHARED) + i] =
-            ((unsigned long long)e << 32) |
-            (unsigned long long)__float_as_uint(i < K * DUP ? 0.f : 1.0f);
+  // (patch 03 RT_ROWS) live rows from a device int32 scalar (rows_ptr); non-RT builds keep the compile-time ROWS
+  int live = ROWS;
+  if constexpr (RT_ROWS) {
+    live = rows_ptr ? (int)rows_ptr[0] : T;
+    if (live < 1) live = 1;
+    if (live > T) live = T;
+  }
+  bool const idle_row = RT_ROWS ? (t >= live) : (ROWS < T && t >= ROWS);
+  if (idle_row) { // an idle row (the header comment): no expert of its own
+    if constexpr (COPY0) {
+      static_assert(SHARED == 0, "topk_route COPY0: no shared bank experts");
+      if (threadIdx.x < K * DUP) { // row 0's expert at the same place, weight 0
+        unsigned long long r0;
+        do {
+          asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];"
+                       : "=l"(r0)
+                       : "l"(pairs + threadIdx.x)
+                       : "memory");
+        } while (r0 == ~0ull);
+        pairs[t * K * DUP + threadIdx.x] =
+            (r0 & 0xFFFFFFFF00000000ull) |
+            (unsigned long long)__float_as_uint(0.f);
       }
       return;
     }
+    if (threadIdx.x < K * DUP + SHARED) {
+      int const i = threadIdx.x;
+      unsigned const e =
+          i < K * DUP
+              ? (SHARED > 0 ? NE * DUP + i % (SHARED > 0 ? SHARED : 1) : 0u)
+              : NE * DUP + (i - K * DUP);
+      pairs[t * (K * DUP + SHARED) + i] =
+          ((unsigned long long)e << 32) |
+          (unsigned long long)__float_as_uint(i < K * DUP ? 0.f : 1.0f);
+    }
+    return;
   }
   // stage 1: each warp ranks PER_WARP of the keys and keeps its top K; stage 2
   // ranks those NCAND candidates
@@ -600,7 +612,10 @@ __device__ __forceinline__ void run_topk_route(Maps const &,
       param_or<PARAMS, 5, 0>() > 0 ? param_or<PARAMS, 5, 0>() : T;
   constexpr int SCORE = param_or0<PARAMS, 6>();
   constexpr bool COPY0 = param_or0<PARAMS, 7>() == 1;
-  static_assert(!COPY0 || ROWS < T, "topk_route COPY0: a build of fewer live rows");
+  constexpr bool RT_ROWS = param_or0<PARAMS, 8>() == 1;
+  static_assert(!COPY0 || RT_ROWS || ROWS < T, "topk_route COPY0: a build of fewer live rows");
+  int const *rows_ptr = nullptr;
+  if constexpr (RT_ROWS) rows_ptr = buf_at<int const>(g, slot_at<BUF_SLOTS, 1>());
   topk_route_task<LOGITS::y,
                   NE,
                   N,
@@ -610,10 +625,12 @@ __device__ __forceinline__ void run_topk_route(Maps const &,
                   topk_shared<PARAMS>(),
                   ROWS,
                   SCORE,
-                  COPY0>(buf_at<float const>(g, slot_at<BUF_SLOTS, 0>()),
+                  COPY0,
+                  RT_ROWS>(buf_at<float const>(g, slot_at<BUF_SLOTS, 0>()),
                         buf_at<float>(g, LOGITS::buf),
                         buf_at<unsigned long long>(g, SELF::buf),
                         tk.x,
+                        rows_ptr,
                         L.sm,
                         warm STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2));
 }

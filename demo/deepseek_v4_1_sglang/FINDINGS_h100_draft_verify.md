@@ -1074,3 +1074,19 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
   - opt363 (combined adaptive mean03 thr0.74 + Markov int8 tcache + draft e4m3, r259): 4.7712 / 917.7 / tv4.640, prefix 229; not additive vs opt357 4.7646/918.8 (noise/overhead ~+6us).
   - opt359 failed compile (old e4m3 patch applied while launching).
 - head-refine26 `01_head_fp8_refine.patch` (target FP8 head + exact bf16 top-K refine K=16, env DSV41_HEAD_FP8=1 DSV41_HEAD_FP8_REFINE=1): initial compile failed `exchange_offset undefined in device code` in residual_add.cuh; v2 md5 c77f67e3220a5640fa03a0930cfc9e8d passes template-arg offsets. opt365 failed static_host check `buf.27 (head_cand): exchange buffer reset at each launch; STATIC_NO_START_BARRIER needs its reader to re-arm it`; coordinator fixed remote: out_buffer by_reader=True + unconditional `rearm16(p)` in head_refine_reduce_task loop. opt366 runs, GOLDEN EXACT (229 ids prefix equal, reset-active 3 plans built) but SLOW: hostwall 4.854 / 902.3 tok/s / tv4.7178 vs baseline 4.8037/911.6/tv4.6727 (+50 us hostwall, +45 us tv) -> refine nodes overhead ~+60us instead of modeled 4-7us; agent resumed to optimize (K/schedule/fusion).
+
+### Round 27 addendum 5: opt367-374 head refine K=4/v4, sample-pivot rejection, accepted golden-gated stack committed
+
+- head-refine26 v2 K=4 (opt367): 4.794 / 913.3 / tv4.6615, 229 ids prefix exact -> small win (~+10 us vs baseline).
+- opt369 (adaptive mean03 + Markov INT8+tcache + draft E4M3 + head refine v2 K4, r263): 4.7633 / 919.4 / tv4.6233, 229 ids prefix exact; opt371 repeat: 4.7651 / 919.0 / tv4.6280, prefix exact.
+- opt370 (`wgmma-golden26/03_it_sample_pivot.patch`, md5 e75545ae..., -DDSV41_IT_SAMPLE_PIVOT=1, r264): golden exact (229 prefix) but SLOW: 4.8474 / 903.5 / tv4.7111 (+84 us hostwall/tv). wgmma-golden26 SASS diagnosis: out-of-line helper 973 instr incl 127 branches/21 ATOMS/8 BAR.SYNC/2 STL, bracket scan ~116 instr/uint4 vs branchless baseline two passes; rejected/do-not-enable.
+- opt372 (head refine v3 K16, r265): golden exact but much slower 4.9351 / 887.4 / tv4.8028 (+131 us); cuobjdump showed REG246 STACK160 from v3 insertion/warp-pop local arrays; v3 rejected.
+- head-refine26 v4 (md5 98e80c3ee34c6fa03873be5820e83d05, register-only topk, default K=4, disjoint SM schedule hx_q,head_part,head_sent,head_topk,logits,logits_am,head_cand,head_refine_ids):
+  - opt373 (v4 baseline K4, fresh r266): 4.795 / 912.9 / tv4.6611, 229 ids prefix exact, ~+9 us vs baseline.
+- CLEAN ACCEPTED STACK re-applied to reset tree (opt313 9cf188c base):
+  1) adaptive 01_adapt_t4_core + 02_postn_adaptive_cap + 03_adapt_runtime_rows + 04_fused_scorer_decision (env DSV41_ADAPT_VERIFY=1 DSV41_ADAPT_RUNTIME_ROWS=1 DSV41_ADAPT_SCORE=conf_mean03 DSV41_ADAPT_CONF_THRESH=0.74)
+  2) Markov int8 + tcache (struct-golden26 03_markov_int8_plain + draft-golden26 01_markov_int8_tcache_on_current; DSV41_MARKOV_INT8=1)
+  3) draft E4M3 (draft-e4m3-26 01_draft_moe_e4m3_rebased v2 md5 406c9606...; DSV41_DRAFT_MOE_E4M3=1)
+  4) head FP8+refine v4 (head-refine26 01_head_fp8_refine md5 98e80c3e...; DSV41_HEAD_FP8=1 DSV41_HEAD_FP8_REFINE=1; K default4; run_e2e40_h100.sh HEAD_FP8 override kept)
+  Rejected excluded: ring64 pack, sample-pivot topk, draft WOA/WKV parts, PROJ_FAST, head fp8 no-refine, markov int8 plain-only.
+- **opt374 (clean accepted stack, all env on, fresh r267): hostwall 4.7443 ms / 922.8 tok/s / target_verify 4.6043 ms, 229 IDs prefix exact.** vs opt313 4.7983-4.7992 ms / 912.0-912.5 tok/s: ~-0.054 ms, +10.3 tok/s (+1.1%). Golden-gated output stream matches baseline prefix; internal spec_blocks/dumps differ on adaptive T=4 blocks. ACCEPTED and committed as golden-gated best config (default env still opt313 bit-exact).

@@ -1,0 +1,214 @@
+"""Device-side adaptive verify (patch 03 + patch 04; used with DSV41_ADAPT_VERIFY=1, runtime rows with
+DSV41_ADAPT_RUNTIME_ROWS=1).
+
+Patch 03 appended a 1-thread Triton decision kernel after `_AdaptScorer.run()`'s ~15 small torch ops in
+the captured draft tail graph.  Patch 04 fuses the whole confidence-head scorer and that decision into
+ONE Triton kernel, `_adapt_fused_kernel`, launched by `launch_fused_scorer` from `_AdaptScorer.run()`.
+It reproduces the reference arithmetic (patch 01's torch ops / checkpoint forward_head):
+
+    x[k,hid] = bf16( ((h_pre[k,0]*so[k,0,hid] + h_pre[k,1]*so[k,1,hid])
+                       + h_pre[k,2]*so[k,2,hid]) + h_pre[k,3]*so[k,3,hid] )   # fp32, bf16 round, to fp32
+    emb[k,:] = markov_head.embed[ids[k]]                                      # fp32; ids=[anchor,d0,d1,d2,d3]
+    conf[k]  = dot(cat(x[k], emb[k]), confidence_head.proj.weight)            # fp32
+    score    = conf[3] (MODE 0) | min(conf[0..3]) (MODE 1) | mean(conf[0..3]) (MODE 2)
+
+Only rows k=0..3 are computed: every score mode reads conf[0..3] only (row 4's d3 is unused), and the
+per-row math is independent.  so5 is the bf16 view [5, HC, HID] of the draft stage-2 streams_out,
+h_pre is [5, HC] fp32, markov embed is [vocab, 256] fp32, wconf is [HID + 256] fp32.
+
+With DECIDE=1 the same launch performs patch 03's threshold/force decision over the score:
+  * rows_dev[0] = T        -- live rows read by every target MoE topk_route (RT_ROWS; idle rows COPY0)
+  * cap_dev[0]  = T - 1    -- max accepted draft for the postn device state kernel (patch 02)
+  * t_host      = T        -- mapped-pinned host int32 (written through the device pointer in THOST_PTR)
+T = (finite(score) & score <= THR) ? T_LOW : T_HIGH, overridden by FORCE in {T_LOW, T_HIGH}.
+With WRITE_SCORE_HOST=1 the score itself is stored to the mapped-pinned host float32 scalar through
+SCORE_HOST_PTR (an int64 tensor holding the device pointer), so the captured tail graph needs no D2H
+copy node either: one kernel launch per block, no host sync, no allocations at launch.
+
+`t_host` is read by the host after the existing verify synchronize: no host wait for the draft tail,
+no D2H copy node, no extra sync.  The kernel is launched while the tail graph is captured (and once
+eagerly during its warm-up), so there is no host kernel launch per block either.
+
+`DeviceDecision` stays for compatibility: in fused mode (`fused=True`, the patch-04 runtime path) the
+decision is already inside `_AdaptScorer.run()`'s fused kernel and `DeviceDecision.launch()` is a
+no-op; with `fused=False` it still launches the standalone 1-thread `_adapt_decide_kernel` (patch 03).
+"""
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
+                        SCORE_DEV, SCORE_HOST_PTR, ROWS_PTR, CAP_PTR, THOST_PTR,
+                        HID: tl.constexpr, HC: tl.constexpr, EMB: tl.constexpr,
+                        BLOCK: tl.constexpr, MODE: tl.constexpr,
+                        DECIDE: tl.constexpr, WRITE_SCORE_HOST: tl.constexpr,
+                        THR: tl.constexpr, FORCE: tl.constexpr,
+                        T_HIGH: tl.constexpr, T_LOW: tl.constexpr):
+    # rows 0..3 (anchor, d0, d1, d2); every score mode reads conf[0..3] only
+    offs = tl.arange(0, BLOCK)
+    eoffs = tl.arange(0, EMB)
+    # h_pre[k, j] fp32, k=0..3, j=0..3 (HC == 4)
+    h00 = tl.load(H_PRE + (0 * HC + 0))
+    h01 = tl.load(H_PRE + (0 * HC + 1))
+    h02 = tl.load(H_PRE + (0 * HC + 2))
+    h03 = tl.load(H_PRE + (0 * HC + 3))
+    h10 = tl.load(H_PRE + (1 * HC + 0))
+    h11 = tl.load(H_PRE + (1 * HC + 1))
+    h12 = tl.load(H_PRE + (1 * HC + 2))
+    h13 = tl.load(H_PRE + (1 * HC + 3))
+    h20 = tl.load(H_PRE + (2 * HC + 0))
+    h21 = tl.load(H_PRE + (2 * HC + 1))
+    h22 = tl.load(H_PRE + (2 * HC + 2))
+    h23 = tl.load(H_PRE + (2 * HC + 3))
+    h30 = tl.load(H_PRE + (3 * HC + 0))
+    h31 = tl.load(H_PRE + (3 * HC + 1))
+    h32 = tl.load(H_PRE + (3 * HC + 2))
+    h33 = tl.load(H_PRE + (3 * HC + 3))
+    acc0 = tl.zeros([BLOCK], dtype=tl.float32)
+    acc1 = tl.zeros([BLOCK], dtype=tl.float32)
+    acc2 = tl.zeros([BLOCK], dtype=tl.float32)
+    acc3 = tl.zeros([BLOCK], dtype=tl.float32)
+    # hidden-state dot: x = bf16(sum_j h_pre*streams_out), read at fp32, dot wconf[0:HID]
+    for k0 in tl.static_range(0, HID, BLOCK):
+        idx = k0 + offs
+        w = tl.load(WCONF + idx)
+        b = (0 * HC) * HID
+        p0 = tl.load(SO5 + b + 0 * HID + idx).to(tl.float32)
+        p1 = tl.load(SO5 + b + 1 * HID + idx).to(tl.float32)
+        p2 = tl.load(SO5 + b + 2 * HID + idx).to(tl.float32)
+        p3 = tl.load(SO5 + b + 3 * HID + idx).to(tl.float32)
+        # left-assoc sum, same order as the reference torch.add chain
+        s = ((h00 * p0 + h01 * p1) + h02 * p2) + h03 * p3
+        acc0 += s.to(tl.bfloat16).to(tl.float32) * w
+        b = (1 * HC) * HID
+        p0 = tl.load(SO5 + b + 0 * HID + idx).to(tl.float32)
+        p1 = tl.load(SO5 + b + 1 * HID + idx).to(tl.float32)
+        p2 = tl.load(SO5 + b + 2 * HID + idx).to(tl.float32)
+        p3 = tl.load(SO5 + b + 3 * HID + idx).to(tl.float32)
+        s = ((h10 * p0 + h11 * p1) + h12 * p2) + h13 * p3
+        acc1 += s.to(tl.bfloat16).to(tl.float32) * w
+        b = (2 * HC) * HID
+        p0 = tl.load(SO5 + b + 0 * HID + idx).to(tl.float32)
+        p1 = tl.load(SO5 + b + 1 * HID + idx).to(tl.float32)
+        p2 = tl.load(SO5 + b + 2 * HID + idx).to(tl.float32)
+        p3 = tl.load(SO5 + b + 3 * HID + idx).to(tl.float32)
+        s = ((h20 * p0 + h21 * p1) + h22 * p2) + h23 * p3
+        acc2 += s.to(tl.bfloat16).to(tl.float32) * w
+        b = (3 * HC) * HID
+        p0 = tl.load(SO5 + b + 0 * HID + idx).to(tl.float32)
+        p1 = tl.load(SO5 + b + 1 * HID + idx).to(tl.float32)
+        p2 = tl.load(SO5 + b + 2 * HID + idx).to(tl.float32)
+        p3 = tl.load(SO5 + b + 3 * HID + idx).to(tl.float32)
+        s = ((h30 * p0 + h31 * p1) + h32 * p2) + h33 * p3
+        acc3 += s.to(tl.bfloat16).to(tl.float32) * w
+    # markov embeddings: ids = [anchor, dt[0], dt[1], dt[2]] for rows 0..3
+    id0 = tl.load(ANCHOR)
+    id1 = tl.load(DT + 0)
+    id2 = tl.load(DT + 1)
+    id3 = tl.load(DT + 2)
+    we = tl.load(WCONF + HID + eoffs)
+    e0 = tl.load(MW1 + id0 * EMB + eoffs)
+    e1 = tl.load(MW1 + id1 * EMB + eoffs)
+    e2 = tl.load(MW1 + id2 * EMB + eoffs)
+    e3 = tl.load(MW1 + id3 * EMB + eoffs)
+    c0 = tl.sum(acc0, axis=0) + tl.sum(e0 * we, axis=0)
+    c1 = tl.sum(acc1, axis=0) + tl.sum(e1 * we, axis=0)
+    c2 = tl.sum(acc2, axis=0) + tl.sum(e2 * we, axis=0)
+    c3 = tl.sum(acc3, axis=0) + tl.sum(e3 * we, axis=0)
+    if MODE == 0:
+        s = c3
+    elif MODE == 1:
+        # reference torch.minimum chain propagates NaN; PTX min may not, so restore it explicitly
+        nan_any = (c0 != c0) | (c1 != c1) | (c2 != c2) | (c3 != c3)
+        s = tl.minimum(tl.minimum(tl.minimum(c0, c1), c2), c3)
+        s = tl.where(nan_any, float("nan"), s)
+    else:
+        s = ((c0 + c1) + c2) + c3
+        s = s * 0.25
+    tl.store(SCORE_DEV, s)
+    if WRITE_SCORE_HOST == 1:
+        shp = tl.load(SCORE_HOST_PTR).to(tl.pointer_type(tl.float32))
+        tl.store(shp, s)
+    if DECIDE == 1:
+        finite = (s == s) & (s > -3.0e38) & (s < 3.0e38)
+        t = tl.where(finite & (s <= THR), T_LOW, T_HIGH)
+        if FORCE == T_LOW:
+            t = t * 0 + T_LOW
+        elif FORCE == T_HIGH:
+            t = t * 0 + T_HIGH
+        t = t.to(tl.int32)
+        tl.store(ROWS_PTR, t)
+        tl.store(CAP_PTR, t - 1)
+        hp = tl.load(THOST_PTR).to(tl.pointer_type(tl.int32))
+        tl.store(hp, t)
+
+
+def launch_fused_scorer(h_pre, so5, mw1, wconf, anchor, dt,
+                        score_dev, score_host_ptr_t, rows_dev, cap_dev, t_host_ptr_t,
+                        *, hid, hc, emb, mode, decide, write_score_host,
+                        thresh, force, t_high, t_low, block=1024, num_warps=8):
+    """Launch the fused scorer (+ optional decision) as one 1-CTA Triton kernel."""
+    if int(hid) % int(block) != 0:
+        raise ValueError("fused scorer needs HID divisible by BLOCK, got %r / %r" % (hid, block))
+    _adapt_fused_kernel[(1,)](
+        h_pre, so5, mw1, wconf, anchor, dt,
+        score_dev, score_host_ptr_t, rows_dev, cap_dev, t_host_ptr_t,
+        HID=int(hid), HC=int(hc), EMB=int(emb),
+        BLOCK=int(block), MODE=int(mode),
+        DECIDE=int(decide), WRITE_SCORE_HOST=int(write_score_host),
+        THR=float(thresh), FORCE=int(force),
+        T_HIGH=int(t_high), T_LOW=int(t_low),
+        num_warps=int(num_warps))
+
+
+@triton.jit
+def _adapt_decide_kernel(SCORE_PTR, ROWS_PTR, CAP_PTR, THOST_PTR,
+                         THR: tl.constexpr, FORCE: tl.constexpr,
+                         T_HIGH: tl.constexpr, T_LOW: tl.constexpr):
+    s = tl.load(SCORE_PTR)
+    finite = (s == s) & (s > -3.0e38) & (s < 3.0e38)
+    t = tl.where(finite & (s <= THR), T_LOW, T_HIGH)
+    if FORCE == T_LOW:
+        t = t * 0 + T_LOW
+    elif FORCE == T_HIGH:
+        t = t * 0 + T_HIGH
+    t = t.to(tl.int32)
+    tl.store(ROWS_PTR, t)
+    tl.store(CAP_PTR, t - 1)
+    hp = tl.load(THOST_PTR).to(tl.pointer_type(tl.int32))
+    tl.store(hp, t)
+
+
+class DeviceDecision:
+    """Triton decision kernel over the scorer's device score (standalone patch-03 path; fused=True is a
+    no-op because patch 04's `_AdaptScorer.run()` fused kernel already wrote rows_dev/cap_dev/t_host)."""
+
+    def __init__(self, score_dev, rows_dev, cap_dev, t_host_ptr_t, thresh, force,
+                 t_high=6, t_low=4, fused=False):
+        self.score_dev = score_dev
+        self.rows_dev = rows_dev
+        self.cap_dev = cap_dev
+        self.t_host_ptr_t = t_host_ptr_t
+        self.thr = float(thresh)
+        self.force = int(force)
+        self.t_high = int(t_high)
+        self.t_low = int(t_low)
+        self.fused = bool(fused)
+
+    def launch(self):
+        if self.fused:
+            return
+        _adapt_decide_kernel[(1,)](
+            self.score_dev, self.rows_dev, self.cap_dev, self.t_host_ptr_t,
+            THR=float(self.thr), FORCE=int(self.force),
+            T_HIGH=self.t_high, T_LOW=self.t_low, num_warps=1)
+
+    def warm(self):
+        """Compile/launch once outside graph capture (restores rows_dev to T afterwards)."""
+        if self.fused:
+            return
+        self.launch()
+        self.rows_dev.fill_(self.t_high)
+        self.cap_dev.fill_(self.t_high - 1)

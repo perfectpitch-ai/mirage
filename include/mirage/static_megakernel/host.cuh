@@ -15,7 +15,8 @@
 //     source: t:<tensor name> (a graph tensor or a node's output buffer by its
 //       tensor name) or b:<buffer slot>+<byte offset>.
 //     kind and dims: bf16 <rows> <K> <box rows> | wblk <pieces> <box pieces> |
-//       wblk8 <pieces> <box pieces> | mega_w2 <experts> <rows> <K> <box pieces> |
+//       wblk8 <pieces> <box pieces> | wblk8p <pieces> <box pieces> |
+//       wblk8t <pieces> <box pieces> <box rows> | mega_w2 <experts> <rows> <K> <box pieces> |
 //       sf <chunks> <box chunks> |
 //       act8 <K bytes> <rows> | act8kt <K bytes> <rows> <K tiles> |
 //       w8kt <K bytes> <rows> <K tiles> [<valid rows> <valid K tiles>] |
@@ -278,6 +279,46 @@ static void map_wblk(CUtensorMap *m,
                                 es,
                                 CU_TENSOR_MAP_INTERLEAVE_NONE,
                                 CU_TENSOR_MAP_SWIZZLE_128B,
+                                l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_NONE),
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
+// (DSV41_DRAFT_MOE_E4M3) Hopper draft routed experts' pre-expanded e4m3 pieces
+// [piece][128 rows][128 B] in hop_mx_gemm_e4m3_w13/_w2's fragment order: a
+// raw 16 KB copy per piece (SWIZZLE_NONE, the kernel's own lane/row layout).
+static void map_wblk8p(CUtensorMap *m, void *base, uint64_t ntiles, uint32_t bt = 1) {
+  cuuint64_t gd[3] = {128, 128, ntiles};
+  cuuint64_t gs[2] = {128, 16384};
+  cuuint32_t bd[3] = {128, 128, bt}, es[3] = {1, 1, 1};
+  MKS_CU(cuTensorMapEncodeTiled(m,
+                                CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                3,
+                                base,
+                                gd,
+                                gs,
+                                bd,
+                                es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_NONE,
+                                l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_NONE),
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
+// The same e4m3 pieces with a shorter box (box_rows rows of 128 B = the compact
+// valid prefix of a trimmed W13 item (64 rows -> 8 KB) or W2 atom (32 rows -> 4 KB)).
+static void map_wblk8_t(CUtensorMap *m, void *base, uint64_t ntiles, uint32_t bt,
+                        uint32_t box_rows) {
+  cuuint64_t gd[3] = {128, 128, ntiles};
+  cuuint64_t gs[2] = {128, 16384};
+  cuuint32_t bd[3] = {128, box_rows, bt}, es[3] = {1, 1, 1};
+  MKS_CU(cuTensorMapEncodeTiled(m,
+                                CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                3,
+                                base,
+                                gd,
+                                gs,
+                                bd,
+                                es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_NONE,
                                 l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_NONE),
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
@@ -774,6 +815,10 @@ static void build_map(Maps &maps,
     map_wblk_t(&maps.m[i], p, u(2), (uint32_t)u(3), (uint32_t)u(4));
   } else if (kind == "wblk8" && m.size() == 4) {
     map_wblk(&maps.m[i], p, u(2), (uint32_t)u(3), true);
+  } else if (kind == "wblk8p" && m.size() == 4) {
+    map_wblk8p(&maps.m[i], p, u(2), (uint32_t)u(3));
+  } else if (kind == "wblk8t" && m.size() == 5) {
+    map_wblk8_t(&maps.m[i], p, u(2), (uint32_t)u(3), (uint32_t)u(4));
   } else if (kind == "mega_w2" && m.size() == 6) {
     map_mega_w2(&maps.m[i], p, u(2), u(3), u(4), (uint32_t)u(5));
   } else if (kind == "sf" && m.size() == 4) {

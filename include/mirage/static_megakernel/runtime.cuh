@@ -801,6 +801,15 @@ __device__ __forceinline__ uint32_t hop_ld_u32(uint32_t a) {
   asm volatile("ld.shared.b32 %0, [%1];" : "=r"(v) : "r"(a));
   return v;
 }
+// (DSV41_DRAFT_MOE_E4M3) one 128-bit shared load: the lane's four A words of an
+// e4m3 fragment (16 bytes, conflict-free for 32 consecutive lane addresses)
+__device__ __forceinline__ uint4 hop_ld_u128(uint32_t a) {
+  uint4 v;
+  asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "r"(a));
+  return v;
+}
 // explicit shared-window float loads/stores for the padded accumulator scratch
 __device__ __forceinline__ float hop_ld_f(uint32_t a) {
   float v;
@@ -1373,6 +1382,81 @@ __device__ __forceinline__ void hop_mx_gemm_v2(float (&acc)[MT][4], uint32_t wad
   }
 }
 #endif
+// (DSV41_DRAFT_MOE_E4M3) the same block-32 MXFP8 GEMM with the routed weight
+// piece pre-expanded to exact e4m3 bytes in weights.py's fragment order
+// (hop_mx_gemm_e4m3_w13 / _w2). A = 128 rows x 128 e4m3 (16 KB, or the 8 KB /
+// 4 KB compact trim prefix) in a raw SWIZZLE_NONE TMA copy; each lane reads its
+// four a[4] words with one conflict-free 128-bit shared load. B, the e8m0
+// scales, the MMA order (two f16 HMMA.16816 per K32 chunk) and the fp32 fmaf
+// order are identical to hop_mx_gemm_v2: the same bits.
+// W13 piece byte layout [m=4][mh=2][kk=4][lane=32][word=4][byte=4] (mh 0 gate,
+// 1 up; p = 2*m + mh, waddr includes mh*2048). W2 byte layout
+// [kk=4][mh=2][m=4][lane=32][word=4][byte=4] (waddr includes mh*2048).
+template <int MT, int KK_END, uint32_t M_MASK, bool W2>
+__device__ __forceinline__ void hop_mx_gemm_e4m3_impl(float (&acc)[MT][4],
+                                                      uint32_t waddr,
+                                                      uint32_t sfa_chunk,
+                                                      uint32_t baddr,
+                                                      uint32_t sfb_chunk) {
+  int const lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+  uint32_t sa_word[2 * MT];
+#pragma unroll
+  for (int m = 0; m < MT; m++) {
+    int const r0 = m * 16 + gid, r1 = r0 + 8;
+    sa_word[2 * m] = hop_ld_u32(sfa_chunk + 16u * (r0 & 31) + 4u * (r0 >> 5));
+    sa_word[2 * m + 1] =
+        hop_ld_u32(sfa_chunk + 16u * (r1 & 31) + 4u * (r1 >> 5));
+  }
+  uint32_t const sb0w = hop_ld_u32(sfb_chunk + 16u * (2 * tig));
+  uint32_t const sb1w = hop_ld_u32(sfb_chunk + 16u * (2 * tig + 1));
+#pragma unroll
+  for (int kk = 0; kk < KK_END; kk++) { // K 32 chunks
+    int const j = kk;
+    int const kb = kk * 32;
+    uint32_t const b0 = hop_ld_u32(hop_swz_addr(baddr, gid, kb + 4 * tig));
+    uint32_t const b1 = hop_ld_u32(hop_swz_addr(baddr, gid, kb + 16 + 4 * tig));
+    HopF16B const bf = hop_cvt_b_e4m3(b0, b1);
+    float const sb0 = __uint_as_float(((sb0w >> (8 * j)) & 255u) << 23);
+    float const sb1 = __uint_as_float(((sb1w >> (8 * j)) & 255u) << 23);
+#pragma unroll
+    for (int m = 0; m < MT; m++) {
+      if (!((M_MASK >> m) & 1u)) continue;
+      int const r0 = m * 16 + gid, r1 = r0 + 8;
+      uint32_t const sa0 = (sa_word[2 * m] >> (8 * j)) & 255u;
+      uint32_t const sa1 = (sa_word[2 * m + 1] >> (8 * j)) & 255u;
+      float const sa0f = __uint_as_float(sa0 << 23);
+      float const sa1f = __uint_as_float(sa1 << 23);
+      uint32_t const addr =
+          waddr + (uint32_t)(W2 ? kk * 4096 + m * 512 : m * 4096 + kk * 512) +
+          (uint32_t)(lane * 16);
+      uint4 const aw = hop_ld_u128(addr);
+      uint32_t const a[4] = {aw.x, aw.y, aw.z, aw.w};
+      float tmp[4];
+      hop_mma_e4m3_f16b(tmp, a, bf);
+      // C layout: tmp0 (r0, c0), tmp1 (r0, c1), tmp2 (r1, c0), tmp3 (r1, c1)
+      acc[m][0] = fmaf(tmp[0], sa0f * sb0, acc[m][0]);
+      acc[m][1] = fmaf(tmp[1], sa0f * sb1, acc[m][1]);
+      acc[m][2] = fmaf(tmp[2], sa1f * sb0, acc[m][2]);
+      acc[m][3] = fmaf(tmp[3], sa1f * sb1, acc[m][3]);
+    }
+  }
+}
+template <int MT, int KK_END = 4, uint32_t M_MASK = 0xFFFFFFFFu>
+__device__ __forceinline__ void hop_mx_gemm_e4m3_w13(float (&acc)[MT][4],
+                                                     uint32_t waddr,
+                                                     uint32_t sfa_chunk,
+                                                     uint32_t baddr,
+                                                     uint32_t sfb_chunk) {
+  hop_mx_gemm_e4m3_impl<MT, KK_END, M_MASK, false>(acc, waddr, sfa_chunk, baddr, sfb_chunk);
+}
+template <int MT, int KK_END = 4, uint32_t M_MASK = 0xFFFFFFFFu>
+__device__ __forceinline__ void hop_mx_gemm_e4m3_w2(float (&acc)[MT][4],
+                                                    uint32_t waddr,
+                                                    uint32_t sfa_chunk,
+                                                    uint32_t baddr,
+                                                    uint32_t sfb_chunk) {
+  hop_mx_gemm_e4m3_impl<MT, KK_END, M_MASK, true>(acc, waddr, sfa_chunk, baddr, sfb_chunk);
+}
 #endif // STATIC_HOPPER
 // fresh ring (and accumulator) barriers between parts whose stage counts differ
 // (the phase switch, shared down, a polled gemm_tile); the caller resets its
@@ -1547,7 +1631,7 @@ struct TileJob {
 // chunk of each piece (false: the epilogue applies the weight scales,
 // scale_promotion.cuh)
 template <int ROWS = 128, int PIECE_BYTES = 8192, bool WSF = true,
-          bool DOUBLE_ARRIVE = false>
+          bool DOUBLE_ARRIVE = false, bool W_E4M3 = false>
 __device__ __forceinline__ void load_job(TileJob const &j,
                                          uint32_t base,
                                          int &g,
@@ -1600,7 +1684,7 @@ __device__ __forceinline__ void load_job(TileJob const &j,
       bool const wtrim = j.trim_last && j.wtrim != nullptr;
       int const wrow = 0;
 #endif
-      int const pbytes = wtrim ? 4096 : PIECE_BYTES;
+      int const pbytes = wtrim ? (W_E4M3 ? 8192 : 4096) : PIECE_BYTES;
       CUtensorMap const *const wmI =
           wtrim ? j.wtrim : (na == 2 ? j.wmap2 : j.wmap);
       CUtensorMap const *const wm2 =
@@ -1878,7 +1962,8 @@ constexpr int TM_W13_SF = T == 64 ? 256 : 232;
 // TMEM, columns 232 + 4 (2 st + at) (free columns; moe_experts.cuh), so a scale
 // copy never overwrites the slot the previous piece's MMAs read; z_q's scales
 // from sfb_base
-template <bool TRIM = false, uint32_t TRIM_M_MASK = 0xFFFFFFFFu>
+template <bool W_E4M3 = false, bool TRIM = false,
+          uint32_t TRIM_M_MASK = 0xFFFFFFFFu>
 __device__ __forceinline__ int
     issue_job_warp(TileJob const &j,
                    uint32_t base,
@@ -1925,44 +2010,88 @@ __device__ __forceinline__ int
 #if SWIGLU_W13_SPLIT32
       bool const split = j.wsub >= 0;
       bool const use32 = split || j.trim_last;
-      uint32_t const waddr = base + st * FSTAGE +
-                             (uint32_t)(at * (use32 ? 4096u : 8192u)) +
-                             (uint32_t)(mh * 1024);
       uint32_t const sfa_j = sfa + (uint32_t)(split ? j.wsub * 4 : 0);
-      if constexpr (TRIM) {
-        if (use32) {
-          hop_mx_gemm_v2<4, 4, (uint32_t)TRIM_M_MASK, 0>(acc, waddr, sfa_j, baddr, sfb);
+      if constexpr (W_E4M3) {
+        uint32_t const waddr = base + st * FSTAGE +
+                               (uint32_t)(at * (use32 ? 8192u : 16384u)) +
+                               (uint32_t)(mh * 2048);
+        if constexpr (TRIM) {
+          if (use32) {
+            hop_mx_gemm_e4m3_w13<4, 4, (uint32_t)TRIM_M_MASK>(acc, waddr, sfa_j, baddr, sfb);
+          } else {
+            hop_mx_gemm_e4m3_w13<4, 4, 0xFu>(acc, waddr, sfa_j, baddr, sfb);
+          }
+        } else {
+          hop_mx_gemm_e4m3_w13<4, 4, 0xFu>(acc, waddr, sfa_j, baddr, sfb);
+        }
+      } else {
+        uint32_t const waddr = base + st * FSTAGE +
+                               (uint32_t)(at * (use32 ? 4096u : 8192u)) +
+                               (uint32_t)(mh * 1024);
+        if constexpr (TRIM) {
+          if (use32) {
+            hop_mx_gemm_v2<4, 4, (uint32_t)TRIM_M_MASK, 0>(acc, waddr, sfa_j, baddr, sfb);
+          } else {
+            hop_mx_gemm_v2<4, 4, 0xFu, 0>(acc, waddr, sfa_j, baddr, sfb);
+          }
         } else {
           hop_mx_gemm_v2<4, 4, 0xFu, 0>(acc, waddr, sfa_j, baddr, sfb);
         }
-      } else {
-        hop_mx_gemm_v2<4, 4, 0xFu, 0>(acc, waddr, sfa_j, baddr, sfb);
       }
 #else
-      uint32_t const waddr = base + st * FSTAGE +
-                             (uint32_t)(j.trim_last ? at * 4096u : at * 8192u) +
-                             (uint32_t)(mh * 1024);
-      if constexpr (TRIM) {
-        if (j.trim_last) {
-          hop_mx_gemm_v2<4, 4, (uint32_t)TRIM_M_MASK, 0>(acc, waddr, sfa, baddr, sfb);
+      if constexpr (W_E4M3) {
+        uint32_t const waddr = base + st * FSTAGE +
+                               (uint32_t)(j.trim_last ? at * 8192u : at * 16384u) +
+                               (uint32_t)(mh * 2048);
+        if constexpr (TRIM) {
+          if (j.trim_last) {
+            hop_mx_gemm_e4m3_w13<4, 4, (uint32_t)TRIM_M_MASK>(acc, waddr, sfa, baddr, sfb);
+          } else {
+            hop_mx_gemm_e4m3_w13<4, 4, 0xFu>(acc, waddr, sfa, baddr, sfb);
+          }
+        } else {
+          hop_mx_gemm_e4m3_w13<4, 4, 0xFu>(acc, waddr, sfa, baddr, sfb);
+        }
+      } else {
+        uint32_t const waddr = base + st * FSTAGE +
+                               (uint32_t)(j.trim_last ? at * 4096u : at * 8192u) +
+                               (uint32_t)(mh * 1024);
+        if constexpr (TRIM) {
+          if (j.trim_last) {
+            hop_mx_gemm_v2<4, 4, (uint32_t)TRIM_M_MASK, 0>(acc, waddr, sfa, baddr, sfb);
+          } else {
+            hop_mx_gemm_v2<4, 4, 0xFu, 0>(acc, waddr, sfa, baddr, sfb);
+          }
         } else {
           hop_mx_gemm_v2<4, 4, 0xFu, 0>(acc, waddr, sfa, baddr, sfb);
         }
-      } else {
-        hop_mx_gemm_v2<4, 4, 0xFu, 0>(acc, waddr, sfa, baddr, sfb);
       }
 #endif
 #else
-      uint32_t const waddr = base + st * FSTAGE + (uint32_t)at * 8192u +
-                             (uint32_t)(mh * 4096); // packed MXFP4 piece, M half
-      if constexpr (TRIM) {
-        if (j.trim_last) {
-          hop_mx_gemm_trim<4, 4, TRIM_M_MASK>(acc, waddr, sfa, baddr, sfb);
+      if constexpr (W_E4M3) {
+        uint32_t const waddr = base + st * FSTAGE + (uint32_t)at * 16384u +
+                               (uint32_t)(mh * 2048);
+        if constexpr (TRIM) {
+          if (j.trim_last) {
+            hop_mx_gemm_e4m3_w13<4, 4, TRIM_M_MASK>(acc, waddr, sfa, baddr, sfb);
+          } else {
+            hop_mx_gemm_e4m3_w13<4, 4, 0xFu>(acc, waddr, sfa, baddr, sfb);
+          }
+        } else {
+          hop_mx_gemm_e4m3_w13<4, 4, 0xFu>(acc, waddr, sfa, baddr, sfb);
+        }
+      } else {
+        uint32_t const waddr = base + st * FSTAGE + (uint32_t)at * 8192u +
+                               (uint32_t)(mh * 4096); // packed MXFP4 piece, M half
+        if constexpr (TRIM) {
+          if (j.trim_last) {
+            hop_mx_gemm_trim<4, 4, TRIM_M_MASK>(acc, waddr, sfa, baddr, sfb);
+          } else {
+            hop_mx_gemm<4>(acc, waddr, sfa, baddr, sfb);
+          }
         } else {
           hop_mx_gemm<4>(acc, waddr, sfa, baddr, sfb);
         }
-      } else {
-        hop_mx_gemm<4>(acc, waddr, sfa, baddr, sfb);
       }
 #endif
     }
