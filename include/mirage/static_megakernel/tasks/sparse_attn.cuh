@@ -2272,6 +2272,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   }
   auto sa_kv_wait = [&] {
 #ifdef SA_SHARED_RING
+  // (draft, DRAFT_TAIL > 0) the draft's window rows wr[0..W-1] are history rows of earlier launches (the shared ring);
+  // this launch's kv_post tasks write the tail rows W..W+4 only (draft_rows), read by pair 1. So the draft skips this
+  // wait before the window rounds and takes it right before sa_draft_tail_rows: the window loads and the q poll overlap
+  // the kv_post tasks. Same bytes, same order of every real load (bit-identical).
+  if constexpr (DRAFT_TAIL == 0) {
   // (fix 2026-12-10, 13.ar.278) A VERIFY'S STAGED ROWS MAKE wr[1..] THIS LAUNCH'S TOO. The loop below loads
   // wr[1 .. W-2] as "earlier launches' rows" -- correct for a decode step, whose only same-launch row is wr[0]
   // -- and the kv wait lives further down, right before wr[0]'s own load. A verify block stages several rows in
@@ -2305,6 +2310,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #endif
   __syncthreads();
 #endif
+  }
   };
 #pragma unroll 1
   for (int h = key0 / 32; !V4_TILE && win &&
@@ -2535,7 +2541,8 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #if DSV41_SA_NEWROW_EARLY
         // (DSV41_SA_NEWROW_EARLY) a warm task's newest row was loaded after the kv wait that precedes it (the rounds' one,
         // or its own when no ring is shared): the wait below would only re-read the counters, one acquire a round trip
-        bool const sa_rewait = !warm || DRAFT_TAIL > 0 || V4_TILE;
+        // draft: the window's newest row wr[0] is a history row too (the tail wait covers the draft rows below)
+        bool const sa_rewait = (!warm || V4_TILE) && DRAFT_TAIL == 0;
 #else
         constexpr bool sa_rewait = true;
 #endif
@@ -3038,7 +3045,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       }
       if (pr + 1 < npair) {    // the next pair's K: after every warp's P V
         if constexpr (DRAFT_TAIL > 0) {
-          __syncthreads(); // all pair-0 PV readers have finished with history K
+#ifdef SA_SHARED_RING
+          // the draft tail rows W..W+4 are this launch's kv_post output: the deferred kv wait (see sa_kv_wait)
+          static_assert(T <= 32, "sparse_attn draft tail wait: one lane a token");
+          if (tid < T) {
+            cnt_wait(kv_cnt + tid, 1);
+          }
+#endif
+          __syncthreads(); // kv_post rows ready + all pair-0 PV readers have finished with history K
           sa_draft_tail_rows<DRAFT_TAIL>(cache, dr, sm);
           __syncthreads(); // padded tail K ready for the ordinary QK/softmax/PV
         } else if constexpr (BF16K) { // half 1 (the dry pass: ks keeps the window's)

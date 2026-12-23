@@ -29837,3 +29837,39 @@ verify 3.437884501181543 ms, draft 0.22905900550540537 ms (p90 3.9912 ms). Candi
 draft 0.21023350564064458 ms (p90 3.9925 ms). Small gain (~+0.7 tok/s, block -7.6 us, verify -3.5 us).
 
 **Verdict: small positive (default on; PDL dispatch order).**
+
+### 13.ar.679 draft topk NE128 + draft prep hoist + draft sparse kv-wait default on, B-only 1065.7753027957742 tok/s
+
+**What changed (batch13: three bit-exact draft-path optimizations; default on since 13.ar.679).**
+- `include/mirage/static_megakernel/tasks/topk_route.cuh` (`draft-next/01_draft_topk_ne128_rebased.patch`,
+  `DSV41_DRAFT_TOPK_NE128` now default 1): draft topk (NE <= 128) uses one expert per thread over 128
+  threads instead of 4 experts per thread over NE/4, one serial softplus/expf/sqrtf per thread, same
+  NSPLIT partial sum order, bias add, score and key (bit-identical).
+- `demo/deepseek_v4_1_sglang/draft_prep_kernel.py` (`drf-tail20/01_draft_prep_load_hoist.patch`,
+  `DSV41_DRAFT_PREP_HOIST` now default 1): hoist all five embedding-chunk and gamma-chunk loads before
+  the first tl.sum in the draft prep Triton kernel (same accumulation order, bit-identical).
+- `include/mirage/static_megakernel/tasks/sparse_attn.cuh` (`draft-stage-deep/sparse_attn_draft_kvwait.patch`):
+  draft (DRAFT_TAIL > 0) skips the pre-window kv wait and waits right before the draft tail rows, so
+  window loads and q poll overlap kv_post; target (DRAFT_TAIL == 0) path unchanged.
+
+**Pending negatives/neutral recorded since 13.ar.678 (all reverted):**
+- sparse_attn HL=4 dead-head trim (skip dead warp softmax, dead-row S store, PV second row-block rescale): two B-only runs 1039.86 tok/s (block 4.0421 ms, verify 3.5180 ms, draft 0.2432 ms) and 1030.16 tok/s (block 4.0522 ms, verify 3.5177 ms, draft 0.2483 ms) vs default 1040.10/1039.59 (block 4.0358/4.0328, verify 3.5196/3.5231, draft 0.2350/0.2328). Verify marginally better (~2-5 us) but block/draft worse; not worth, reverted, not committed.
+- SF128 scale TMA compression (128-B compact TMA box + tcgen05.cp SBO=0 broadcast descriptor): timing run hung in warm step 0 with all 8 GPUs spinning (killed after ~7 min; no results). Likely cp_sf0 SBO=0 descriptor unsupported/stalls; reverted, not committed. Need issuer-warp 512-B expand fallback if revisited.
+- act_quant micro bundle (add_parts8 32-B relaxed poll + pending mask with -DDSV41_ACT_PARTS_LD32=1, xq_scale_line skip zero lines with -DDSV41_XQ_SKIP_ZERO=1): B-only 1035.82 tok/s (block 4.0553 ms, verify 3.5368 ms, draft 0.2400 ms) vs default 1040.10/1039.59 (block 4.0358/4.0328, verify 3.5196/3.5231). Negative (~+20 us block); likely add_parts8 register/poll change; reverted, not committed. Could isolate xq_scale_line later.
+- gemm_fp8 epilogue bar.sync skip for COMBINE_SLOTS parts_n==0 (-DDSV41_EPI_BAR_SKIP=1): two B-only runs 1039.36 tok/s (block 4.0334 ms, verify 3.5237 ms, draft 0.2309 ms) and 1039.86 tok/s (block 4.0417 ms, verify 3.5261 ms, draft 0.2353 ms) vs default 1040.10/1039.59 (block 4.0358/4.0328, verify 3.5196/3.5231, draft 0.2350/0.2328). Neutral/slightly negative; reverted, not committed.
+- MoE h_q scale TMA skip for tile>0 under SWIGLU_W2_SCALE_ONCE: two B-only runs 1040.91 tok/s (block 4.0349 ms, verify 3.5195 ms, draft 0.2312 ms) and 1038.89 tok/s (block 4.0389 ms, verify 3.5257 ms, draft 0.2341 ms) vs default 1040.10/1039.59 (block 4.0358/4.0328, verify 3.5196/3.5231, draft 0.2350/0.2328). Neutral/within noise; reverted, not committed.
+- batch2 (sparse_attn split-tail per-(t,g) counter + indexer topk IT_WARP_HIST=1): combined B-only 1035.06 tok/s (block 4.0561 ms, verify 3.5416 ms) vs default 1041.71/1040.58 (block 4.0305/4.0296, verify 3.5139/3.5158). Bisect sparse tail counter alone: 1035.96 tok/s (block 4.0567 ms, verify 3.5435 ms) -> sparse tail counter is the regression (~+25 us block/verify), reverted. (Indexer warp-hist tested separately next.)
+- MoE P1 per-(slot,stage) W13 readiness (-DSWIGLU_W2_STAGE_READY=1, env DSV41_STATIC_EXPERT_W2_STAGE_READY=1): two B-only runs 1040.89 tok/s (block 4.0391 ms, verify 3.5200 ms, draft 0.2395 ms) and 1038.65 tok/s (block 4.0379 ms, verify 3.5235 ms, draft 0.2292 ms) vs default 1041.71/1040.58 (block 4.0305/4.0296, verify 3.5139/3.5158). Neutral/slightly negative; reverted, not committed.
+- batch3 all negative/neutral: hc_coef/hc_post bf16x2 packed (12-hc-post-coef-pre) caused ~-27 tok/s / +110 us block (P3.2+hc 1012.88 vs P3.2 only 1040.58); MoE P3.2 W2 ticket standalone 1040.58 tok/s (block 4.0347, verify 3.5200) vs default 1041.71/1040.58 (block 4.0305/4.0296, verify 3.5139/3.5158) -> neutral/slightly negative; PDL wq_b weights_after len5 standalone 1039.32 tok/s (block 4.0429, verify 3.5251) -> negative (+10-13 us block/verify). All three reverted, not committed.
+
+**Correctness.** Timing clean run `runs/e2e40_fmlalink_n9i7vw74.mMDwMr`: 560 IDs, serial prefix equal True, 130 blocks, accepted
+424/650; 8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0. First candidate run 1053.33 tok/s
+had 10.86 ms tail outliers (block 3.9474, verify 3.4355, draft 0.2153, p90 3.9868). Strict80 due as
+5th positive since 13.ar.674; countdown now 0.
+
+**Timing (B-only, new board, empty board, no A).** Previous default (3f72b43): 1063.772290001995 tok/s, block 3.943402996810619 ms,
+verify 3.4343430015724152 ms, draft 0.21023350564064458 ms (p90 3.9925 ms). Clean candidate run: 1065.7753027957742 tok/s, block 3.935782500775531 ms, verify 3.4392715024296194 ms,
+draft 0.19771500956267118 ms (p90 3.9785 ms). Draft improved 0.2102 -> 0.1977 ms, block -7.6 us, p90 -14 us; verify +5 us
+within noise; tok +2.0.
+
+**Verdict: positive (default on; draft path optimizations).**

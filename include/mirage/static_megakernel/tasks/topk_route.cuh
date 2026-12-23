@@ -40,6 +40,14 @@
 
 namespace static_mk {
 
+#ifndef DSV41_DRAFT_TOPK_NE128
+// (draft-next) Draft topk (NE <= 128): one expert per thread over 128 threads
+// instead of 4 experts per thread over NE/4: one serial softplus/expf/sqrtf
+// per thread, same p = 0..NSPLIT-1 sum order, bias add, score and key
+// (bit-identical). Target NE > 128 keeps the original code path.
+#define DSV41_DRAFT_TOPK_NE128 1
+#endif
+
 #if defined(DSV41_MEGA_PARITY_WIP) && DSV41_MEGA_PARITY_WIP
 // Adapted from sgl-nvidia-mega 1984e1d, gate_topk.cuh (Apache-2.0;
 // Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES). The installed SGLang
@@ -216,8 +224,61 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
     WS_AT(0, threadIdx.x == 0) // wait-split: the real pass begins (the router's logits are polled next)
 #endif
     // scores: thread q < NE / 4 owns experts 4q .. 4q + 3; the NSPLIT partial
-    // sums are loaded together (float4, independent loads)
-    if (threadIdx.x < NE / 4) {
+    // sums are loaded together (float4, independent loads). (draft-next 05)
+    // Draft NE <= 128: one expert per thread over 128 threads instead (one
+    // serial expf/log1pf/sqrtf per thread instead of four; all NSPLIT partials
+    // in flight, the same p = 0..NSPLIT-1 sum order, bias add, score and key).
+    if constexpr (DSV41_DRAFT_TOPK_NE128 && NE <= 128) {
+      if (threadIdx.x < NE) {
+        int const e = threadIdx.x;
+        float acc = 0.f;
+        float lp[NSPLIT];
+#pragma unroll
+        for (int p_ = 0; p_ < NSPLIT; p_++) lp[p_] = 0.f;
+        if (real) {
+          bool all;
+          do {
+#pragma unroll
+            for (int p_ = 0; p_ < NSPLIT; p_++) {
+              float v;
+              float const *const src = lpart + ((size_t)p_ * T + t) * N + e;
+              asm volatile("ld.relaxed.gpu.global.f32 %0, [%1];"
+                           : "=f"(v)
+                           : "l"(src));
+              lp[p_] = v;
+            }
+            all = true;
+#pragma unroll
+            for (int p_ = 0; p_ < NSPLIT; p_++) {
+              all = all && (__float_as_uint(lp[p_]) != 0xFFFFFFFFu);
+            }
+          } while (!all);
+        }
+#pragma unroll
+        for (int p_ = 0; p_ < NSPLIT; p_++) acc += lp[p_];
+        float const bs = bias[e];
+        float sg, biased;
+#if defined(DSV41_MEGA_PARITY_WIP) && DSV41_MEGA_PARITY_WIP
+        if constexpr (SCORE == 1) {
+          sg = mega_text_gate::score(acc);
+          biased = mega_text_gate::rank_score(sg, bs);
+        } else
+#endif
+        {
+          if constexpr (SCORE == 0) {
+            sg = 1.0f / (1.0f + __expf(-acc));
+          } else { // torch: softplus (x > 20 ? x : log1p(exp(x))), then sqrt
+            sg = sqrtf(acc > 20.0f ? acc : log1pf(expf(acc)));
+          }
+          biased = sg + bs;
+        }
+        sc_s[e] = sg;
+        uint32_t u = __float_as_uint(biased);
+        u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+        key_s[e] = ((unsigned long long)u << 32) |
+                   (unsigned long long)(0xFFFFFFFFu - (uint32_t)e);
+      }
+    } else if (threadIdx.x < NE / 4) {
       float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
       float4 lp[NSPLIT];
 #pragma unroll
