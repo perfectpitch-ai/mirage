@@ -1011,3 +1011,12 @@ Current best: **opt263** (commit `ad22b66`, config opt238 + `02_fp8_issuer_free.
 - opt315 (`r23-attn-dataflow23/02_sa_tail_fac.patch`, `-DDSV41_SA_TAIL_FAC=1`, fresh r242): bit-exact spec (228), mean 4.8130 / median 4.8219 / 909.8 tok/s; slower ~14 us, rejected.
 - opt316 (`STATIC_CNT_POLL_NS=0 STATIC_POLL_NS=64` in EXTRA, fresh r243): bit-exact spec (228), mean 4.8202 / median 4.8234 / 908.3 tok/s; slower ~21 us, rejected.
 - opt317 (`DSV41_MARKOV_L2_PIN_MB=0`, reuse r240): bit-exact spec (228), mean 4.8100 / median 4.8040 / 910.5 tok/s; slower ~10 us, rejected.
+
+### Round 25/26 addendum: opt318-323 rejected; structural analysis conclusions
+
+- opt318 (struct-kernel26 `01_g_grid_constant.patch`, `DSV41_G_GRID_CONSTANT=1`, fresh r244): bit-exact spec (228), mean 4.8350 / median 4.8199 / 905.8 tok/s; slower than opt313, rejected.
+- opt319 (`-DIS_FUSED_TOPK=1`, fresh r245): bit-exact spec (228), mean 4.9715 / median 4.9763 / 880.9 tok/s; slower, rejected.
+- opt320 (conf dump patch, 80-block SPEC=80 PROFILE=0, `DSV41_SPEC_CONF_DUMP`, reuse r240): produced 80 conf_b*.npz + 354 golden tokens. Offline ROC with real `mtp.2.confidence_head.proj`: effective AUC c≤1 ~0.84, c≤3 ~0.77; combined confidence + logit/streams features gives T=2 policy best ~+2.8%, T=4 ~+1.9% (80-block LOO), lower than earlier +3–6% estimate; adaptive T remains possible but moderate (+2–4%).
+- opt321 (manual `iwq_b rows64=_r64("iwq_b_part")`, `DSV41_FP8_ROWS64_NAMES=wq_b_part,wkv_part,wo_a_part,iwq_b_part`, fresh r246): bit-exact spec (228), mean 4.8477 / median 4.8301 / 903.4 tok/s; slower, rejected.
+- opt322/323 (impl-iqfuse26 `01_iq_epilogue_fuse.patch`, `DSV41_IQ_EPILOGUE_FUSE=1`): opt322 compile static_assert (fused iwq_b BUF_SLOTS slot1=freqs treated as PARTS); agent fixed `PARTS = IQ_FUSE ? -1 : ...`; opt323 runs bit-exact (spec ids/blocks + 8425 md5) but mean 4.8417 / median 4.8435 / 904.5 tok/s; slower ~43 us, rejected.
+- Structural (6 agents): adaptive T is main non-logit structural lever (+2–4% measured ROC); golden-gated precision options: Markov INT8+bf16 top-K refine (−25–45us), target head FP8+refine (−25–38us); attention/indexer bit-exact fast path identified but iq fusion and iwq_b rows64 were negative; persistent/AFD/batching not useful for B=1.
