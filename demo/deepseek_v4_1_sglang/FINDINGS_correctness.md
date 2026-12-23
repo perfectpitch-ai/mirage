@@ -29343,3 +29343,19 @@ B1 flat (-0.31 tok/s, +0.3 us), B2 slightly lower (-0.98 tok/s, +1.3 us); neutra
 reverted; default off.
 
 **Verdict: neutral/slightly negative (reverted).**
+
+### 13.ar.658 GEMM_HEAD_L2_PF (head weight L2 prefetch during activation wait) neutral/slightly negative (two B), reverted
+
+**What was measured.** Candidate compile switch `GEMM_HEAD_L2_PF=10` in `gemm_tile.cuh`: in the activation-wait head
+GEMM, after `prefill_weights` arms the first SMAX stages, thread 0 issues TMA L2 prefetches
+(`cp.async.bulk.prefetch.tensor.3d.L2.global`) for the next up to 10 stages before `cnt_wait`, using the same weight map
+and coordinates; arithmetic untouched. Timing-first on default 2657d73; no strict gate run (not positive).
+
+**Timing (B-only, new board, empty board, no A).** Reference default: run `native_bonly_attn_plan1_20261222T141805Z`
+969.52 tok/s, block 4.3312 ms, verify 3.7788 ms, draft 0.2726 ms. Candidate runs:
+`native_bonly_head_l2pf_20261223T001729Z` 968.91 tok/s, block 4.3398 ms, verify 3.7794 ms, draft 0.2765 ms;
+`native_bonly_head_l2pf_20261223T002122Z` 955.08 tok/s, block 4.3346 ms, verify 3.7888 ms, draft 0.2292 ms
+(draft span shift; block median +3.4 us, tail/mean worse). Both neutral/slightly negative. Candidate reverted;
+default off.
+
+**Verdict: neutral/slightly negative (reverted).**
