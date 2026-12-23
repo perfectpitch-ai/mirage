@@ -463,6 +463,16 @@ __device__ __forceinline__ uint32_t cnt_ld(uint32_t const *c) {
                : "memory");
   return v;
 }
+// relaxed spin load: lowered to LDG.E.STRONG.GPU without the per-round CCTL.IVALL of
+// ld.acquire.gpu; the wait loops below take one acquire load after the target is seen
+// (and every shard word's acquire in cnt_wait_shards), preserving release/acquire order.
+__device__ __forceinline__ uint32_t cnt_ld_relaxed(uint32_t const *c) {
+  uint32_t v;
+  asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+               : "=r"(v)
+               : "l"(c));
+  return v;
+}
 // the pause between a poll's rounds (0: spin): STATIC_CNT_POLL_NS a counter's
 // (cnt_wait), STATIC_POLL_NS a polled buffer's (data-as-flag); a layer may
 // set them (StaticMegakernel.poll_ns)
@@ -478,9 +488,13 @@ __device__ __forceinline__ void poll_pause(int ns) {
   }
 }
 __device__ __forceinline__ void cnt_wait(uint32_t const *c, uint32_t target) {
-  while (cnt_ld(c) < target) {
+  if (cnt_ld(c) >= target) {
+    return;                       // already published: one acquire (fast path, as before)
+  }
+  while (cnt_ld_relaxed(c) < target) {
     poll_pause(STATIC_CNT_POLL_NS);
   }
+  (void)cnt_ld(c);                // one acquire at exit: synchronizes with the releases
 }
 // (IS_SHARDS) the same wait over S words: chunk c of `chunks` adds to word c % S, so word s has (chunks - s + S - 1) / S
 // arrivals. Every word is acquired, not just the one that is slowest: an acquire on word s synchronises only with the
@@ -496,21 +510,34 @@ __device__ __forceinline__ void cnt_wait_shards(uint32_t const *c, uint32_t chun
     for (int s = 0; s < S; s++) {
       tgt[s] = uint32_t(chunks) > uint32_t(s) ? (chunks - s + S - 1) / S : 0u;
     }
-    while (true) {
-      uint32_t v[S];
+    uint32_t v[S];
+    bool done = true;
+#pragma unroll
+    for (int s = 0; s < S; s++) {
+      v[s] = cnt_ld(c + s);
+    }
+#pragma unroll
+    for (int s = 0; s < S; s++) {
+      done &= v[s] >= tgt[s];
+    }
+    if (done) {
+      return;                     // fast path: the S acquires above cover every word
+    }
+    do {
+      poll_pause(STATIC_CNT_POLL_NS);
 #pragma unroll
       for (int s = 0; s < S; s++) {
-        v[s] = cnt_ld(c + s);
+        v[s] = cnt_ld_relaxed(c + s);
       }
-      bool done = true;
+      done = true;
 #pragma unroll
       for (int s = 0; s < S; s++) {
         done &= v[s] >= tgt[s];
       }
-      if (done) {
-        break;
-      }
-      poll_pause(STATIC_CNT_POLL_NS);
+    } while (!done);
+#pragma unroll
+    for (int s = 0; s < S; s++) {
+      (void)cnt_ld(c + s);        // acquire every shard once at exit (per-word sync)
     }
   }
 }

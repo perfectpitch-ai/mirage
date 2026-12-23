@@ -393,17 +393,18 @@ __device__ HC_TASK_INLINE void
   float yb[8];
 #endif
   if (v < NV) {
-    float pre[HC], post[HC], comb[HC][HC];
+#if HCP_EPI_EARLY
+    // Only the combine weights are needed before the poll to form ea; pre and
+    // post are read from coef_s after it, so they are not live across the
+    // mailbox poll (where the 8 uint4 loads and ea otherwise spilled).
+    float comb[HC][HC];
 #pragma unroll
     for (int j = 0; j < HC; j++) {
-      pre[j] = coef_s[j];
-      post[j] = coef_s[HC + j];
 #pragma unroll
       for (int i = 0; i < HC; i++) {
         comb[i][j] = coef_s[2 * HC + i * HC + j];
       }
     }
-#if HCP_EPI_EARLY
     float ea[HC][8];
 #pragma unroll
     for (int j = 0; j < HC; j++) {
@@ -438,7 +439,7 @@ __device__ HC_TASK_INLINE void
         if (g.rank == 0 && t == 0 && v == 0 && c == 0) {
           printf("[hop-land] sum=%08x,%08x,%08x coef=%08x,%08x off=%llu\n",
                  __float_as_uint(s[0]), __float_as_uint(s[1]), __float_as_uint(s[2]),
-                 __float_as_uint(pre[0]), __float_as_uint(post[0]), (unsigned long long)SOFF);
+                 __float_as_uint(coef_s[0]), __float_as_uint(coef_s[HC]), (unsigned long long)SOFF);
         }
       }
 #endif
@@ -534,6 +535,25 @@ __device__ HC_TASK_INLINE void
       }
     }
 #else
+    // pre, post and comb are only needed here (after the poll): reading them
+    // after the wait keeps them out of the poll loop's live registers. The
+    // values are the same coef_s reads as before.
+    float pre[HC], post[HC];
+#pragma unroll
+    for (int j = 0; j < HC; j++) {
+      pre[j] = coef_s[j];
+      post[j] = coef_s[HC + j];
+    }
+#if !HCP_EPI_EARLY
+    float comb[HC][HC];
+#pragma unroll
+    for (int j = 0; j < HC; j++) {
+#pragma unroll
+      for (int i = 0; i < HC; i++) {
+        comb[i][j] = coef_s[2 * HC + i * HC + j];
+      }
+    }
+#endif
 #pragma unroll
     for (int j = 0; j < HC; j++) {
       uint4 ou;

@@ -29538,3 +29538,32 @@ block 4.2886 ms verify 3.7392 ms draft 0.2731 ms and 970.41 tok/s block 4.2981 m
 block 4.261579000740312 ms, verify 3.704938499140553 ms, draft 0.26909248845186085 ms. Single B-only run (gain larger than noise; no A/repeats per policy).
 
 **Verdict: positive (default on; `DSV41_TP_SHARD=1` reuse/swa target layers).**
+
+### 13.ar.667 H100 clean-applicable bit-exact micro bundle default on, B-only 991.78 tok/s
+
+**What changed (8 H100-tested patches that `git apply --check` cleanly on B300 HEAD 76fbb17; all bit-exact,
+no env switch).**
+- `prep-topk/combined-indexer_topk-indexer_score.patch` → `indexer_topk.cuh`, `indexer_score.cuh`:
+  register-bitmask compaction (`IT_MASK_REG`), fill pipeline (`IT_FILL_PIPE`), predicated pass2 select
+  (`IT_SEL_PRED`), score epilogue bf16x2 update.
+- `prep-micro/01-hc-post-mailbox.patch` → `core.cuh`: pending-mask polling in `allreduce_land_bf16/fp32`.
+- `prep-micro/03-xq-pack4.patch` → `act_quant.cuh`: `xq_pack4` via two `cvt.rn.satfinite.e4m3x2.f32`.
+- `prep-micro/05-hc-pre.patch` → `hc_pre.cuh`: uniform-warp shuffles/Sinkhorn and `__bfloat1622float2` loops.
+- `attn-sass/10-compressor-single-expf-spills.patch` → `compressor.cuh`: single-`expf` equivalent for finite
+  pair softmax weights + narrower live range (no spills).
+- `attn-kv/03_compress_prefetch_pass_skip.patch` → `sparse_attn.cuh`: skip duplicate cache-row L2 prefetch when
+  the caller immediately stages the pair.
+- `vopt-sched/02b_runtime_cnt_relaxed.patch` → `runtime.cuh`: relaxed spin loads in `cnt_wait`/`cnt_wait_shards`
+  with one acquire at exit.
+- `vfy-reset-init30/03_sched_tasktable_prefetch.patch` → `static_schedule.py`: L1 prefetch of the SM's task-table
+  line during `kernel_begin` prologue.
+
+**Correctness.** Full gate e2e40_fmlalink_351a46u2.yae3dl: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650; 8425-file dump
+compare ok=8425 missing=0 mismatch=0 extra=0. Strict80 skipped under the 2026-12-23 batching policy (improvement
+#3 of 5 since the last strict80; countdown now 2). Logs `logs/cand_h100_bundle_{full,dump}.log`.
+
+**Timing (B-only, new board, empty board, no A).** Previous default (76fbb17, TP hc_mix shard): `native_bonly_tp_shard3_20261223T031012Z` 984.84 tok/s block 4.2616 ms verify 3.7049 ms draft 0.2691 ms.
+Candidate run `native_bonly_h100_bundle_20261223T034929Z`: 991.78 tok/s, block 4.2370 ms, verify 3.6837 ms, draft
+0.2585 ms (p90 4.2882 ms vs default 4.3158 ms). Single B-only run (gain larger than noise; no A/repeats per policy).
+
+**Verdict: positive (default on; all patches unconditional bit-exact micro-optimizations).**

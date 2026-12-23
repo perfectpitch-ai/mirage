@@ -52,6 +52,15 @@
 #define IS_SCORE_FAST 1
 #endif
 
+// (H100 prep) IS_EPI_BF16X2 (default 1): the bf16 path's head-sum epilogue pairs positions
+// e=0/1 per head group with cvt.rn.relu.bf16x2.f32 + mul.rn.bf16x2 (sm_90), extracts the
+// two bf16 terms to fp32 with SHL/AND (add.rn.f32.bf16 is sm_100-only, not used here),
+// keeps the same four-head addition order and xor4/8/16 butterfly, and hoists the packed
+// weights out of the half loop.
+#ifndef IS_EPI_BF16X2
+#define IS_EPI_BF16X2 1
+#endif
+
 #ifndef IS_FUSED_TOPK
 #define IS_FUSED_TOPK 0
 #endif
@@ -155,6 +164,26 @@ __device__ __forceinline__ void
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+
+#if IS_EPI_BF16X2
+__device__ __forceinline__ uint32_t is_epi_wpack(float w) {
+  uint32_t r;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %1;" : "=r"(r) : "f"(w));
+  return r;
+}
+// u0/u1 += bf16(relu(bf16(a0))) * w2.lo / w2.hi: cvt.rn.relu.bf16x2.f32 packs a0
+// in low and a1 in high; mul.rn.bf16x2 rounds each product to bf16; the bf16->fp32
+// bit moves are exact and __fadd_rn keeps the scalar path's addition order. The
+// packed weight is exact whenever |bf16r(s)| >= 2^-120 (ws normal bf16).
+__device__ __forceinline__ void is_epi_term2(float a0, float a1, uint32_t w2,
+                                             float &u0, float &u1) {
+  uint32_t p, t;
+  asm("cvt.rn.relu.bf16x2.f32 %0, %1, %2;" : "=r"(p) : "f"(a1), "f"(a0));
+  asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(t) : "r"(p), "r"(w2));
+  u0 = __fadd_rn(u0, __uint_as_float(t << 16));
+  u1 = __fadd_rn(u1, __uint_as_float(t & 0xFFFF0000u));
+}
+#endif
 
 template <int H,
           int HD,
@@ -274,6 +303,11 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
     IS_MARK(2)
     uint32_t const qa =
         su32(qs) + ((l & 15) * IS_QLD + (l >> 4) * 8) * 2; // rows 0..15
+#if IS_EPI_BF16X2
+    // hoisted once per task instead of per half: ws rows g8, g8+8, 16+g8, 24+g8
+    uint32_t const pw0 = is_epi_wpack(ws[g8]), pw1 = is_epi_wpack(ws[g8 + 8]),
+                   pw2 = is_epi_wpack(ws[16 + g8]), pw3 = is_epi_wpack(ws[24 + g8]);
+#endif
 #pragma unroll 1
     for (int h = 0; h < CH / 256; h++) { // a half: 256 positions
       if (h > 0 && h >= nh) {
@@ -303,9 +337,26 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
       // thread: heads g8, g8 + 8, 16 + g8, 24 + g8 of positions 2 qd, 2 qd + 1
       // of each n8 tile; the head sum over the 8 lanes of a column (xor 4, 8,
       // 16)
+      float sum[4][2];
+#if IS_EPI_BF16X2
+#pragma unroll
+      for (int nt = 0; nt < 4; nt++) {
+        float u0 = 0.f, u1 = 0.f;
+        is_epi_term2(acc[0][nt][0], acc[0][nt][1], pw0, u0, u1);
+        is_epi_term2(acc[0][nt][2], acc[0][nt][3], pw1, u0, u1);
+        is_epi_term2(acc[1][nt][0], acc[1][nt][1], pw2, u0, u1);
+        is_epi_term2(acc[1][nt][2], acc[1][nt][3], pw3, u0, u1);
+#pragma unroll
+        for (int d = 4; d < 32; d <<= 1) {
+          u0 = __fadd_rn(u0, __shfl_xor_sync(0xffffffffu, u0, d));
+          u1 = __fadd_rn(u1, __shfl_xor_sync(0xffffffffu, u1, d));
+        }
+        sum[nt][0] = u0;
+        sum[nt][1] = u1;
+      }
+#else
       float const w0 = ws[g8], w1 = ws[g8 + 8], w2 = ws[16 + g8],
                   w3 = ws[24 + g8];
-      float sum[4][2];
 #pragma unroll
       for (int nt = 0; nt < 4; nt++) {
 #pragma unroll
@@ -325,6 +376,7 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
           sum[nt][e] = u;
         }
       }
+#endif
       if (g8 == 0) {
 #pragma unroll
         for (int nt = 0; nt < 4; nt++) {

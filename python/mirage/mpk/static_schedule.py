@@ -424,6 +424,16 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_ke
     if slot_lists is not None:
         lines += [f"  int const list_id = {name}_lists[blockIdx.x];"]
         list_id = "list_id"
+    # (nbar-prologue) bring this SM's task-table line into the SM's L1 while kernel_begin's
+    # barrier init and launch-number load run: the first entry is read right after the CTA
+    # barrier, and the table is cold in it (written once at init, evicted between blocks).
+    # Up to 8 entries (128 B) are the first line; the loop's end sentinel for an 8-task list
+    # is entry 8, the second line. A non-blocking hint; no value or output changes.
+    lines += [f"  StaticTask const *const my_pf = static_tasks + {list_id} * (static_mk::MAX_TASKS_PER_SM);",
+              "  if (threadIdx.x == 0) {",
+              "    asm volatile(\"prefetch.global.L1 [%0];\" ::\"l\"(my_pf) : \"memory\");",
+              "    asm volatile(\"prefetch.global.L1 [%0];\" ::\"l\"(my_pf + 8) : \"memory\");",
+              "  }"]
     lines.append(f"  static_mk::KernelLocals L; static_mk::{entry}(g, L"
                  + (", list_id);" if slot_lists is not None else ");"))
     if MAPS_PTR:

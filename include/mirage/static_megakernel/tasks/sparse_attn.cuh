@@ -1948,7 +1948,11 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // (CNODE) or the cache ckv_post's (CCNODE): after the inputs' wait of the
   // real pass. A split task: its pair's 128 (list positions i0 .. i0 + 127)
   int const i0 = SPLIT ? CK * (s - 1) : 0, i1 = SPLIT ? CK * s : NC;
-  auto load_ids = [&](bool relaxed) {
+  // pf: prefetch the selected cache rows into L2. True in the prologue (a Reuse layer: the rows are
+  // warmed while q is on its way; a window task's rounds hide it). False when the caller stages the
+  // pair immediately after (the full/reindex layers' pass loop): there the prefetch only duplicates
+  // the cp.async row loads and asks L2 for full 128-B lines over 32-B-aligned 288-B rows (+33%).
+  auto load_ids = [&](bool relaxed, bool pf = true) {
     for (int i = i0 + tid; i < i1; i += 256) {
       int const *a = cidx + (size_t)t * NC + i;
       int id;
@@ -1967,7 +1971,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                         id % SA_CPAGE
                   : -1;
       ids[i] = r;
-      if (!SA_NO_PF_CK && r >= 0) {
+      if (pf && !SA_NO_PF_CK && r >= 0) {
         auto const *row = V4 ? sa_v4_data(ccache, r) : ccache + (size_t)r * SA_CROW;
 #pragma unroll
         for (int k = 0; k < (V4 ? 5 : 3); k++) {
@@ -2495,7 +2499,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           }
           __syncthreads();
           SA_MARK(19)
-          load_ids(CNODE);
+          load_ids(CNODE, false);
         }
         __syncthreads(); // ids
 #if SA_FP4_RAW_PIPE
@@ -2547,7 +2551,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       if constexpr (NC > 0 && (CNODE || CCNODE) && !SPLIT) { // before the
                                                              // barrier ahead
                                                              // of pair 0
-        load_ids(CNODE);
+        load_ids(CNODE, false);
       }
       // K at list position W - 1: wr[0], this launch's row (warp 0;
       // relaxed loads: the row shares 128-B lines with rows read above, maybe
