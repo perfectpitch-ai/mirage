@@ -1115,3 +1115,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt391 (WQ_A_PARTS=5, fresh r272): 4.7749 / 899.6 / tv4.6389; diverged at token82 (210 IDs, prefix 82); rejected.
 - opt392 (WKV_PARTS=4, fresh r273): 4.744 / 922.9 / tv4.607, 235 IDs equal golden prefix 235 (longer acceptance trajectory; target arithmetic slightly different), no speed gain vs final stack and non-bit-exact target; rejected/not adopted.
 - Cross-GPU position-sharded indexer + exact merge: high-investment implementation started with wgmma-golden26 (phased default-off prototype).
+
+### Round 27 addendum 9: indexer GPU-shard phase1 (opt393-395) and speculative-tree analysis
+
+- 05_it_gpu_shard phase1 (wgmma-golden26): opt393 compile failed `exchange_offset undefined in device code` in indexer_score (fixed via EXOFF template arg / constexpr local); opt394 ran but golden diverged token10 + slower due missing `_RESET_EXCHANGE_BYTES/_SET_BYTES` entries disabling reset-active active plans and dropping y_sent reset; agent fixed e2e_decode lists (patch md5 9b5bb952a1dd099ec8b920930c8b0b8a).
+- opt395 (fixed phase1, fresh r276, -DDSV41_IT_GPU_SHARD=1): CORRECT golden exact 229 prefix, reset-active 3 plans built (47.04MB exchange/set), but SLOWER: 4.8131 ms / 909.6 tok/s / tv4.6696 vs final ~4.744-4.767 / 919-923 / tv4.604-4.632 (+~50us). Score node was already one-wave parallel over 132 SMs (114 tasks); sharding cuts work/bytes but not critical task latency, while exchange multicast/polling adds overhead. Phase1 rejected (agent assessing phase2 topk sharding).
+- spec-tree26 analysis: tree/multi-branch decoding inside T=6 verify quantitatively negative (best rooted tree = current chain 4.3625 tok/block; branch alternatives -0.43..-0.46 tok/block; Markov top-2/base topK rerank negative; T=8 +2 branches only +0.144 tok/block vs +0.777ms cost; T=8 trained-length7 draft OOD/negative). No T=6 tree path.
+- Committed best remains 4a2c127.
