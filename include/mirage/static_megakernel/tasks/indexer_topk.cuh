@@ -246,12 +246,28 @@ __device__ __forceinline__ void
 #ifndef IT_REG
 #define IT_REG 0
 #endif
+#ifndef DSV41_IT_KEY2_PRMT
+// (r23-sass-micro23, default off) it_key2 from a PRMT sign-extension + one LOP3:
+// prmt(w, w, 0xBB99) sign-extends byte 1 to bytes 0/1 and byte 3 to bytes 2/3
+// (0xFFFF in a half whose bf16 sign bit is set, 0x0000 otherwise); then
+// w ^ (neg | 0x80008000) is the same ordered key as the shift/mask/multiply form
+// (bit-exact: exhaustively checked over all 65536 low halves + 200k random
+// 32-bit words). Saves 2 of the 4 instructions per word (32 of the 32-key fill
+// body). Device-only: exact same fallback on the host.
+#define DSV41_IT_KEY2_PRMT 0
+#endif
 
 // two bf16 (a 32-bit word) as two keys: the sign bit set -> the key is the inverted bits (0 in bit 15), else
 // the bits with bit 15 set. it_key on each half, without a branch: the mask per half is 0x8000 + s * 0x7FFF
 __host__ __device__ __forceinline__ uint32_t it_key2(uint32_t w) {
+#if DSV41_IT_KEY2_PRMT && defined(__CUDA_ARCH__)
+  uint32_t neg;
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(neg) : "r"(w), "r"(w), "r"(0xBB99u));
+  return w ^ (neg | 0x80008000u);
+#else
   uint32_t const s = (w >> 15) & 0x00010001u;
   return w ^ (0x80008000u | (s * 0x7FFFu));
+#endif
 }
 
 // (IT_REG) the step after each histogram: it_select's warp-0 scan of the 256 bins from the top, the bin
@@ -565,11 +581,13 @@ __device__ __forceinline__ void it_tmem_pass(unsigned char const *sb, bool real,
 // The address is formed unconditionally and the increment is predicated in PTX.
 __device__ __forceinline__ void it_hist_add_low(uint32_t hbase, uint32_t key,
                                                 uint32_t prefix) {
-  uint32_t const addr = hbase + (key & 0xFFu) * 4u;
-  asm volatile("{\n\t.reg .pred p;\n\tsetp.eq.u32 p, %0, %1;\n\t"
-               "@p red.shared.add.u32 [%2], 1;\n\t}"
-               ::"r"(key >> 8), "r"(prefix), "r"(addr)
-               : "memory");
+  // (vopt-attn2) branchless: a non-matching key increments the dummy bin 256
+  // (hist[256] is overwritten by the bin-selection lane before it is read); an
+  // unconditional red.shared.add keeps ptxas from branching (BSSY/BRA/BSYNC)
+  // around the warp-aggregated ATOMS.POPC.INC.32.
+  uint32_t const idx = (key >> 8) == prefix ? (key & 0xFFu) : 256u;
+  uint32_t const addr = hbase + (idx << 2);
+  asm volatile("red.shared.add.u32 [%0], 1;" ::"r"(addr) : "memory");
 }
 
 // the k-th largest (1 <= k <= n) of the n keys in shared memory: tk the
@@ -591,19 +609,34 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
     __syncthreads();
     uint32_t const hbase = su32(hist);
     (void)hbase;
+    // (vopt-attn2) hoist the pass branch outside the scan loops so ptxas
+    // specializes pass 0 and pass 1 (with the pass test inside the key loop the
+    // two bodies interleave and every key branches on pass).
     if (IT_SEL_VEC || IT_TOPK_FAST) { // 8 keys a load; the tail is the same scalar loop
       uint4 const *const src = reinterpret_cast<uint4 const *>(keys);
       int const nw = n >> 3;
+      if (pass == 0) {
 #pragma unroll 1
-      for (int wi = tid; wi < nw; wi += 256) {
-        uint4 const v = src[wi];
-        uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+        for (int wi = tid; wi < nw; wi += 256) {
+          uint4 const v = src[wi];
+          uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-        for (int j = 0; j < 8; j++) {
-          uint32_t const key = (wv[j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
-          if (pass == 0) {
+          for (int j = 0; j < 8; j++) {
+            uint32_t const key = (wv[j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
             atomicAdd(&hist[key >> 8], 1);
-          } else {
+          }
+        }
+        for (int i = 8 * nw + tid; i < n; i += 256) {
+          atomicAdd(&hist[keys[i] >> 8], 1);
+        }
+      } else {
+#pragma unroll 1
+        for (int wi = tid; wi < nw; wi += 256) {
+          uint4 const v = src[wi];
+          uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+          for (int j = 0; j < 8; j++) {
+            uint32_t const key = (wv[j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
 #if IT_SEL_PRED
             it_hist_add_low(hbase, key, prefix);
 #else
@@ -613,12 +646,8 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
 #endif
           }
         }
-      }
-      for (int i = 8 * nw + tid; i < n; i += 256) {
-        uint32_t const key = keys[i];
-        if (pass == 0) {
-          atomicAdd(&hist[key >> 8], 1);
-        } else {
+        for (int i = 8 * nw + tid; i < n; i += 256) {
+          uint32_t const key = keys[i];
 #if IT_SEL_PRED
           it_hist_add_low(hbase, key, prefix);
 #else
@@ -629,11 +658,13 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
         }
       }
     } else {
-      for (int i = tid; i < n; i += 256) {
-        uint32_t const key = keys[i];
-        if (pass == 0) {
-          atomicAdd(&hist[key >> 8], 1);
-        } else {
+      if (pass == 0) {
+        for (int i = tid; i < n; i += 256) {
+          atomicAdd(&hist[keys[i] >> 8], 1);
+        }
+      } else {
+        for (int i = tid; i < n; i += 256) {
+          uint32_t const key = keys[i];
 #if IT_SEL_PRED
           it_hist_add_low(hbase, key, prefix);
 #else
@@ -798,32 +829,52 @@ __device__ __forceinline__ void it_compact(uint16_t const *keys,
   }
   return;
 #endif
+#if !IT_MASK_REG
   int const per = (n + 255) / 256, lo = min(n, (int)threadIdx.x * per),
             hi = min(n, lo + per);
+#endif
 #if IT_MASK_REG
   // Bit (i - lo) is set for key >= tk, in a compile-time local array (registers,
-  // static word index: no local memory, shared mask or rotation). The count pass
-  // is the same unaligned LDS.U16 run (bank-conflict free); the emit walks only
-  // the set bits in ascending position order and rereads keys[i] only for the
-  // selected candidates to split > tk from the tie budget.
+  // static word index: no local memory, shared mask or rotation).
+  // (vopt-attn2) thread ranges are aligned to 8 keys (16 B), so the count pass
+  // loads 8 keys per LDS.128; ngt = popcount(mask) - neq drops the third compare
+  // per key. Emit/position order is unchanged (contiguous ranges in thread order).
   constexpr int PER_MAX = (CAP + 255) / 256;
-  constexpr int NW = (PER_MAX + 31) / 32;
+  constexpr int NW = (((PER_MAX + 7) & ~7) + 31) / 32;
+  int const per = (((n + 255) / 256) + 7) & ~7;
+  int const lo = min(n, (int)threadIdx.x * per), hi = min(n, lo + per);
   uint32_t m[NW];
-  int ngt = 0, neq = 0;
+  int neq = 0;
 #pragma unroll
   for (int w = 0; w < NW; w++) {
     uint32_t bits = 0;
     int const base = lo + (w << 5);
-    int const end = min(hi, base + 32);
-    for (int i = base; i < end; i++) {
-      uint32_t const key = keys[i];
-      bool const g = key > tk, e = key == tk;
-      ngt += g;
-      neq += e;
-      bits |= (uint32_t)(g | e) << (uint32_t)(i - base);
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+      int const i0 = base + (q << 3);
+      if (i0 + 8 <= hi) {
+        uint4 const v = reinterpret_cast<uint4 const *>(keys)[i0 >> 3];
+        uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+          uint32_t const key = (wv[k >> 1] >> (16 * (k & 1))) & 0xFFFFu;
+          if (key >= tk) bits |= 1u << ((q << 3) + k);
+          if (key == tk) neq++;
+        }
+      } else if (i0 < hi) { // partial last chunk (only the last active thread)
+        for (int k = 0; i0 + k < hi; k++) {
+          uint32_t const key = keys[i0 + k];
+          if (key >= tk) bits |= 1u << ((q << 3) + k);
+          if (key == tk) neq++;
+        }
+      }
     }
     m[w] = bits;
   }
+  int ngt = 0;
+#pragma unroll
+  for (int w = 0; w < NW; w++) ngt += __popc(m[w]);
+  ngt -= neq;
   int pg, pe;
   it_scan2(ngt, neq, pg, pe, red);
   IT_MARK(7)
@@ -997,26 +1048,35 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       if (IT_FILL_VEC || IT_TOPK_FAST) { // 16 B a load, no clobber (the loads pipeline), one 16-B store
 #if IT_FILL_PIPE
         if (real) {
-          // four 16-B loads issued before any of their uses; it_key2 converts both bf16 of a word
+          // four 16-B loads issued before any of their uses; it_key2 converts both bf16 of a word.
+          // (vopt-attn2) advance the pointers each group and use one branchless
+          // full-group loop (no per-load bounds test); the tail handles the last
+          // 0..3 loads. Same positions, order and keys.
+          constexpr int QSTEP = 8 * 256;  // positions per 16-B load
+          constexpr int FSTEP = 4 * QSTEP;
+          int i0 = 8 * tid;
+          uint16_t *qk = keys + i0;
+          unsigned char const *p = sb + 2 * (size_t)i0;
 #pragma unroll 1
-          for (int i0 = 8 * tid; i0 < nd; i0 += 4 * 8 * 256) {
+          for (; i0 + 3 * QSTEP < nd; i0 += FSTEP, p += 2 * FSTEP, qk += FSTEP) {
             uint4 v[4];
 #pragma unroll
             for (int q = 0; q < 4; q++) {
-              int const i = i0 + q * 8 * 256;
-              if (i < nd) {
-                v[q] = ld16_poll(sb + 2 * i);
-              }
+              v[q] = ld16_poll(p + q * (2 * QSTEP));
             }
 #pragma unroll
             for (int q = 0; q < 4; q++) {
-              int const i = i0 + q * 8 * 256;
-              if (i < nd) {
-                uint32_t const wv[4] = {v[q].x, v[q].y, v[q].z, v[q].w};
-                *reinterpret_cast<uint4 *>(keys + i) =
-                    make_uint4(it_key2(wv[0]), it_key2(wv[1]), it_key2(wv[2]), it_key2(wv[3]));
-              }
+              uint32_t const wv[4] = {v[q].x, v[q].y, v[q].z, v[q].w};
+              *reinterpret_cast<uint4 *>(qk + q * QSTEP) =
+                  make_uint4(it_key2(wv[0]), it_key2(wv[1]), it_key2(wv[2]), it_key2(wv[3]));
             }
+          }
+#pragma unroll 1
+          for (; i0 < nd; i0 += QSTEP, p += 2 * QSTEP, qk += QSTEP) {
+            uint4 const v = ld16_poll(p);
+            uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+            *reinterpret_cast<uint4 *>(qk) =
+                make_uint4(it_key2(wv[0]), it_key2(wv[1]), it_key2(wv[2]), it_key2(wv[3]));
           }
         } else {
 #pragma unroll 4

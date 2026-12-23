@@ -29567,3 +29567,26 @@ Candidate run `native_bonly_h100_bundle_20261223T034929Z`: 991.78 tok/s, block 4
 0.2585 ms (p90 4.2882 ms vs default 4.3158 ms). Single B-only run (gain larger than noise; no A/repeats per policy).
 
 **Verdict: positive (default on; all patches unconditional bit-exact micro-optimizations).**
+
+### 13.ar.668 H100 indexer topk remaining micro stack default on, B-only 999.63 tok/s
+
+**What changed (H100 vfy-attn topk follow-up patches on top of 13.ar.667's combined prep-topk).**
+- `vopt-attn2/patches/02-indexer-topk-select-specialize-dummybin.patch` → `indexer_topk.cuh`: select
+  path specialisation and unconditional dummy-bin atomic (hist[256]) so the second pass is branch-free.
+- `vopt-attn2/patches/03-indexer-topk-fill-tail-split.patch` → `indexer_topk.cuh`: fill pipeline tail split.
+- `vopt-attn2/patches/04-indexer-topk-compact-vec-count.patch` → `indexer_topk.cuh`: alignment of each
+  thread's compaction range to 8-key groups with LDS.128 count loads.
+- `r23-sass-micro23/patches/01_topk_it_key2_prmt.patch` → `indexer_topk.cuh`: PRMT sign-extension form of
+  `it_key2` (default off macro; source compiled unchanged semantics).
+All bit-exact: selection set/tie order, thresholds, counts and compaction output unchanged.
+
+**Correctness.** Full gate runs/e2e40_fmlalink_awsggrch.6UgI6L: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650; 8425-file
+dump compare ok=8425 missing=0 mismatch=0 extra=0. Strict80 skipped under the 2026-12-23 batching policy
+(improvement #4 of 5; countdown now 1). Logs `logs/cand_topk_extra_{full,dump}.log`.
+
+**Timing (B-only, new board, empty board, no A).** Previous default (bb8fe65, H100 micro bundle): 991.78 tok/s,
+block 4.2370 ms, verify 3.6837 ms, draft 0.2585 ms. Candidate run `native_bonly_topk_extra_20261223T040317Z`:
+999.63 tok/s, block 4.1954 ms, verify 3.6466 ms, draft 0.2735 ms (p90 4.2586 ms vs 4.2882 ms). Single B-only
+run (gain larger than noise; no A/repeats per policy).
+
+**Verdict: positive (default on; indexer_topk.cuh only).**
