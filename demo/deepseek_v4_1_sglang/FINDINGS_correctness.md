@@ -29793,3 +29793,18 @@ verify 3.464605499175377 ms, draft 0.1891745050670579 ms (p90 4.0140 ms). Single
 policy).
 
 **Verdict: positive (default on; IT_SEL_SLIM + VALIDF4_UMAX).**
+
+### 13.ar.677 MoE mailbox/hc_pre fast paths default on, B-only 1063.0493038174995 tok/s
+
+**What changed (default on since 13.ar.677; bit-exact).**
+- include/mirage/static_megakernel/core.cuh (moe-sass/03_mailbox_hccoef.patch): mailbox pending-mask\n  bit clear uses XOR; bf16x2 partials convert to float2 by exact bit moves (low << 16, high masked);\n  include/mirage/static_megakernel/tasks/hc_pre.cuh: hc_comb_post Sinkhorn divisions use rcp.approx.ftz\n  fast path (same MUFU fast sequence, normal denominators). Bit-exact verified by 8425 dumps.\n  Batch6 individual results: A 1063.05 tok/s (block 3.9510, verify 3.4379, draft 0.2291, p90 3.9912) strong\n  positive; B sparse staging 1055.13 neutral/slightly negative; C CMP_SPLIT64 1052.29 negative (+22 us block);\n  D host loop trims 1054.63 neutral/slightly negative. Only A retained.
+
+**Correctness.** Full gate runs/e2e40_fmlalink_wkynl215.mvPrQY: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650;
+8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0. Strict80 batched (countdown now 2). Logs
+`logs/cand_batch6_A_{full,dump}.log`.
+
+**Timing (B-only, new board, empty board, no A).** Previous default: 1056.0813616002017 tok/s, block 3.97304400394205 ms, verify 3.464605499175377 ms,
+draft 0.1891745050670579 ms. Candidate run: 1063.0493038174995 tok/s, block 3.950981503294315 ms, verify 3.437884501181543 ms, draft 0.22905900550540537 ms (p90 3.9912 ms). Single B-only
+run (gain larger than noise; no A/repeats per policy).
+
+**Verdict: positive (default on).**
