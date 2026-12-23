@@ -29808,3 +29808,32 @@ draft 0.1891745050670579 ms. Candidate run: 1063.0493038174995 tok/s, block 3.95
 run (gain larger than noise; no A/repeats per policy).
 
 **Verdict: positive (default on).**
+
+### 13.ar.678 PDL dispatch-order SM list permutation default on, B-only 1063.772290001995 tok/s
+
+**What changed (H100 `moe-overlap/01_pdl_order.patch`; default on since 13.ar.678,
+`DSV41_PDL_ORDER=0` disables).**
+- `python/mirage/mpk/static_schedule.py`: `pdl_order_schedules` permutes each GPU's SM lists so
+  PDL blockIdx dispatch order puts weight-prefilling / critical first tasks on the earliest freed
+  SMs; weightless non-t0 tasks (second act_quant, q_norm, hc_mix gemm_tile) move to the end of the
+  dispatch order. Every list keeps its exact task order and every task stays in one list (deadlock-free
+  by construction; one_task_per_sm task x updated with its new list). Task bodies, grids and
+  arithmetic unchanged; bit-exact.
+
+**Pending negative (since 13.ar.677):** sparse_attn DIV8 (`-DDSV41_SA_DIV8=1`, fast shared
+reciprocal + Markstein) alone 1056.29 tok/s (block 3.9714 ms, verify 3.4628 ms, draft 0.2174 ms,
+p90 4.0329 ms) vs default 1063.05 (block 3.9510, verify 3.4379, p90 3.9912) -> negative (+20 us block),
+reverted, not committed. (Previously the group1 combo negative was attributed to DIV8; sum_store_prepoll
+was not isolated but combo was negative.)
+
+**Correctness.** Timing run `runs/e2e40_fmlalink_s0pidbw3.xLZtB1`: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650;
+8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0. First candidate run had a single 380 ms
+host outlier (tok_s invalid) but its block median 3.9484 / verify 3.4384 were also better than default;
+second clean run reported. Strict80 skipped under the 2026-12-23 batching policy (4th positive since
+13.ar.674 strict80; countdown now 1).
+
+**Timing (B-only, new board, empty board, no A).** Previous default (d3b0755): 1063.0493038174995 tok/s, block 3.950981503294315 ms,
+verify 3.437884501181543 ms, draft 0.22905900550540537 ms (p90 3.9912 ms). Candidate clean run: 1063.772290001995 tok/s, block 3.943402996810619 ms, verify 3.4343430015724152 ms,
+draft 0.21023350564064458 ms (p90 3.9925 ms). Small gain (~+0.7 tok/s, block -7.6 us, verify -3.5 us).
+
+**Verdict: small positive (default on; PDL dispatch order).**
