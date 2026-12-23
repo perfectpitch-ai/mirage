@@ -29474,3 +29474,31 @@ Candidate run `native_bonly_host_trim2_20261223T023436Z`: 973.26 tok/s, block 4.
 0.2804 ms (block +7 / +7 us, verify +3.7 / +5.8 us, draft span higher). Negative; source reverted.
 
 **Verdict: negative (reverted).**
+
+### 13.ar.665 H100 compressor R=2 pair wait + CSRC direct block keys default on, B-only 977.59 tok/s
+
+**What changed (ported from H100 `indexer-attn-next` patches 02/03, applied cleanly to B300).**
+- `include/mirage/static_megakernel/tasks/compressor.cuh`: for `R == 2` on the shared-ring verify path, when every
+  row has its own state copy (`req[u] == u`), reads its previous row (`prev[u] == u - 1`) and positions are
+  consecutive, a firing row waits only the previous row's per-task flag (`done_cnt + 1 + t - 1`) instead of the whole
+  row prefix; non-firing rows wait nothing; every row releases its own flag and keeps the original full-prefix wait
+  for all other cases. Same per-column arithmetic and values.
+- `include/mirage/static_megakernel/tasks/indexer_topk.cuh`: CSRC candidate-block keys are computed straight from the
+  16-B score row (8 bf16 scores per block, same `it_key` / max order; last partial block forced to `IT_KEY_PINF`),
+  skipping the `keys` fill and `keys -> bkeys` pass; `it_csrc_write_mask` gains `HAVE_BKEYS` to skip its duplicate
+  pass. Bit-exact block maxima and mask.
+
+**Correctness.** Full gate e2e40_fmlalink_l4po_y1v.TEMX7o: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650; 8425-file dump
+compare ok=8425 missing=0 mismatch=0 extra=0. Strict80 is intentionally batched under the 2026-12-23 policy (one
+strict run per 5 positive promotions; the previous strict80 run was 13.ar.663); this is improvement #1 of the next
+5. Logs `logs/cand_comp_csrc_{full,dump}.log`.
+
+**Timing (B-only, new board, empty board, no A).** Previous default (8e350da, W2 CHQ prefetch): two B runs 974.26
+tok/s block 4.3117 ms verify 3.7588 ms draft 0.2517 ms and 974.85 tok/s block 4.3123 ms verify 3.7567 ms draft
+0.2678 ms. Candidate run `native_bonly_comp_csrc_20261223T024050Z`: 977.5872551980859 tok/s, block 4.288629999791738 ms, verify 3.739242492883932 ms, draft
+0.27310300356475636 ms; second B `native_bonly_comp_csrc_b2_*`: 970.4143367139884 tok/s, block 4.298059502616525 ms, verify 3.7386879994301125 ms, draft 0.278418003290426 ms. B2's headline tok/s is dragged by the
+known single block-39 outlier (10.99 ms in `decode_profile_rank0.json`); its block median 4.2981 ms and verify
+median 3.7387 ms are still below the previous default and agree with B1 (977.59 tok/s run). Promoted default on
+per the owner rule that a positive block/verify median counts.
+
+**Verdict: positive (default on, no env switch).**
