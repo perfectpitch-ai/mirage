@@ -29699,3 +29699,18 @@ outlier), verify 3.5243 ms, draft 0.2465 ms; second `native_bonly_fp8_poll_20261
 outlier. Second clean run reported as headline.
 
 **Verdict: positive (default on; relaxed poll + rolled loader loops).**
+
+### 13.ar.673 sparse_attn micro optimizations default on, B-only 1040.0990925269207 tok/s
+
+**What changed (default on since 13.ar.673; bit-exact).**
+- include/mirage/static_megakernel/tasks/sparse_attn.cuh: sa_q_parts processes only the live\n  head rows KQ=(HL+1)/2; NS=1 compact tail and compact os staging (SA_TAIL_COMPACT_ROWS); skip the second\n  pre-pair __syncthreads for warm verify tasks that write nothing there; hoist own[] rows out of the\n  early-window guard loop. All bit-exact. Two B-only runs: 1040.10 and 1039.59 tok/s (block 4.0358 /\n  4.0328, verify 3.5196 / 3.5231).
+
+**Correctness.** Full gate runs/e2e40_fmlalink__1dbf564.RoBpa2: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650;
+8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0. Strict80 batched (countdown now 1). Logs
+`logs/cand_sparse_micro_{full,dump}.log`.
+
+**Timing (B-only, new board, empty board, no A).** Previous default: 1038.3953782537603 tok/s, block 4.038884988403879 ms, verify 3.5283974939375184 ms,
+draft 0.22331449872581288 ms. Candidate run: 1040.0990925269207 tok/s, block 4.035834506794345 ms, verify 3.519633501127828 ms, draft 0.23501800751546398 ms (p90 4.0776 ms). Single B-only
+run (gain larger than noise; no A/repeats per policy).
+
+**Verdict: positive (default on).**

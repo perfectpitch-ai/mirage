@@ -475,7 +475,9 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
   constexpr size_t N = (size_t)H * D;
   constexpr int HL = SA_HL<H>; // this task's heads (the tile has SA_HPT rows)
   float const *src = part + (size_t)t * N + (size_t)g * HL * D;
-  float4 v[QP][8];
+  // (live-k trim) only the head rows this task owns: 2 k-rows per k slot
+  constexpr int KQ = (HL + 1) / 2;
+  float4 v[QP][KQ];
   bool ok[QP];
 #pragma unroll
   for (int pp = 0; pp < QP; pp++) {
@@ -491,7 +493,7 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
     for (int pp = 0; pp < QP; pp++) {
       if (!ok[pp]) {
 #pragma unroll
-        for (int k = 0; k < 8; k++) {
+        for (int k = 0; k < KQ; k++) {
           int const i = threadIdx.x + 256 * k; // (head i >> 7, columns 4 (i & 127))
           if ((i >> 7) < HL) {
             v[pp][k] = ldf4_poll(src + (size_t)pp * T * N + 4 * i);
@@ -506,7 +508,7 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
       if (!ok[pp]) {
         bool o = true;
 #pragma unroll
-        for (int k = 0; k < 8; k++) {
+        for (int k = 0; k < KQ; k++) {
           o = o && validf4(v[pp][k]);
         }
         ok[pp] = o;
@@ -523,7 +525,7 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
       if (threadIdx.x < 8) {            // the pollers that never saw q written: which columns, which bytes
         int bad = -1;
 #pragma unroll
-        for (int k = 0; k < 8; k++) {
+        for (int k = 0; k < KQ; k++) {
           if (bad < 0 && !validf4(v[0][k])) bad = k;
         }
         int const ii = threadIdx.x + 256 * (bad < 0 ? 0 : bad);
@@ -537,7 +539,7 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
 #endif
   } while (!all && real);
 #pragma unroll
-  for (int k = 0; k < 8; k++) {
+  for (int k = 0; k < KQ; k++) {
     int const i = threadIdx.x + 256 * k, r = i >> 7, c = 4 * (i & 127);
     float x[4] = {v[0][k].x, v[0][k].y, v[0][k].z, v[0][k].w};
 #pragma unroll
@@ -1859,6 +1861,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                                       DRAFT_TAIL == 0 && !COMPACT_PARTIALS;
   constexpr int SA_TAIL_PR = SA_TAIL_COMPACT_ON ? HL : PART_ROWS;
   constexpr int SA_TAIL_NB = SA_TAIL_COMPACT_ON ? HL * D / 128 : NB;
+  constexpr bool SA_TAIL_COMPACT_ROWS =
+      SA_TAIL_COMPACT_ON || (!SPLIT && !WINDOW_CLUSTER && !LOCAL_SOFTMAX && !V4_TILE && !BF16K &&
+                             DRAFT_TAIL == 0 && !COMPACT_PARTIALS);
 #endif
   uint32_t peer = 0;
   if constexpr (WINDOW_CLUSTER) {
@@ -2249,14 +2254,16 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     if (win && !V4_TILE) {
       constexpr int SA_EJ = 32 * SA_EARLY_R; // a row's list positions the early rounds load
       int sa_bad = 0;
+      int own[T];
+#pragma unroll
+      for (int tt = 0; tt < T; ++tt) own[tt] = wrows[(size_t)tt * W];
       for (int e = tid; e < T * SA_EJ; e += 256) {
         int const r = wrows[(size_t)(e / SA_EJ) * W + (W - SA_EJ) + e % SA_EJ];
         for (int tt = 0; tt < T; ++tt) {
-          int const own = wrows[(size_t)tt * W];
 #if KVP_LOC_FROM_POS
-          sa_bad |= (r == own) | (r == tt * W + pos[tt] % W);
+          sa_bad |= (r == own[tt]) | (r == tt * W + pos[tt] % W);
 #else
-          sa_bad |= (r == own);
+          sa_bad |= (r == own[tt]);
 #endif
         }
       }
@@ -2580,7 +2587,12 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       }
 #endif
     }
+#if DSV41_SA_NEWROW_EARLY
+    // (barrier trim) warm verify tasks write nothing between the first barrier and pair 0
+    if (!((!(NC > 0 && !SPLIT)) && warm && DRAFT_TAIL == 0)) __syncthreads();
+#else
     __syncthreads();
+#endif
     if (real) {
       SA_MARK(2)
     } else {
@@ -3060,7 +3072,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     // O -> fp32 rows os [16][SA_OSLD]; tile-local PV writes these from TMEM.
     if constexpr (!TILE_SOFTMAX) {
 #if SA_TAIL_COMPACT
-    if constexpr (SA_TAIL_COMPACT_ON) {
+    if constexpr (SA_TAIL_COMPACT_ROWS) {
       if (gr < HL) {
 #pragma unroll
         for (int j = 0; j < 8; j++) {
@@ -3197,6 +3209,20 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     int lb0 = 0, lnb = NB; // the 128-column blocks whose scales this task
                            // writes
     if constexpr (!SPLIT) {
+#if SA_TAIL_COMPACT
+      if constexpr (SA_TAIL_COMPACT_ROWS) {
+        constexpr int NG = HL * 16; // HL * D / 32 groups of 8 columns
+        for (int gq = (tid >> 2); gq < NG; gq += 64) {
+          int const r = gq >> 4, gi = gq & 15;
+          int const c = 32 * gi + 8 * q4;
+          float4 const v0 = *reinterpret_cast<float4 const *>(os + r * SA_OSLD + c);
+          float4 const v1 = *reinterpret_cast<float4 const *>(os + r * SA_OSLD + c + 4);
+          float x[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+          quant8(r, gi, x, rs[4 * r + 2], true);
+        }
+        lnb = NBL;
+      } else
+#endif
 #pragma unroll 1
       for (int it = 0; it < 4; it++) {
         int const gq = (tid >> 2) + 64 * it, r = gq >> 4, gi = gq & 15;
