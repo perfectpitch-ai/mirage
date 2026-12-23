@@ -29414,3 +29414,25 @@ Candidate run `native_bonly_proj_pf_20261223T015047Z`: 968.71 tok/s, block 4.337
 default off.
 
 **Verdict: negative (reverted).**
+
+### 13.ar.662 DSV41_SPEC_DRAFT_SMALL_GRID default on (five-row draft stages + six-row writer stand-ins), B-only 973.08 tok/s
+
+**What changed.** `demo/deepseek_v4_1_sglang/e2e_decode.py`: `DSV41_SPEC_DRAFT_SMALL_GRID` default 0 -> 1 (0 disables).
+The switch builds the six draft stage kernels from the five-row copy (`draft_small_grid.py`), while target verify stays
+T=6 and the prefix-KV writers remain six-row stand-ins. `draft_small_grid.py` `KvWriterStage` now also carries
+`draft_rows` [rows,5] and `draft_history_len` [rows] tables, which `PostVerifyTables` validates and fills each block
+(the previous stand-in lacked them, so the first run failed at startup with `PostVerifyTables: draft_rows/
+draft_history_len mismatch`; fixed before the measured run). `runs/tools/run_switch_bonly.py`'s pinned default was
+updated to 1 so later B-only arms run with the promoted default.
+
+**Correctness (`DSV41_SPEC_DRAFT_SMALL_GRID=1`).** Full gate e2e40_fmlalink_qgz0nyfb.eZdcUH: 560 IDs, serial prefix equal True, 130 blocks,
+accepted 424/650; 8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0; strict gate e2e40_fmlalink_82kvabpw.588p6g: 80/80 all-rank blocks
+pass. Logs `logs/cand_small_grid2_{full,dump,strict}.log`.
+
+**Timing (B-only, new board, empty board, no A).** New default before this entry (0a53c4c, HOST_TRIM): two B runs
+971.77 tok/s block 4.3228 ms verify 3.7686 ms draft 0.2695 ms and 970.95 tok/s block 4.3260 ms verify 3.7690 ms
+draft 0.2723 ms. Candidate runs: `native_bonly_small_grid2_20261223T020744Z` 973.0781136445006 tok/s, block 4.315342004701961 ms, verify 3.7637030036421493 ms,
+draft 0.24442450376227498 ms; second B `native_bonly_small_grid2_b2_*`: 972.9785997038338 tok/s, block 4.320302003179677 ms, verify 3.7628229983965866 ms, draft 0.26922699908027425 ms. Both B runs are above the previous
+default (draft span ~25 us lower), so promoted default on.
+
+**Verdict: positive (promoted default on).**

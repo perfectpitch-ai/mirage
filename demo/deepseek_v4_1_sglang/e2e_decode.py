@@ -1153,11 +1153,11 @@ for L in range(a.layers):
         _woa_bf16_old = os.environ.get("DSV41_WO_A_BF16")
         if os.environ.get("DSV41_E2E_DRAFT_WOA_BF16", "1") != "0":
             os.environ["DSV41_WO_A_BF16"] = "1"
-        # DSV41_SPEC_DRAFT_SMALL_GRID=1 (default off; draft_small_grid.py): the six stages are built from the FIVE-row copy
+        # DSV41_SPEC_DRAFT_SMALL_GRID=1 (default on since 13.ar.662; 0 disables; draft_small_grid.py): the six stages are built from the FIVE-row copy
         # of the layer module (Lm.layer_module(5): their own *_t5 build directories), so the per-row nodes have five-row
         # grids and task lists while the target keeps its six-row kernels. It applies to the draft graph with the prefix-KV
         # writers and the incremental refill (the other draft paths run the stages over T rows); elsewhere it is ignored.
-        DRAFT_SMALL_GRID = os.environ.get("DSV41_SPEC_DRAFT_SMALL_GRID", "0") == "1"
+        DRAFT_SMALL_GRID = os.environ.get("DSV41_SPEC_DRAFT_SMALL_GRID", "1") == "1"
         _small_why = None
         if DRAFT_SMALL_GRID and not (os.environ.get("DSV41_DRAFT_GRAPH", "0") == "1"
                                      and os.environ.get("DSV41_DRAFT_KV_WRITER", "full") == "writer"

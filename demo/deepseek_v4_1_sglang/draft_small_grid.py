@@ -33,6 +33,11 @@ class KvWriterStage:
         w["window_loc"] = torch.zeros(rows, dtype=torch.int32, device=dev)
         if "window_rows" in stage.w:   # not read by the writers; PostVerify fills it on every object it is given
             w["window_rows"] = torch.zeros(rows, stage.w["window_rows"].shape[1], dtype=torch.int32, device=dev)
+        # (13.ar.662) PostVerifyTables validates and fills every draft stage it is given: the six-row
+        # writer stand-ins need the same draft_rows [rows,5] and draft_history_len [rows] tables as DRAFT.
+        if "draft_rows" in stage.w:
+            w["draft_rows"] = torch.zeros(rows, stage.w["draft_rows"].shape[1], dtype=torch.int32, device=dev)
+            w["draft_history_len"] = torch.zeros(rows, dtype=torch.int32, device=dev)
         self.w = w
         self.T = int(rows)
         # the stage plan with every per-row node grid (x = the stage T: act_quant (T, column slices), kv_post (T, 1, 1),
