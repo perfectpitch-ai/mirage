@@ -29359,3 +29359,18 @@ and coordinates; arithmetic untouched. Timing-first on default 2657d73; no stric
 default off.
 
 **Verdict: neutral/slightly negative (reverted).**
+
+### 13.ar.659 DSV41_DRAFT_W_HINT (draft attention BF16 weight L2 residency) negative, reverted
+
+**What was measured.** Experimental env switch `DSV41_DRAFT_W_HINT=1` in `dsv41_static_layer.py`: for draft StaticAttn
+(`name_prefix` mtp.*), pass existing compile macro `-DSTATIC_BF16_W_HINT=1` so BF16 GEMM weight TMA loads (wo_a etc) use
+EVICT_LAST instead of EVICT_FIRST, aiming to keep the ~34 MB static draft-attention weights resident in L2 across blocks.
+Timing-first on default 2667e9a; no strict gate run (negative).
+
+**Timing (B-only, new board, empty board, no A).** Reference default: run `native_bonly_attn_plan1_20261222T141805Z`
+969.52 tok/s, block 4.3312 ms, verify 3.7788 ms, draft 0.2726 ms. Candidate run
+`native_bonly_draft_w_hint_20261223T002446Z`: 957.65 tok/s, block 4.3741 ms, verify 3.7985 ms, draft 0.3046 ms:
+tok/s -11.87 (-1.22 percent), block +42.9 us, verify +19.7 us, draft +32.0 us. Negative (L2 pollution / contention
+with verify/draft streams outweighed any cross-block reuse). Candidate reverted; default off.
+
+**Verdict: negative (reverted).**
