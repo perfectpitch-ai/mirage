@@ -29590,3 +29590,27 @@ block 4.2370 ms, verify 3.6837 ms, draft 0.2585 ms. Candidate run `native_bonly_
 run (gain larger than noise; no A/repeats per policy).
 
 **Verdict: positive (default on; indexer_topk.cuh only).**
+
+### 13.ar.669 MoE hc_mix TP8 sharding default on, B-only 1006.38 tok/s
+
+**What changed (H100 tpshard-next10 port of the 13.ar.666 attention hc_mix TP8 shard to the 40 main MoE
+kernels; default on since 13.ar.669, `DSV41_TP_SHARD_MOE=0` disables).**
+- `demo/deepseek_v4_1_moe/demo.py`: `_shard_moe` (TP_SHARD_MOE on, num_gpus>1, T=6, E=384, main MoE shape;
+  draft/hop shapes unsharded) passes `shard_mix=_shard_moe` to `dsv41_mhc_nodes`; `hand_plan` filters each
+  GPU's task lists to its owned grid-y positions (`owned_row_blocks(32, gpu, num_gpus)`) for
+  `parts_split_over_gpus` nodes and returns per-GPU lists (FUSE=0 default; static layer path stays
+  unsharded guard).
+No header/kernel changes: reuses the existing `gemm_tile.cuh` EXCH multicast epilogue, `hc_coef.cuh`
+`hc_mix_tp_gather`, `static_megakernel.py` `hc_mix_x` exchange buffer and `compiler.py` gpu_tasks split.
+Arithmetic/accumulation order and outputs unchanged; draft stages unchanged.
+
+**Correctness.** Full gate runs/e2e40_fmlalink_kocyov83.kTCeo1: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650; 8425-file
+dump compare ok=8425 missing=0 mismatch=0 extra=0. Strict80 due at this 5th positive since the last strict
+run (2026-12-23 batching policy). Logs `logs/cand_moe_shard_{full,dump}.log`.
+
+**Timing (B-only, new board, empty board, no A).** Previous default (608784d, topk_extra): 999.63 tok/s,
+block 4.1954 ms, verify 3.6466 ms, draft 0.2735 ms (p90 4.2586 ms). Candidate run
+`native_bonly_moe_shard_20261223T041151Z`: 1006.378344936382 tok/s, block 4.16868100001011 ms, verify 3.6179404996801168 ms, draft 0.2741765056271106 ms (p90 4.2236 ms).
+Single B-only run (gain larger than noise; no A/repeats per policy).
+
+**Verdict: positive (default on; MoE hc_mix TP shard enabled for T=6 E=384 main layers).**

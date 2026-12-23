@@ -97,6 +97,12 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     I, KO = w["sgu_weight"].shape[0] // 2, w["sd_weight"].shape[1]
     # (13.ar.293) the routed-expert count from the gate's shape: the DSpark draft stages have 128, the main layers 384
     E_ = int(w["gate_weight"].shape[0])
+    # (tpshard-next10) MoE hc_mix TP8 shard (same proven protocol as the attention hc_mix shard): grid y (32 K
+    # parts) split over the GPUs (4 tasks/rank); each task multicasts its [T][N] fp32 tile into hc_mix_x and
+    # hc_coef gathers all 32 parts into the local hc_mix buffer before its unchanged math. Target main MoE
+    # (T=6, E=384) only; draft/hop shapes keep the baseline.
+    _shard_moe = (os.environ.get("DSV41_TP_SHARD_MOE", "1") not in ("", "0") and mpk.num_gpus > 1
+                  and T == 6 and E_ == 384 and "streams" in w and "h_comb" not in w)
     # (13.ar.333) the activated-expert count is per build too: the DSpark draft's dspark_num_experts_per_tok = 3.
     # pop: the weight dict becomes the kernel's tensor table (compile_static walks its values as tensors).
     K_ = int(w.pop("topk", K))
@@ -134,7 +140,7 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
             fp32_mailbox = os.environ.get("DSV41_MOE_FP32_MAILBOX", "0") == "1"
             sent = nt((mpk.num_gpus * T, HID), float32 if fp32_mailbox else bfloat16, "y_sent")
             mpk.sum_store_layer(input=sd_part, routed=routed, output=None, sent=sent)
-            mpk.dsv41_mhc_nodes(a, w, sent)
+            mpk.dsv41_mhc_nodes(a, w, sent, shard_mix=_shard_moe)
         else:
             # DSV41_E2E_HOP: the MoE post runs outside the kernel (AllReduceMHC): a fixed local partial +
             # hc_coef; the Engram hosts (eg_wkv/eg_kv) keep the static post, which also writes streams_eg.
@@ -374,7 +380,18 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
         for sm, lst in enumerate(lists):
             ours = [tk[1][0] for tk in lst if tk[0] == idx]
             assert 0 not in ours or ours[0] == 0, f"topk_route COPY0: row 0's task after row {ours[0]}'s on SM {sm}"
-    return {"grids": grids, "lists": [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]}   # the same plan on every GPU
+    # parts_split_over_gpus nodes: each GPU's lists keep only its owned grid-y positions (compiler.gpu_tasks
+    # computes the same ranges via owned_row_blocks); the base lists carry every grid position once.
+    split_nodes = {n.graph_idx for n in nodes if n.info.get("parts_split_over_gpus")}
+    lists_gpu = [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]
+    if split_nodes:
+        for idx in sorted(split_nodes):
+            gy = grids[idx][1]
+            for gpu in range(mpk.num_gpus):
+                lo, hi = compiler.owned_row_blocks(gy, gpu, mpk.num_gpus)
+                lists_gpu[gpu] = [[tk for tk in lst if not (tk[0] == idx and not (lo <= tk[1][1] < hi))]
+                                  for lst in lists_gpu[gpu]]
+    return {"grids": grids, "lists": lists_gpu}
 
 
 def x_flag_modes(mpk: StaticMegakernel, prefill: bool = False) -> dict:
