@@ -180,7 +180,10 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
                                                float2 const *rope = nullptr,
                                                uint32_t const *share_cnt = nullptr,
                                                int shares = 0,
-                                               int share_blocks = 0) {
+                                               int share_blocks = 0,
+                                               unsigned char *mc = nullptr,
+                                               unsigned char *rv = nullptr,
+                                               size_t exoff = 0, bool exch = false) {
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   int const a = acc_slot(wt), par = acc_round(wt) & 1;
   // After the CTA drains TMEM, the first ring tile can hold the DSM partials.
@@ -330,6 +333,25 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
       return;
     }
     if constexpr (!MX_CLUSTER && !MX) {
+      if (exch) {
+        // (TP hc_mix shard) tiles of K part `split` go to the local slots buffer (below) AND are multicast
+        // into the exchange buffer [parts][T][N] fp32 (BUF_SLOTS[0]; push16 adds the launch generation set).
+        int const l4 = threadIdx.x & 31;
+        int const col = row0 + row;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+          float const a0 = v[t];
+          float const a1 = __shfl_down_sync(0xffffffffu, a0, 1);
+          float const a2 = __shfl_down_sync(0xffffffffu, a0, 2);
+          float const a3 = __shfl_down_sync(0xffffffffu, a0, 3);
+          if (row >= 0 && (l4 & 3) == 0) {
+            push16_mc(mc, rv,
+                      exoff + rg_set() + ((size_t)split * T + t) * (size_t)N * 4 + (size_t)col * 4,
+                   make_uint4(__float_as_uint(a0), __float_as_uint(a1),
+                              __float_as_uint(a2), __float_as_uint(a3)));
+          }
+        }
+      }
       if (ROWS == 128 || row >= 0) {
         switch (mode) {
           case COMBINE_SLOTS:
@@ -446,6 +468,14 @@ __device__ __forceinline__ void run_gemm_tile(
   constexpr int MX_CLUSTER_MODE = param_or<PARAMS, 8, 0>();
   constexpr bool MX_STAGED = MX && MX_CLUSTER_MODE == 2;
   constexpr bool MX_CLUSTER = MX && (MX_CLUSTER_MODE == 1 || MX_STAGED);
+  constexpr bool EXCH = param_or<PARAMS, 9, 0>() != 0;
+  constexpr int EXSLOT = slot_or<BUF_SLOTS, 0, -1>();
+  static_assert(!EXCH || (mode == COMBINE_SLOTS && !POLLED && !MX && SELF::counter < 0),
+                "exchange epilogue: a non-polled slots GEMM without a counter");
+  static_assert(!EXCH || (EXSLOT >= 0 && GPUS > 1 &&
+                          exchange_bytes[EXSLOT < 0 ? 0 : EXSLOT] == (size_t)SELF::y * T * N * 4),
+                "exchange epilogue: BUF_SLOTS[0] is the [grid y][T][N] fp32 exchange buffer");
+  constexpr size_t EXOFF = EXCH ? exchange_offset[EXSLOT < 0 ? 0 : EXSLOT] : 0;
   static_assert(MX_CLUSTER_MODE != 3, "staged wo_a requires an 8-CTA schedule");
   static_assert(!MX_CLUSTER || ((SHARE_READY != MX_STAGED) && SELF::y == 8 && K == 4096));
   static_assert(!MX_STAGED || (!POLLED && MX_READY && param_or<ACT, 8, 0>() == 6));
@@ -553,7 +583,8 @@ __device__ __forceinline__ void run_gemm_tile(
                                0 STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2),
                                MX && !MX_STAGED ? buf_at<float>(g, MX_PARTS) : nullptr, SELF::y, rope,
                                SHARE_READY ? cnt_now(g) + ACT::counter : nullptr,
-                               ACT::z, param_or<ACT, 5, 0>() == 0 ? K / 128 : 64);
+                               ACT::z, param_or<ACT, 5, 0>() == 0 ? K / 128 : 64,
+                               g.mc, g.rv, EXOFF, EXCH);
     L.wt++;
   } else {
     TileJob const j = make_bf16_tile(&maps.m[ROWS == 64 ? WMAP + 1 : WMAP],
@@ -651,7 +682,9 @@ __device__ __forceinline__ void run_gemm_tile(
                          L.sm,
                          npre STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2),
                          MX ? buf_at<float>(g, MX_PARTS) : nullptr,
-                         SELF::y);
+                         SELF::y,
+                         nullptr, nullptr, 0, 0,
+                         g.mc, g.rv, EXOFF, EXCH);
     L.wt++;
   }
 #if GT_SLEEP_NS > 0

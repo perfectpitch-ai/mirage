@@ -29502,3 +29502,39 @@ median 3.7387 ms are still below the previous default and agree with B1 (977.59 
 per the owner rule that a positive block/verify median counts.
 
 **Verdict: positive (default on, no env switch).**
+
+### 13.ar.666 TP8 hc_mix sharding default on (H100 struct-tpshard port), B-only 984.84 tok/s
+
+**What changed (ported/adapted from H100 struct-tpshard 3-patch series to B300; default on since 13.ar.666,
+`DSV41_TP_SHARD=0` disables; `=all` extends beyond reuse/swa).**
+- `python/mirage/mpk/static_megakernel.py`: `_add_node(parts_split_over_gpus=)`;
+  `gemm_tile_layer(parts_split_over_gpus=)` pads `hc_mix` params to `[mode,K,N,0,0,0,0,0,0,1]` and allocates a
+  new exchange buffer `hc_mix_x` (`[grid y][T][N]` fp32, 0xFF reset, reader-rearmed), stored in the node's
+  `buf_slots=[exslot]`/`shard_exch`; `hc_coef_layer` appends `PARAMS[4]=1` and the exchange slot in `buf_slots[5]`
+  when its mix producer is part-sharded; `dsv41_mhc_nodes(..., shard_mix=)`; `host_slot_args` allows an explicit
+  exchange buffer name.
+- `python/mirage/mpk/compiler.py`: `gpu_tasks` restricts grid-y positions to `owned_row_blocks(grid[1], gpu, 8)`
+  for `parts_split_over_gpus` nodes (32 K parts -> 4 tasks per rank).
+- `demo/deepseek_v4_1_csa2/demo.py`: `DSV41_TP_SHARD` computes `shard_mix` (reuse/swa target attention variants;
+  `all` includes every target variant; draft unsharded), passes it to `dsv41_mhc_nodes`, and `hand_plan` filters each
+  GPU's lists to its owned grid-y positions.
+- `include/mirage/static_megakernel/tasks/gemm_tile.cuh`: `gemm_tile_task` gains trailing `(mc, rv, exoff, exch)`;
+  for `PARAMS[9]=1` (`EXCH`, non-polled slots GEMM) the epilogue multicasts each task's `[T][N]` fp32 tile of its K
+  part into `hc_mix_x` via `push16_mc` (after warp shuffles to 4 consecutive columns) while keeping the unchanged
+  local slots store.
+- `include/mirage/static_megakernel/tasks/hc_coef.cuh`: new `hc_mix_tp_gather<KS,MIXN>` polls all 32 K-part rows of
+  token t from the local exchange copy and mirrors them into the local `hc_mix` buffer before the unchanged
+  `hc_coef_task` (bit-exact outputs and local dump buffer); `run_hc_coef` invokes it when `PARAMS[4]==1`.
+
+**Correctness.** Full gate e2e40_fmlalink_o73sh0gv.5VhpOD: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650; 8425-file dump
+compare ok=8425 missing=0 mismatch=0 extra=0. Strict80 skipped for this positive under the 2026-12-23 batching
+policy (improvement #2 of 5 since the last strict80 run; strict countdown now 3). Logs
+`logs/cand_tp_shard3_{full,dump}.log`. (Two earlier startup attempts failed on compile errors: gather defined after
+its caller, and `exchange_offset` odr-use; both fixed and the attn0 layer precompiled before the measured run.)
+
+**Timing (B-only, new board, empty board, no A).** Previous default (923e9fc, comp_csrc): two B runs 977.59 tok/s
+block 4.2886 ms verify 3.7392 ms draft 0.2731 ms and 970.41 tok/s block 4.2981 ms verify 3.7387 ms draft 0.2784 ms
+(B2 headline dragged by known block-39 outlier). Candidate run `native_bonly_tp_shard3_20261223T031012Z`: 984.8446673804245 tok/s,
+block 4.261579000740312 ms, verify 3.704938499140553 ms, draft 0.26909248845186085 ms. Single B-only run (gain larger than noise; no A/repeats per policy).
+
+**Verdict: positive (default on; `DSV41_TP_SHARD=1` reuse/swa target layers).**

@@ -227,6 +227,13 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
             raise ValueError("draft full context is window-only")
         # Only draft graphs attach the two additional tables. Target ws need not contain them.
         mpk.max_bufs = getattr(mpk, "max_bufs", MAX_BUFS) + 2
+    # TP8 shard of the replicated hc_mix GEMM (H100 struct-tpshard port; default on since 13.ar.666):
+    # grid y (32 K parts) split over the 8 GPUs (4 tasks/rank), peers' fp32 parts exchanged and mirrored
+    # into the local hc_mix buffer. "1": reuse/swa target layers; "all": every target attention variant;
+    # "0" disables. Draft stages stay unsharded.
+    _tp_shard = os.environ.get("DSV41_TP_SHARD", "1")
+    shard_mix = (_tp_shard not in ("", "0") and not draft_full_context and mpk.num_gpus > 1
+                 and (variant in ("reuse", "swa") or _tp_shard == "all"))
     NQ, G = heads * D, heads // 8
     t = {}
     def a(k):   # one tensor per name: writers and readers
@@ -412,7 +419,8 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
                     sent = nt((mpk.num_gpus * T, HID), bfloat16, "y_sent")
                     mpk.sum_store_layer(input=wo_b_part, output=None, sent=sent, external=_wob_nop)
                 mpk.dsv41_mhc_nodes(a, w, sent,
-                                    cluster=publish and os.environ.get("DSV41_ATTN_HCP_CLUSTER", "0") == "1")
+                                    cluster=publish and os.environ.get("DSV41_ATTN_HCP_CLUSTER", "0") == "1",
+                                    shard_mix=shard_mix)
             else:
                 # the graph tensor (`nt`, what sum_store_layer's _dtypes/plan need) and the torch tensor the host binds
                 # a `tensor` buf_slot to, under the same name (like `y` / its `w` entry).
@@ -954,7 +962,17 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
             moved = [lists[sm].pop(k) for sm, k in second]
             for sm, tk in zip(waiting, moved):
                 lists[sm].insert(0, tk)
-    return {"grids": grids, "lists": [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]}
+    # parts_split_over_gpus nodes: each GPU's lists keep only its owned grid-y positions.
+    split_nodes = {n.graph_idx for n in nodes if n.info.get("parts_split_over_gpus")}
+    lists_gpu = [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]
+    if split_nodes:
+        for idx in sorted(split_nodes):
+            gy = grids[idx][1]
+            for gpu in range(mpk.num_gpus):
+                lo, hi = compiler.owned_row_blocks(gy, gpu, mpk.num_gpus)
+                lists_gpu[gpu] = [[tk for tk in sm if not (tk[0] == idx and not (lo <= tk[1][1] < hi))]
+                                  for sm in lists_gpu[gpu]]
+    return {"grids": grids, "lists": lists_gpu}
 
 
 # H1 stage B: the nodes that read only weights, x and this kernel's own outputs (docs/h1_design.md 3.3)

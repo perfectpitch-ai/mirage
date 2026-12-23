@@ -237,6 +237,28 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
   }
 }
 
+// (TP hc_mix shard) gather all KS K parts of token t from the exchange buffer into the local slots buffer.
+template <int KS, int MIXN>
+__device__ __forceinline__ void hc_mix_tp_gather(G const &g, float *mix, size_t exoff, int t) {
+  static_assert(GPUS > 1 && MIXN % 4 == 0 && MIXN > 0, "hc_mix_tp_gather: GPUS > 1, whole 16-B vectors");
+  constexpr int VECS = MIXN / 4;
+  constexpr size_t ROW_BYTES = (size_t)MIXN * 4;
+  unsigned char const *const ex = g.rv + exoff + rg_set();
+  int const nall = KS * VECS;
+  for (int i = threadIdx.x; i < nall; i += 256) {
+    int const pp = i / VECS, v = i % VECS;
+    size_t const off = ((size_t)pp * T + t) * ROW_BYTES + (size_t)v * 16;
+    uint4 u = ld16_poll(ex + off);
+    while (!valid16w(u)) {
+      poll_pause(STATIC_POLL_NS);
+      u = ld16_poll(ex + off);
+    }
+    *reinterpret_cast<uint4 *>(reinterpret_cast<unsigned char *>(mix) + off) = u;
+  }
+  asm volatile("fence.acq_rel.gpu;" ::: "memory");
+  __syncthreads();
+}
+
 // hc_coef task (token x). MIX: the hc_mix node (its K parts MIX::x, params {HC,
 // H, NMIX}); PARAMS {rms eps, hc eps, post multiplier (fp32 bits), Sinkhorn
 // iterations}; BUF_SLOTS {hc_small (base [NMIX], scale [3] fp32), pre [T][HC]
@@ -269,10 +291,19 @@ __device__ __forceinline__ void run_hc_coef(
                 "2 * NMIX (48) columns of a row, so a row split must still give 2 * NMIX rows per task");
   static_assert(SELF::x == T && SELF::buf >= 0 && SELF::counter >= 0,
                 "hc_coef: a task per token, its buffer and counter");
+  constexpr int SHARD = param_or<PARAMS, 4, 0>();
   float *h_post = nullptr, *h_comb = nullptr; // (slots -1: not exported)
   if constexpr (slot_at<BUF_SLOTS, 3>() >= 0) {
     h_post = buf_at<float>(g, slot_at<BUF_SLOTS, 3>());
     h_comb = buf_at<float>(g, slot_at<BUF_SLOTS, 4>());
+  }
+  if constexpr (SHARD != 0) {
+    constexpr int EXSLOT = slot_at<BUF_SLOTS, 5>();
+    static_assert(SHARD == 1 && EXSLOT >= 0 && GPUS > 1 && MIX::y > 0 &&
+                      exchange_bytes[EXSLOT] == (size_t)MIX::y * T * MIX::v[2] * 4 && MIX::v[2] % 4 == 0,
+                  "hc_coef: a sharded hc_mix needs its exchange buffer [MIX::y][T][MIX::v[2]] fp32 in buf_slots[5]");
+    constexpr size_t EXOFF = exchange_offset[EXSLOT];
+    hc_mix_tp_gather<MIX::y, MIX::v[2]>(g, buf_at<float>(g, MIX::buf), EXOFF, tk.x);
   }
   hc_coef_task<MIX::y, HC, K / HC, HC * HC + 2 * HC, PARAMS::v[3]>(
       buf_at<float const>(g, MIX::buf),
