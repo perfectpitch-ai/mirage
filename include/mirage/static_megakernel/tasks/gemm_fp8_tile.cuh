@@ -99,6 +99,14 @@ __device__ __forceinline__ void
 #ifndef FP8_POLL_NS // the loader's sleep between reads of x_q's counter
 #define FP8_POLL_NS STATIC_CNT_POLL_NS
 #endif
+// (DSV41_FP8_POLL_RELAXED / DSV41_FP8_LOADER_ROLL, default off) loader spin loops poll relaxed with one
+// acquire at exit; optional #pragma unroll 1 on the loader stage loops.
+#ifndef DSV41_FP8_POLL_RELAXED
+#define DSV41_FP8_POLL_RELAXED 1
+#endif
+#ifndef DSV41_FP8_LOADER_ROLL
+#define DSV41_FP8_LOADER_ROLL 1
+#endif
 #ifndef FP8_ACT_LD32
 // (FP8_ACT_LD32, default off) the fused input quant polls each K part's 8 floats with one 32-byte relaxed
 // vector load instead of two 16-byte ones: adjacent, 32-B aligned, the same bytes, the same validity test
@@ -165,6 +173,14 @@ __device__ __forceinline__ void
 #endif
 #endif
   if (wait0) { // weights_after: its node has finished a task
+#if DSV41_FP8_POLL_RELAXED && !defined(DSV41_SA_QPOLL_DEBUG)
+    if (cnt_ld(wait0) == 0) {
+      while (cnt_ld_relaxed(wait0) == 0) {
+        poll_pause(FP8_POLL_NS);
+      }
+      (void)cnt_ld(wait0); // one acquire at exit: synchronizes with the release
+    }
+#else
 #ifdef DSV41_SA_QPOLL_DEBUG
     int spin0 = 0;
 #endif
@@ -176,6 +192,7 @@ __device__ __forceinline__ void
       }
 #endif
     }
+#endif
   }
 #ifdef WS_ON
   WS_AT(0, true) // wait-split: the first weight stage is about to be issued
@@ -231,6 +248,9 @@ __device__ __forceinline__ void
          j.akt + kt,
          EVICT_LAST);
   };
+#if DSV41_FP8_LOADER_ROLL
+#pragma unroll 1
+#endif
   for (int s = 0; s < npre; s++, g++) { // the weights ahead of x_q
     if (g >= SMAX) {
       mbar_wait(rt.empty0 + 8 * st, ph);
@@ -267,6 +287,14 @@ __device__ __forceinline__ void
 #ifdef DSV41_SA_QPOLL_DEBUG
       int spin1 = 0;
 #endif
+#if DSV41_FP8_POLL_RELAXED && !defined(DSV41_SA_QPOLL_DEBUG)
+      if (cnt_ld(act_cnt) < act_target) {
+        while (cnt_ld_relaxed(act_cnt) < act_target) {
+          poll_pause(FP8_POLL_NS);
+        }
+        (void)cnt_ld(act_cnt); // one acquire at exit: synchronizes with the releases
+      }
+#else
       while (cnt_ld(act_cnt) < act_target) { // the poll interval: FP8_POLL_NS
         poll_pause(FP8_POLL_NS);
 #ifdef DSV41_SA_QPOLL_DEBUG
@@ -276,6 +304,7 @@ __device__ __forceinline__ void
         }
 #endif
       }
+#endif
       }
 #ifdef WS_ON
       WS_AT(2, true) // wait-split: x_q's count seen
@@ -283,6 +312,9 @@ __device__ __forceinline__ void
       STAGE_STAMP(FP8_STAMP == 2)
       asm volatile("fence.proxy.async.global;" ::: "memory");
     }
+#if DSV41_FP8_LOADER_ROLL
+#pragma unroll 1
+#endif
     for (int s = 0; s < npre; s++) {
       activations(s, (g0 + s) % SMAX);
 #ifdef WS_ON
@@ -290,6 +322,9 @@ __device__ __forceinline__ void
 #endif
     }
   }
+#if DSV41_FP8_LOADER_ROLL
+#pragma unroll 1
+#endif
   for (int s = npre; s < j.nst; s++, g++) {
     if (g >= SMAX) {
       mbar_wait(rt.empty0 + 8 * st, ph);

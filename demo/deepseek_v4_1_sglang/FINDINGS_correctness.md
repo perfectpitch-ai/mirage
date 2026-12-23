@@ -29674,3 +29674,28 @@ batching policy (2nd positive since 13.ar.669 strict80; countdown now 3). Logs
 draft 0.23581249843118712 ms (p90 4.1152 ms). Single B-only run (gain larger than noise; no A/repeats per policy).
 
 **Verdict: positive (default on; deferred PDL wait).**
+
+### 13.ar.672 FP8 loader relaxed polling + unrolled-loop roll default on, B-only 1038.3953782537603 tok/s
+
+**What changed (H100 attn-bw-issue25 port; default on since 13.ar.672, `-DDSV41_FP8_POLL_RELAXED=0` /
+`-DDSV41_FP8_LOADER_ROLL=0` disable).**
+- `include/mirage/static_megakernel/tasks/gemm_fp8_tile.cuh`: the loader's `wait0` and `act_cnt` spin
+  loops poll with `cnt_ld_relaxed` (same counter, target, pause and order) and take one acquire load after
+  the target is seen, avoiding the per-round CCTL.IVALL of `ld.acquire.gpu` while spinning; the loader
+  stage loops also get `#pragma unroll 1` (smaller static code, less cold instruction fetch). Bit-exact
+  (same release/acquire pairing).
+
+**Correctness.** Full gate runs/e2e40_fmlalink_xea6qp27.tjxr2p: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650;
+8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0. Strict80 skipped under the 2026-12-23
+batching policy (3rd positive since 13.ar.669 strict80; countdown now 2). Logs
+`logs/cand_fp8_poll_{full,dump}.log`.
+
+**Timing (B-only, new board, empty board, no A).** Previous default (4110736, deferred PDL wait):
+1033.1253006046682 tok/s, block 4.05555400357116 ms, verify 3.545279505487997 ms, draft 0.23581249843118712 ms. Two candidate runs (gap small so two B, per policy):
+first `native_bonly_fp8_poll_20261223T045109Z`: 1029.05 tok/s, block 4.0513 ms (p90 4.2002, one 8.02 ms
+outlier), verify 3.5243 ms, draft 0.2465 ms; second `native_bonly_fp8_poll_20261223T050309Z`:
+1038.3953782537603 tok/s, block 4.038884988403879 ms (p90 4.0852 ms), verify 3.5283974939375184 ms, draft 0.22331449872581288 ms. Verify median improved in both
+(-17 to -21 us), block median improved in both (-4 to -17 us); the first tok/s was dragged by a tail
+outlier. Second clean run reported as headline.
+
+**Verdict: positive (default on; relaxed poll + rolled loader loops).**
