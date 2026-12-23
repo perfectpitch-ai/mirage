@@ -1101,3 +1101,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
   - opt381 FORCE_T=2 (runtime rows=2, cap=1) works, prefix exact; opt382 3-level auto DEBUG=1: 4.7355/924.6/tv4.5921, Tdist first48 {6:43,2:3,4:2}, prefix exact. opt383 repeat: 4.7484/922.3/tv4.6157. opt384 SPEC=80 3-level: launch 4.72 avg, profile 4.7742/917.1/tv4.6372 but 355 IDs exact baseline. No clear gain over committed opt374 mean03 policy within run noise; higher T=2 token-loss sensitivity; not committed.
 - opt385 (impl-adapt26b 04a_topk_hoist_rows_ptr.patch on top of accepted stack, fresh r269): 4.762/919.3/tv4.6155, 229 prefix exact; no clear gain vs opt374/375, not committed; experimental changes saved/reverted to committed 4a2c127.
 - Current committed best remains 4a2c127 (opt374/375: 4.744-4.749 ms / 922-923 tok/s, 355 golden IDs exact on 80 blocks).
+
+### Round 27 addendum 7: opt386-389 (extra repeats, head K=2, ring64-packing v2)
+
+- opt386 (repeat committed final config, r267): 4.7669 ms / 918.8 tok/s / tv4.6323, 229 prefix exact; run-noise shows final config ~4.74-4.77 ms / 919-923 tok/s.
+- opt387/388 (head refine K=2): opt387 48-block 4.7337 / 925.0 / tv4.5919 (229 prefix); opt388 SPEC=80 4.7623 / 919.5 / tv4.6218, 355 IDs == baseline exact. No confirmed gain vs K=4 (opt375 4.7486/922.1/tv4.6098); K=2 narrower top-K coverage/risk, keep K=4.
+- opt389 (`wgmma-golden26/04_ring64_pack2.patch`, md5 65c994a90d817c237a12ca12e9a021d0, -DDSV41_RING64_PACK2=1, fresh r270, PREFILL_MAX default6): runs no hang, golden exact (229 prefix), but still slower: 4.7998 / 912.4 / tv4.6626 vs final ~4.744-4.767 / 919-923 / tv4.604-4.632 (+40-55 us). Pack1 4.8705 -> pack2 recovered ~70 us but did not cross baseline; rejected (likely KernelLocals/register pressure or packed prefill crowding/extra handoff cost). Remote tree reverted to clean 4a2c127.
+- Best committed remains 4a2c127 (opt374/375: 4.744-4.749 ms / 922-923 tok/s, +1.1% vs opt313, golden 355 IDs exact on 80 blocks).
