@@ -1108,3 +1108,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt387/388 (head refine K=2): opt387 48-block 4.7337 / 925.0 / tv4.5919 (229 prefix); opt388 SPEC=80 4.7623 / 919.5 / tv4.6218, 355 IDs == baseline exact. No confirmed gain vs K=4 (opt375 4.7486/922.1/tv4.6098); K=2 narrower top-K coverage/risk, keep K=4.
 - opt389 (`wgmma-golden26/04_ring64_pack2.patch`, md5 65c994a90d817c237a12ca12e9a021d0, -DDSV41_RING64_PACK2=1, fresh r270, PREFILL_MAX default6): runs no hang, golden exact (229 prefix), but still slower: 4.7998 / 912.4 / tv4.6626 vs final ~4.744-4.767 / 919-923 / tv4.604-4.632 (+40-55 us). Pack1 4.8705 -> pack2 recovered ~70 us but did not cross baseline; rejected (likely KernelLocals/register pressure or packed prefill crowding/extra handoff cost). Remote tree reverted to clean 4a2c127.
 - Best committed remains 4a2c127 (opt374/375: 4.744-4.749 ms / 922-923 tok/s, +1.1% vs opt313, golden 355 IDs exact on 80 blocks).
+
+### Round 27 addendum 8: opt390-392 target numeric K-splits (all rejected: divergence and/or no gain)
+
+- opt390 (WO_A_PARTS=4 on final stack, fresh r271): hostwall 4.8914 / tps945.9 (longer emitted run) / tv4.7525; output diverged from golden at token82 (235 IDs, prefix 82). Non-bit-exact (fp32 K-part sum order) and slower on current stack; rejected.
+- opt391 (WQ_A_PARTS=5, fresh r272): 4.7749 / 899.6 / tv4.6389; diverged at token82 (210 IDs, prefix 82); rejected.
+- opt392 (WKV_PARTS=4, fresh r273): 4.744 / 922.9 / tv4.607, 235 IDs equal golden prefix 235 (longer acceptance trajectory; target arithmetic slightly different), no speed gain vs final stack and non-bit-exact target; rejected/not adopted.
+- Cross-GPU position-sharded indexer + exact merge: high-investment implementation started with wgmma-golden26 (phased default-off prototype).
