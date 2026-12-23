@@ -627,6 +627,11 @@ __device__ __forceinline__ void run_gemm_tile(
         if (npre) {
           prefill_weights<ROWS>(j, L.base, L.gl, npre);
         }
+#ifdef STATIC_DEFER_PDL_WAIT
+        // weights are static: prefill them before the deferred PDL wait; wait
+        // here before the activation counter / TMA reads.
+        pdl_wait_task();
+#endif
         cnt_wait(cnt_now(g) + ACT::counter, ACT::x * ACT::y * ACT::z);
 #ifdef GEMM_ACT_PROXY_FENCE // (11-20, default off) the activation's generic
         // stores (another task's) before this thread's TMA reads of them
@@ -661,6 +666,26 @@ __device__ __forceinline__ void run_gemm_tile(
       L.wt = 0;
       __syncthreads();
     }
+#if defined(STATIC_DEFER_PDL_WAIT) && defined(STATIC_DEFER_PDL_GT_SAFE)
+    else if constexpr (!MX) {
+      // graph-input activation: weights are still static. Issue the first npre
+      // weight stages before the deferred PDL wait, wait once, then issue the
+      // activations into the same stages. No arithmetic or order changes.
+      __syncthreads();
+      npre = prefill_stages(j.nst);
+      if (threadIdx.x == 0) {
+        if (npre) {
+          prefill_weights<ROWS>(j, L.base, L.gl, npre);
+        }
+        pdl_wait_task();
+        if (npre) {
+          prefill_acts(j, L.base, L.gl, npre);
+        }
+      }
+      L.gl += npre;
+      __syncthreads();
+    }
+#endif
     static_assert(!MX || (T == 1 && ROWS == 128 && SELF::counter >= 0));
     constexpr int MX_PARTS = slot_or<BUF_SLOTS, 0, -1>();
     static_assert(!MX || MX_PARTS >= 0);

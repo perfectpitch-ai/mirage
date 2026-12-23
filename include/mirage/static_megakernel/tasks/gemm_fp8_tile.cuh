@@ -256,6 +256,11 @@ __device__ __forceinline__ void
 #ifdef WS_ON
   WS_AT(1, true) // wait-split: the pre-stages' weights are issued (the x_q wait begins)
 #endif
+#ifdef STATIC_DEFER_PDL_WAIT
+  // the pre-filled weight stages are static: issue them while the previous grid
+  // is still draining, and wait only now, before wait0 / x_q / counter reads.
+  pdl_wait_task();
+#endif
   if (act_cnt || XQ_PREV) {
     if constexpr (!STAGE_READY && MX_TILES == 0) {
       if constexpr (!XQ_PREV) {

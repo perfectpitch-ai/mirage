@@ -29643,3 +29643,34 @@ draft 0.2741765056271106 ms. Candidate run: 1012.5271738813143 tok/s, block 4.14
 run (gain larger than noise; no A/repeats per policy).
 
 **Verdict: positive (default on; fused 3-stage draft KV writer module).**
+
+### 13.ar.671 Deferred PDL wait behind weight prefill default on, B-only 1033.1253006046682 tok/s
+
+**What changed (H100 attn-persist / struct-overlap ports; default on since 13.ar.671,
+`DSV41_DEFER_PDL_WAIT=0` disables; `DSV41_DEFER_PDL_GT_SAFE=0` disables only the graph-input
+gemm_tile arm).**
+- `python/mirage/mpk/static_schedule.py`: generated header defines `STATIC_DEFER_PDL_WAIT`
+  (and `STATIC_DEFER_PDL_GT_SAFE`); each SM loop calls `pdl_wait_cta()` before its first task that
+  is not pre-wait safe. `pdl_prewait_safe` marks non-fused `gemm_fp8_tile` mode 0 ({mode,K,N,groups},
+  no weights_after) and non-polled `gemm_tile` mode 0 (produced activation, or graph-input with
+  GT_SAFE) as pre-wait safe.
+- `include/mirage/static_megakernel/core.cuh`: `kernel_begin` skips the early
+  `griddepcontrol.wait` under `STATIC_DEFER_PDL_WAIT`; adds `pdl_wait_task()` /
+  `pdl_wait_cta()`.
+- `include/mirage/static_megakernel/tasks/gemm_fp8_tile.cuh`: loader issues its weight pre-stages
+  (static weights) before `pdl_wait_task()`, then waits before x_q/counter reads.
+- `include/mirage/static_megakernel/tasks/gemm_tile.cuh`: produced-activation branch waits after
+  `prefill_weights`; graph-input GT_SAFE branch prefills weights before `pdl_wait_task()` then issues
+  activations. Same loads/order/arithmetic; only the PDL wait moves into the first task after the
+  static weight prefill, overlapping weight TMA with the previous kernel's tail.
+
+**Correctness.** Full gate runs/e2e40_fmlalink_pbjnxb_w.WNI23S: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650;
+8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0. Strict80 skipped under the 2026-12-23
+batching policy (2nd positive since 13.ar.669 strict80; countdown now 3). Logs
+`logs/cand_defer_pdl_{full,dump}.log`.
+
+**Timing (B-only, new board, empty board, no A).** Previous default (9e1566a, fused KV writer):
+1012.5271738813143 tok/s, block 4.141293007705826 ms, verify 3.618517999711912 ms, draft 0.2408500004094094 ms. Candidate run: 1033.1253006046682 tok/s, block 4.05555400357116 ms, verify 3.545279505487997 ms,
+draft 0.23581249843118712 ms (p90 4.1152 ms). Single B-only run (gain larger than noise; no A/repeats per policy).
+
+**Verdict: positive (default on; deferred PDL wait).**

@@ -864,6 +864,7 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
   }
   __syncthreads();
 #else
+#ifndef STATIC_DEFER_PDL_WAIT
   if (threadIdx.x == 0) {
     asm volatile("griddepcontrol.wait;" ::
                      : "memory"); // PDL: from here on the previous kernel's
@@ -872,12 +873,30 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
   __syncthreads();
 #endif
 #endif
+#endif
   L.gl = 0;
   L.gi0 = 0;
   L.gi1 = 0;
   L.wt = 0;
   L.ring_relaid = false;
 }
+
+#ifdef STATIC_DEFER_PDL_WAIT
+// deferred PDL wait: the CTA enters its first task before the previous grid has
+// drained. A pre-wait-safe task (a GEMM whose loader issues its weight TMA
+// stages before griddepcontrol.wait) calls pdl_wait_task() after its weight
+// prefill and before any activation/counter read. Every other task is preceded
+// by pdl_wait_cta() (thread 0 waits, then a CTA barrier).
+__device__ __forceinline__ void pdl_wait_task() {
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+}
+__device__ __forceinline__ void pdl_wait_cta() {
+  if (threadIdx.x == 0) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+  }
+  __syncthreads();
+}
+#endif
 
 // Resume a staged layer after a stream-ordered external collective. The
 // producer segment already reset buffers and advanced the launch generation.
