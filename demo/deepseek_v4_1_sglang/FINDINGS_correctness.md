@@ -29328,3 +29328,18 @@ block +110.4 us, verify +111.1 us. Negative: variant code reverted (matches the 
 hc_post_combine on sparse-attn SMs regresses attention).
 
 **Verdict: negative, reverted.**
+
+### 13.ar.657 HCP_LAND_BOTH (single-pass fp32 mailbox poll) neutral/slightly negative (two B), reverted
+
+**What was measured.** Candidate compile switch `HCP_LAND_BOTH=1` in `core.cuh allreduce_land_fp32`: poll both 16-byte
+halves of the fp32 mailbox vector in one loop (16 loads issued before validity test) instead of two serial half loops;
+same per-rank fp32 addition order. Timing-first on default c334bff; no strict gate run because timing was not positive.
+
+**Timing (B-only, new board, empty board, no A).** Reference default: run `native_bonly_attn_plan1_20261222T141805Z`
+969.52 tok/s, block 4.3312 ms, verify 3.7788 ms, draft 0.2726 ms. Candidate runs:
+`native_bonly_hcp_land_both_20261223T000956Z` 969.21 tok/s, block 4.3315 ms, verify 3.7781 ms, draft 0.2699 ms;
+`native_bonly_hcp_land_both_20261223T001356Z` 968.54 tok/s, block 4.3325 ms, verify 3.7792 ms, draft 0.2728 ms.
+B1 flat (-0.31 tok/s, +0.3 us), B2 slightly lower (-0.98 tok/s, +1.3 us); neutral/slightly negative. Candidate
+reverted; default off.
+
+**Verdict: neutral/slightly negative (reverted).**
