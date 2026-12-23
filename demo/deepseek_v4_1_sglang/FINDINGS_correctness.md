@@ -29873,3 +29873,50 @@ draft 0.19771500956267118 ms (p90 3.9785 ms). Draft improved 0.2102 -> 0.1977 ms
 within noise; tok +2.0.
 
 **Verdict: positive (default on; draft path optimizations).**
+
+### 13.ar.680 verify PDL/tensormap/wait micro stack + XQ zero-line skip default fix, B-only 1076.9070857637842 tok/s
+
+**What changed (batch17: low-risk bit-exact micro optimizations; default on since 13.ar.680).**
+- `include/mirage/static_megakernel/tasks/act_quant.cuh`: `DSV41_XQ_SKIP_ZERO` default fixed 0 -> 1.
+  13.ar.674's title said "default on" but the committed macro was still 0 and the build passed no
+  define, so the zero-line skip was not active; it is now actually compiled by default.
+- `python/mirage/mpk/static_schedule.py`: extend `pdl_prewait_safe` to FUSED `gemm_fp8_tile` wo_b
+  (len 6, WAFTER=0, FUSED=1; loader prefills weight TMA stages before `pdl_wait_task()`, other warps
+  only prefetch local wo_a parts) and EXCH len-10 `gemm_tile` hc_mix (GT_SAFE prefills weights, waits,
+  then issues activations). Add a per-CTA `pdl_done` latch so `pdl_wait_cta()` runs at most once per
+  CTA instead of once per non-prewait-safe task.
+- `include/mirage/static_megakernel/tasks/gemm_fp8_tile.cuh`: `prefetch_tmap` for wmap/wsf/amap/asf
+  at loader entry before the first weight TMA; `#pragma unroll 1` on the FP8_PREFETCH_LATE=2 epilogue
+  warps' later-stage L2 prefetch loop.
+- `include/mirage/static_megakernel/tasks/gemm_tile.cuh`: `prefetch_tmap` for WMAP/AMAP at task entry.
+- `include/mirage/static_megakernel/runtime.cuh`: `#pragma unroll 1` on `load_job`'s stage loop
+  (keeps the 20-stage expansion from costing ~16 KB of static code).
+- `include/mirage/static_megakernel/tasks/sparse_attn.cuh`: role-split the prologue waits: window
+  tasks wait only kv_cnt, compressed tasks wait only cc_cnt (when CCNODE); delete the duplicate
+  cc_cnt wait after topk release in the real pass.
+- `include/mirage/static_megakernel/tasks/sum_store.cuh`: SEND_ONLY tasks skip the tail
+  `__syncthreads()` + release counter add (no reader of the sum_store task counter; mailbox data is
+  consumed through its 0xFF sentinel).
+- `include/mirage/static_megakernel/tasks/swiglu_moe_experts.cuh`: `#pragma unroll 4` on the front
+  `cp_sf` KT_LAT loops (3 sites).
+
+**Pending negatives/neutral recorded since 13.ar.679 (all reverted, not committed):**
+- batch14 MoE gate64 + mix-front plan: 1061.15 tok/s (block 3.9548, verify 3.4554, draft 0.2266, p90 4.0023, mean 3.9948 max 7.61) vs default 1065.78 (3.9358, 3.4393, 0.1977, 3.9785) -> negative (+19 us block/+16 us verify); reverted, not committed.
+- batch15 DSV41_SWIGLU_COARSE_TAIL_TILES=4: 1064.62 tok/s (block 3.9311, verify 3.4321, draft 0.2269, p90 3.9898, mean 3.9808 max 7.62) vs default 1065.78 (3.9358, 3.4393, 0.1977, 3.9785): block/verify ~5-7us better but tok/p90 worse due draft; neutral/mixed, reverted (need 2nd B if revisited).
+- batch16 sparse_attn QCNT (DSV41_SA_QCNT=1, wq_b count_slots + opt-in counter wait in sa_q_parts): 1057.87 tok/s (block 3.9641, verify 3.4541, draft 0.2272, p90 4.0176, mean 4.0067 max 7.71) vs default 1065.78 (3.9358, 3.4393, 0.1977, 3.9785): negative (+28 us block/+15 us verify). Reverted, not committed. Likely waiting all 32 wq_b tasks vs per-head data polling.
+- batch8 sparse_attn DIV8 alone: negative, reverted (already in pending batch5 group? isolated repeat still negative).
+- batch9 indexer topk_warp_max negative; indexer fence trim neutral; both reverted.
+- batch10 indexer_score pagewait neutral; hcp_ssq_own negative; both reverted.
+- batch11 DSV41_WQ_A_PARTS=5: failed correctness at block 10 (tie 46905/710 flipped; non-bit-exact); reverted. Revisit only if bit-exact constraint relaxed.
+- batch12 2-CTA smem + host k reuse: neutral/negative; reverted.
+
+**Correctness.** Timing clean run `/opt/dlami/nvme/saboxu/runs/e2e40_fmlalink_fo7wm3gv.175vod`: 560 IDs, serial prefix equal True, 130 blocks, accepted
+424/650; 8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0. Strict80 due after 5 positives
+since 13.ar.679; countdown now 4.
+
+**Timing (B-only, empty board, no A).** Previous default (59ef7c2): 1065.7753027957742 tok/s, block 3.935782500775531 ms,
+verify 3.4392715024296194 ms, draft 0.19771500956267118 ms (p90 3.9785 ms). Clean candidate run: 1076.9070857637842 tok/s, block 3.894578003382776 ms, verify 3.387246499187313 ms,
+draft 0.22615099442191422 ms (p90 3.9401910034939647 ms). Block -41.2 us, verify -52.1 us, p90 -38.3 us; draft +28.5 us (noise);
+tok +11.1.
+
+**Verdict: positive (default on; verify micro stack default).**

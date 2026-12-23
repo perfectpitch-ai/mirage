@@ -930,6 +930,8 @@ __device__ __forceinline__ void load_job(TileJob const &j,
   uint32_t ph = ((g / SMAX) - 1) &
                 1; // stage slot and its `empty` parity, advanced as g advances
   int const send = j.nst < s1 ? j.nst : s1;
+  // (batch17) keep the stage loop rolled: the full unroll was ~16 KB of code
+#pragma unroll 1
   for (int s = s0; s < send; s++, g++) {
     bool const mine = par < 0 || (s & 1) == par;
     if (!mine) {

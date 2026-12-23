@@ -519,6 +519,13 @@ __device__ __forceinline__ void run_gemm_tile(
                 "the node's output buffer and counters");
   static_assert(WMAP + (POLLED ? 0 : 1) < MAX_MAPS && AMAP < MAX_MAPS,
                 "map slots");
+  // (batch17) warm the task's TMA descriptors ahead of its first load/prefill
+  if constexpr (WMAP >= 0) {
+    if (threadIdx.x == 0) prefetch_tmap(&maps.m[WMAP]);
+  }
+  if constexpr (AMAP >= 0) {
+    if (threadIdx.x == 0) prefetch_tmap(&maps.m[AMAP]);
+  }
   if constexpr (POLLED || MX_STAGED) {
     if constexpr (MX_STAGED) {
       // The graph's dedicated attention stage completed before this segment.

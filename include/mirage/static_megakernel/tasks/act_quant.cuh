@@ -21,7 +21,7 @@
 namespace static_mk {
 
 #ifndef DSV41_XQ_SKIP_ZERO
-#define DSV41_XQ_SKIP_ZERO 0
+#define DSV41_XQ_SKIP_ZERO 1
 #endif
 // x rounded to bf16 (to nearest even), as a float: where the official's bf16
 // tensor arithmetic rounds

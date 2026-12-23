@@ -311,6 +311,9 @@ __device__ __forceinline__ void sum_store_task(G const &g,
     }
     }
   }
+  // (batch17) SEND_ONLY: the exchange mailbox is consumed by its 0xFF sentinel,
+  // no reader waits on the task counter; skip the tail barrier and release add.
+  if constexpr (!SEND_ONLY) {
   __syncthreads();
 #ifdef WS_ON
   WS_AT(6, threadIdx.x == 0) // wait-split: every thread's sends done
@@ -320,6 +323,7 @@ __device__ __forceinline__ void sum_store_task(G const &g,
 #ifdef WS_ON
     WS_AT(7, true) // wait-split: published
 #endif
+  }
   }
 }
 

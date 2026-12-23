@@ -2288,19 +2288,18 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // counter, target and acquire load per word; the block barrier below orders the data as before
   static_assert(T <= 32, "SA_PROLOGUE_FAST: one lane a token");
   if (tid < T) {
-    cnt_wait(kv_cnt + tid, 1);
-    if constexpr (NC > 0 && CCNODE) {
-      cnt_wait(cc_cnt + tid, 1);
-    }
+    if (win) cnt_wait(kv_cnt + tid, 1);          // (batch17) window reads kv_post rows
+    else if constexpr (NC > 0 && CCNODE) cnt_wait(cc_cnt + tid, 1); // compressed reads ckv_post rows
 #ifdef WS_ON
     WS_PAT(stamp ? stamp + 2 : nullptr, 22, tid == 0); // (prologue probe) kv counters all seen
 #endif
   }
 #else
   if (tid == 0) {
-    for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);
-    if constexpr (NC > 0 && CCNODE) {
-      // same defect on the compressed side: row t reads compressed rows peers ckv_post wrote this launch
+    if (win) {
+      for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);
+    } else if constexpr (NC > 0 && CCNODE) {
+      // (batch17) compressed pair reads ckv_post rows only
       for (int _tt = 0; _tt < T; ++_tt) cnt_wait(cc_cnt + _tt, 1);
     }
 #ifdef WS_ON
@@ -2366,19 +2365,18 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // counter, target and acquire load per word; the block barrier below orders the data as before
   static_assert(T <= 32, "SA_PROLOGUE_FAST: one lane a token");
   if (tid < T) {
-    cnt_wait(kv_cnt + tid, 1);
-    if constexpr (NC > 0 && CCNODE) {
-      cnt_wait(cc_cnt + tid, 1);
-    }
+    if (win) cnt_wait(kv_cnt + tid, 1);          // (batch17) window reads kv_post rows
+    else if constexpr (NC > 0 && CCNODE) cnt_wait(cc_cnt + tid, 1); // compressed reads ckv_post rows
 #ifdef WS_ON
     WS_PAT(stamp ? stamp + 2 : nullptr, 22, tid == 0); // (prologue probe) kv counters all seen
 #endif
   }
 #else
   if (tid == 0) {
-    for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);
-    if constexpr (NC > 0 && CCNODE) {
-      // same defect on the compressed side: row t reads compressed rows peers ckv_post wrote this launch
+    if (win) {
+      for (int _tt = 0; _tt < T; ++_tt) cnt_wait(kv_cnt + _tt, 1);
+    } else if constexpr (NC > 0 && CCNODE) {
+      // (batch17) compressed pair reads ckv_post rows only
       for (int _tt = 0; _tt < T; ++_tt) cnt_wait(cc_cnt + _tt, 1);
     }
 #ifdef WS_ON
@@ -2505,9 +2503,6 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           if (tid == 0) {
             if constexpr (CNODE) {
               cnt_wait(ci_cnt + t, 1); // indexer_topk wrote token t's list
-            }
-            if constexpr (CCNODE) {
-              cnt_wait(cc_cnt + t, 1); // ckv_post wrote token t's new row
             }
           }
           __syncthreads();
