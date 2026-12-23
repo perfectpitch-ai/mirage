@@ -29729,3 +29729,39 @@ draft 0.23501800751546398 ms. Candidate run: 1041.7095286488143 tok/s, block 4.0
 run (gain larger than noise; no A/repeats per policy).
 
 **Verdict: positive (default on).**
+
+### 13.ar.675 HCP_EPI_EARLY rolled loops + missing MoE tmap prefetch default on, B-only 1052.7883349652498 tok/s
+
+**What changed (batch4: two clean-applicable H100 patches; default on since 13.ar.675).**
+- `include/mirage/static_megakernel/tasks/hc_post_combine.cuh` (`attn-bw-issue25/03_hcp_roll_ea.patch`,
+  `DSV41_HCP_ROLL_EA` now default 1): keep HCP_EPI_EARLY's sum-free combine before the mailbox poll,
+  but run the pre-poll (`ea`) and post-poll (`streams`) loops rolled over the HC streams with
+  `ea` in the thread's private dynamic shared-memory column, instead of fully unrolled (~400 static
+  FP instructions fetched cold on each post SM). Same coef_s reads, multiply/add order, bf16 packings
+  and stores (bit-exact). `include/mirage/static_megakernel/core.cuh`: adds the exact bit helpers
+  `hc_bf16x2_to_f2` / `hc_f2_to_bf16x2` required by the patch.
+- `include/mirage/static_megakernel/tasks/swiglu_moe_experts.cuh`
+  (`vfy-moe10/01_missing_tmap_prefetch.patch`): add the missing `prefetch_tmap` calls for
+  `HQ_SF`, `HQ_A8`, `ZQ_SF` (and guarded HOP_MOE_TRIM maps) in the W13/W2 map-prefetch sites.
+
+**Correctness.** Timing run `runs/e2e40_fmlalink_y2c9pfel.SGSy93`: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650;
+8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0. Strict80 skipped under the 2026-12-23
+batching policy (1st positive since 13.ar.674 strict80 80/80; countdown now 4).
+
+**Pending negatives/neutral recorded since 13.ar.670 (batched per policy; all reverted):**
+- (none yet)
+- sparse_attn HL=4 dead-head trim (skip dead warp softmax, dead-row S store, PV second row-block rescale): two B-only runs 1039.86 tok/s (block 4.0421 ms, verify 3.5180 ms, draft 0.2432 ms) and 1030.16 tok/s (block 4.0522 ms, verify 3.5177 ms, draft 0.2483 ms) vs default 1040.10/1039.59 (block 4.0358/4.0328, verify 3.5196/3.5231, draft 0.2350/0.2328). Verify marginally better (~2-5 us) but block/draft worse; not worth, reverted, not committed.
+- SF128 scale TMA compression (128-B compact TMA box + tcgen05.cp SBO=0 broadcast descriptor): timing run hung in warm step 0 with all 8 GPUs spinning (killed after ~7 min; no results). Likely cp_sf0 SBO=0 descriptor unsupported/stalls; reverted, not committed. Need issuer-warp 512-B expand fallback if revisited.
+- act_quant micro bundle (add_parts8 32-B relaxed poll + pending mask with -DDSV41_ACT_PARTS_LD32=1, xq_scale_line skip zero lines with -DDSV41_XQ_SKIP_ZERO=1): B-only 1035.82 tok/s (block 4.0553 ms, verify 3.5368 ms, draft 0.2400 ms) vs default 1040.10/1039.59 (block 4.0358/4.0328, verify 3.5196/3.5231). Negative (~+20 us block); likely add_parts8 register/poll change; reverted, not committed. Could isolate xq_scale_line later.
+- gemm_fp8 epilogue bar.sync skip for COMBINE_SLOTS parts_n==0 (-DDSV41_EPI_BAR_SKIP=1): two B-only runs 1039.36 tok/s (block 4.0334 ms, verify 3.5237 ms, draft 0.2309 ms) and 1039.86 tok/s (block 4.0417 ms, verify 3.5261 ms, draft 0.2353 ms) vs default 1040.10/1039.59 (block 4.0358/4.0328, verify 3.5196/3.5231, draft 0.2350/0.2328). Neutral/slightly negative; reverted, not committed.
+- MoE h_q scale TMA skip for tile>0 under SWIGLU_W2_SCALE_ONCE: two B-only runs 1040.91 tok/s (block 4.0349 ms, verify 3.5195 ms, draft 0.2312 ms) and 1038.89 tok/s (block 4.0389 ms, verify 3.5257 ms, draft 0.2341 ms) vs default 1040.10/1039.59 (block 4.0358/4.0328, verify 3.5196/3.5231, draft 0.2350/0.2328). Neutral/within noise; reverted, not committed.
+- batch2 (sparse_attn split-tail per-(t,g) counter + indexer topk IT_WARP_HIST=1): combined B-only 1035.06 tok/s (block 4.0561 ms, verify 3.5416 ms) vs default 1041.71/1040.58 (block 4.0305/4.0296, verify 3.5139/3.5158). Bisect sparse tail counter alone: 1035.96 tok/s (block 4.0567 ms, verify 3.5435 ms) -> sparse tail counter is the regression (~+25 us block/verify), reverted. (Indexer warp-hist tested separately next.)
+- MoE P1 per-(slot,stage) W13 readiness (-DSWIGLU_W2_STAGE_READY=1, env DSV41_STATIC_EXPERT_W2_STAGE_READY=1): two B-only runs 1040.89 tok/s (block 4.0391 ms, verify 3.5200 ms, draft 0.2395 ms) and 1038.65 tok/s (block 4.0379 ms, verify 3.5235 ms, draft 0.2292 ms) vs default 1041.71/1040.58 (block 4.0305/4.0296, verify 3.5139/3.5158). Neutral/slightly negative; reverted, not committed.
+- batch3 all negative/neutral: hc_coef/hc_post bf16x2 packed (12-hc-post-coef-pre) caused ~-27 tok/s / +110 us block (P3.2+hc 1012.88 vs P3.2 only 1040.58); MoE P3.2 W2 ticket standalone 1040.58 tok/s (block 4.0347, verify 3.5200) vs default 1041.71/1040.58 (block 4.0305/4.0296, verify 3.5139/3.5158) -> neutral/slightly negative; PDL wq_b weights_after len5 standalone 1039.32 tok/s (block 4.0429, verify 3.5251) -> negative (+10-13 us block/verify). All three reverted, not committed.
+
+**Timing (B-only, new board, empty board, no A).** Previous default (6c78d00, xq_skip):
+1041.7095286488143 tok/s, block 4.030486503324937 ms, verify 3.513896001095418 ms, draft 0.23950999457156286 ms (p90 4.0858 ms). Candidate run: 1052.7883349652498 tok/s,
+block 3.9938304980751127 ms, verify 3.4779345005517825 ms, draft 0.23489800514653325 ms (p90 4.0405 ms). Single B-only run (gain larger than noise;
+no A/repeats per policy).
+
+**Verdict: positive (default on; HCP_ROLL_EA + missing tmap prefetch).**

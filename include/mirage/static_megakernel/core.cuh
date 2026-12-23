@@ -31,6 +31,15 @@
 
 namespace static_mk {
 
+// exact bf16x2 <-> float2 bit helpers (hc_coef / hc_post_combine packed paths)
+__device__ __forceinline__ float2 hc_bf16x2_to_f2(uint32_t w) {
+  return make_float2(__uint_as_float(w << 16), __uint_as_float(w & 0xFFFF0000u));
+}
+__device__ __forceinline__ uint32_t hc_f2_to_bf16x2(float a, float b) {
+  __nv_bfloat162 const h = __floats2bfloat162_rn(a, b);
+  return *reinterpret_cast<uint32_t const *>(&h);
+}
+
 // ---- the exchange region's layout (from the layers) ----
 constexpr size_t EXCHANGE_SET = STATIC_EXCHANGE_SET,
                  EXCHANGE_HELLO = STATIC_EXCHANGE_HELLO;

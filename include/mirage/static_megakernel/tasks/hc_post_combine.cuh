@@ -214,6 +214,23 @@ __device__ __forceinline__ void hcp_cnt_add_relaxed(uint32_t *c, uint32_t v) {
 #if defined(HCP_LOOP) && HCP_EPI_EARLY
 #error "HCP_EPI_EARLY: not with HCP_LOOP"
 #endif
+// (attn-bw-issue25, default off) DSV41_HCP_ROLL_EA: keep HCP_EPI_EARLY's
+// sum-free combine BEFORE the mailbox poll, but run both the pre-poll
+// (ea) and post-poll (streams) loops rolled over the HC streams instead of
+// unrolled: the unrolled pair is ~400 static FP add/mul instructions fetched
+// cold on each SM that runs the post (the node runs once per SM per launch,
+// at the end of every attention layer). ea[j][k] is stored in this thread's
+// private column of the dynamic shared scratch (L.sm, free between the task's
+// barriers: the node is last on its SMs and its own CTA barriers bracket the
+// use), so the rolled loop needs no dynamic register indexing. Same coef_s
+// reads, same multiply/add order per column, same bf16 packings and stores ->
+// bit-exact. Independent of HCP_LOOP / I1C_HCP (mutually exclusive).
+#ifndef DSV41_HCP_ROLL_EA
+#define DSV41_HCP_ROLL_EA 1
+#endif
+#if DSV41_HCP_ROLL_EA && (defined(HCP_LOOP) || defined(I1C_HCP))
+#error "DSV41_HCP_ROLL_EA: not with HCP_LOOP or I1C_HCP"
+#endif
 // (13.ar.579) -DHCP_SS_STAGGER=1 (default off; the fallback mode only): the token's four sums of squares are
 // polled by warp 0 instead of thread 0 alone, in two rounds in flight at once. Round A (lanes 0 .. Q - 1, one
 // part each) is issued as soon as the block barrier has passed, before thread 0 adds the warp sums and stores
@@ -258,6 +275,7 @@ __device__ HC_TASK_INLINE void
                          __nv_bfloat16 *x,
                          float *ssq,
                          unsigned char *xq, // (XQ) the next kernel's x_q buffer, act_quant's layout of width H
+                         char *sm_scratch, // (DSV41_HCP_ROLL_EA) per-thread ea scratch in dynamic shared
                          uint32_t *done_cnt,
                          int q,
                          int t,
@@ -269,6 +287,10 @@ __device__ HC_TASK_INLINE void
   constexpr int NV = COLS / 8;
   static_assert(COLS * Q == H && COLS % 8 == 0 && NV <= 256,
                 "hc_post_combine: whole 8-column vectors, one per thread");
+#if DSV41_HCP_ROLL_EA
+  static_assert(32 * NV * 4 <= RING_BYTES,
+                "hc_post_combine: the rolled ea scratch fits the dynamic shared ring");
+#endif
   static_assert(CLUSTER_WIDTH == 0 ||
                     (CLUSTER_WIDTH == 8 && (Q == 4 || Q == 5) && NORM),
                 "hc_post_combine: cluster RMSNorm requires four or five data ranks");
@@ -393,7 +415,41 @@ __device__ HC_TASK_INLINE void
   float yb[8];
 #endif
   if (v < NV) {
-#if HCP_EPI_EARLY
+#if DSV41_HCP_ROLL_EA
+    // (attn-bw-issue25) the HCP_EPI_EARLY sum-free part, as a rolled stream
+    // loop over the widened residual rf[HC][8]; ea goes to this thread's
+    // private column of the dynamic shared scratch (ea_s[(j*8+k)*NV + v]).
+    float rf[HC][8];
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+#pragma unroll
+      for (int i = 0; i < HC; i++) {
+        uint32_t const wv = q == 0 ? ru[i].x : q == 1 ? ru[i].y
+                           : q == 2 ? ru[i].z : ru[i].w;
+        float2 const f = hc_bf16x2_to_f2(wv);
+        rf[i][2 * q] = f.x;
+        rf[i][2 * q + 1] = f.y;
+      }
+    }
+    float *const ea_s = reinterpret_cast<float *>(sm_scratch);
+#pragma unroll 1
+    for (int j = 0; j < HC; j++) {
+      float cj[HC];
+#pragma unroll
+      for (int i = 0; i < HC; i++) {
+        cj[i] = coef_s[2 * HC + i * HC + j];
+      }
+#pragma unroll
+      for (int k = 0; k < 8; k++) {
+        float a = __fmul_rn(cj[0], rf[0][k]);
+#pragma unroll
+        for (int i = 1; i < HC; i++) {
+          a = __fadd_rn(a, __fmul_rn(cj[i], rf[i][k]));
+        }
+        ea_s[(j * 8 + k) * NV + v] = a;
+      }
+    }
+#elif HCP_EPI_EARLY
     // Only the combine weights are needed before the poll to form ea; pre and
     // post are read from coef_s after it, so they are not live across the
     // mailbox poll (where the 8 uint4 loads and ea otherwise spilled).
@@ -532,6 +588,39 @@ __device__ HC_TASK_INLINE void
       }
       if (v == HCP_V && real) {
         HCP_MARK(10 + j)
+      }
+    }
+#elif DSV41_HCP_ROLL_EA
+    // (attn-bw-issue25) the post-poll streams as a rolled loop over coef_s
+    // and the thread's ea scratch; same operations, order, packings, stores.
+    {
+      float const *const ea_s = reinterpret_cast<float const *>(sm_scratch);
+#pragma unroll 1
+      for (int j = 0; j < HC; j++) {
+        float const pj = coef_s[j], qj = coef_s[HC + j];
+        uint32_t ow[4];
+#pragma unroll
+        for (int k2 = 0; k2 < 4; k2++) {
+          int const k0 = 2 * k2, k1 = k0 + 1;
+          float const e0 = ea_s[(j * 8 + k0) * NV + v];
+          float const e1 = ea_s[(j * 8 + k1) * NV + v];
+          float const v0 = __fadd_rn(__fmul_rn(qj, s[k0]), e0);
+          float const v1 = __fadd_rn(__fmul_rn(qj, s[k1]), e1);
+          uint32_t const hw = hc_f2_to_bf16x2(v0, v1);
+          ow[k2] = hw;
+          if constexpr (NORM) {
+            float2 const f = hc_bf16x2_to_f2(hw);
+            y[k0] += pj * f.x;
+            y[k1] += pj * f.y;
+          }
+        }
+        if (real) {
+          *reinterpret_cast<uint4 *>(rout + ((size_t)t * HC + j) * H + c) =
+              make_uint4(ow[0], ow[1], ow[2], ow[3]);
+        }
+        if (v == HCP_V && real) {
+          HCP_MARK(10 + j)
+        }
       }
     }
 #else
@@ -1207,6 +1296,7 @@ __device__ __forceinline__ void run_hc_post_combine(
       x,
       ssq,
       xq,
+      L.sm,
       cnt_now(g) + SELF::counter,
       tk.x,
       tk.y,

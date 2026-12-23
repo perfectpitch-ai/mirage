@@ -1314,10 +1314,15 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         if (e.kind == QE_W2 && !maps_pf) { // the W2 maps -> descriptor cache
           prefetch_tmap(&maps.m[RES::W2X2]);
           prefetch_tmap(&maps.m[RES::W2]);
+#if HOP_MOE_TRIM
+          prefetch_tmap(&maps.m[RES::W2T]);
+#endif
           prefetch_tmap(&maps.m[RES::W2SFX2]);
           prefetch_tmap(&maps.m[RES::W2SF]);
           prefetch_tmap(&maps.m[RES::HQ_KT]);
           prefetch_tmap(&maps.m[RES::HQ_SF2]);
+          prefetch_tmap(&maps.m[RES::HQ_SF]);
+          prefetch_tmap(&maps.m[RES::HQ_A8]);
           maps_pf = true;
         }
         w2q[qpos][0] = e.kind;
@@ -1946,16 +1951,26 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
     // on the first W2 queue entry, after W13 work had already started).
     prefetch_tmap(&maps.m[RES::W13]);
     prefetch_tmap(&maps.m[RES::W13X2]);
+#if HOP_MOE_TRIM
+    prefetch_tmap(&maps.m[RES::W13T]);
+    prefetch_tmap(&maps.m[RES::W13TX2]);
+#endif
     prefetch_tmap(&maps.m[RES::W13SF]);
     prefetch_tmap(&maps.m[RES::W13SFX2]);
     prefetch_tmap(&maps.m[RES::ZQ]);
     prefetch_tmap(&maps.m[RES::ZQ_KT]);
+    prefetch_tmap(&maps.m[RES::ZQ_SF]);
     prefetch_tmap(&maps.m[RES::W2]);
     prefetch_tmap(&maps.m[RES::W2X2]);
+#if HOP_MOE_TRIM
+    prefetch_tmap(&maps.m[RES::W2T]);
+#endif
     prefetch_tmap(&maps.m[RES::W2SF]);
     prefetch_tmap(&maps.m[RES::W2SFX2]);
     prefetch_tmap(&maps.m[RES::HQ_KT]);
     prefetch_tmap(&maps.m[RES::HQ_SF2]);
+    prefetch_tmap(&maps.m[RES::HQ_SF]);
+    prefetch_tmap(&maps.m[RES::HQ_A8]);
   }
   __syncthreads();
   asm volatile("fence.proxy.async.global;" ::: "memory"); // TMA reads x_q
@@ -2090,16 +2105,26 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
 #endif
       prefetch_tmap(&maps.m[RES::W13]);
       prefetch_tmap(&maps.m[RES::W13X2]);
+#if HOP_MOE_TRIM
+      prefetch_tmap(&maps.m[RES::W13T]);
+      prefetch_tmap(&maps.m[RES::W13TX2]);
+#endif
       prefetch_tmap(&maps.m[RES::W13SF]);
       prefetch_tmap(&maps.m[RES::W13SFX2]);
       prefetch_tmap(&maps.m[RES::ZQ]);
       prefetch_tmap(&maps.m[RES::ZQ_KT]);
+      prefetch_tmap(&maps.m[RES::ZQ_SF]);
       prefetch_tmap(&maps.m[RES::W2]);
       prefetch_tmap(&maps.m[RES::W2X2]);
+#if HOP_MOE_TRIM
+      prefetch_tmap(&maps.m[RES::W2T]);
+#endif
       prefetch_tmap(&maps.m[RES::W2SF]);
       prefetch_tmap(&maps.m[RES::W2SFX2]);
       prefetch_tmap(&maps.m[RES::HQ_KT]);
       prefetch_tmap(&maps.m[RES::HQ_SF2]);
+      prefetch_tmap(&maps.m[RES::HQ_SF]);
+      prefetch_tmap(&maps.m[RES::HQ_A8]);
       asm volatile("fence.proxy.async.global;" ::: "memory");
       mbar_expect(rt.misc0, KT_LAT * SF_CHUNK);
       tma3(&maps.m[RES::ZQ_SF], rt.misc0, L.base + OFF_ZQ_SF, 0, 0, 0, EVICT_LAST);
