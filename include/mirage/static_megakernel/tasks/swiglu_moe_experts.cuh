@@ -184,6 +184,14 @@
 #endif
 
 
+#ifndef SWIGLU_W2_CHQ_PREFETCH
+// (w2_chq_prefetch, default ON since 13.ar.663; 0 disables): legacy W2 loaders issue weight-only
+// TMA for the loader's later ring stages before the CHQ dependency wait, if the ring stage is
+// already empty (nonblocking try_wait), then issue activations after the wait. Same stages,
+// bytes, barriers and arithmetic order; only the issue timing of the later stages changes.
+#define SWIGLU_W2_CHQ_PREFETCH 1
+#endif
+
 #ifndef SWIGLU_W2_TAIL_SPLIT
 // (w2_tail_split) default ON since 13.ar.648 (0 disables); legacy W2 queue with STATIC_SWIGLU_COARSE > 2 only (COARSE=5, OT2=40).
 // Keep COARSE-tile claims for the first (n_live - SWIGLU_W2_TAIL_SLOTS) slots, and cut each of the last
@@ -528,6 +536,98 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
   int st = gq % SMAX;
   uint32_t ph = ((gq / SMAX) - 1) & 1;
   int const p0 = ex * (RES::OT2 * KT2) + ot * KT2;
+#if SWIGLU_W2_CHQ_PREFETCH
+  if constexpr (!PIPE && !RES::MEGA_W2_PACK) {
+    int const gq0 = gq;
+    unsigned pf_mask = 0;
+    constexpr int W_BYTES = 8192 + SF_CHUNK;
+    constexpr int H_BYTES = TW * 128 + SF_CHUNK;
+    // Phase 1: arm each handled stage and issue its weight/scale TMA. The first handled stage
+    // keeps the original blocking empty wait; later handled stages prefetch only when their ring
+    // stage is already empty (nonblocking try_wait), so a full ring never stalls this phase.
+    for (int s = 0; s < NST; s++) {
+      if ((s & 1) != LOADER) continue;
+      int const q = gq0 + s;
+      int const sts = q % SMAX;
+      int const phs = ((q / SMAX) - 1) & 1;
+      if (s != LOADER) {
+        if (q >= SMAX) {
+          uint32_t ok;
+          asm volatile("{\n.reg .pred P;\nmbarrier.try_wait.parity.shared::cta.b64 P, [%1], %2;\nselp.u32 %0, 1, 0, P;\n}"
+                       : "=r"(ok) : "r"(rt.empty0 + 8 * sts), "r"(phs) : "memory");
+          if (!ok) continue;
+        }
+      } else if (q >= SMAX) {
+#ifdef WS_ON
+        unsigned long long const ws_t_ = __ws ? gtime() : 0;
+#endif
+        mbar_wait(rt.empty0 + 8 * sts, phs);
+#ifdef WS_ON
+        WS_SET(1, true, __ws[1] + gtime() - ws_t_)
+#endif
+      }
+      int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2;
+      uint32_t const full = rt.full0 + 8 * sts, dst = base + sts * FSTAGE;
+      mbar_expect(full, na * (W_BYTES + H_BYTES));
+      uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
+      auto const *wmap = &maps.m[na == 2 ? RES::W2X2 : RES::W2];
+      tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+      tma3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF],
+           full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+      pf_mask |= 1u << s;
+    }
+    if (slot != chk) {
+#ifdef WS_ON
+      unsigned long long const ws_t_ = __ws ? gtime() : 0;
+#endif
+      cnt_wait(g.cnt + RES::CHQ + slot, RES::MT13);
+#ifdef WS_ON
+      WS_SET(0, true, __ws[0] + gtime() - ws_t_)
+#endif
+      asm volatile("fence.proxy.async.global;" ::: "memory");
+      chk = slot;
+    }
+    // Phase 2: activation TMAs after the dependency wait. Any later stage skipped in phase 1
+    // does its original empty wait, barrier arm and weight issue here, then its activation.
+    for (int s = 0; s < NST; s++) {
+      if ((s & 1) != LOADER) continue;
+      int const q = gq0 + s;
+      int const sts = q % SMAX;
+      int const phs = ((q / SMAX) - 1) & 1;
+      int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2;
+      uint32_t const full = rt.full0 + 8 * sts, dst = base + sts * FSTAGE;
+      if (!((pf_mask >> s) & 1u)) {
+        if (q >= SMAX) {
+#ifdef WS_ON
+          unsigned long long const ws_t_ = __ws ? gtime() : 0;
+#endif
+          mbar_wait(rt.empty0 + 8 * sts, phs);
+#ifdef WS_ON
+          WS_SET(1, true, __ws[1] + gtime() - ws_t_)
+#endif
+        }
+        mbar_expect(full, na * (W_BYTES + H_BYTES));
+        uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
+        auto const *wmap = &maps.m[na == 2 ? RES::W2X2 : RES::W2];
+        tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+        tma3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF],
+             full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+      }
+      uint32_t const hsf_dst = base + Smem<RES>::OFF_HSF + sts * 2 * SF_CHUNK;
+      if (na == 2) {
+        tma3(&maps.m[RES::HQ_KT], full, dst + W_STAGE,
+             0, slot * TW, 2 * s, EVICT_LAST);
+      } else {
+        tma2(&maps.m[RES::HQ_A8], full, dst + W_STAGE,
+             2 * s * 128, slot * TW, EVICT_LAST);
+      }
+      tma3(&maps.m[na == 2 ? RES::HQ_SF2 : RES::HQ_SF],
+           full, hsf_dst, 0, 0, slot * KT2 + 2 * s, EVICT_LAST);
+    }
+    gq = gq0 + NST;
+    return;
+  }
+#endif
   for (int s = 0; s < NST; s++, gq++) {
     if (PIPE || (s & 1) == LOADER) {
       if (gq >= SMAX) {

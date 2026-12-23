@@ -29436,3 +29436,25 @@ draft 0.24442450376227498 ms; second B `native_bonly_small_grid2_b2_*`: 972.9785
 default (draft span ~25 us lower), so promoted default on.
 
 **Verdict: positive (promoted default on).**
+
+### 13.ar.663 SWIGLU_W2_CHQ_PREFETCH default on (legacy W2 weight prefetch before CHQ wait), B-only 974.26 tok/s
+
+**What changed.** `include/mirage/static_megakernel/tasks/swiglu_moe_experts.cuh`: new compile macro
+`SWIGLU_W2_CHQ_PREFETCH` (default on since 13.ar.663; 0 disables; tested through
+`DSV41_MOE_STATIC_FLAGS=-DSWIGLU_W2_CHQ_PREFETCH=1`). In the legacy non-packet W2 loader, the loader's first handled
+ring stage keeps the original blocking empty wait; its later handled stages first probe `empty0` with nonblocking
+`mbarrier.try_wait.parity` and, when already empty, arm the full barrier (same total W+H bytes) and issue their
+weight/scale TMAs before the CHQ dependency wait. After the CHQ wait the activation TMAs (and any skipped stage's
+original wait/weight/activation) issue as before. Same stages, TMAs, barrier bytes, coordinates and arithmetic order;
+only the issue timing of later ring-stage weights overlaps the CHQ wait.
+
+**Correctness (`SWIGLU_W2_CHQ_PREFETCH=1`).** Full gate e2e40_fmlalink__k5b5b7a.nMczBv: 560 IDs, serial prefix equal True, 130 blocks, accepted
+424/650; 8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0; strict gate e2e40_fmlalink_lqoaqt50.o6Za5v: 80/80 all-rank blocks pass.
+Logs `logs/cand_w2_chq_pf_{full,dump,strict}.log`.
+
+**Timing (B-only, new board, empty board, no A).** Previous default (f794972, SMALL_GRID): two B runs 973.08 tok/s
+block 4.3153 ms verify 3.7637 ms draft 0.2444 ms and 972.98 tok/s block 4.3203 ms verify 3.7628 ms draft 0.2692 ms.
+Candidate run `native_bonly_w2_chq_pf_20261223T022011Z`: 974.257442712676 tok/s, block 4.311734999646433 ms, verify 3.7587780025205575 ms, draft 0.25168900174321607 ms; second B
+`native_bonly_w2_chq_pf_b2_*`: 974.8464553825041 tok/s, block 4.31233399285702 ms, verify 3.756687496206723 ms, draft 0.2678009986993857 ms. Both above previous default, so promoted default on.
+
+**Verdict: positive (promoted default on).**
