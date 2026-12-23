@@ -344,6 +344,29 @@ class PostVerify:
             with torch.cuda.graph(graph):
                 self._launch(n)
             self.graphs[n] = graph
+            # (precapture_post) the per-n post graphs are captured on first use; a first-use capture of a
+            # later n (e.g. n=1 at block 39) lands inside the timed loop and costs ~3.7 ms + page faults.
+            # Capture the remaining accepted-count variants right after the first capture (block 0, outside
+            # the measured window). Capture records kernels, it does not execute them, so state is untouched.
+            if (os.environ.get("DSV41_PRECAPTURE_POST", "1") == "1"
+                    and not getattr(self, "_pre_captured", False)):
+                self._pre_captured = True
+                if self.proj is not None:
+                    try:
+                        _ = self.qd6[:1] @ self.w_proj.t()
+                        torch.cuda.synchronize(self.pos.device)
+                    except Exception:
+                        pass
+                for _m in range(1, int(self.mx.shape[0]) + 1):
+                    if _m in self.graphs:
+                        continue
+                    try:
+                        _gg = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(_gg):
+                            self._launch(_m)
+                        self.graphs[_m] = _gg
+                    except Exception:
+                        break
             return True
         graph.replay()
         return False

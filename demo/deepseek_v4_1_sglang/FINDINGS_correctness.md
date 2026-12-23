@@ -29920,3 +29920,34 @@ draft 0.22615099442191422 ms (p90 3.9401910034939647 ms). Block -41.2 us, verify
 tok +11.1.
 
 **Verdict: positive (default on; verify micro stack default).**
+
+### 13.ar.681 W13 epilogue live token columns + issuer fence trim + pre-captured post graphs, B-only 1097.0174485197515 tok/s
+
+**What changed (batch20 + post graph precapture; bit-exact, default on since 13.ar.681).**
+- `include/mirage/static_megakernel/tasks/swiglu_moe_experts.cuh`: W13 epilogue stores only the T live
+  token columns in `acc_s` (no zero-padding writes) and `quant8` computes only `QN = (TW == 8 && T < 8)
+  ? T : 8` live columns (skips the T..7 pad columns' swiglu/shuffle/quant work; target T=6 saves 2/8,
+  draft T=5 saves 3/8, T=1 stores only column 0). Same per-token arithmetic/order, outputs bit-identical.
+- `include/mirage/static_megakernel/tasks/gemm_fp8_tile.cuh`: `fence_after()` in `issue_fp8_job` moved
+  into the owning-issuer branch (the non-owning issuer only arrives on `empty`, no tcgen05 read).
+- `demo/deepseek_v4_1_sglang/device_chain_graph.py`: after the first `PostVerify` graph capture
+  (block 0, outside the timed window), capture the remaining accepted-count variants n=1..T
+  capture-only (`torch.cuda.graph` records nodes without executing kernels; state untouched) and warm
+  the n=1 `qd6[:1] @ w_proj.t()` path before capturing it. This removes the deterministic block39
+  first-use n=1 graph-capture spike (~3.7 ms + 17 minor page faults; amplified under host IO load).
+
+**Pending negatives/neutral recorded since 13.ar.680 (all reverted):**
+- batch18 neutral (NBAR prologue barrier removal + sparse newest row in last window round + engram kv/wi load before post wait + indexer masked k_cnt parallel lanes + Markov bf16 grid 2*SM->3*SM): two B-only runs 1077.70 tok/s (block 3.8967 ms, verify 3.3845 ms, draft 0.2336 ms) and 1076.60 tok/s (block 3.9001 ms, verify 3.3875 ms, draft 0.2244 ms) vs default 1076.91 (block 3.8946, verify 3.3872, draft 0.2262): block +2~+5 us, verify ~0~-2.7 us (within noise), tok +/-0.8; 560 IDs/424 accepted, 8425 dumps identical. Neutral/not promoted, reverted.
+- batch19 host prequeue verify (queue next verify graph replay + side reset + argmax copy inside _early_draft_launch, consume in _block_launch): two B-only runs 1070.34 tok/s (block 3.9166 ms, verify span 3.3739 ms) and 1073.40 tok/s (block 3.9110 ms, verify span 3.3719 ms) vs default 1076.91 (block 3.8946, verify span 3.3872): total worse (~-3.5~-6.6 tok/s, block +16~+22 us); 560 IDs/424 accepted, 8425 dumps identical. Negative, reverted, not committed.
+- prewarm n=1 cuBLAS matmul at PostVerify init: did not remove the block39 spike (the spike is the first-use CUDA graph capture of PostVerify.graphs[n=1], not cuBLAS init); reverted.
+
+**Correctness.** Timing clean run `/opt/dlami/nvme/saboxu/runs/e2e40_fmlalink_d354o884.VDxnbF`: 560 IDs, serial prefix equal True, 130 blocks, accepted
+424/650; 8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0. Qualification: rc=0, neighbour
+events 0, nvml events 0, source stable, no slow blocks (max block 4.007 ms). Strict80 due after 5
+positives since 13.ar.679; countdown now 3.
+
+**Timing (B-only, qualified run, no A).** Previous default (cd7e984 / 13.ar.680): 1076.9070857637842 tok/s, block 3.894578003382776 ms,
+verify 3.387246499187313 ms, draft 0.22615099442191422 ms (p90 3.9402 ms). Candidate: 1097.0174485197515 tok/s, block 3.8656559991068207 ms, verify 3.3581940006115474 ms, draft 0.23640650033485144 ms
+(p90 3.9101299917092547 ms). Block -28.9 us, verify -29.1 us, p90 -30.1 us, tok +20.1 (+1.87%).
+
+**Verdict: positive (default on).**

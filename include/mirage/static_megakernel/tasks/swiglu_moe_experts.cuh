@@ -1697,16 +1697,13 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #endif
         int const store_row = RES::MEGA_W13_PACK ? w13_logical_row(physical_row)
                                                  : physical_row;
+        // (batch20) only the T live token columns are read by quant8; the rest is MMA pad
         if constexpr (T == 1) {
-          // B=1 decode fastpath: only one valid token column.
           acc_s[store_row * TW] = v[0];
-#pragma unroll
-          for (int t = 1; t < TW; t++) {
-            acc_s[store_row * TW + t] = 0.f;
-          }
         } else {
-          for (int t = 0; t < TW; t++) { // TW columns; past T the MMA's pad, zero
-            acc_s[store_row * TW + t] = t < T ? v[t] : 0.f;
+#pragma unroll
+          for (int t = 0; t < T; t++) {
+            acc_s[store_row * TW + t] = v[t];
           }
         }
         asm volatile("bar.sync 1, 128;" ::: "memory");
@@ -1716,9 +1713,11 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           int const f = mt * 64 + row, kt2 = f >> 7, kb = (f >> 5) & 3;
           // 8 tokens at a time (the registers of 8; T = 8: once, t0 = 0)
           auto quant8 = [&](int t0) {
-            float h[8], am[8];
+            // (batch20) skip the T..7 padding token columns entirely
+            constexpr int QN = (TW == 8 && T < 8) ? T : 8;
+            float h[QN], am[QN];
 #pragma unroll
-            for (int t = 0; t < 8; t++) {
+            for (int t = 0; t < QN; t++) {
 #if defined(DSV41_MOE_MEGA_SWIGLU) && DSV41_MOE_MEGA_SWIGLU
               h[t] = mega_swiglu(acc_s[row * TW + t0 + t],
                                   acc_s[(64 + row) * TW + t0 + t], lim);
@@ -1733,11 +1732,11 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #pragma unroll
             for (int d = 16; d > 0; d >>= 1)
 #pragma unroll
-              for (int t = 0; t < 8; t++) {
+              for (int t = 0; t < QN; t++) {
                 am[t] = fmaxf(am[t], __shfl_xor_sync(0xffffffffu, am[t], d));
               }
 #pragma unroll
-            for (int t = 0; t < 8; t++) {
+            for (int t = 0; t < QN; t++) {
               int const tt = t0 + t;
               if (tt >= T) { // T < 8: the group's pad rows (nothing to write)
                 continue;

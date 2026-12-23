@@ -370,7 +370,6 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
   for (int s = 0; s < j.nst; s++, g++) {
     int const st = g % SMAX;
     mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
-    fence_after();
 #ifdef WS_ON
     { int const wss = s >> 1; // wait-split: stage s landed (this issuer's wait returned)
       WS_AT(iss == 0 ? 16 + 2 * (wss < 4 ? wss : 3) : 28 + 2 * (wss < 2 ? wss : 1), iss == 0 ? wss < 4 : wss < 2) }
@@ -385,6 +384,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
       mbar_arrive(rt.empty0 + 8 * st);
       continue;
     }
+    fence_after(); // (batch20) only an owning issuer reads the stage via tcgen05
     for (int at = 0; at < 2; at++) {
       int const c = 2 * st + at;
       uint32_t const sfa = tb + TM_WSF + 4 * c, sfb = tb + TM_XSF + 4 * c;
