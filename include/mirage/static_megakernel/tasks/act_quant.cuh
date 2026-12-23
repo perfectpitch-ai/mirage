@@ -20,6 +20,9 @@
 
 namespace static_mk {
 
+#ifndef DSV41_XQ_SKIP_ZERO
+#define DSV41_XQ_SKIP_ZERO 0
+#endif
 // x rounded to bf16 (to nearest even), as a float: where the official's bf16
 // tensor arithmetic rounds
 __device__ __forceinline__ float bf16r(float x) {
@@ -84,6 +87,9 @@ static_assert((T == 1 || T == 2 || T == 4 || T == 5 || T == 6 || T == 8 || T == 
 __device__ __forceinline__ void xq_scale_line(
     unsigned char *out, int K, int kb, int t, int j, uint32_t s4) {
   if constexpr (TW <= 32) {
+#if DSV41_XQ_SKIP_ZERO
+    if (j != 0) return; // zero lines keep their initial zero
+#endif
     if (t + T * j >= 32) return; // T=6: last scale-line stripe is partial.
     *reinterpret_cast<uint4 *>(out + xq_scales_at(K) + (size_t)kb * SF_CHUNK +
                                (t + T * j) * 16) =

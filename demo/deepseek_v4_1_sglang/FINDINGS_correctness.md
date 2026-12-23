@@ -29714,3 +29714,18 @@ draft 0.22331449872581288 ms. Candidate run: 1040.0990925269207 tok/s, block 4.0
 run (gain larger than noise; no A/repeats per policy).
 
 **Verdict: positive (default on).**
+
+### 13.ar.674 xq_scale_line zero-line skip default on, B-only 1041.7095286488143 tok/s
+
+**What changed (default on since 13.ar.674; bit-exact).**
+- include/mirage/static_megakernel/tasks/act_quant.cuh: xq_scale_line skips the j>0 scale lines that\n  are always zero (buffers are zero-filled), leaving only the line t write. Two B-only runs: 1041.71 and\n  1040.58 tok/s (block 4.0305 / 4.0296 ms, verify 3.5139 / 3.5158 ms); both improve block/verify median\n  over default 4.0358/4.0328 and 3.5196/3.5231. Strict80 due as 5th positive since 13.ar.669.
+
+**Correctness.** Full gate runs/e2e40_fmlalink_toz34fu_.2xBATp: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650;
+8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0. Strict80 batched (countdown now 0). Logs
+`logs/cand_xq_skip_{full,dump}.log`.
+
+**Timing (B-only, new board, empty board, no A).** Previous default: 1040.0990925269207 tok/s, block 4.035834506794345 ms, verify 3.519633501127828 ms,
+draft 0.23501800751546398 ms. Candidate run: 1041.7095286488143 tok/s, block 4.030486503324937 ms, verify 3.513896001095418 ms, draft 0.23950999457156286 ms (p90 4.0858 ms). Single B-only
+run (gain larger than noise; no A/repeats per policy).
+
+**Verdict: positive (default on).**
