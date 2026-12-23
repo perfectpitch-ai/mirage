@@ -29310,3 +29310,21 @@ Both slightly lower (-1.24 / -2.76 tok/s; block +9.8 / +12.8 us). Second B run b
 Candidate reverted; default off.
 
 **Verdict: negative (reverted).**
+
+### 13.ar.656 Attention hand_plan variant2 (hc_post on sparse SMs) negative (944.97 tok/s), reverted
+
+**What was measured.** Experimental `DSV41_HAND_PLAN_ATTN=2` extending 13.ar.651: in addition to overflow wo_b on sparse
+SMs 0..7 and sum_store on sparse SMs 8..47, move the 24 `hc_post_combine` tasks onto sparse SMs 48..59 (2 each, mapped
+by (x, y) so each token's four concurrent parts stay on distinct SMs). Timing-first on default 409b6db.
+
+**Correctness/run notes.** First attempt rejected at build time by the plan's concurrent-group check (an earlier
+sequential-mod-12 mapping put the four part tasks of a token on the same SMs; fixed to `sm = 48 + (y % 3) * 4 + x`).
+Second attempt ran timing-first: run `native_bonly_attn_plan2_20261222T154429Z`.
+
+**Timing (B-only, new board, empty board, no A).** Reference default 409b6db: run
+`native_bonly_attn_plan1_20261222T141805Z` 969.52 tok/s, block 4.3312 ms, verify 3.7788 ms, draft 0.2726 ms. With
+variant2: **944.97 tok/s**, block **4.4416 ms**, verify **3.8899 ms**, draft 0.2676 ms: tok/s -24.55 (-2.53 percent),
+block +110.4 us, verify +111.1 us. Negative: variant code reverted (matches the old comment in demo.py that placing
+hc_post_combine on sparse-attn SMs regresses attention).
+
+**Verdict: negative, reverted.**
