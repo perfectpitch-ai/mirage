@@ -50,6 +50,17 @@ __device__ __forceinline__ float2 tr_ldf2_relaxed(float const *p) {
 }
 namespace static_mk {
 
+#ifndef TR_STAGE1_REDUX
+#define TR_STAGE1_REDUX 1
+#endif
+#if TR_STAGE1_REDUX
+__device__ __forceinline__ uint32_t tr_warp_max_u32(uint32_t v) {
+  uint32_t r;
+  asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(r) : "r"(v));
+  return r;
+}
+#endif
+
 #ifndef DSV41_DRAFT_TOPK_NE128
 // (draft-next) Draft topk (NE <= 128): one expert per thread over 128 threads
 // instead of 4 experts per thread over NE/4: one serial softplus/expf/sqrtf
@@ -413,6 +424,42 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
 #ifdef WS_ON
     WS_AT(1, threadIdx.x == 0) // wait-split: every router part landed, the scores and keys formed
 #endif
+    // Same unique 64-bit key ordering; only the per-warp selection algorithm changes.
+#if TR_STAGE1_REDUX
+    if constexpr (NE > 128) { // leave the DSpark draft route unchanged
+      constexpr int QN = (PER_WARP + 31) / 32;
+      unsigned long long mine[QN];
+#pragma unroll
+      for (int q = 0; q < QN; q++) {
+        int const i = lane + 32 * q;
+        mine[q] = i < PER_WARP ? key_s[warp * PER_WARP + i] : 0ull;
+      }
+#pragma unroll 1
+      for (int r = 0; r < K; r++) {
+        uint32_t hi = 0;
+#pragma unroll
+        for (int q = 0; q < QN; q++) {
+          uint32_t const h = (uint32_t)(mine[q] >> 32);
+          hi = h > hi ? h : hi;
+        }
+        hi = tr_warp_max_u32(hi);
+        uint32_t lo = 0;
+#pragma unroll
+        for (int q = 0; q < QN; q++) {
+          if ((uint32_t)(mine[q] >> 32) == hi) {
+            uint32_t const l = (uint32_t)mine[q];
+            lo = l > lo ? l : lo;
+          }
+        }
+        lo = tr_warp_max_u32(lo);
+        unsigned long long const winner = ((unsigned long long)hi << 32) | lo;
+#pragma unroll
+        for (int q = 0; q < QN; q++) if (mine[q] == winner) mine[q] = 0ull;
+        if (lane == 0) cand_s[warp * K + r] = winner;
+      }
+    } else
+#endif
+    {
     // stage 1: warp w ranks its PER_WARP keys among themselves; the K with rank
     // < K go to cand_s[w * K + rank]
     {
@@ -438,6 +485,7 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
           cand_s[warp * K + rk[q]] = mine[q];
         }
       }
+    }
     }
     __syncthreads();
 #ifdef WS_ON

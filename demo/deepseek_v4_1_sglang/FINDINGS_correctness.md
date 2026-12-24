@@ -30161,3 +30161,17 @@ flags, or acceptance criteria changed.
 `e2e40_fmlalink_lio47pbu.F88wpe`, each `strict80: 80/80 all-rank blocks pass`
 (rc=0, all eight ranks), with independent output-prefix check passing. No
 post-fix throughput measurement is claimed in this entry.
+
+
+### 13.ar.690 topk_route stage1 redux, verified again on recovered board (1129.74 tok/s)
+
+Applies the bit-exact warp redux stage-1 selection (`TR_STAGE1_REDUX=1`) on
+top of the 13.ar.689 sparse-attention barrier fix. The recovered board measured
+1124.54 tok/s baseline (`e2e40_fmlalink_j0ckc_om.olM0Ma`) and 1129.74 tok/s with
+this candidate (`e2e40_fmlalink_djl3vbka.0qysET`): +5.20 tok/s (+0.46%),
+block median 3.7498 vs 3.7637 ms, verify 3.2706 vs 3.2858 ms, p90 3.8018 vs
+3.8125 ms. Full gate passed: 560 IDs equal serial prefix, 130 blocks,
+424/650 accepted, 8425/8425 dumps byte-identical. Strict80
+(`e2e40_fmlalink_ce_54rws.uo50oC`) passed 80/80 all-rank blocks.
+Old-board reference was 1129.7104 tok/s; recovered context/board uses the new
+fixture `runs/e2e40_spanbase_newboard/spec_blocks.json` (measure tokens 410).
