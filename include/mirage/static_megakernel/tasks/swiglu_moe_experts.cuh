@@ -256,6 +256,13 @@
 #ifndef SWIGLU_FRONT_WARP
 #define SWIGLU_FRONT_WARP 0
 #endif
+#ifndef SWIGLU_FENCE_TRIM
+// Default off. With SWIGLU_FRONT_WARP=1: publish()'s w2q stores are ordered
+// by the following mbarrier.arrive/try_wait release/acquire instead of an
+// extra async-proxy fence; the closing global fence is needed only by the
+// two TMA loader threads (warp0 lane0 and warp7 lane0).
+#define SWIGLU_FENCE_TRIM 1
+#endif
 #include "../core.cuh"
 #include "moe_ready.cuh"
 #include "act_quant.cuh"   // x_q's layout, xq_exponent, bf16r
@@ -1338,7 +1345,9 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         w2q[qpos][0] = e.kind;
         w2q[qpos][1] = e.a;
         w2q[qpos][2] = e.b;
+#if !SWIGLU_FENCE_TRIM
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
         mbar_arrive(rt.qfull0 + 8 * qpos);
         if (qn_ >= W2QD) {
           mbar_wait(rt.qempty7_0 + 8 * qpos, ((qn_ / W2QD) - 1) & 1);
@@ -2211,7 +2220,17 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
 #endif
     }
     __syncthreads();
+#if SWIGLU_FENCE_TRIM && SWIGLU_FRONT_WARP
+    if constexpr (FRONT_WARP) {
+      if (threadIdx.x == 224) {
+        asm volatile("fence.proxy.async.global;" ::: "memory");
+      }
+    } else {
+      asm volatile("fence.proxy.async.global;" ::: "memory");
+    }
+#else
     asm volatile("fence.proxy.async.global;" ::: "memory");
+#endif
 #if SWIGLU_FRONT_WARP
     // (native_expert_front2) the barrier above is the whole front: it publishes the ring, the record and the x_q
     // scales in tensor memory, and no warp waits for anything more before its queue

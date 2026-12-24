@@ -30201,3 +30201,18 @@ byte-identical. B-only on empty recovered board: 1132.4148 tok/s, block
 1131.4312 tok/s, block 3.746334 ms, verify 3.267185 ms, p90 3.788160 ms:
 +0.98 tok/s (+0.09%), block -9.7 us, verify -3.8 us, p90 +5.4 us (mixed tail).
 Strict80 not repeated per every-5-positive policy.
+
+
+### 13.ar.693 SWIGLU_FENCE_TRIM default on, B-only 1133.53 tok/s
+
+Default-on MoE proxy-fence trim on the front-warp path: `publish()` drops the
+redundant shared async-proxy fence (the following mbarrier release/acquire
+orders w2q), and the closing global async-proxy fence is issued only by the
+odd-stage TMA loader thread (warp 7 lane 0), matching the existing front-warp
+visibility contract. Same entries, tiles, arithmetic and barriers. Full gate:
+560 IDs == serial prefix, 130 blocks, 424/650 accepted, 8425/8425 dumps
+byte-identical. B-only on empty recovered board: 1133.5345 tok/s, block
+3.735400 ms, verify 3.262304 ms, p90 3.788451 ms vs CTAPRO baseline 1132.4148
+tok/s, block 3.736619 ms, verify 3.263339 ms, p90 3.793588 ms: +1.12 tok/s
+(+0.10%), block -1.2 us, verify -1.0 us, p90 -5.1 us. Strict80 not repeated
+per every-5-positive policy.
