@@ -1270,3 +1270,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt500 (fold_sumstore v2): runtime CUDA illegal address (fold_cfg order bug: FP=132); v3 fixed order/P<=16 static assert -> opt502: 355 exact, 4.7894/steady4.8341 (+59us slower), reject.
 - opt499/501 (adapt_policy patch, DSV41_ADAPT_POLICY=t2t4 + T2_THR=1.00 T2_C1_MAX=0.85 T4_THR=1.00 T4_C1_MAX=1.50, 80 blocks, 2 runs): 355 IDs exact both; launch mean 4.6775/4.6712 vs opt437 4.7051 (consistent **-28..-34us/block** 80-block; profile 24-block mean 4.7174/4.7419 noisy, steady median 4.7873/4.7917). Adaptive selects ~11 T2 +5 T4 lossless rows (54 rows saved). Accepted as default-off patch commit + env; real 80-block throughput ~930 tok/s but standard 24-block profile noisy.
 - Remote tree code now adapt_policy commit; no further confirmed >40us structural win found; 1000 tok/s remains ~350us away.
+
+### Round 42 addendum: final major-draft / L39 small tests negative
+
+- opt503 (l39-head28 head exp flags: HEAD_FP8_L2PF=8 + HEAD_POLL_SLEEP_NS=128 + HEAD_REFINE_PER_TOKEN=1): 355 exact, mean4.7333/steady4.7801/launch4.7174 vs opt437 4.7303/4.7768/4.7051 -> slightly slower, reject.
+- opt504 (major-draft Markov anchor tcache prefetch, DSV41_MARKOV_PREFETCH_ANCHOR=1): 355 exact but mean4.7935/launch4.7737 (+68us slower) -> side-stream prefetch contends with proj, reject.
+- Remote code clean at 0a2dfd1 (adapt_policy t2t4 accepted as small best opt499/501: launch -28..-34us/80-block, 355 IDs exact; ~930 tok/s real). All major kernel redesign attempts exhausted; 1000 tok/s not reached.
