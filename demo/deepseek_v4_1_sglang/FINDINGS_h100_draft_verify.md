@@ -1160,3 +1160,12 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt421 (redesign27 patch01+02 `DSV41_GEMM_TILE_X64="5120:128"`, r292): golden exact 229 prefix, 4.7519 / 921.3 / tv4.6092 -> within noise (no confirmed gain), not adopted.
 - Agent-only outcomes: xlayer27 draft-tail gate premise refuted by opt416 (early overlap net positive); numerics27 N1 e4m3->fp16 helper expansion not implemented (SMEM requires SMAX4->2, net 0..-60us, high risk); sparsity27 rebalance premise refuted (cost is per staged half, not present blocks); lesswork27 compressor feature split not bit-exact possible; host27 reset early v2 no gain; kv27 01_sa_pg_smem.patch untested (-2..-4us); moe-cosched27 P1 already enabled in run_env.sh, P2 next-MoE L2 prefetch needs harness wiring.
 - Remote clean at 4a2c127; best remains opt374/375 4.744-4.749 ms / 922-923 tok/s, 80-block 355 golden IDs exact.
+
+### Round 30 addendum: opt422-423 + profiling (nsys OK, ncu blocked)
+
+- opt422 (kv27 `01_sa_pg_smem.patch`, -2..-4us candidate): golden exact 229 prefix, 4.7477 ms / 922.9 / tv4.6109 -> within noise vs opt374/375, not adopted.
+- opt423 (attn-moe-cosched27 `02_attn_next_moe_l2_prefetch_wired.patch` v2, DSV41_ATTN_NEXT_MOE_PREFETCH=1, fresh r294): died at startup `static_host: pf.0: expected t:<a given tensor> <bytes>`; v3 `03_attn_next_moe_l2_prefetch_given.patch` (md5 c5beaf6da3153d186c47f36f00613516) injects listed names into gpu_tensors. Not tested: shares modules (DSV41_SHARE_MODULES=1) and its build-order queue is documented incompatible with shared/deferred attention builds; expected gain low (9.3 MB must survive 33-55 MB attn stream in 60 MB L2), and risk of fresh-cache compile.
+- Profiling of committed stack 4a2c127:
+  - nsys OK: `/home/zhiyuan.xu/h100run/nsys_opt424.nsys-rep` -> `nsys_opt424.sqlite` (local copy /Users/saboxu/Downloads/ds41_headwork/nsys_opt424.sqlite), 24 steady blocks x 8 ranks, 21872 kernels (16704 layer_kernel, 960 mk_tile_fused_bf16_i8 etc.).
+  - ncu 2025.2.1 on this static megakernel is blocked by CUDA-graph + PDL + symmetric-memory replay: kernel replay dies backing up device memory (UnknownError); application replay hangs; range replay with all devices hits DistStoreError symmetric-memory wait timeout, and single-device (`--devices 0`) range replay (opt425-434, including NVTX `e2e_timed/` + launch-count 1) hangs at warmup/plan without writing a report. No valid ncu report. Profile-driven agent work relies on nsys + SASS/code analysis.
+- Remote tracked tree restored clean at c8021e1 (code 4a2c127), GPU idle.
