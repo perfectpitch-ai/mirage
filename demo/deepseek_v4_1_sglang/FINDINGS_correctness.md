@@ -30175,3 +30175,17 @@ block median 3.7498 vs 3.7637 ms, verify 3.2706 vs 3.2858 ms, p90 3.8018 vs
 (`e2e40_fmlalink_ce_54rws.uo50oC`) passed 80/80 all-rank blocks.
 Old-board reference was 1129.7104 tok/s; recovered context/board uses the new
 fixture `runs/e2e40_spanbase_newboard/spec_blocks.json` (measure tokens 410).
+
+
+### 13.ar.691 MoE single ticket claim (SWIGLU_SINGLE_TICKET=1), B-only 1131.43 tok/s
+
+Default-on one-ticket W13/W2 claim in `swiglu_moe_experts.cuh` on top of
+13.ar.690: one relaxed atomic on W2NEXT dispenses the plan's first-stage and
+second-stage entries in order [0, nentries); same entries, bytes, arithmetic
+and reset count. Full gate on recovered context: 560 IDs == serial prefix,
+130 blocks, 424/650 accepted, 8425/8425 dumps byte-identical. B-only on empty
+recovered board: 1131.4312 tok/s, block 3.746334 ms, verify 3.267185 ms,
+p90 3.788160 ms, vs router baseline 1129.7407 tok/s, block 3.749755 ms,
+verify 3.270599 ms, p90 3.801837 ms: +1.69 tok/s (+0.15%). Strict80 not run
+per the every-5-positive-improvements policy; the prior strict80 for 13.ar.690
+covered the same board/context.

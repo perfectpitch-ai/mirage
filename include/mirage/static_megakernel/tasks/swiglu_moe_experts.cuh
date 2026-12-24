@@ -145,6 +145,16 @@
 #error "SWIGLU_STAGE2_TICKET=1 needs SWIGLU_EXPERT_TWO_RANGE=1 (the W2 entries are a range of their own only with it)"
 #endif
 
+#ifndef SWIGLU_SINGLE_TICKET
+// One ticket word (W2NEXT) dispenses both first-stage W13 entries and
+// second-stage W2 entries in plan order [0, nentries). Default off; requires
+// SWIGLU_STAGE1_SPREAD=1 and SWIGLU_STAGE2_TICKET=1. Same entries/work.
+#define SWIGLU_SINGLE_TICKET 1
+#endif
+#if SWIGLU_SINGLE_TICKET && !(SWIGLU_STAGE1_SPREAD && SWIGLU_STAGE2_TICKET)
+#error "SWIGLU_SINGLE_TICKET=1 needs SWIGLU_STAGE1_SPREAD=1 and SWIGLU_STAGE2_TICKET=1"
+#endif
+
 #ifndef SWIGLU_W_L2_PREFETCH
 // (expert L2 prefetch) default OFF. 1: the epilogue warps (2..5), when a queue entry reaches them, ask L2 to fetch the
 // weight boxes (and their scale chunks) of the entry's stages that the loaders do not arm at once: a first-stage item's
@@ -1338,7 +1348,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         w2q7[qpos][2] = e.b;
         mbar_arrive(rt.qfull7_0 + 8 * qpos);
       };
-#if SWIGLU_STAGE2_TICKET
+#if SWIGLU_STAGE2_TICKET && !SWIGLU_SINGLE_TICKET
       // (stage2_ticket) the next second-stage entry of the plan's order [n13, nentries), one claim a CTA ready to serve
       // one; none left (or a CTA that serves nothing): QE_END. The claim is this thread's (warp 0 lane 0), a relaxed
       // atomic on the node's W2NEXT + 1 word. A launch makes n_w2 + ncta_s claims; the last one returns n_w2 + ncta_s - 1
@@ -1362,6 +1372,26 @@ __device__ __forceinline__ void run_dynamic(G const &g,
       };
 #endif
 #if SWIGLU_STAGE1_SPREAD
+#if SWIGLU_SINGLE_TICKET
+      // One ticket for the whole plan order [0, nentries): the W13 entries
+      // precede the W2 entries, and each CTA serves its claims in order.
+      bool open = served;
+      auto take = [&](QueueEntry &o) {
+        if (open) {
+          int const i = (int)atom_inc_lane0(g.cnt + RES::W2NEXT);
+          if (i == nentries + ncta_s - 1) {
+            atomicExch(g.cnt + RES::W2NEXT, 0u);
+          }
+          if (i < nentries) {
+            entry_of(i, o);
+            return;
+          }
+          open = false;
+        }
+        o.kind = QE_END;
+        o.a = o.b = 0;
+      };
+#else
       // (stage1_spread) a first-stage item while a claim still returns one, otherwise this CTA's second-stage range
       // [idx2_lo, idx2_hi). The claim is warp 0 lane 0's (this thread), a relaxed atomic on the node's W2NEXT word.
       int idx2 = idx2_lo;
@@ -1393,6 +1423,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         }
 #endif
       };
+#endif
 #elif SWIGLU_EXPERT_TWO_RANGE
 #if SWIGLU_STAGE2_TICKET
       int idx = idx_lo; // this CTA's W13 entries [idx_lo, idx_hi) up to n13, then second-stage entries from the ticket
