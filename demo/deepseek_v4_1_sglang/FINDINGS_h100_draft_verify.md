@@ -1242,3 +1242,22 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt469 (`HT=2` -> `-DSA_HEAD_TASK=2`, fresh r306, 80 blocks): emitted 365 tokens (golden differs) and 6.73 ms/block (much slower); SA_SWAPAB requires HL=4, MMA tile remains M=16, splitting only duplicates K staging and loses overlap -> rejected. sparse-split-next report confirms HT=2/1 negative; only COMPRESSED64 NS=10 theoretical 40-70us with large redesign.
 - opt470 (rows32-next `01_fp8_rows32.patch`, DSV41_FP8_ROWS32_NAMES=wo_a_part, fresh r307, 80 blocks): ran bit-exact 355 IDs but 4.8889 ms mean / steady4.9066 / 895.7 tok/s (+158us slower vs opt437). Rows32 halves per-task weight but doubles stages/tasks and likely issue/overhead dominates (32-row tile uses half of MMA tile/epilogue ineff); rejected/reverted. rows32 for wkv/wq_b/wq_a likely worse; stop rows32.
 - Remote tracked tree clean at 6787ea9 (code a810c30). Markov persistent/draft-PDL agent hit API error; uncompleted. Best remains opt437 4.7303/925.72 (opt459 t2t4 4.7262/926.28 small unconfirmed).
+
+### Round 40 addendum: major-redesign batch opt471-493 (all neutral/rejected)
+
+- opt474 (adapt t2t4 + GEMM_X64 repeat): 4.7315ms/925.03, 355 IDs exact; opt471 4.7085 was jitter (3 runs 4.7085/4.7412/4.7315) -> no confirmed gain.
+- opt473 (persistent Markov seq, DSV41_MARKOV_SEQ=1): 355 exact, mean4.767/steady4.7794 -> neutral/slower, rejected.
+- opt475 (proj persistent grid, 05_proj_persistent.patch): 355 exact, mean4.819/steady4.8565 -> +90us slower, rejected.
+- opt476 (qkv fusion v3): 355 exact, 4.7483/steary4.7968 -> still +18us slower (confirm v2 result), rejected.
+- opt477 (TAIL_PREFETCH l0a,l0m MB24 + SKIP_E3_EV=1 env): 355 exact, 4.7536/steady4.7853 -> slower, reject.
+- opt478 (draft front L2 prefetch MB16): 355 exact, 4.7326/steady4.7764 -> neutral, reject.
+- opt479/485/486 (SA_WIN64 split HL=8 NS=10): compile fixes; final opt486 golden FAIL (373 IDs) and 5.0397ms/+309us -> reject.
+- opt480 (L39 head exp ACC_WAIT_SLEEP_NS=64): 355 exact, 4.7392/steady4.7829 -> slower, reject.
+- opt481 (SA dry variants=reuse): emitted 369 IDs (golden diff) & 4.94ms -> reject.
+- opt482? killed; opt483 (DHCP_LOOP=1 + HC_EPI_EARLY=0): 355 exact but 4.8393/steady4.8658 (+109us) -> reject.
+- opt484 (remove FP8_WEIGHT_L2_PREFETCH=0 -> revive FP8_PREFETCH_LATE=2): 355 exact, 4.7932/steady4.8173 (+63us) -> reject.
+- opt487/488 (EG_PRELOAD=1, guard fixed): 355 exact, mean4.7486/steady4.7723 (-4.5us median, worse mean) -> no confirmed gain, reject.
+- opt489 (indexer warp_match + compressor pair shm): 355 exact but 5.0243/steady5.0289 (+294us) -> reject.
+- opt490/491 (major-attn front_fullsm rows64 wq_a+b full 132-SM front, cap25/4.5): 355 exact but 4.9664/4.7661 slower (+236/+36us) -> reject; sparse prologue exposure + rows64 wq_a cost; abort fullsm.
+- opt492/493 (major-moe R1a gate32+topk split / gate32 alone): 355 exact but 4.7642 / 4.7855 slower (+34/+55us) -> reject; 32-row gate kernel / split overhead dominates; revert. Remote tree clean at 97a5174.
+- All major kernel redesign directions attempted so far (rows32/64, front_on_sa, fullsm, sparse split/dry, qkv fusion, proj/persistent/shard, L39 overlap, MoE gate split, persistent Markov, FP8 late prefetch, DHCP loop) either slower or golden-broken; no new confirmed gain over opt437 4.7303/925.72.
