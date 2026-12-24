@@ -1038,21 +1038,29 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     eg_mode = os.environ.get("DSV41_EG_PLACE", "front")
     eg_wob = eg_mode == "wob"
     egq = [tk for tk in egt if names[tk[0]] == "eg_q"]   # (act_quant of the n-gram rows: always early)
-    if eg_mode == "sparse" and egt and m == n and n >= 32:
+    if eg_mode in ("sparse", "hybrid") and egt and m == n and n >= 32:
         # (DSV41_EG_PLACE=sparse) Engram's kv chain reads only graph tensors (eg_emb, the wkv weights): run it at
         # the head of the sparse_attn SMs, whose task polls wq_b until ~15 us, instead of behind the before-tasks
         # of SMs m.. where it sat between wq_b and wo_a / wo_b / hc_coef on the critical path (~26 us on reuse
         # layers). eg_kv (the sends) goes behind sparse_attn on the first SMs: the MoE gate reads it only after the
         # next kernel's post, so it is hidden under the rest of this kernel. Same tasks, same arithmetic.
+        # (DSV41_EG_PLACE=hybrid) At most ONE Engram task per sparse SM before sparse_attn; the leftover eg_part
+        # tiles and the sends are appended after the after-chain (block below), so no sparse SM carries two 14 us
+        # eg_part tiles (sparse's round robin puts 2 on 21 SMs, leaving ~7 us exposed on L13).
         egk = [tk for tk in egt if names[tk[0]] == "eg_kv"]
         egb = [tk for tk in egt if names[tk[0]] != "eg_kv"]
         front = [[] for _ in range(n)]
-        for i, tk in enumerate(egb):   # node order on each SM: act_quant first, then the GEMM
-            front[i % n].append(tk)
+        if eg_mode == "hybrid":
+            for i, tk in enumerate(egb[:n]):
+                front[i].append(tk)
+        else:
+            for i, tk in enumerate(egb):   # node order on each SM: act_quant first, then the GEMM
+                front[i % n].append(tk)
         for sm in range(n):
             lists[sm] = front[sm] + lists[sm]
-        for i, tk in enumerate(egk):
-            lists[i % n].append(tk)
+        if eg_mode == "sparse":
+            for i, tk in enumerate(egk):
+                lists[i % n].append(tk)
     else:
         for i, tk in enumerate(egq if eg_wob else egt):
             lists[m + i % (sms - m)].append(tk)
@@ -1194,6 +1202,19 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
                 # behind it waits for that hold. TOPK_SM_EXCL keeps the nodes after sparse_attn off its SMs: measured,
                 # L20s last gemm_tile was queued behind it and set the layer span at topk_end + 5 us.
                 lists[a_off + (i % a_mod)].append(tk)
+    if egt and eg_mode == "hybrid" and m == n and n >= 32:
+        # (DSV41_EG_PLACE=hybrid) leftover eg_part tiles: append behind the whole after-chain on the lightest
+        # non-sparse SM lists; eg_kv (sends) after the after-chain of the sparse SMs (the MoE gate reads them
+        # only after the next kernel's post). Same tasks, same arithmetic; no dependency changes.
+        egk = [tk for tk in egt if names[tk[0]] == "eg_kv"]
+        egb = [tk for tk in egt if names[tk[0]] != "eg_kv"]
+        over = egb[n:]
+        if over:
+            pool = sorted(range(n, sms), key=lambda x: (len(lists[x]), x))
+            for i, tk in enumerate(over):
+                lists[pool[i % len(pool)]].append(tk)
+        for i, tk in enumerate(egk):
+            lists[i % n].append(tk)
     if egt and eg_wob:
         wob = next(idx for idx, name in names.items() if idx in publishers or name == "wo_b_part")
         cand = [sm for sm in range(m, sms) if any(t[0] == wob for t in lists[sm])]
