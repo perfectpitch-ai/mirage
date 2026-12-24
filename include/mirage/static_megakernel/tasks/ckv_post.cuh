@@ -58,7 +58,7 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
   // warp 0, a group completed (its row in the cache: none past the cache)
   if (threadIdx.x < 32 && (p + 1) % R == 0 && p / R < CAP) {
     bool const rope = c >= D - RD;
-#ifdef I1B_FQ
+#if I1B_FQ
     // I1b (11-19): only prefetches into L1 here (no registers across the
     // wait: these 16 floats spilled), the loads where the pairs are used
     if (rope) { // the lane's 8 RoPE pairs at the group's first position
@@ -101,7 +101,7 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
     }
     IWS_AT(4, threadIdx.x == 0);
     if (rope) {
-#ifdef I1B_FQ
+#if I1B_FQ
       float4 fq[4];
       {
         float4 const *f = reinterpret_cast<float4 const *>(

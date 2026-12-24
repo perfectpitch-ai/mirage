@@ -53,7 +53,7 @@ __device__ __forceinline__ void indexer_q_task(float const *part,
   size_t const col = (size_t)(i >> 3) * HD + c;
   bool const rope = c >= HD - RD;
   // the thread's 8 RoPE pairs first: the load overlaps the wait for wq_b
-#ifdef I1B_FQ
+#if I1B_FQ
   // I1b (11-19): only prefetches into L1 here (no registers across the wait:
   // these 16 floats spilled), the loads where the pairs are used
   if (rope) {
@@ -128,7 +128,7 @@ __device__ __forceinline__ void indexer_q_task(float const *part,
     x[j] = bf16r(x[j]); // wq_b's output
   }
   if (rope) {
-#ifdef I1B_FQ
+#if I1B_FQ
     float4 fq[4];
     {
       float4 const *f = reinterpret_cast<float4 const *>(

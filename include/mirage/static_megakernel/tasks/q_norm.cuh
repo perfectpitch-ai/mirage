@@ -44,7 +44,7 @@ __device__ __forceinline__ bool
   uint4 xp = {};
 #endif
   if (on) {
-#ifdef I1B_FQ
+#if I1B_FQ
     // I1b (11-19): gamma into L1 now (a prefetch holds no registers: these 4
     // spilled across the wait and the barrier in kv_post), loaded after the
     // barrier; the same values
@@ -93,7 +93,7 @@ __device__ __forceinline__ bool
     }
     float const r =
         rsqrtf(__fadd_rn(__fmul_rn(tot, 1.0f / K), __int_as_float(EPS_BITS)));
-#ifdef I1B_FQ
+#if I1B_FQ
     gb = *reinterpret_cast<uint4 const *>(gamma + c);
 #endif
     __nv_bfloat162 const *g2 = reinterpret_cast<__nv_bfloat162 const *>(&gb);

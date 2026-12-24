@@ -29,6 +29,11 @@
     "core.cuh: the generated layer defines STATIC_EXCHANGE_SET, STATIC_EXCHANGE_HELLO, STATIC_EXCHANGE_OFFSETS, STATIC_EXCHANGE_BYTES"
 #endif
 
+#ifndef I1B_FQ
+// (13.ar.688) default on: RoPE/gamma L1 prefetch instead of holding fp32 regs across waits
+#define I1B_FQ 1
+#endif
+
 namespace static_mk {
 
 // exact bf16x2 <-> float2 bit helpers (hc_coef / hc_post_combine packed paths)

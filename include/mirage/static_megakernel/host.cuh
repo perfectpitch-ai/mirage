@@ -230,8 +230,11 @@ static void map_act8_kt(CUtensorMap *m,
                         uint64_t Kb,
                         uint64_t rows,
                         uint32_t nkt,
-                        uint32_t box_rows = (uint32_t)TW) {
-  cuuint64_t gd[3] = {128, rows, Kb / 128};
+                        uint32_t box_rows = (uint32_t)TW,
+                        uint64_t valid_rows = 0,
+                        uint64_t valid_ktiles = 0) {
+  cuuint64_t gd[3] = {128, valid_rows ? valid_rows : rows,
+                      valid_ktiles ? valid_ktiles : Kb / 128};
   cuuint64_t gs[2] = {Kb, 128};
   cuuint32_t bd[3] = {128, box_rows, nkt}, es[3] = {1, 1, 1};
   MKS_CU(cuTensorMapEncodeTiled(m,
@@ -585,6 +588,8 @@ static void build_map(Maps &maps,
     map_act8_kt(&maps.m[i], p, u(2), u(3), (uint32_t)u(4));
   } else if (kind == "w8kt" && m.size() == 5) {
     map_act8_kt(&maps.m[i], p, u(2), u(3), (uint32_t)u(4), 128);
+  } else if (kind == "w8kt" && m.size() == 7) {
+    map_act8_kt(&maps.m[i], p, u(2), u(3), (uint32_t)u(4), 128, u(5), u(6));
   } else {
     fprintf(stderr,
             "static_host: map.%d: bad declaration (%s, %zu fields)\n",

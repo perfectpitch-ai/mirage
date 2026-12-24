@@ -789,6 +789,7 @@ class StaticMegakernel(PersistentKernel):
         warp_mxfp8: bool = False, # B=1 wo_b: fragment-packed weight, register MMA, same mailbox
         swiglu_limit: float = None,  # B=1 shared down: fuse clamped SwiGLU and MXFP8 from split gate/up
         producer_quant: bool = False,  # native wo_a: last split owns BF16 -> MXFP8
+        weight_valid_k: int = None,  # w8kt map global K bytes when fewer than K (stored columns after are zeros)
     ):
         """Task (x, y) = weight rows [128 x, 128 x + 128) times K part y: DeepSeek-V4.1's fp8_gemm (e4m3 x e4m3, a weight scale per
         32 x 32 block and an activation scale per token and 32 columns, applied by the MMA; fp32 accumulation). Default grid: K in
@@ -855,6 +856,8 @@ class StaticMegakernel(PersistentKernel):
                      output=(output, uint8 if producer_quant else bfloat16 if publish and output.dtype != float32 else int64 if combine == "add" else float32))
         assert N % 128 == 0 and K % 256 == 0 and K >= 512, "128-row tasks; K in stages of 2 tiles of 128, at least 2 per task"
         assert groups >= 1 and N % (128 * groups) == 0, "groups of whole 128-row blocks"
+        assert weight_valid_k is None or (weight_valid_k % 128 == 0 and 0 < weight_valid_k <= K), \
+            f"gemm_fp8_tile_layer: weight_valid_k {weight_valid_k} not a whole 128-byte tile count in 1 .. {K}"
         assert weight_scales.num_dims == 3 and (weight_scales.dim(0), weight_scales.dim(1), weight_scales.dim(2)) == \
             (N // 128, K // 128, SF_CHUNK)
         # the same output layout; the width: act_quant's and q_norm's params[0], sparse_attn's H D (tasks/gemm_fp8_tile.cuh);
@@ -901,7 +904,11 @@ class StaticMegakernel(PersistentKernel):
             # Graph dimensions stay logical; the device reads fragment-packed weight bytes.
             map_slots = []
         else:
-            map_slots = [self._map("w8kt", ("t", weight), (K, N, 2)), self._map("sf", ("t", weight_scales), ((N // 128) * (K // 128), 2))]
+            if weight_valid_k is None:
+                wmap = self._map("w8kt", ("t", weight), (K, N, 2))
+            else:
+                wmap = self._map("w8kt", ("t", weight), (K, N, 2, N, int(weight_valid_k) // 128))
+            map_slots = [wmap, self._map("sf", ("t", weight_scales), ((N // 128) * (K // 128), 2))]
             if not fused:
                 map_slots += [self._map("act8kt", ("t", input), (KA, T, 2)), self._map("sf", ("b", p.info["buf"], T * KA), (KA // 128, 2))]
         # the scales: grid x cuts their row blocks; grid y not (its unit of 256 columns does not cut K / 128 chunks), and as a

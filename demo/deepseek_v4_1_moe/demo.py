@@ -126,7 +126,8 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
         mpk.act_quant_layer(input=sgu_part, output=hs, swiglu_limit=SWIGLU_LIMIT)
     sd_part = nt((T, HID), float32, "sd_part")
     mpk.gemm_fp8_tile_layer(input=hs, weight=a("sd_weight"), weight_scales=a("sd_scales"), output=sd_part,
-                           swiglu_limit=SWIGLU_LIMIT if shared_fold else None)
+                           swiglu_limit=SWIGLU_LIMIT if shared_fold else None,
+                           weight_valid_k=384 if w["sd_weight"].shape[1] == 512 else None)
     routed = nt((T * K_, HID), float32, "routed_rows")
     mpk.swiglu_moe_experts_layer(x_q=x_q, pairs=pairs, w13=a("w13"), w13_scales=a("w13_scales"), w2=a("w2"),
                                  w2_scales=a("w2_scales"), output=routed, swiglu_limit=SWIGLU_LIMIT,

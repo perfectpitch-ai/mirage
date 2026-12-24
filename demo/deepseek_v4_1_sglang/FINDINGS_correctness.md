@@ -30111,3 +30111,29 @@ Strict80 countdown now 4 (1st positive after 13.ar.685 strict80).
 **Timing (B-only, qualified strict run, no A).** Previous default (3189f0f / 13.ar.686): two-run avg 1107.69 tok/s, block 3.8194 ms, verify 3.3397 ms, p90 3.8655 ms (runs 1106.29/1109.10 tok/s). Candidate: 1113.888454653983 tok/s, block 3.807506014709361 ms, verify 3.327438491396606 ms, draft 0.19295899255666882 ms, p90 3.8468279817607254 ms. Block -11.9 us, verify -12.3 us, p90 -18.7 us, tok +6.20 vs two-run avg (+5.5 avg).
 
 **Verdict: positive (default on; TR_SCORE2).**
+
+### 13.ar.688 I1B_FQ RoPE/gamma L1-prefetch default + shared-down sd384 TMA trim, B-only 1125.9528695086974 tok/s
+
+**What changed (default on since 13.ar.688; bit-exact).**
+- `include/mirage/static_megakernel/core.cuh`: `I1B_FQ` defaults to 1 (can opt out with
+  `-DI1B_FQ=0`); kv_post/ckv_post/q_norm/indexer_q/index_k_post `#ifdef I1B_FQ` checks become
+  `#if I1B_FQ`. RoPE/gamma values are prefetched into L1 and loaded at use instead of being held
+  in fp32 registers across waits/barriers; same values, same arithmetic and order.
+- `host.cuh` / `static_megakernel.py` / `demo/deepseek_v4_1_moe/demo.py`: `gemm_fp8_tile_layer`
+  gains `weight_valid_k`; `map_act8_kt` gains optional `valid_rows`/`valid_ktiles` (w8kt map
+  7-field form) and the shared-down `sd` call uses `weight_valid_k=384` when TP8
+  `sd_weight` has K=512. Columns 384..511 are stored zero bytes; TMA OOB zero-fill reads the
+  same values. (sd384 alone was neutral/slightly positive verify: 1113.77 tok/s, block 3.8096 ms,
+  verify 3.3226 ms, p90 3.8453 ms vs baseline 1113.89 / 3.8075 / 3.3274 / 3.8468.)
+
+**Pending negatives/neutral recorded since 13.ar.687 (all reverted / not committed):**
+- hc_post_combine/hc_coef/hc_pre bf16x2 packed rewrite: two clean strict B-only runs 1113.45 / 1113.82 tok/s, block 3.7997 / 3.8042 ms, verify 3.3250 / 3.3246 ms, p90 3.8539 / 3.8512 ms vs default 089163f 1113.89 / 3.8075 / 3.3274 / 3.8468: block/verify slightly better but tok/p90 no gain; 560 IDs/424 accepted/8425 dumps identical; neutral/mixed, reverted.
+- MoE gi ring regs (issue_job/issue_job_warp/issue_w2_job/issue_w13_ordered counter by value + gi local): 1112.81 tok/s, block 3.8031 ms, verify 3.3297 ms, p90 3.8582 ms vs default: block -4.4 us but verify +2.3 us/p90 +11.3 us, tok -1.08; mixed, reverted.
+- combined_idxss = indexer_q split8 + sum_store prepoll: two runs 1114.80 / 1113.46 tok/s, block 3.8008 / 3.7998 ms, verify 3.3236 / 3.3232 ms, p90 3.8520 / 3.8527 ms vs default: avg tok +0.24, block -7.2 us, verify -4.0 us, p90 +5.5 us; 560/424/8425 identical; neutral/mixed, reverted.
+- high_roi_bundle with DSV41_TP_SHARD=all + I1B_FQ + I1_BF16 + sd384: correctness failed at block 2 tie flip 9359 vs 12947 (both 28.0). Removing TP_SHARD=all still failed (both 27.875), isolating I1_BF16 as the source; I1_BF16 not enabled and TP_SHARD=all remains unverified on full/reindex layers.
+
+**Correctness.** Run `runs/e2e40_fmlalink_h7xqt99v.ktJ0cE` (I1B_FQ=1 + sd384 patch): 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650; 8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0. Qualification rc=0, neighbour/nvml events 0, source stable.
+
+**Timing (B-only, qualified strict run, no A).** Previous default (089163f / 13.ar.687): 1113.888454653983 tok/s, block 3.807506014709361 ms, verify 3.327438491396606 ms, draft 0.19295899255666882 ms, p90 3.8468279817607254 ms. Candidate: 1125.9528695086974 tok/s, block 3.7660985108232126 ms, verify 3.2882795203477144 ms, draft 0.18982100300490856 ms, p90 3.8035839970689267 ms. Block -41.4 us, verify -39.2 us, p90 -43.2 us, tok +12.06 (+1.08%). Strict80 countdown now 2.
+
+**Verdict: positive (default on; I1B_FQ + sd384).**

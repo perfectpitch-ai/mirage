@@ -91,7 +91,7 @@ __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
 #endif
   bool const rope = c >= D - RD && c < D;
   // the thread's 4 RoPE pairs first: the load overlaps the wait for wkv
-#ifdef I1B_FQ
+#if I1B_FQ
   // I1b (11-19): only prefetches into L1 here (they hold no registers: these 8
   // floats spilled across the wait for wkv), the loads where the pairs are
   // used; the same values
@@ -113,7 +113,7 @@ __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
   float y[8]; // kv
   if (rms_norm_parts8<D, P, EPS_BITS>(part, gamma, t, y, false STAGE_STAMP_ARG(nullptr) WS_ARG(__ws))) {
     if (rope) {
-#ifdef I1B_FQ
+#if I1B_FQ
       float4 fq[2];
       {
         float4 const *f = reinterpret_cast<float4 const *>(
