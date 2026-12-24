@@ -38,6 +38,16 @@
 #pragma once
 #include "../core.cuh"
 
+#ifndef TR_SCORE2
+// (13.ar.687) experimental bit-exact router score mapping: for NE/2 <= 256, two experts per
+// thread (float2 loads) instead of four (float4), halving each thread's serial score chain.
+#define TR_SCORE2 1
+#endif
+__device__ __forceinline__ float2 tr_ldf2_relaxed(float const *p) {
+  float x, y;
+  asm volatile("ld.relaxed.gpu.global.v2.f32 {%0, %1}, [%2];" : "=f"(x), "=f"(y) : "l"(p));
+  return make_float2(x, y);
+}
 namespace static_mk {
 
 #ifndef DSV41_DRAFT_TOPK_NE128
@@ -278,7 +288,65 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
         key_s[e] = ((unsigned long long)u << 32) |
                    (unsigned long long)(0xFFFFFFFFu - (uint32_t)e);
       }
-    } else if (threadIdx.x < NE / 4) {
+    } else if ((TR_SCORE2 && (NE / 2 <= 256)) ? (threadIdx.x < NE / 2) : false) {
+      // (13.ar.687) TR_SCORE2: two experts per thread, float2 loads; same per-expert
+      // NSPLIT addition order, bias add, score and key mapping (bit-exact).
+      float acc[2] = {0.f, 0.f};
+      float lp[2][NSPLIT];
+#pragma unroll
+      for (int k = 0; k < 2; k++)
+#pragma unroll
+        for (int p_ = 0; p_ < NSPLIT; p_++) lp[k][p_] = 0.f;
+      if (real) {
+        bool all;
+        do {
+          float2 v[NSPLIT];
+#pragma unroll
+          for (int p_ = 0; p_ < NSPLIT; p_++) {
+            v[p_] = tr_ldf2_relaxed(lpart + ((size_t)p_ * T + t) * N + threadIdx.x * 2);
+          }
+          all = true;
+#pragma unroll
+          for (int p_ = 0; p_ < NSPLIT; p_++) {
+            all = all && validf(v[p_].x) && validf(v[p_].y);
+          }
+#pragma unroll
+          for (int p_ = 0; p_ < NSPLIT; p_++) {
+            lp[0][p_] = v[p_].x;
+            lp[1][p_] = v[p_].y;
+          }
+        } while (!all);
+      }
+#pragma unroll
+      for (int k = 0; k < 2; k++)
+#pragma unroll
+        for (int p_ = 0; p_ < NSPLIT; p_++) acc[k] += lp[k][p_];
+      float2 const b2 = *reinterpret_cast<float2 const *>(bias + threadIdx.x * 2);
+      float const bs[2] = {b2.x, b2.y};
+#pragma unroll
+      for (int k = 0; k < 2; k++) {
+        int const e = threadIdx.x * 2 + k;
+        float sg, biased;
+#if defined(DSV41_MEGA_PARITY_WIP) && DSV41_MEGA_PARITY_WIP
+        if constexpr (SCORE == 1) {
+          sg = mega_text_gate::score(acc[k]);
+          biased = mega_text_gate::rank_score(sg, bs[k]);
+        } else
+#endif
+        {
+          if constexpr (SCORE == 0) {
+            sg = 1.0f / (1.0f + __expf(-acc[k]));
+          } else {
+            sg = sqrtf(acc[k] > 20.0f ? acc[k] : log1pf(expf(acc[k])));
+          }
+          biased = sg + bs[k];
+        }
+        sc_s[e] = sg;
+        uint32_t u = __float_as_uint(biased);
+        u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+        key_s[e] = ((unsigned long long)u << 32) | (unsigned long long)(0xFFFFFFFFu - (uint32_t)e);
+      }
+    } else if ((!TR_SCORE2 || (NE / 2 > 256)) && threadIdx.x < NE / 4) {
       float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
       float4 lp[NSPLIT];
 #pragma unroll

@@ -30090,3 +30090,24 @@ tok +4.00). Second B run because the first gap was small; both confirm the direc
 Strict80 countdown now 4 (1st positive after 13.ar.685 strict80).
 
 **Verdict: positive (default on; W2 tail claim slots 4).**
+
+### 13.ar.687 topk_route TR_SCORE2 default, B-only 1113.888454653983 tok/s
+
+**What changed (default on since 13.ar.687; bit-exact).**
+- `include/mirage/static_megakernel/tasks/topk_route.cuh`: `TR_SCORE2` default 0 -> 1. For `NE/2 <= 256`
+  (main MoE NE=384, 192 threads), each thread forms two experts (float2 relaxed loads) instead of
+  four (float4), halving the per-thread serial score chain while keeping each expert's NSPLIT partial
+  addition order, bias add, sqrt(softplus) score and key mapping identical. Draft NE=128 branch is
+  unchanged. Adds `tr_ldf2_relaxed` under the macro; no other behavior changed.
+
+**Pending negatives/neutral recorded since 13.ar.686 (all reverted):**
+- #9 Engram L0/L13 hc_mix/hc_coef before eg_part/eg_kv (DSV41_ENGRAM_HC_FIRST=1): clean strict B-only 1107.56 tok/s (block 3.8199 ms, verify 3.3416 ms, draft 0.1921 ms, p90 3.8769 ms) vs default 3189f0f two-run avg 1107.69 / 3.8194 / 3.3397 / 3.8655: neutral/slightly worse (+1.9 us verify, +11.4 us p90); reverted.
+- #3 shared expert TMA trim sgu608 (DSV41_SGU_TRIM=1, weight_valid_rows=608 for sgu_weight): clean strict B-only 1108.30 tok/s (block 3.8302 ms, verify 3.3472 ms, draft 0.2055 ms, p90 3.8686 ms) vs default 3189f0f avg: neutral/slightly worse (+10.8/+7.5 us block/verify); reverted.
+- MoE P2 early W2 weight prefill (SWIGLU_W2_EARLY_PREFILL=1: prefetch later W2 tiles' weight/scale TMA while first tile waits CHQ): clean strict B-only 1108.00 tok/s (block 3.8275 ms, verify 3.3467 ms, draft 0.1937 ms, p90 3.8702 ms) vs default 3189f0f avg: neutral/slightly worse (+8.1/+7.0 us); reverted.
+- shared_fold_t6 (DSV41_MOE_MEGA_SHARED_FOLD=1 extended to T=6 main layers; removes hs_q node, folds SwiGLU+quant into shared-down): clean strict B-only 1108.87 tok/s (block 3.8229 ms, verify 3.3440 ms, draft 0.2069 ms, p90 3.8658 ms) vs default 3189f0f avg: neutral/slightly worse (+4.3 us verify); bit-exact (560 IDs, 424/650, 7785 common dumps identical, 640 hs_q dump files absent as expected); reverted.
+
+**Correctness.** Run `runs/e2e40_fmlalink_hcgjbjnl.wzDK3h`: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650; 8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0. Qualification: rc=0, neighbour events 0, nvml events 0, source stable.
+
+**Timing (B-only, qualified strict run, no A).** Previous default (3189f0f / 13.ar.686): two-run avg 1107.69 tok/s, block 3.8194 ms, verify 3.3397 ms, p90 3.8655 ms (runs 1106.29/1109.10 tok/s). Candidate: 1113.888454653983 tok/s, block 3.807506014709361 ms, verify 3.327438491396606 ms, draft 0.19295899255666882 ms, p90 3.8468279817607254 ms. Block -11.9 us, verify -12.3 us, p90 -18.7 us, tok +6.20 vs two-run avg (+5.5 avg).
+
+**Verdict: positive (default on; TR_SCORE2).**
