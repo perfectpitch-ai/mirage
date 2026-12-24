@@ -1144,3 +1144,19 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt408 (attn-draft-next26 `03_draft_scoped_qic.patch`, `DSV41_QIC_SCOPE=draft DSV41_STATIC_QUANT_IN_COMBINE=1 DSV41_DRAFT_QIC=1`, r286): 4.762 / 919.5 / tv4.6234, golden exact; within noise (no confirmed gain).
 - opt409 (attn-draft-next26 `04_writer_in_tail_attn0_pdl_front.patch`, `DSV41_PV_WRITER_IN_TAIL=1 DSV41_DRAFT_ATTN0_PDL_FRONT=1`, r287): 4.7667 / 918.1 / tv4.6224, golden exact; within noise, not adopted.
 - Attention agents: attn-bw-next26 (nt-outer token pack + topk streaming idea); attn-issue-next26 (sparse-gap plan + hcp hoist idea); attn-algo-next26 (mostly negative; adaptive overhead/chip); attn-draft-next26 (4 draft-attention patches, env WKV_PARTS=4 untested); attn-struct-next26 (page-major score, twolvl topk, HT8, WGMMA/WGMMA etc). No candidate improved committed 4a2c127. Remote tree clean at 4a2c127.
+
+### Round 29 addendum: 10-agent attention batch 2 results (opt410-421; no new improvement)
+
+- opt410 (host27 reset_early_exchange v1): CUDA illegal memory access at block2 (early fill racing live draft scratch); fixed v2.
+- opt411 (host27 `02_reset_early_exchange_v2.patch`, early = target exchange set only, ordered after previous draft tail event): golden exact 229 prefix but 4.7823 ms / 915.6 / tv4.6288 -> no confirmed gain, not adopted.
+- opt412 (xlayer27 `01_tail_no_early_launch.patch` v1): RuntimeError DSV41_RESET_SIDE_EARLY guard (switch one-sided); v2 fixed.
+- opt416 (xlayer27 `02_tail_no_early_v2.patch`, DSV41_SPEC_TAIL_NO_EARLY=1): golden exact 229 prefix, target_verify 4.364 but draft tail exposed draft_forward ~0.45ms, hostwall 4.9256 / 891.8 -> early-tail overlap is net positive; rejected.
+- opt413 (skew27 `01_host_spin_wait_and_cpu_pin.patch`, DSV41_HOST_SPIN_WAIT=1): golden exact, 4.7703 / 917.3 / tv4.610 -> no gain.
+- opt414 (same patch DSV41_CPU_PIN=1): golden exact, 4.7843 / 919.2 / tv4.6629 -> no gain.
+- opt415 (lesswork27 ckv_split v1): startup grid mismatch demo hand_grids; v2 fixed.
+- opt418 (lesswork27 `01_ckv_post_feature_split.patch` v2 -DCKV_SPLIT=8, r290): golden exact 229 prefix, 4.7953 / 913.0 / tv4.6546 -> slower ~40us, rejected.
+- opt417 (redesign27 N-split x64 patch01 only): grid mismatch hand_grids; patch02 fixed.
+- opt419/420 (env-only `DSV41_FP8_ROWS64_NAMES=...,wq_a_part`, r291): 4.7904 / 912.9 / tv4.5331 and repeat 4.7953 / 913.1 / tv4.656; golden exact, slower, rejected.
+- opt421 (redesign27 patch01+02 `DSV41_GEMM_TILE_X64="5120:128"`, r292): golden exact 229 prefix, 4.7519 / 921.3 / tv4.6092 -> within noise (no confirmed gain), not adopted.
+- Agent-only outcomes: xlayer27 draft-tail gate premise refuted by opt416 (early overlap net positive); numerics27 N1 e4m3->fp16 helper expansion not implemented (SMEM requires SMAX4->2, net 0..-60us, high risk); sparsity27 rebalance premise refuted (cost is per staged half, not present blocks); lesswork27 compressor feature split not bit-exact possible; host27 reset early v2 no gain; kv27 01_sa_pg_smem.patch untested (-2..-4us); moe-cosched27 P1 already enabled in run_env.sh, P2 next-MoE L2 prefetch needs harness wiring.
+- Remote clean at 4a2c127; best remains opt374/375 4.744-4.749 ms / 922-923 tok/s, 80-block 355 golden IDs exact.
