@@ -699,6 +699,11 @@ __device__ __forceinline__ char *rt_sm() {
 }
 
 // barrier addresses and init. Call from all 256 threads.
+#ifndef CTAPRO_HOIST
+// Hoist barrier bases into registers across cta_prologue's init loops; same
+// mbarriers, order and counts. Default off until measured and gated.
+#define CTAPRO_HOIST 1
+#endif
 __device__ __forceinline__ void cta_prologue(char *sm) {
   if (threadIdx.x == 0) {
     int b = 0;
@@ -708,6 +713,39 @@ __device__ __forceinline__ void cta_prologue(char *sm) {
       return a;
     };
     rt.smp = sm;
+#if CTAPRO_HOIST
+    uint32_t const full0 = take(SMAX), empty0 = take(SMAX);
+    uint32_t const acc_full0 = take(4), acc_empty0 = take(4);
+    uint32_t const misc0 = take(4);
+    uint32_t const qfull0 = take(W2QD), qempty0 = take(W2QD);
+    uint32_t const qfull7_0 = take(W2QD), qempty7_0 = take(W2QD);
+    rt.full0 = full0;
+    rt.empty0 = empty0;
+    rt.acc_full0 = acc_full0;
+    rt.acc_empty0 = acc_empty0;
+    rt.misc0 = misc0;
+    rt.qfull0 = qfull0;
+    rt.qempty0 = qempty0;
+    rt.qfull7_0 = qfull7_0;
+    rt.qempty7_0 = qempty7_0;
+    for (int s = 0; s < SMAX; s++) {
+      mbar_init(full0 + 8 * s, 1);
+      mbar_init(empty0 + 8 * s, 2);
+    }
+    for (int s = 0; s < 4; s++) {
+      mbar_init(acc_full0 + 8 * s, 2);
+      mbar_init(acc_empty0 + 8 * s, 128);
+    }
+    for (int s = 0; s < 4; s++) {
+      mbar_init(misc0 + 8 * s, 1);
+    }
+    for (int s = 0; s < W2QD; s++) {
+      mbar_init(qfull0 + 8 * s, 1);
+      mbar_init(qempty0 + 8 * s, 128);
+      mbar_init(qfull7_0 + 8 * s, 1);
+      mbar_init(qempty7_0 + 8 * s, 1);
+    }
+#else
     rt.full0 = take(SMAX);
     rt.empty0 = take(SMAX);
     rt.acc_full0 = take(4);
@@ -734,6 +772,7 @@ __device__ __forceinline__ void cta_prologue(char *sm) {
       mbar_init(rt.qfull7_0 + 8 * s, 1);
       mbar_init(rt.qempty7_0 + 8 * s, 1);
     }
+#endif
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
 }

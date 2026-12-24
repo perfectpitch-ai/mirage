@@ -30189,3 +30189,15 @@ p90 3.788160 ms, vs router baseline 1129.7407 tok/s, block 3.749755 ms,
 verify 3.270599 ms, p90 3.801837 ms: +1.69 tok/s (+0.15%). Strict80 not run
 per the every-5-positive-improvements policy; the prior strict80 for 13.ar.690
 covered the same board/context.
+
+
+### 13.ar.692 cta_prologue mbarrier base hoist (CTAPRO_HOIST=1), B-only 1132.41 tok/s
+
+Default-on register hoist of `rt` mbarrier bases across `cta_prologue`'s init
+loops in `runtime.cuh`; same mbarriers, order, counts and fence. Full gate:
+560 IDs == serial prefix, 130 blocks, 424/650 accepted, 8425/8425 dumps
+byte-identical. B-only on empty recovered board: 1132.4148 tok/s, block
+3.736619 ms, verify 3.263339 ms, p90 3.793588 ms, vs single-ticket baseline
+1131.4312 tok/s, block 3.746334 ms, verify 3.267185 ms, p90 3.788160 ms:
++0.98 tok/s (+0.09%), block -9.7 us, verify -3.8 us, p90 +5.4 us (mixed tail).
+Strict80 not repeated per every-5-positive policy.
