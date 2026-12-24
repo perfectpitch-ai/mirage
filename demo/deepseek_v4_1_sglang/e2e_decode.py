@@ -1065,14 +1065,35 @@ else:
         _ADAPT_THR, _ADAPT_THR_AUTO = float(_ADAPT_THR_RAW), False
     except ValueError:
         _ADAPT_THR, _ADAPT_THR_AUTO = _adapt_auto_threshold(_ADAPT_SCORE_MODE), True
+
+# (acceptancy-big28) default-off multi-level adaptive policy (DSV41_ADAPT_POLICY=t4|t2t4).
+# Calibrated on the 80-block opt320/opt437 confidence-head dump: every lowered-T block is lossless
+# (T=2 needs true correct_drafts <= 1; T=4 needs <= 3), otherwise T=6.  Requires runtime rows
+# (DSV41_ADAPT_RUNTIME_ROWS=1) and DSV41_ADAPT_SCORE=conf_mean03 (the policy uses conf_mean03 +
+# conf row 1 guard); legacy (unset / "legacy") keeps the exact single-threshold behaviour.
+_ADAPT_POLICY = (os.environ.get("DSV41_ADAPT_POLICY", "legacy") or "legacy").strip().lower()
+def _adapt_env_float(_name, _default):
+    try:
+        _v = float(os.environ.get(_name, str(_default)))
+        return _v if math.isfinite(_v) else _default
+    except Exception:
+        return _default
+_ADAPT_T2_THR = _adapt_env_float("DSV41_ADAPT_T2_THRESH", 0.85)
+_ADAPT_T2_C1_MAX = _adapt_env_float("DSV41_ADAPT_T2_C1_MAX", 0.80)
+_ADAPT_T4_THR = _adapt_env_float("DSV41_ADAPT_T4_THRESH", 0.90)
+_ADAPT_T4_C1_MAX = _adapt_env_float("DSV41_ADAPT_T4_C1_MAX", 1.20)
 _ADAPT = {
     "on": os.environ.get("DSV41_ADAPT_VERIFY", "0") == "1",
     "runtime": os.environ.get("DSV41_ADAPT_RUNTIME_ROWS", "0") == "1",   # patch 03: device runtime-rows dispatch
     "host_wait": False,                         # host-decided mode (patch 01) forces the draft-tail wait
     "t_low": 4,                                  # the variant verify row count (runtime rows / rows_variant(4))
-    "force": int(os.environ.get("DSV41_ADAPT_FORCE_T", "0") or 0),   # 0 auto, 4, 6 (A/B + bring-up)
+    "force": int(os.environ.get("DSV41_ADAPT_FORCE_T", "0") or 0),   # 0 auto, 4, 6 (2 with policy t2t4; A/B + bring-up)
     "score_mode": _ADAPT_SCORE_MODE,
     "thresh": _ADAPT_THR, "thresh_auto": _ADAPT_THR_AUTO,
+    "policy": _ADAPT_POLICY,
+    "policy_id": {"legacy": 0, "t4": 1, "t2t4": 2}.get(_ADAPT_POLICY, 0),
+    "t2_thr": _ADAPT_T2_THR, "t2_c1_max": _ADAPT_T2_C1_MAX,
+    "t4_thr": _ADAPT_T4_THR, "t4_c1_max": _ADAPT_T4_C1_MAX,
     "debug": os.environ.get("DSV41_ADAPT_DEBUG", "0") == "1",
     "check_decision": os.environ.get("DSV41_ADAPT_CHECK_DECISION", "0") == "1",
     "enabled": False, "pre_ok": False, "built": False, "G4": None,
@@ -1082,7 +1103,7 @@ _ADAPT = {
     "decision_obj": None,
     "vplans": None, "v_gen": 0, "aplan": None, "mplan": None, "p_cache": None, "mp_cache": None,
     "moe6_gen": None, "moe6_next_set": None, "plans_ready": False, "err": None,
-    "stats": {"n": 0, "t4": 0},
+    "stats": {"n": 0, "t4": 0, "t2": 0},
 }
 _ADAPT["pre_ok"] = bool(
     _ADAPT["on"] and int(T) == 6 and GRAPH and MHC
@@ -1123,7 +1144,11 @@ _ADAPT["pre_ok"] = bool(
     and os.environ.get("DSV41_E2E_VERIFY_GPU_EVENTS", "0") != "1"
     and os.environ.get("DSV41_E2E_TFORCE", "0") == "0"
     and float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0") or 0) == 0.0
-    and _ADAPT["force"] in (0, 4, 6)
+    and (_ADAPT["force"] in (0, 4, 6)
+         or (_ADAPT["force"] == 2 and _ADAPT["policy"] == "t2t4"))
+    and _ADAPT["policy"] in ("legacy", "t4", "t2t4")
+    and (_ADAPT["policy"] == "legacy" or _ADAPT["runtime"])
+    and (_ADAPT["policy"] == "legacy" or _ADAPT["score_mode"] == "conf_mean03")
     and _ADAPT["score_mode"] in ("conf3", "conf_min03", "conf_mean03")
 )
 if _ADAPT["on"] and _ADAPT["runtime"] and int(T) == 6:
@@ -1235,11 +1260,17 @@ class _AdaptScorer:
         self._force = 0
         self._t_high = int(T)
         self._t_low = int(_ADAPT.get("t_low", 4))
+        self._policy = 0
+        self._t2_thr = 0.85
+        self._t2_c1_max = 0.80
+        self._t4_thr = 0.90
+        self._t4_c1_max = 1.20
         from adapt_t_graph import launch_fused_scorer
         self._launch_fn = launch_fused_scorer
 
     def set_decision(self, rows_dev, cap_dev, t_host_ptr_t, thresh, force,
-                     t_high, t_low):
+                     t_high, t_low, policy=0, t2_thr=0.85, t2_c1_max=0.80,
+                     t4_thr=0.90, t4_c1_max=1.20):
         """(patch 04) fold the patch-03 threshold/force decision into the fused scorer launch."""
         if rows_dev is None or cap_dev is None or t_host_ptr_t is None:
             raise ValueError("fused decision needs rows_dev/cap_dev/t_host_ptr_t")
@@ -1250,6 +1281,11 @@ class _AdaptScorer:
         self._force = int(force)
         self._t_high = int(t_high)
         self._t_low = int(t_low)
+        self._policy = int(policy)
+        self._t2_thr = float(t2_thr)
+        self._t2_c1_max = float(t2_c1_max)
+        self._t4_thr = float(t4_thr)
+        self._t4_c1_max = float(t4_c1_max)
         self._decide = True
 
     def run(self):
@@ -1264,7 +1300,10 @@ class _AdaptScorer:
             decide=(1 if self._decide else 0),
             write_score_host=(1 if self.score_host_ptr_t is not None else 0),
             thresh=self._thr, force=self._force,
-            t_high=self._t_high, t_low=self._t_low)
+            t_high=self._t_high, t_low=self._t_low,
+            policy=self._policy,
+            t2_thr=self._t2_thr, t2_c1_max=self._t2_c1_max,
+            t4_thr=self._t4_thr, t4_c1_max=self._t4_c1_max)
         if self.score_host_ptr_t is None:
             self.pin_score.copy_(self.score_dev, non_blocking=True)
 
@@ -1466,7 +1505,10 @@ def _adapt_get_decision(_sc):
     fused = bool(_ADAPT.get("runtime", False))
     if fused:
         _sc.set_decision(_ADAPT["rows_dev"], _ADAPT["cap_dev"], _ADAPT["t_host_ptr_t"],
-                         _ADAPT["thresh"], _ADAPT["force"], int(T), int(_ADAPT["t_low"]))
+                         _ADAPT["thresh"], _ADAPT["force"], int(T), int(_ADAPT["t_low"]),
+                         policy=int(_ADAPT.get("policy_id", 0)),
+                         t2_thr=float(_ADAPT["t2_thr"]), t2_c1_max=float(_ADAPT["t2_c1_max"]),
+                         t4_thr=float(_ADAPT["t4_thr"]), t4_c1_max=float(_ADAPT["t4_c1_max"]))
     dec = DeviceDecision(_sc.score_dev, _ADAPT["rows_dev"], _ADAPT["cap_dev"],
                          _ADAPT["t_host_ptr_t"], _ADAPT["thresh"], _ADAPT["force"],
                          int(T), int(_ADAPT["t_low"]), fused=fused)
@@ -1487,13 +1529,18 @@ def _adapt_read_decision(_P=None):
             t = int(_ADAPT["rows_dev"].item())
     except Exception:
         t = int(T)
-    if t not in (int(_ADAPT["t_low"]), int(T)):
-        t = int(T)
+    _allowed = {int(_ADAPT["t_low"]), int(T)}
+    if _ADAPT.get("policy", "legacy") == "t2t4" or int(_ADAPT.get("force", 0) or 0) == 2:
+        _allowed.add(2)
+    if t not in _allowed:
+        t = int(T)   # golden-safe fallback: unknown / corrupt / non-finite decision -> T=6
     _ADAPT["t_cur"] = t
     _st = _ADAPT["stats"]
     _st["n"] = int(_st["n"]) + 1
     if t != int(T):
         _st["t4"] = int(_st["t4"]) + 1
+    if t == 2:
+        _st["t2"] = int(_st.get("t2", 0)) + 1
     if _ADAPT.get("check_decision", False):
         _all = [None] * WORLD
         dist.all_gather_object(_all, int(t), group=GROUP)
@@ -1507,10 +1554,15 @@ def _adapt_read_decision(_P=None):
                 _s = float(_sc.pin_score.numpy()[0])
         except Exception:
             pass
-        log("[adapt-t] P=%s score=%s thr=%+.4f%s -> T=%d (device%s)"
+        _pext = ""
+        if _ADAPT.get("policy", "legacy") != "legacy":
+            _pext = (" policy=%s t2(mean<=%.3f&c1<=%.3f) t4(mean<=%.3f&c1<=%.3f)"
+                     % (_ADAPT["policy"], float(_ADAPT["t2_thr"]), float(_ADAPT["t2_c1_max"]),
+                        float(_ADAPT["t4_thr"]), float(_ADAPT["t4_c1_max"])))
+        log("[adapt-t] P=%s score=%s thr=%+.4f%s -> T=%d (device%s%s)"
             % (_P, ("%.5f" % _s) if math.isfinite(_s) else str(_s), float(_ADAPT["thresh"]),
                " auto" if _ADAPT.get("thresh_auto", False) else "", t,
-               " force" if int(_ADAPT.get("force", 0) or 0) else ""))
+               " force" if int(_ADAPT.get("force", 0) or 0) else "", _pext))
     return t
 
 
@@ -1536,6 +1588,10 @@ def _adapt_activate():
             _rwhy = "rows_dev/cap_dev missing (T != 6?)"
         elif not math.isfinite(float(_ADAPT["thresh"])):
             _rwhy = "non-finite threshold"
+        elif (_ADAPT.get("policy", "legacy") != "legacy"
+              and not all(math.isfinite(float(_ADAPT[_k])) for _k in
+                          ("t2_thr", "t2_c1_max", "t4_thr", "t4_c1_max"))):
+            _rwhy = "non-finite policy threshold"
         if _rwhy is None:
             try:
                 from target_commit_gpu import alloc_mapped_pinned
@@ -1560,10 +1616,18 @@ def _adapt_activate():
             return
         _ADAPT["enabled"] = True
         if RANK == 0:
-            log("[adapt-t] ENABLED (runtime rows): verify T in {%d,%d} via fused scorer+decision kernel in the draft tail "
-                "(score %s, thr=%+.4f%s, force=%s); single T=6 verify graph, topk_route runtime rows; no host draft-tail wait"
-                % (int(_ADAPT["t_low"]), int(T), _ADAPT["score_mode"], float(_ADAPT["thresh"]),
-                   " auto" if _ADAPT.get("thresh_auto", False) else "", str(_ADAPT["force"] or "auto")))
+            if _ADAPT.get("policy", "legacy") == "legacy":
+                log("[adapt-t] ENABLED (runtime rows): verify T in {%d,%d} via fused scorer+decision kernel in the draft tail "
+                    "(score %s, thr=%+.4f%s, force=%s); single T=6 verify graph, topk_route runtime rows; no host draft-tail wait"
+                    % (int(_ADAPT["t_low"]), int(T), _ADAPT["score_mode"], float(_ADAPT["thresh"]),
+                       " auto" if _ADAPT.get("thresh_auto", False) else "", str(_ADAPT["force"] or "auto")))
+            else:
+                _lv = "{2,4,6}" if _ADAPT["policy"] == "t2t4" else "{4,6}"
+                log("[adapt-t] ENABLED (runtime rows, policy %s): verify T in %s via fused scorer+decision kernel in the draft tail "
+                    "(mean03/c1: T2 mean<=%.3f & c1<=%.3f; T4 mean<=%.3f & c1<=%.3f; force=%s); "
+                    "single T=6 verify graph, topk_route runtime rows; no host draft-tail wait"
+                    % (_ADAPT["policy"], _lv, float(_ADAPT["t2_thr"]), float(_ADAPT["t2_c1_max"]),
+                       float(_ADAPT["t4_thr"]), float(_ADAPT["t4_c1_max"]), str(_ADAPT["force"] or "auto")))
         return
     _why = None
     if not _ADAPT.get("pre_ok"):

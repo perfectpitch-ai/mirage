@@ -20,7 +20,18 @@ With DECIDE=1 the same launch performs patch 03's threshold/force decision over 
   * rows_dev[0] = T        -- live rows read by every target MoE topk_route (RT_ROWS; idle rows COPY0)
   * cap_dev[0]  = T - 1    -- max accepted draft for the postn device state kernel (patch 02)
   * t_host      = T        -- mapped-pinned host int32 (written through the device pointer in THOST_PTR)
-T = (finite(score) & score <= THR) ? T_LOW : T_HIGH, overridden by FORCE in {T_LOW, T_HIGH}.
+Legacy (POLICY=0): T = (finite(score) & score <= THR) ? T_LOW : T_HIGH, overridden by FORCE.
+New default-off policies (DSV41_ADAPT_POLICY=t4|t2t4 in e2e_decode.py; need runtime rows and
+conf_mean03; calibrated on the 80-block opt320/opt437 trace so every lowered-T block is lossless,
+i.e. correct_drafts <= T-1; NaN/guard miss keeps T_HIGH):
+  * POLICY=1 (t4):   T=4 iff mean03 <= T4_THR and conf[1] <= T4_C1_MAX, else T_HIGH.
+  * POLICY=2 (t2t4): T=2 iff mean03 <= T2_THR and conf[1] <= T2_C1_MAX;
+                     else T=4 iff mean03 <= T4_THR and conf[1] <= T4_C1_MAX;
+                     else T_HIGH.  T=2 uses rows_dev=2/cap_dev=1: target rows 0..1 are the
+                     only live MoE rows (topk_route RT_ROWS=2 COPY0), so row 0 predicts d0 and
+                     row 1 predicts the bonus token after d0; emitted ids stay golden iff the
+                     block's true correct_drafts <= 1 (T=4 lossless iff <= 3).
+FORCE in {2,4,6} (2 only with POLICY=2) overrides the policy for A/B.
 With WRITE_SCORE_HOST=1 the score itself is stored to the mapped-pinned host float32 scalar through
 SCORE_HOST_PTR (an int64 tensor holding the device pointer), so the captured tail graph needs no D2H
 copy node either: one kernel launch per block, no host sync, no allocations at launch.
@@ -45,7 +56,9 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
                         BLOCK: tl.constexpr, MODE: tl.constexpr,
                         DECIDE: tl.constexpr, WRITE_SCORE_HOST: tl.constexpr,
                         THR: tl.constexpr, FORCE: tl.constexpr,
-                        T_HIGH: tl.constexpr, T_LOW: tl.constexpr):
+                        T_HIGH: tl.constexpr, T_LOW: tl.constexpr,
+                        POLICY: tl.constexpr, T2_THR: tl.constexpr, T2_C1_MAX: tl.constexpr,
+                        T4_THR: tl.constexpr, T4_C1_MAX: tl.constexpr):
     # rows 0..3 (anchor, d0, d1, d2); every score mode reads conf[0..3] only
     offs = tl.arange(0, BLOCK)
     eoffs = tl.arange(0, EMB)
@@ -133,8 +146,24 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
         tl.store(shp, s)
     if DECIDE == 1:
         finite = (s == s) & (s > -3.0e38) & (s < 3.0e38)
-        t = tl.where(finite & (s <= THR), T_LOW, T_HIGH)
-        if FORCE == T_LOW:
+        if POLICY == 0:
+            t = tl.where(finite & (s <= THR), T_LOW, T_HIGH)
+        else:
+            # new calibrated multi-level policy: score is always conf_mean03 (lexicographic
+            # left-associated sum, same arithmetic as MODE 2), guard is conf row 1 (c1).
+            s_mean = (((c0 + c1) + c2) + c3) * 0.25
+            finite_m = (s_mean == s_mean) & (s_mean > -3.0e38) & (s_mean < 3.0e38)
+            ok4 = finite_m & (s_mean <= T4_THR) & (c1 <= T4_C1_MAX)
+            if POLICY == 2:
+                ok2 = finite_m & (s_mean <= T2_THR) & (c1 <= T2_C1_MAX)
+                t = tl.where(ok2, 2, tl.where(ok4, T_LOW, T_HIGH))
+            else:
+                t = tl.where(ok4, T_LOW, T_HIGH)
+        if FORCE == 2:
+            t = t * 0 + 2
+        elif FORCE == 4:
+            t = t * 0 + 4
+        elif FORCE == T_LOW:
             t = t * 0 + T_LOW
         elif FORCE == T_HIGH:
             t = t * 0 + T_HIGH
@@ -148,8 +177,13 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
 def launch_fused_scorer(h_pre, so5, mw1, wconf, anchor, dt,
                         score_dev, score_host_ptr_t, rows_dev, cap_dev, t_host_ptr_t,
                         *, hid, hc, emb, mode, decide, write_score_host,
-                        thresh, force, t_high, t_low, block=1024, num_warps=8):
-    """Launch the fused scorer (+ optional decision) as one 1-CTA Triton kernel."""
+                        thresh, force, t_high, t_low, block=1024, num_warps=8,
+                        policy=0, t2_thr=0.85, t2_c1_max=0.80,
+                        t4_thr=0.90, t4_c1_max=1.20):
+    """Launch the fused scorer (+ optional decision) as one 1-CTA Triton kernel.
+
+    policy=0 keeps the legacy single-threshold decision bit-identically; policy=1 is the T=4/T=6
+    selector and policy=2 is the T=2/T=4/T=6 selector (both use mean03 + conf[1] guards)."""
     if int(hid) % int(block) != 0:
         raise ValueError("fused scorer needs HID divisible by BLOCK, got %r / %r" % (hid, block))
     _adapt_fused_kernel[(1,)](
@@ -160,6 +194,9 @@ def launch_fused_scorer(h_pre, so5, mw1, wconf, anchor, dt,
         DECIDE=int(decide), WRITE_SCORE_HOST=int(write_score_host),
         THR=float(thresh), FORCE=int(force),
         T_HIGH=int(t_high), T_LOW=int(t_low),
+        POLICY=int(policy),
+        T2_THR=float(t2_thr), T2_C1_MAX=float(t2_c1_max),
+        T4_THR=float(t4_thr), T4_C1_MAX=float(t4_c1_max),
         num_warps=int(num_warps))
 
 
