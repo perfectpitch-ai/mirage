@@ -29987,3 +29987,36 @@ worker was paused via sudo for the two runs and resumed afterward (logs `/tmp/pa
 verify 3.3550104999449104 ms, draft 0.21612050477415323 ms (p90 3.8869330019224435 ms). Block -12.8 us, verify -3.2 us, p90 -23.2 us, tok +4.75 (+0.40%).
 
 **Verdict: positive (default on).**
+
+### 13.ar.683 draft sparse_attn pair1 live-key specialization, B-only 1102.4822128998585 tok/s
+
+**What changed (batch26: `sparse_attn.cuh`; default on since 13.ar.683).**
+- Draft tail pair 1 (`DRAFT_TAIL == 5`, `pr > 0`) is only 5 draft rows: keys 0..4 live,
+  keys 5..127 carry `-inf` logits / P=0 and zero V rows.
+  - QK: only warp 0's first n8 tile (keys 0..7) computes `sa_mma(acc_s[0])`;
+    warps 1..3 and n8 tiles j>0 skip the QK MMA and the existing masked store
+    writes `-inf` for all dead keys (same S bytes).
+  - PV: only block 0 and `kk == 0` (keys 0..15) run; block 1 rescale is by
+    `sc1 = exp(0) = 1` and its P/V are zero, so skipping is exact; P, V, MMA
+    order and the rescale on block 0 are unchanged.
+  - `sa_draft_tail_rows` fills only the 16 K rows read by pair 1 (rows 0..4 from
+    the cache, rows 5..15 zero; rows 16..127 are never read).
+- Target (`DRAFT_TAIL == 0`) path is compile-time unchanged; outputs bit-identical.
+
+**Pending negatives/neutral recorded since 13.ar.682 (all reverted):**
+- batch24 indexer_topk IT_FULL_HIST (single-pass 65536-bin packed 16-bit histogram + chunk scan): clean strict B-only 1076.71 tok/s (block 3.9404 ms, verify 3.4460 ms, draft 0.2253 ms, p90 3.9814) vs default 1101.77 (block 3.8529, verify 3.3550, draft 0.2161, p90 3.8869): strongly negative (~-25 tok/s, block/verify +87~+91 us); reverted, not committed. Likely 128KB shared clear/scan + atomics cost outweighed second pass.
+- batch25 sparse_attn native bf16 cvt (cvt.rn.bf16x2.e2m1x2/e4m3x2 replacing f16/float dequant, no 2^112/-112): first version had wrong per-half scale broadcast and failed correctness at block2 (top1 flip 28.875 vs 28.5); fixed version bit-exact (560 IDs/424 accepted/8425 dumps identical) but clean strict B-only 1078.13 tok/s (block 3.9297 ms, verify 3.3442 ms, draft 0.3132 ms, p90 4.0966) vs default 1101.77 (block 3.8529, verify 3.3550, draft 0.2161, p90 3.8869): verify -11 us but draft +97 us and block +77 us -> negative overall; reverted, not committed.
+
+**Correctness.** Two clean strict B-only runs both: 560 IDs, serial prefix equal True, 130 blocks,
+accepted 424/650; 8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0 on `/opt/dlami/nvme/saboxu/runs/e2e40_fmlalink_c51f618h.UlCTCo`.
+First run `runs/e2e40_fmlalink_ryfclisd.JIfKPG`: 1102.4822128998585 tok/s, block 3.8416 ms, verify 3.3541 ms,
+draft 0.2152 ms, p90 3.8863. Second run `runs/e2e40_fmlalink_c51f618h.UlCTCo`: 1102.48 tok/s,
+block 3.8487 ms, verify 3.3560 ms, draft 0.2161 ms, p90 3.8930. Strict80 due after 5 positives
+since 13.ar.679; countdown now 1.
+
+**Timing (B-only, qualified strict runs, no A).** Previous default (5542d80 / 13.ar.682):
+1101.7698524570467 tok/s, block 3.8528774966835044 ms, verify 3.3550104999449104 ms, draft 0.21612050477415323 ms (p90 3.8869 ms). Candidate: 1102.4822128998585 tok/s, block 3.8487065030494705 ms,
+verify 3.35598349920474 ms, draft 0.21610100520774722 ms (p90 3.892960987286642 ms). Median block -7.7 us, tok +0.75 (+0.07%, marginal but
+consistent across two runs; verify unchanged; pending negatives recorded).
+
+**Verdict: positive (marginal, default on).**

@@ -1700,7 +1700,7 @@ __device__ __forceinline__ void sa_draft_tail_rows(
   int const w = threadIdx.x >> 5, l = threadIdx.x & 31;
   auto *ks = reinterpret_cast<__nv_bfloat16 *>(sm + SA_OFF_K);
 #pragma unroll 1
-  for (int li = w; li < 128; li += 8) {
+  for (int li = w; li < 16; li += 8) {
     int const id = li < TAIL ? rows[li] : -1;
     auto *dst = ks + li * SA_QLD + 16 * l;
     if (id >= 0) {
@@ -2661,7 +2661,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
             mbar_wait(su32(sm + SA_OFF_B) + 8 * (KW * w / 64), (pr - 1) & 1);
           }
         }
-        if (sw && owns && (pr > 0 || KW * w + KW - 1 >= lo)) {
+        bool const draft_p1 = DRAFT_TAIL > 0 && pr > 0;
+        if (sw && owns && (pr > 0 || KW * w + KW - 1 >= lo) &&
+            (!draft_p1 || w == 0)) {
           uint32_t const qa = su32(qs) + ((l & 15) * SA_QLD + (l >> 4) * 8) * 2;
           uint32_t const kb =
               su32(ks) + ((KW * w + (l >> 4) * 8 + (l & 7)) * SA_QLD +
@@ -2671,6 +2673,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           for (int k = 0; k < D / 16; k++) {
             uint32_t a[4];
             sa_ldsm_x4(qa + k * 32, a);
+            if constexpr (DRAFT_TAIL > 0) {
+              if (draft_p1) { // pair 1: keys 0..4 live, only the first n8 tile
+                uint32_t b[4];
+                sa_ldsm_x4(kb + k * 32, b);
+                sa_mma(acc_s[0], a, b[0], b[1]);
+                continue;
+              }
+            }
 #pragma unroll
             for (int tp = 0; tp < NT / 2; tp++) {
               uint32_t b[4];
@@ -2964,6 +2974,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                 2;
 #pragma unroll
         for (int blk = 0; blk < 2; blk++) {
+          if constexpr (DRAFT_TAIL > 0) {
+            if (pr > 0 && blk == 1) continue;
+          }
           if constexpr (BF16K) { // rows 0 .. 63 read: the next pair's half 0
             if (blk == 1 && real && pr + 1 < npair) {
               asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -2984,6 +2997,9 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #pragma unroll
           for (int kk = 0; kk < 4; kk++) {
             int const k = 4 * blk + kk;
+            if constexpr (DRAFT_TAIL > 0) {
+              if (pr > 0 && kk != 0) continue;
+            }
             if ((WINDOW64 && blk != s) || (COMPRESSED64 && !win && blk != 0) ||
                 (pr == 0 && 16 * k + 15 < lo)) {
               continue;
