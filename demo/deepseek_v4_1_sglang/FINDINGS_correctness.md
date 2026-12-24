@@ -30216,3 +30216,16 @@ byte-identical. B-only on empty recovered board: 1133.5345 tok/s, block
 tok/s, block 3.736619 ms, verify 3.263339 ms, p90 3.793588 ms: +1.12 tok/s
 (+0.10%), block -1.2 us, verify -1.0 us, p90 -5.1 us. Strict80 not repeated
 per every-5-positive policy.
+
+
+### 13.ar.694 SUM_STORE_ROWS_HOIST default on, B-only 1134.69 tok/s
+
+Default-on sum_store hoist: the routed rows are already acquired before the
+shared-part poll, so issue their independent float4 loads before the poll
+loop and reuse them in the unchanged routed-then-shared accumulation order.
+Full gate: 560 IDs == serial prefix, 130 blocks, 424/650 accepted, 8425/8425
+dumps byte-identical. B-only on empty recovered board: 1134.6936 tok/s, block
+3.732691 ms, verify 3.255644 ms, p90 3.773861 ms vs SWIGLU_FENCE_TRIM
+baseline 1133.5345 tok/s, block 3.735400 ms, verify 3.262304 ms,
+p90 3.788451 ms: +1.16 tok/s (+0.10%), block -2.7 us, verify -6.7 us,
+p90 -14.6 us. Strict80 not repeated per every-5-positive policy.

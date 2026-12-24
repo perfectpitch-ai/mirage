@@ -36,6 +36,9 @@
 #include "../core.cuh"
 #include "moe_ready.cuh"
 
+#ifndef SUM_STORE_ROWS_HOIST
+#define SUM_STORE_ROWS_HOIST 1
+#endif
 namespace static_mk {
 
 template <int N, int NC, int P, size_t XOFF, int RK = 0, bool SEND_ONLY = false, bool LOCAL_ONLY = false, bool FP32_MAILBOX = false, bool LAMPORT = false>
@@ -90,6 +93,18 @@ __device__ __forceinline__ void sum_store_task(G const &g,
             }
           }
           __syncwarp();
+        }
+      }
+#endif
+#if SUM_STORE_ROWS_HOIST && !defined(MOE_ROWS_POLL)
+      // The routed rows are already acquired above; issue their independent
+      // loads before polling shared parts so both global latencies overlap.
+      float4 hoist_rv[RK > 0 ? RK : 1];
+      if constexpr (RK > 0) {
+#pragma unroll
+        for (int k = 0; k < RK; k++) {
+          hoist_rv[k] = *reinterpret_cast<float4 const *>(
+              rows + ((size_t)t * RK + k) * N + c);
         }
       }
 #endif
@@ -155,6 +170,16 @@ __device__ __forceinline__ void sum_store_task(G const &g,
 #pragma unroll
         for (int k = 1; k < RK; k++) {
           float4 const r = rv[k];
+          s.x += r.x;
+          s.y += r.y;
+          s.z += r.z;
+          s.w += r.w;
+        }
+#elif SUM_STORE_ROWS_HOIST
+        s = hoist_rv[0];
+#pragma unroll
+        for (int k = 1; k < RK; k++) {
+          float4 const r = hoist_rv[k];
           s.x += r.x;
           s.y += r.y;
           s.z += r.z;
