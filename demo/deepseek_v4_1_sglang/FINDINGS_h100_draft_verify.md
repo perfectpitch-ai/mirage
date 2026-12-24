@@ -1213,3 +1213,7 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt449 (indexer-big28 `01_full_prelude_swap.patch`, DSV41_STATIC_PLAN_FULL_PRELUDE_SWAP=1, fresh r299, 80 blocks): logs 14 swaps L2, 355 IDs exact, but 4.7581 ms / 920.2 tok/s -> +27.8us slower; rejected/reverted.
 - opt450 (attn-big28 `01_front_on_sa_sms.patch`, DSV41_FRONT_ON_SA_SMS=1, fresh r300, 80 blocks): 355 IDs exact but 4.8326 ms / 905.8 tok/s -> +102us slower; rows64 wq_a split + moving to SA SMs hurts (likely rows64 wq_a overhead / sparse start delay); rejected/reverted.
 - Timing-build insight (opt444): attention reuse L3 47.2us chain; indexer extra ~43us = score (14) + topk (16) + sparse-after-topk (11.6) serial; L0/L13 Engram 54/61. Agent indexer-big28 implementing distributed exact topk (-65..-95us potential); nonverify P3 (overlap post proj with L39 head -50..-65us) and P4/P5/P6 being explored. Goal: 1000 tok/s needs ~-351us/block OR +~8% tokens/block (acceptance; golden stream invariant to draft) -> launching acceptance analysis.
+
+### Round 36 addendum: proj shard push neutral (opt451)
+
+- opt451 (nonverify-big28 `02_proj_shard.patch` + `03_proj_shard_push.patch`, DSV41_PROJ_SHARD=1, 80 blocks, cache r295): 355 IDs exact; steady median (blocks>=12) 4.7760 ms vs opt437 4.7768 ms (**neutral ~0us**); overall mean 4.7696 ms worse due block8 startup spike 5.624 ms (vs 4.698). Push-combine removed gather kernel but local proj+barrier still equals full 66us path. Rejected; P1 sharding stopped. Patch reverted, remote tree clean.
