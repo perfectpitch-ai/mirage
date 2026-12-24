@@ -30064,3 +30064,29 @@ consistent across two runs; verify unchanged; pending negatives recorded).
 **Timing (B-only, qualified strict run, no A).** Previous default (22efd2b / 13.ar.683): 1102.4822128998585 tok/s, block 3.8487065030494705 ms, verify 3.35598349920474 ms, draft 0.21610100520774722 ms (p90 3.892960987286642 ms). Candidate: 1105.0995969005567 tok/s, block 3.8367609959095716 ms, verify 3.35387050290592 ms, draft 0.19554849131964147 ms (p90 3.876813978422433 ms). Block -11.9 us, verify -2.1 us, draft -20.6 us, p90 -16.2 us, tok +2.62 (+0.24%).
 
 **Verdict: positive (default on; clean attributed-positive stack).**
+
+### 13.ar.686 W2 tail claim SLOTS=4 default, B-only 1109.1031324481712 tok/s
+
+**What changed (default on since 13.ar.686).**
+- `include/mirage/static_megakernel/tasks/swiglu_moe_experts.cuh`: `SWIGLU_W2_TAIL_SLOTS` default 2 -> 4
+  (with `SWIGLU_W2_TAIL_TILES=2`, `SWIGLU_W2_TAIL_SPLIT=1`, `STATIC_SWIGLU_COARSE=5`). The last four
+  live slots now use 2-tile W2 claims instead of the last two; the earlier slots keep the 5-tile
+  COARSE claims. Only the claim partition/order mapping changes: every tile, its coordinates, per-slot
+  order, arithmetic and MMA order are unchanged (bit-identical).
+
+**Correctness.** Both clean strict B-only runs: 560 IDs, serial prefix equal True, 130 blocks,
+accepted 424/650; 8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0. Run dirs
+`runs/e2e40_fmlalink__k64y7uh.Oxa95k` and `runs/e2e40_fmlalink_8__r4rl2.xStamz`.
+
+**Timing (B-only, qualified strict runs, no A).** Previous default (7f92020 / 13.ar.685):
+1105.0995969005567 tok/s, block 3.8367609959095716 ms, verify 3.35387050290592 ms, draft
+0.19554849131964147 ms, p90 3.876813978422433 ms. Candidate run 1 (`native_bonly_w2_tail_slots4_20261224T040459Z`):
+1106.2863833787442 tok/s, block 3.816333497525193 ms, verify 3.341232499224134 ms, draft
+0.1554964983370155 ms, p90 3.871013002935797 ms (block -20.4 us, verify -12.6 us, p90 -5.8 us,
+tok +1.19). Candidate run 2 (`native_bonly_w2_tail_slots4_b2_20261224T040855Z`):
+1109.1031324481712 tok/s, block 3.822471495368518 ms, verify 3.3382274996256456 ms, draft
+0.20028250582981855 ms, p90 3.8599859981331974 ms (block -14.3 us, verify -15.6 us, p90 -16.8 us,
+tok +4.00). Second B run because the first gap was small; both confirm the direction.
+Strict80 countdown now 4 (1st positive after 13.ar.685 strict80).
+
+**Verdict: positive (default on; W2 tail claim slots 4).**
