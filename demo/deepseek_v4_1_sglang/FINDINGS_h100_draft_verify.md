@@ -1193,3 +1193,13 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 
 - opt440 (prof-moe27 `01_engram_gate_per_token.patch`, DSV41_EG_POST_TOKEN_WAIT=1, fresh cache r296, opt437 env, 80 blocks): 4.7268 ms / 925.97 tok/s, 355 IDs exact.
 - opt441 (same patch/cache, repeat): 4.7348 ms / 924.60 tok/s, 355 IDs exact. Mean of two runs 4.7308 ms ≈ opt437 baseline 4.7303 ms -> **no confirmed gain (within ±4us run jitter), not adopted**; patch reverted, remote tree clean at 4384872 (code a810c30). Expected gain was low-end 0-5us; maybe L0/L13 post parts finish near-simultaneously.
+
+### Round 34 addendum: adaptive threshold probes + timing-build node breakdown
+
+- opt442 (opt437 env + DSV41_ADAPT_CONF_THRESH=0.78, 80 blocks): 4.7269 ms / 926.22 tok/s, 355 IDs exact vs opt437; delta -3.4us is within run jitter (same magnitude as opt440/441 neutral), adaptive policy left at calibrated 0.74 (do not adopt on one trace).
+- opt443 (threshold 0.90, 80 blocks): emitted 348 IDs vs 354 baseline -> golden stream changed, rejected immediately.
+- opt444 timing build (`DSV41_STATIC_TIMING=1 DSV41_SHARE_MODULES=0 DSV41_VERIFY_STAMP_DUMP=12 DSV41_VERIFY_STAMP_LAYERS=0,2,3,13,24`, fresh cache r297): task stamps local /Users/saboxu/Downloads/ds41_headwork/timing444/. Per-node spans (timing build has per-task stamp overhead, use relative chain):
+  - L3 reuse attn 47.2us: act_quant end6.2, wq_a13.8, q_norm/kv_post16.1, wkv13.7, wq_b21.0, sparse_attn28.4, wo_a34.0, hc_coef37.9, wo_b43.2, sum_store44.1, hc_post47.2. (grids: wq_a 10x4, wkv 8x2, wq_b 64x1, sparse 6x2x5, wo_a 16x2, wo_b 40x2, hc_post 4x6.)
+  - L2 indexer attn 89.8us: index_k_post/indexer_q ~34-36, indexer_score (114 tasks) 36.4->46.0, indexer_topk (6 tasks) 46->57.9 (~12us work after score), sparse_attn 57.9->69.6, wo_a75.7, wo_b80.7, hc_post89.8. L24 reindex 91.3us: indexer_q end27.5, score end43.3, topk end59.7 (+16.4), sparse end71.3, wo_a76.9, wo_b81.9, hc_post91.3. Indexer extra ~43us is almost entirely score->topk->sparse serial chain.
+  - L0 swa attn 54.5us; L13 61.4us. L3 MoE 69.1us: swiglu_moe_experts 9.0->69.1 critical (other nodes wait/overlap; hc_coef end61.5, sum_store/hc_post end69).
+- Goal set by user: B=1 to 1000 tok/s with precision unchanged (need ~-351us/block from 4.7303 ms). New structural agents launched: attn-big28, nonverify-big28, moe-big28, indexer-big28 (read-only remote, local patches only).
