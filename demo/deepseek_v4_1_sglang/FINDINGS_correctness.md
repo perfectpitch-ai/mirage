@@ -30137,3 +30137,27 @@ Strict80 countdown now 4 (1st positive after 13.ar.685 strict80).
 **Timing (B-only, qualified strict run, no A).** Previous default (089163f / 13.ar.687): 1113.888454653983 tok/s, block 3.807506014709361 ms, verify 3.327438491396606 ms, draft 0.19295899255666882 ms, p90 3.8468279817607254 ms. Candidate: 1125.9528695086974 tok/s, block 3.7660985108232126 ms, verify 3.2882795203477144 ms, draft 0.18982100300490856 ms, p90 3.8035839970689267 ms. Block -41.4 us, verify -39.2 us, p90 -43.2 us, tok +12.06 (+1.08%). Strict80 countdown now 2.
 
 **Verdict: positive (default on; I1B_FQ + sd384).**
+
+
+### 13.ar.689 sparse_attn raw-K unpack / dry-tail CTA barrier (correctness fix)
+
+**Root cause.** In split sparse attention, the compressed pre-stage unpacks raw
+rows from shared X with `sa_unpack_k` (tasks/sparse_attn.cuh:2028); raw X
+aliases the tail workspace O. Fast warps then enter `sa_dry_tail` and zero O
+at lines 2065-2066 before slower warps finish reading raw X. The only
+post-unpack CTA barrier was under STATIC_TIMING_BUILD, so release builds had a
+real cross-warp overwrite race. It produced finite, small, head/rank-local
+attention differences during strict same-state batch/serial audits. All-rank
+node captures localized the first fork to one rank's sparse attention output
+with exact Q/K projections; several earlier hypotheses (reset side stream,
+mailbox partial 16B, scale L1 coherence, split partial XFENCE) were ruled out.
+
+**Fix.** Add `__syncthreads()` at the start of the uniform warm `sa_dry_tail`
+branch (sparse_attn.cuh:2053) before the stand-in O stores. No arithmetic,
+flags, or acceptance criteria changed.
+
+**Verification.** Three consecutive strict80 audits after the fix:
+`runs/e2e40_fmlalink_7p61s3d_.BA63s0`, `e2e40_fmlalink_yffsq33e.v6WzgK`,
+`e2e40_fmlalink_lio47pbu.F88wpe`, each `strict80: 80/80 all-rank blocks pass`
+(rc=0, all eight ranks), with independent output-prefix check passing. No
+post-fix throughput measurement is claimed in this entry.

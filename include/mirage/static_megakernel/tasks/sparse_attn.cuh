@@ -2051,6 +2051,10 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   auto sa_dry_tail = [&] {
     if constexpr (SA_TAIL_WARM_OK) {
       if (warm) { // a cold task runs the whole dry pass anyway
+        // (recovery fix) sa_unpack_k reads raw X in the split prologue, and
+        // raw X aliases this helper's O. Publish every warp's completed unpack
+        // reads before any warp overwrites O with the dry-tail stand-in.
+        __syncthreads();
         int const q4 = tid & 3,
 #if SA_TAIL_COMPACT
                   b0 = s * SA_TAIL_NB / NS, nb = (s + 1) * SA_TAIL_NB / NS - b0,
