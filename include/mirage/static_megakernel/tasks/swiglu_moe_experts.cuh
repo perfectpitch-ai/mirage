@@ -1826,8 +1826,6 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
   if (threadIdx.x == 0 && mk) mk[1] = gtime();   // x_q scale chunks landed
   fence_after();
   if (warp == 1 && lane == 0) {
-    // (batch17) roll the front scale-copy loop
-    #pragma unroll 4
     for (int kt = 0; kt < KT_LAT; kt++) {
       cp_sf(tb + TM_ZQ + 4 * kt, base + OFF_ZQ_SF + kt * SF_CHUNK);
     }
@@ -2144,7 +2142,6 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
           mbar_wait(rt.misc0, 0);
           fence_after();
           if (lane == 0) {
-            #pragma unroll 4
             for (int kt = 0; kt < KT_LAT; kt++) {
               cp_sf(L.tb + swiglu_moe::TM_ZQ + 4 * kt, L.base + OFF_ZQ_SF + kt * SF_CHUNK);
             }
@@ -2263,7 +2260,6 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
     }
     fence_after();
     if (warp == 1 && lane == 0) {
-      #pragma unroll 4
       for (int kt = 0; kt < KT_LAT; kt++) {
         cp_sf(L.tb + swiglu_moe::TM_ZQ + 4 * kt, L.base + OFF_ZQ_SF + kt * SF_CHUNK);
       }

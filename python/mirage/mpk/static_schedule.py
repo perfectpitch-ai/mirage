@@ -380,23 +380,10 @@ def pdl_prewait_safe(node: dict) -> bool:
                 and os.environ.get("DSV41_DEFER_PDL_WAIT", "1") not in ("", "0")
                 and os.environ.get("DSV41_DEFER_PDL_GT_SAFE", "1") not in ("", "0")):
             return True
-        # (batch17) EXCH hc_mix (len10) is graph-input: GT_SAFE prefills weights,
-        # waits, then issues activations, all before its first global read.
-        if (name == "gemm_tile" and len(p) == 10 and p[0] == 0 and p[3] == 0
-                and p[5] == 0 and p[9] != 0
-                and os.environ.get("DSV41_DEFER_PDL_WAIT", "1") not in ("", "0")
-                and os.environ.get("DSV41_DEFER_PDL_GT_SAFE", "1") not in ("", "0")):
-            return True
         return False
     if name == "gemm_fp8_tile":
         # non-fused, no weights_after: len 4 {mode,K,N,groups}, groups != 0
-        if len(p) == 4 and p[0] == 0 and p[3] != 0:
-            return True
-        # (batch17) fused wo_b: the loader prefills weight stages before
-        # pdl_wait_task(); the other warps only prefetch local wo_a parts.
-        if len(p) == 6 and p[0] == 0 and p[3] != 0 and p[4] == 0 and p[5] == 1:
-            return True
-        return False
+        return len(p) == 4 and p[0] == 0 and p[3] != 0
     if name == "gemm_tile":
         return len(p) == 4 and p[0] == 0 and p[3] == 0
     return False
@@ -534,7 +521,6 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_ke
               for idx, node in sorted(nodes.items(), key=lambda kv: int(kv[0])) if node["dry"]]
     defer_pdl = os.environ.get("DSV41_DEFER_PDL_WAIT", "1") not in ("", "0")
     if defer_pdl:
-        lines.append("  bool pdl_done = false;   // (batch17) CTA-wide PDL wait once")
         safe = [idx for idx, node in nodes.items() if pdl_prewait_safe(node)]
         lines += ["  // nodes whose task body calls pdl_wait_task() after its weight prefill",
                   "  auto pdl_wait_needed = [](int node) {",
@@ -548,7 +534,7 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_ke
              "    if (tk.node < 0) break;"]
     if defer_pdl:
         lines += ["#ifdef STATIC_DEFER_PDL_WAIT",
-                  "    if (pdl_wait_needed(tk.node) && !pdl_done) { static_mk::pdl_wait_cta(); pdl_done = true; }",
+                  "    if (pdl_wait_needed(tk.node)) static_mk::pdl_wait_cta();",
                   "#endif"]
     if stage_filter is not None:
         op = ">=" if not resume else "<="

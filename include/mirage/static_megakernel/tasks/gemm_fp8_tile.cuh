@@ -157,15 +157,6 @@ __device__ __forceinline__ void
 #ifdef WS_ON
   WS_AT(12, true) // wait-split: the loader entered (nothing armed yet)
 #endif
-  // (batch17) warm this job's TMA descriptors before the first weight TMA
-  if (threadIdx.x == 0) {
-    prefetch_tmap(j.wmap);
-    prefetch_tmap(j.wsf);
-    if (j.amap) {
-      prefetch_tmap(j.amap);
-      prefetch_tmap(j.asf);
-    }
-  }
   int const npre = j.nst < SMAX ? j.nst : SMAX;
 #if FP8_PREFETCH_LATE != 2
 #if FP8_LOADER_ORDER // (13.ar.556) stage npre's prefetch follows the first weight stage, below
@@ -565,7 +556,6 @@ __device__ __noinline__ int
     // the same weight/scale boxes and cache hint as the loader's early loop, no change to loads/MMAs/values.
     if (lane == 0) {
       int const npre_ = j.nst < SMAX ? j.nst : SMAX;
-#pragma unroll 1
       for (int s = npre_ + (warp - 2); s < j.nst; s += 4) {
         int const kt = j.kt0 + 2 * s;
         tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);

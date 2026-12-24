@@ -30020,3 +30020,47 @@ verify 3.35598349920474 ms, draft 0.21610100520774722 ms (p90 3.892960987286642 
 consistent across two runs; verify unchanged; pending negatives recorded).
 
 **Verdict: positive (marginal, default on).**
+
+### 13.ar.684 default GC freeze/disable before spec loop (fix 385 ms rank0 host outlier)
+
+**What changed (`demo/deepseek_v4_1_sglang/e2e_decode.py`; default on since 13.ar.684).**
+- The spec decode setup now does `gc.collect(); gc.freeze(); gc.disable()` by default before the
+  decode loop (previously only under `DSV41_DECODE_PROFILE=1` + `DSV41_GC_OFF=1`). Reference
+  counting still frees acyclic objects; `DSV41_GC_OFF=0` opts out and `DSV41_GC_LOG=1` logs slow
+  collections when the collector is on. Runner/gate export `DSV41_GC_OFF=1` so older checkouts
+  in attribution runs also get the fix.
+- Cause of the earlier 385 ms rank-0 outlier (`e2e40_fmlalink_jjn2qz5a.bVhO5j`): `target_verify`
+  host span 385.0 ms on rank 0 only while ranks 1..7 were ~3.49 ms and GPU verify work completed
+  normally. Log confirms `[gc] frozen and disabled: 1027258 objects in the permanent generation`;
+  no 385 ms outlier in subsequent runs (max block returned to normal one-off 7-11 ms range).
+
+### 13.ar.685 keep attributed-positive verify items, drop negative batch17 items, B-only 1105.0995969005567 tok/s
+
+**What changed (relative to 301cde0; bit-exact, default on since 13.ar.685).**
+- Kept positive/small-positive attribution items: `runtime.cuh` rolled `load_job` stage loop
+  (`runtime_load_job_unroll1`), `sparse_attn.cuh` window/compressed wait split
+  (`sparse_attn_wait_split`), `swiglu_moe_experts.cuh` W13 epilogue only live token columns
+  (`w13_epilogue_live_cols`), `gemm_fp8_tile.cuh` `fence_after()` only in the owning issuer
+  (`issuer_fence_after_trim`), and `device_chain_graph.py` PostVerify all-n graph precapture
+  (`post_graph_precapture`).
+- Dropped negative/neutral batch17 items: `act_quant.cuh` xq_skip_zero; `static_schedule.py`
+  PDL prewait extension + per-CTA latch; `gemm_fp8_tile.cuh` prefetch_tmap hook and late-prefetch
+  unroll1; `gemm_tile.cuh` prefetch_tmap; `sum_store.cuh` SEND_ONLY tail skip;
+  `swiglu_moe_experts.cuh` cp_sf unroll4 pragmas. Batch22's four items were already reverted.
+
+**Attribution (strict B-only, contemporaneous BASE per group, GC freeze active; negative/neutral items above are the ones dropped):**
+- b17 vs BASE 59ef7c2 (1063.74 tok/s, med 3.9422 ms, verify 3.4359 ms, p90 3.9854): runtime_load_job_unroll1 +15.56 tok/s, med -59.1 us, verify -58.0 us, p90 -57.3 us; sparse_attn_wait_split +3.60, med -5.0 us, verify -3.3 us; xq_skip_zero -3.77, med +18.3 us, verify +17.2 us; pdl_prewait_ext_and_latch -5.32, med +26.3 us, verify +18.5 us; gemm_fp8_prefetch_tmap -4.69, med -4.0 us, verify -0.9 us; gemm_tile_prefetch_tmap -10.19, med +6.4 us, verify +2.4 us; gemm_fp8_late_prefetch_unroll1 -16.24, med -3.0 us, verify -4.0 us; sum_store_sendonly_tail -23.82, med +80.9 us, verify +25.7 us, draft +52.4 us; swiglu_cpsf_unroll4 -2.57, med +15.0 us, verify +13.6 us.
+- b20 vs BASE cd7e984 (1056.56 tok/s, med 3.9003 ms, verify 3.3893 ms, p90 3.9444, maxblk 13.34 ms): w13_epilogue_live_cols +27.87 tok/s, med -33.7 us, verify -32.0 us, p90 -24.8 us; issuer_fence_after_trim +18.38, verify -4.9 us; post_graph_precapture +31.41, maxblk 13.34 -> 3.98 ms, verify -1.0 us.
+- b22 vs BASE 590b8d2 (1096.17 tok/s, med 3.8612 ms, verify 3.3549 ms, p90 3.9119): post_posk_single_h2d -0.24 tok/s, verify +8.1 us; argmax_block_4096 +0.84, verify +4.5 us; hcp_skip_end_barrier -11.88, p90 +145.7 us; moe_front_tmap_hoist -0.01, verify +5.5 us. All b22 items neutral/negative (already reverted).
+- Note: single-run tok_s varies by ~10-20 even with matching medians; median/verify/p90 us deltas are the reliable attribution signal.
+
+**Pending negatives/neutral recorded since 13.ar.683 (all reverted):**
+- batch27 draft pair1 softmax dead-key skip: clean strict B-only 1101.83 tok/s (block 3.8449 ms, verify 3.3554 ms, draft 0.2063 ms, p90 3.8834) vs default 1102.48 (block 3.8487, verify 3.3560, draft 0.2161, p90 3.8930): draft/p90 ~-7/-10 us better but tok -0.65 within noise; neutral/marginal, reverted.
+- batch28 PostVerify pos/k single 8B H2D + post tables/commit side stream: two clean strict B-only runs 1101.10 (block 3.8462, verify 3.3570, draft 0.1989, p90 3.8937) and 1100.42 (block 3.8473, verify 3.3609, draft 0.2000, p90 3.8889) vs default 1102.48 (block 3.8487, verify 3.3560, draft 0.2161, p90 3.8930): draft -17 us but verify +2~+5 us, tok -1.4~-2.1 -> neutral/slightly negative, reverted.
+- batch29 PDL prefill-first dispatch ordering: clean strict B-only 1098.50 tok/s (block 3.8567, verify 3.3619, draft 0.2123, p90 3.9023) vs default 1102.48 (block 3.8487, verify 3.3560, draft 0.2161, p90 3.8930): slightly negative (-3.98 tok/s, block/verify +8/+6 us); reverted.
+
+**Correctness.** Timing run `runs/e2e40_fmlalink_4dq_whox.Pn2j9D`: 560 IDs, serial prefix equal True, 130 blocks, accepted 424/650; 8425-file dump compare ok=8425 missing=0 mismatch=0 extra=0; `[gc] frozen and disabled` present. Strict80 batched (5th positive since 13.ar.679): `runs/e2e40_fmlalink_m2v_b8h0.uUTqI6` rc=0, strict80 80/80 all-rank blocks pass. Countdown resets to 5.
+
+**Timing (B-only, qualified strict run, no A).** Previous default (22efd2b / 13.ar.683): 1102.4822128998585 tok/s, block 3.8487065030494705 ms, verify 3.35598349920474 ms, draft 0.21610100520774722 ms (p90 3.892960987286642 ms). Candidate: 1105.0995969005567 tok/s, block 3.8367609959095716 ms, verify 3.35387050290592 ms, draft 0.19554849131964147 ms (p90 3.876813978422433 ms). Block -11.9 us, verify -2.1 us, draft -20.6 us, p90 -16.2 us, tok +2.62 (+0.24%).
+
+**Verdict: positive (default on; clean attributed-positive stack).**
