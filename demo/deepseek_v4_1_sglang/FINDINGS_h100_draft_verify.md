@@ -1261,3 +1261,12 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt490/491 (major-attn front_fullsm rows64 wq_a+b full 132-SM front, cap25/4.5): 355 exact but 4.9664/4.7661 slower (+236/+36us) -> reject; sparse prologue exposure + rows64 wq_a cost; abort fullsm.
 - opt492/493 (major-moe R1a gate32+topk split / gate32 alone): 355 exact but 4.7642 / 4.7855 slower (+34/+55us) -> reject; 32-row gate kernel / split overhead dominates; revert. Remote tree clean at 97a5174.
 - All major kernel redesign directions attempted so far (rows32/64, front_on_sa, fullsm, sparse split/dry, qkv fusion, proj/persistent/shard, L39 overlap, MoE gate split, persistent Markov, FP8 late prefetch, DHCP loop) either slower or golden-broken; no new confirmed gain over opt437 4.7303/925.72.
+
+### Round 41 addendum: sparse/MoE core redesign attempts + adaptive policy accepted as small best
+
+- opt495 (major-sparse A1+A2+C, DSV41_SA_REGI_PART/EARLY_PSUM/LOCAL_STAGE): 355 exact, 4.7491/steady4.7962 -> +19us slower, reject.
+- opt496 (major-attn `02_sparse_stage_split.patch` + ATTN_FRONT_FULLSM): 355 exact, 4.7517/steady4.8019 -> +21us slower, reject.
+- opt498 (sparse LOCAL_STAGE only): 355 exact, 4.7391/steady4.7929 -> +9us slower, reject.
+- opt500 (fold_sumstore v2): runtime CUDA illegal address (fold_cfg order bug: FP=132); v3 fixed order/P<=16 static assert -> opt502: 355 exact, 4.7894/steady4.8341 (+59us slower), reject.
+- opt499/501 (adapt_policy patch, DSV41_ADAPT_POLICY=t2t4 + T2_THR=1.00 T2_C1_MAX=0.85 T4_THR=1.00 T4_C1_MAX=1.50, 80 blocks, 2 runs): 355 IDs exact both; launch mean 4.6775/4.6712 vs opt437 4.7051 (consistent **-28..-34us/block** 80-block; profile 24-block mean 4.7174/4.7419 noisy, steady median 4.7873/4.7917). Adaptive selects ~11 T2 +5 T4 lossless rows (54 rows saved). Accepted as default-off patch commit + env; real 80-block throughput ~930 tok/s but standard 24-block profile noisy.
+- Remote tree code now adapt_policy commit; no further confirmed >40us structural win found; 1000 tok/s remains ~350us away.
