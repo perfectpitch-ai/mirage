@@ -1342,3 +1342,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 ### Round 50: opt535 topk all-inf skip neutral
 
 - opt535 (impl12-specattn 01_indexer_topk_skip_ninf.patch, -DIT_SKIP_NINF=1, fresh r329): 355 IDs exact, 930.26 / host4.705 / launch4.67 vs opt506 931.23/4.7011/4.67 -> neutral/no confirmed gain, reverted. Remote tree clean at 8d254b4. Best opt506+tmix 4.64ms/80-block, ~931 profile.
+
+### Round 51: impl13 candidate-balanced score / independent L39 head kernel rejected
+
+- opt536 (impl13-score 01_indexer_score_cand_bal.patch, -DIS_CAND_BAL=1, fresh r330): compiled but runtime cudaErrorIllegalAddress before profile; reverted (offset/index bug; expected only -17..-23us anyway).
+- opt537 (impl13-headsplit 01_l39_head_kernel.patch, DSV41_L39_HEAD_KERNEL=1, fresh r331): hung after block 4 (last log block4 accepted 3/5; no progress 20min); killed processes and reverted. Separate head kernel/custom plan deadlocked on adaptive/PDL path.
+- Remote tree clean at 1a0f0b1 (code 4cd2c64 tmix). Best remains opt506+tmix: 80-block 4.64ms, profile ~931 tok/s, 355 IDs exact; no active GPU jobs/agents.
