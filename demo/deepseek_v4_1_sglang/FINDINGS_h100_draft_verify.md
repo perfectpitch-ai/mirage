@@ -1292,3 +1292,14 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt515 (topk pass-0 uniform-run atomics): 355 exact, 923.73 (-37us) -> reject/reverted.
 - opt516 (GRID_OVERRIDE=x_q=6,5): builder ValueError on draft T=5 layer (grid (6,5,1) not candidate) -> not run; need T=6-only scoping.
 - Remote tree clean at 16476f3. Best now opt506 ~931 tok/s (~8 tok/s over opt499/501 baseline), 355 IDs exact. 1000 tok/s still ~350us away; verified negatives above close out agent-list small arms.
+
+### Round 44: agent implementation patches opt517-521 (all rejected)
+
+- opt517 (indexer_score P2 scale hoist to 32-bit shared load + per-nt addresses): 355 exact, 924.74 vs opt506 931.23 -> slower -34us, reverted.
+- opt518 (compressor_early schedule pass, fixed candidate SM filter to slot-0 gemm_tile): 6 compressor tasks inserted on all ranks, 355 exact, 927.3 (-19us) -> slower, reverted.
+- opt519 (impl10-blockpipe parallel adapt: 4 row CTAs + 1 decision warp, DSV41_ADAPT_PAR=1): 355 exact, 930.22 (-5us) -> neutral/slower, reverted.
+- opt520 (impl10-moe-front F1c x_q scale TMA overlap before ring_reinit/descriptors): 355 exact, 924.59 (-35us) -> slower, reverted.
+- opt521/521b (impl10-xlayer-l2pf: MoE(L) prefetches attention(L+1) 24.6MB weights/scales via STATIC_L2_PREFETCH + EVICT_LAST, DSV41_NEXT_ATTN_PREFETCH=1):
+  - opt521 first run 13.8ms/block because pf_evict_last_lines was called by every CTA over the whole list (~132x redundant prefetch).
+  - fixed to grid-strided one-line-once; opt521b ran bit-exact 355 IDs but 5.204ms/block (842 tok/s, +0.5ms vs opt506). 39*24.6MB=960MB extra HBM read ≈+0.48ms at 2TB/s, so prefetched lines did not survive the MoE stream / could not offset the prefetch bandwidth; attention issue-bound. Cross-layer L2 residency rejected and reverted.
+- Remote tree clean at 989cccb. Best remains opt506 ~931 tok/s, 355 IDs exact.
