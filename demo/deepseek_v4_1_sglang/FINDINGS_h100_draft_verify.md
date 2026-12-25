@@ -1353,3 +1353,7 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 
 - opt538 (tmix + DSV41_POSTN_DEV=1, reused cache r317): postn wrapper .so file too short -> fell back to host-selected per-n replay; 928.73 / host4.7127 / launch4.69 -> not a valid POSTN_DEV test; would need fresh cache.
 - opt539 (FUSE=1 DSV41_E2E_FUSE=1 DSV41_FUSE_ALLOW_LEGACY_KV=1 DSV41_E2E_T_ALLOW=1 DSV41_TP_SHARD=0, tmix, fresh r332): built fused attn+MoE layers (queued through L35, each ~0.6-0.7 min) but failed at load: `cudaFuncSetAttribute(layer_kernel, MaxDynamicSharedMemorySize, STATIC_SMEM_BYTES) invalid argument` on fused layers; generated STATIC_SMEM_BYTES passes static_assert <=227*1024 but combined static+dynamic (sparse_attn 223.5KB dynamic + both tasks' static) exceeds H100 max; also TP_SHARD disabled and StaticFusedLayer bypasses SHARE_MODULES. FUSE=1 still not viable without sparse_attn smem reduction.
+
+### Round 53: POSTN_DEV retest still falls back (driver failure)
+
+- opt538b (cleared cache r317/postn, tmix + DSV41_POSTN_DEV=1): still `[postn] wrapper unavailable: postn driver: body[0] empty failed rc=1`, falls back to host-selected per-n replay; 925.72 / host4.7297 / launch4.69 (not a valid device-postn measurement). No code changes; remote clean at 9cd9433. Best opt506+tmix 4.64ms/80-block, ~931 profile.
