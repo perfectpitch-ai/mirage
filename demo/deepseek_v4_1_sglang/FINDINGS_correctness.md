@@ -30377,3 +30377,26 @@ countdown resets to 5.
 - DSV41_PROJ_FP8_N1=1 (n=1 post projection fp8 split-K): full gate passed;
   B-only 1145.76 tok/s, block 3.6977 ms, verify 3.2423 ms, p90 3.7386 ms:
   mixed/neutral (+6.2 us block); reverted.
+
+
+### 13.ar.701 proj_fp8 unroll-4 load pipeline (H100 port) default on, B-only 1149.95 tok/s
+
+Ports the H100 optimized `proj_fp8.cu`/`proj_fp8.py` (default path:
+`proj_split_kernel` with a 4-deep weight-load software pipeline; same fmaf
+ascending accumulation order and split-K schedule, so bit-exact). The H100
+module also carries opt-in warp-specialized/CB/TM variants
+(`DSV41_PROJ_FP8_WS=1`, `_CB=2/4`, `_TM=1`); all default off. Isolated probe
+on B300 real weight (`runs/proj_pf_bench.py`, median us n=2..6): old
+51.4/55.9/63.8/71.6/60.6 -> new unroll-4 41.9/49.8/58.2/60.1/58.0 (bad=0 on
+n=2/4/6, maxabs 0.0); WS=1 was much slower on B300
+72.4/96.0/79.3/111.6/93.7, so WS remains off. Full gate: 560 IDs == serial
+prefix, 130 blocks, 424/650 accepted, spanbase per-block records identical.
+B-only on empty board: 1149.9468 tok/s, block 3.684504 ms, verify 3.233698 ms,
+p90 3.729532 ms vs EG_PLACE=hybrid baseline 1146.4045 tok/s, block 3.688996 ms,
+verify 3.234015 ms, p90 3.737362 ms: +3.54 tok/s (+0.31%), block -4.5 us,
+p90 -7.8 us. Strict80 countdown 5 -> 4 (not due).
+
+**Pending negatives/neutral since 13.ar.700 (all reverted, not committed):**
+- DSV41_DRAFT_HEAD_FP8=1 (draft-head-only FP8 weights, serial-prefix fixture):
+  full gate failed: accepted 419/650 vs baseline 424/650, emitted 555 vs 560
+  tokens (serial prefix equal True). Accuracy regression; reverted.

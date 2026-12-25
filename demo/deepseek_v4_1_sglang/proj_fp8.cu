@@ -21,6 +21,41 @@ __device__ __forceinline__ float4 fp8x4_to_f32(uint32_t w, float s) {
                      __fmul_rn(f1.x, s), __fmul_rn(f1.y, s));
 }
 
+// One 16-k tile of the sequential fmaf chain: identical arithmetic to the original
+// inline body (fp8 -> f16 -> f32, __fmul_rn(scale), then __fmaf_rn ascending in k).
+// The caller keeps the per-output-column accumulator order, so pre-fetching the
+// next tile's weight/scale does not change any rounding.
+template <int M>
+__device__ __forceinline__ void proj_accum_tile(float const *__restrict__ qsh,
+                                                float *acc, uint4 const v,
+                                                float const scale, int const chunk,
+                                                int const qbase) {
+  float4 const a0 = fp8x4_to_f32(v.x, scale);
+  float4 const a1 = fp8x4_to_f32(v.y, scale);
+  float4 const a2 = fp8x4_to_f32(v.z, scale);
+  float4 const a3 = fp8x4_to_f32(v.w, scale);
+  float const wv[16] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w,
+                        a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w};
+#pragma unroll
+  for (int g = 0; g < 4; g++) {
+    float4 qv[M];
+#pragma unroll
+    for (int i = 0; i < M; i++) {
+      qv[i] = *reinterpret_cast<float4 const *>(
+          qsh + (size_t)i * chunk + qbase + 4 * g);
+    }
+#pragma unroll
+    for (int kk = 0; kk < 4; kk++) {
+      float const w = wv[4 * g + kk];
+#pragma unroll
+      for (int i = 0; i < M; i++) {
+        float const qq = kk == 0 ? qv[i].x : kk == 1 ? qv[i].y : kk == 2 ? qv[i].z : qv[i].w;
+        acc[i] = __fmaf_rn(qq, w, acc[i]);
+      }
+    }
+  }
+}
+
 // q [M][C] fp32 (row stride C); w16 [C/16][R][16] fp8 e4m3 (w16[(kt*R+j)*16 + k16]);
 // sp [R/32][C/32] fp32; partial [S][M][R] fp32. One thread per output column, NT columns per CTA.
 // Accumulation: per split, sequential fmaf ascending in k from +0 (cuBLAS split-K order).
@@ -49,37 +84,143 @@ __global__ void proj_split_kernel(const float *__restrict__ q,
   int const jb = j >> 5;                 // scale row block
   float const *const sprow = sp + (size_t)jb * (C / 32);
   int const kt0 = split * (chunk >> 4), nkt = chunk >> 4;
+#ifdef PROJ_NO_PREFETCH
 #pragma unroll 1
   for (int t = 0; t < nkt; t++) {
     int const kt = kt0 + t;
     uint4 const v = *reinterpret_cast<uint4 const *>(
         w16 + ((size_t)kt * R + j) * 16);
     float const scale = sprow[kt >> 1];
-    float4 const a0 = fp8x4_to_f32(v.x, scale);
-    float4 const a1 = fp8x4_to_f32(v.y, scale);
-    float4 const a2 = fp8x4_to_f32(v.z, scale);
-    float4 const a3 = fp8x4_to_f32(v.w, scale);
-    float const wv[16] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w,
-                          a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w};
-    int const qbase = t * 16;
+    proj_accum_tile<M>(qsh, acc, v, scale, chunk, t * 16);
+  }
+#else
+  // Unroll-4 software pipeline: issue four independent weight/scale loads per
+  // iteration (hiding the ~500-cycle HBM latency with the low-warp grid), then
+  // consume them in the original ascending-k order. nkt is 120 (S=8) or 96 (S=10),
+  // both divisible by 4; the tail loop keeps arbitrary chunk sizes safe.
+  int t = 0;
+#pragma unroll 1
+  for (; t + 4 <= nkt; t += 4) {
+    int const kt = kt0 + t;
+    uint4 const v0 = *reinterpret_cast<uint4 const *>(w16 + ((size_t)(kt + 0) * R + j) * 16);
+    uint4 const v1 = *reinterpret_cast<uint4 const *>(w16 + ((size_t)(kt + 1) * R + j) * 16);
+    uint4 const v2 = *reinterpret_cast<uint4 const *>(w16 + ((size_t)(kt + 2) * R + j) * 16);
+    uint4 const v3 = *reinterpret_cast<uint4 const *>(w16 + ((size_t)(kt + 3) * R + j) * 16);
+    float const s0 = sprow[(kt + 0) >> 1];
+    float const s1 = sprow[(kt + 1) >> 1];
+    float const s2 = sprow[(kt + 2) >> 1];
+    float const s3 = sprow[(kt + 3) >> 1];
+    proj_accum_tile<M>(qsh, acc, v0, s0, chunk, (t + 0) * 16);
+    proj_accum_tile<M>(qsh, acc, v1, s1, chunk, (t + 1) * 16);
+    proj_accum_tile<M>(qsh, acc, v2, s2, chunk, (t + 2) * 16);
+    proj_accum_tile<M>(qsh, acc, v3, s3, chunk, (t + 3) * 16);
+  }
+#pragma unroll 1
+  for (; t < nkt; ++t) {
+    int const kt = kt0 + t;
+    uint4 const v = *reinterpret_cast<uint4 const *>(
+        w16 + ((size_t)kt * R + j) * 16);
+    float const scale = sprow[kt >> 1];
+    proj_accum_tile<M>(qsh, acc, v, scale, chunk, t * 16);
+  }
+#endif
 #pragma unroll
-    for (int g = 0; g < 4; g++) {
-      float4 qv[M];
-#pragma unroll
-      for (int i = 0; i < M; i++) {
-        qv[i] = *reinterpret_cast<float4 const *>(
-            qsh + (size_t)i * chunk + qbase + 4 * g);
-      }
-#pragma unroll
-      for (int kk = 0; kk < 4; kk++) {
-        float const w = wv[4 * g + kk];
-#pragma unroll
-        for (int i = 0; i < M; i++) {
-          float const qq = kk == 0 ? qv[i].x : kk == 1 ? qv[i].y : kk == 2 ? qv[i].z : qv[i].w;
-          acc[i] = __fmaf_rn(qq, w, acc[i]);
-        }
-      }
+  for (int i = 0; i < M; i++) {
+    partial[((size_t)split * M + i) * R + j] = acc[i];
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// DSV41_PROJ_FP8_WS: warp-specialised producer/consumer variant of proj_split_kernel.
+// CTA of 2*NT threads: NT consumers (one output column each, identical fmaf chain),
+// NT producers streaming raw e4m3 uint4 tiles into a 4-stage shared-memory ring.
+// The consumers run the unchanged proj_accum_tile<M> on the unchanged raw bytes and
+// scales, in the same ascending-k order per split, so every partial bit is identical
+// to proj_split_kernel. Producers decouple the HBM load latency from the dependent
+// fmaf chain and double the active warps; the ring is 4 * NT * 16 B (8 KiB at NT=128).
+// Named barriers: 1..4 full slots, 5..8 empty slots, count = 2*NT (both warp groups).
+// Asymmetric protocol (no circular wait): producers bar.arrive a full slot and continue;
+// consumers bar.sync it. Consumers bar.arrive an empty slot and continue; producers bar.sync it.
+// bar.arrive has no memory-ordering guarantee, so a CTA fence precedes each arrival/wait.
+__device__ __forceinline__ void proj_bar_sync(int id, int count) {
+  __threadfence_block();
+  asm volatile("bar.sync %0, %1;" :: "r"(id), "r"(count) : "memory");
+  __threadfence_block();
+}
+
+__device__ __forceinline__ void proj_bar_arrive(int id, int count) {
+  __threadfence_block();
+  asm volatile("bar.arrive %0, %1;" :: "r"(id), "r"(count) : "memory");
+}
+
+__device__ __forceinline__ uint4 proj_ld_w16(const uint8_t *__restrict__ w16, int kt, int R, int j) {
+  return *reinterpret_cast<uint4 const *>(w16 + ((size_t)kt * R + j) * 16);
+}
+
+template <int M, int NT, int NS>
+__global__ void __launch_bounds__(2 * NT) proj_split_ws_kernel(
+    const float *__restrict__ q, const uint8_t *__restrict__ w16,
+    const float *__restrict__ sp, float *__restrict__ partial,
+    int R, int C, int S) {
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  int const tid = threadIdx.x;
+  int const split = blockIdx.y;
+  int const chunk = C / S;
+  int const chunk4 = chunk >> 2;
+  float *const qsh = reinterpret_cast<float *>(smem_raw);
+  unsigned char *const ring = smem_raw + (size_t)M * chunk * sizeof(float);
+  for (int idx = tid; idx < M * chunk4; idx += 2 * NT) {
+    int const r = idx / chunk4, c4 = idx - r * chunk4;
+    float4 const v = *reinterpret_cast<float4 const *>(
+        q + (size_t)r * C + (size_t)split * chunk + (size_t)4 * c4);
+    *reinterpret_cast<float4 *>(qsh + (size_t)r * chunk + (size_t)4 * c4) = v;
+  }
+  __syncthreads();
+  int const kt0 = split * (chunk >> 4), nkt = chunk >> 4;
+  constexpr int NSYNC = 2 * NT;
+  if (tid >= NT) {
+    int const p = tid - NT;
+    int const j = (int)blockIdx.x * NT + p;
+    uint4 b0 = proj_ld_w16(w16, kt0 + 0, R, j);
+    uint4 b1 = proj_ld_w16(w16, kt0 + 1, R, j);
+    uint4 b2 = proj_ld_w16(w16, kt0 + 2, R, j);
+    uint4 b3 = proj_ld_w16(w16, kt0 + 3, R, j);
+#pragma unroll 1
+    for (int t = 0; t < nkt; t += 4) {
+      if (t >= 4) proj_bar_sync(5, NSYNC);
+      *reinterpret_cast<uint4 *>(ring + (size_t)0 * NT * 16 + p * 16) = b0;
+      if (t + 4 < nkt) b0 = proj_ld_w16(w16, kt0 + t + 4, R, j);
+      proj_bar_arrive(1, NSYNC);
+      if (t >= 4) proj_bar_sync(6, NSYNC);
+      *reinterpret_cast<uint4 *>(ring + (size_t)1 * NT * 16 + p * 16) = b1;
+      if (t + 5 < nkt) b1 = proj_ld_w16(w16, kt0 + t + 5, R, j);
+      proj_bar_arrive(2, NSYNC);
+      if (t >= 4) proj_bar_sync(7, NSYNC);
+      *reinterpret_cast<uint4 *>(ring + (size_t)2 * NT * 16 + p * 16) = b2;
+      if (t + 6 < nkt) b2 = proj_ld_w16(w16, kt0 + t + 6, R, j);
+      proj_bar_arrive(3, NSYNC);
+      if (t >= 4) proj_bar_sync(8, NSYNC);
+      *reinterpret_cast<uint4 *>(ring + (size_t)3 * NT * 16 + p * 16) = b3;
+      if (t + 7 < nkt) b3 = proj_ld_w16(w16, kt0 + t + 7, R, j);
+      proj_bar_arrive(4, NSYNC);
     }
+    return;
+  }
+  int const j = (int)blockIdx.x * NT + tid;
+  float acc[M];
+#pragma unroll
+  for (int i = 0; i < M; i++) acc[i] = 0.f;
+  int const jb = j >> 5;
+  float const *const sprow = sp + (size_t)jb * (C / 32);
+  for (int t = 0; t < nkt; ++t) {
+    int const s = t & 3;
+    proj_bar_sync(1 + s, NSYNC);
+    uint4 const v = *reinterpret_cast<uint4 const *>(
+        ring + (size_t)s * NT * 16 + tid * 16);
+    if (t + 4 < nkt) proj_bar_arrive(5 + s, NSYNC);
+    float const scale = sprow[(kt0 + t) >> 1];
+    proj_accum_tile<M>(qsh, acc, v, scale, chunk, t * 16);
   }
 #pragma unroll
   for (int i = 0; i < M; i++) {
@@ -116,6 +257,284 @@ extern "C" int proj_launch(const float *q, const uint8_t *w16, const float *sp,
   else return -1;
 #undef PROJ_NT
 #undef PROJ_LAUNCH
+  int const total = M * R;
+  proj_combine_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, M, S, R);
+  return (int)cudaGetLastError();
+}
+
+extern "C" int proj_launch_ws(const float *q, const uint8_t *w16, const float *sp,
+                              float *partial, float *out, int M, int S, int R,
+                              int C, int nt, void *stream) {
+  int const chunk = C / S;
+  if (C % S != 0 || chunk % 16 != 0 || R % nt != 0 || M < 1 || M > 6) return -2;
+  if (nt != 128 || ((chunk >> 4) % 4) != 0 || (chunk >> 4) < 4) return -4;
+  size_t const shmem = (size_t)M * chunk * sizeof(float) + (size_t)4 * nt * 16;
+  if (shmem > 48 * 1024) return -3;
+  cudaStream_t st = (cudaStream_t)stream;
+  dim3 const grid(R / nt, S);
+#define PROJ_WS_LAUNCH(MM) \
+  if (M == MM) proj_split_ws_kernel<MM, 128, 4><<<grid, 256, shmem, st>>>(q, w16, sp, partial, R, C, S);
+  if (0) {}
+  PROJ_WS_LAUNCH(1) else PROJ_WS_LAUNCH(2) else PROJ_WS_LAUNCH(3) else PROJ_WS_LAUNCH(4)
+  else PROJ_WS_LAUNCH(5) else PROJ_WS_LAUNCH(6) else return -1;
+#undef PROJ_WS_LAUNCH
+  int const total = M * R;
+  proj_combine_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, M, S, R);
+  return (int)cudaGetLastError();
+}
+
+// DSV41_PROJ_FP8_WS_NT64 / _NT160: the same warp-specialised kernel instantiated with NT=64 (2 consumer +
+// 2 producer warps, grid R/64 x S = 640 CTAs for S=8; fits one wave on 132 SMs at 5-6 CTAs/SM) or NT=160
+// (5+5 warps, grid 32 x S = 320 CTAs for S=10, fits 3 CTAs/SM).  The producer/consumer arithmetic, the
+// split count S (cuBLAS's chunk order) and the combine are unchanged, so the output bits are identical
+// (checked by `python proj_fp8.py <ckpt>` -> TOTAL_BAD 0).  NT must be a multiple of 32.
+#define PROJ_DEFINE_WS_NT(NAME, NTT, NTW) \
+extern "C" int NAME(const float *q, const uint8_t *w16, const float *sp, \
+                    float *partial, float *out, int M, int S, int R, \
+                    int C, int nt, void *stream) { \
+  int const chunk = C / S; \
+  if (C % S != 0 || chunk % 16 != 0 || R % NTT != 0 || M < 1 || M > 6) return -2; \
+  if (nt != NTT || ((chunk >> 4) % 4) != 0 || (chunk >> 4) < 4) return -4; \
+  size_t const shmem = (size_t)M * chunk * sizeof(float) + (size_t)4 * NTT * 16; \
+  if (shmem > 48 * 1024) return -3; \
+  cudaStream_t st = (cudaStream_t)stream; \
+  dim3 const grid(R / NTT, S); \
+  if (0) {} \
+  if (M == 1) proj_split_ws_kernel<1, NTT, 4><<<grid, NTW, shmem, st>>>(q, w16, sp, partial, R, C, S); \
+  else if (M == 2) proj_split_ws_kernel<2, NTT, 4><<<grid, NTW, shmem, st>>>(q, w16, sp, partial, R, C, S); \
+  else if (M == 3) proj_split_ws_kernel<3, NTT, 4><<<grid, NTW, shmem, st>>>(q, w16, sp, partial, R, C, S); \
+  else if (M == 4) proj_split_ws_kernel<4, NTT, 4><<<grid, NTW, shmem, st>>>(q, w16, sp, partial, R, C, S); \
+  else if (M == 5) proj_split_ws_kernel<5, NTT, 4><<<grid, NTW, shmem, st>>>(q, w16, sp, partial, R, C, S); \
+  else proj_split_ws_kernel<6, NTT, 4><<<grid, NTW, shmem, st>>>(q, w16, sp, partial, R, C, S); \
+  int const total = M * R; \
+  proj_combine_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, M, S, R); \
+  return (int)cudaGetLastError(); \
+}
+PROJ_DEFINE_WS_NT(proj_launch_ws64, 64, 128)
+PROJ_DEFINE_WS_NT(proj_launch_ws160, 160, 320)
+#undef PROJ_DEFINE_WS_NT
+
+// ---------------------------------------------------------------------------
+// DSV41_PROJ_FP8_CB (columns-per-thread register blocking) and DSV41_PROJ_FP8_TM
+// (tile-major weight layout).  The kernel keeps the 128+128 = 256-thread
+// warp-specialised shape (four consumer warps 0..3 and four producer warps 4..7,
+// so every SMSP has one consumer and one producer warp), but each thread owns CB
+// adjacent 128-column tiles: consumer tid p handles output columns
+// (blockIdx.x*CB + c)*128 + p for c = 0..CB-1.  The q chunk is therefore loaded
+// from shared memory once per tile and reused across CB columns (the LDS.128 q
+// loads are the kernel's bottleneck for n >= 4: 24 per tile per column at M=6),
+// while the per-column fmaf order (ascending k per split, split combine in
+// ascending s) and the scale multiply are unchanged, so every partial bit is
+// identical.  Grid is (R/(128*CB), S); shared ring holds 4 * 128*CB tiles.
+// TM=1 reads weights from the tile-major layout [tile128][kt][128][16] built by
+// proj_fp8.py when DSV41_PROJ_FP8_TM=1 (byte permutation only, same addresses
+// per element, and a contiguous 2 KiB stride per CTA/tile).
+#ifndef PROJ_TM_LAYOUT
+#define PROJ_TM_LAYOUT 0
+#endif
+
+template <int M, int CB>
+__device__ __forceinline__ void proj_accum_tile_cb(float const *__restrict__ qsh,
+                                                   float acc[CB][M],
+                                                   uint4 const v[CB],
+                                                   float const sc[CB],
+                                                   int const chunk, int const qbase) {
+#pragma unroll
+  for (int g = 0; g < 4; g++) {
+    float4 qv[M];
+#pragma unroll
+    for (int i = 0; i < M; i++) {
+      qv[i] = *reinterpret_cast<float4 const *>(qsh + (size_t)i * chunk + qbase + 4 * g);
+    }
+#pragma unroll
+    for (int c = 0; c < CB; c++) {
+      uint32_t const wg = (g == 0) ? v[c].x : (g == 1) ? v[c].y : (g == 2) ? v[c].z : v[c].w;
+      float4 const a = fp8x4_to_f32(wg, sc[c]);
+      float const wv[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+      for (int kk = 0; kk < 4; kk++) {
+        float const w = wv[kk];
+#pragma unroll
+        for (int i = 0; i < M; i++) {
+          float const qq = (kk == 0) ? qv[i].x : (kk == 1) ? qv[i].y : (kk == 2) ? qv[i].z : qv[i].w;
+          acc[c][i] = __fmaf_rn(qq, w, acc[c][i]);
+        }
+      }
+    }
+  }
+}
+
+template <int M, int NT, int NS, int CB, int TM>
+__global__ void __launch_bounds__(2 * NT, (CB > 2 ? 1 : 2)) proj_split_ws_cb_kernel(
+    const float *__restrict__ q, const uint8_t *__restrict__ w16,
+    const float *__restrict__ sp, float *__restrict__ partial,
+    int R, int C, int S) {
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  int const tid = threadIdx.x;
+  int const split = blockIdx.y;
+  int const chunk = C / S;
+  int const chunk4 = chunk >> 2;
+  float *const qsh = reinterpret_cast<float *>(smem_raw);
+  constexpr int W = NT * CB;             // output columns per CTA
+  unsigned char *const ring = smem_raw + (size_t)M * chunk * sizeof(float);
+  for (int idx = tid; idx < M * chunk4; idx += 2 * NT) {
+    int const r = idx / chunk4, c4 = idx - r * chunk4;
+    float4 const v = *reinterpret_cast<float4 const *>(
+        q + (size_t)r * C + (size_t)split * chunk + (size_t)4 * c4);
+    *reinterpret_cast<float4 *>(qsh + (size_t)r * chunk + (size_t)4 * c4) = v;
+  }
+  __syncthreads();
+  int const kt0 = split * (chunk >> 4), nkt = chunk >> 4;
+  constexpr int NSYNC = 2 * NT;
+  if (tid >= NT) {
+    int const p = tid - NT;
+    int const KTOT = C >> 4;
+    size_t const stride = TM ? (size_t)NT * 16 : (size_t)R * 16;
+    const uint8_t *base[CB];
+#pragma unroll
+    for (int c = 0; c < CB; c++) {
+      int const tile = (int)blockIdx.x * CB + c;
+      int const j = tile * NT + p;
+      if (TM) base[c] = w16 + ((size_t)tile * KTOT * NT + p) * 16;
+      else    base[c] = w16 + (size_t)j * 16;
+    }
+    uint4 b[4][CB];
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+#pragma unroll
+      for (int c = 0; c < CB; c++)
+        b[u][c] = *reinterpret_cast<uint4 const *>(base[c] + (size_t)(kt0 + u) * stride);
+    }
+#pragma unroll 1
+    for (int t = 0; t < nkt; t += 4) {
+#pragma unroll
+      for (int u = 0; u < 4; u++) {
+        if (t >= 4) proj_bar_sync(5 + u, NSYNC);
+#pragma unroll
+        for (int c = 0; c < CB; c++)
+          *reinterpret_cast<uint4 *>(ring + ((size_t)(u * W + c * NT) + p) * 16) = b[u][c];
+        if (t + 4 + u < nkt) {
+#pragma unroll
+          for (int c = 0; c < CB; c++)
+            b[u][c] = *reinterpret_cast<uint4 const *>(base[c] + (size_t)(kt0 + t + 4 + u) * stride);
+        }
+        proj_bar_arrive(1 + u, NSYNC);
+      }
+    }
+    return;
+  }
+  int j[CB];
+  float const *sprow[CB];
+#pragma unroll
+  for (int c = 0; c < CB; c++) {
+    j[c] = ((int)blockIdx.x * CB + c) * NT + tid;
+    sprow[c] = sp + (size_t)(j[c] >> 5) * (C / 32);
+  }
+  float acc[CB][M];
+#pragma unroll
+  for (int c = 0; c < CB; c++)
+#pragma unroll
+    for (int i = 0; i < M; i++) acc[c][i] = 0.f;
+  // Consecutive 16-k tiles t, t+1 share the same 32-k scale (kt0 is even).
+  float sc[CB];
+#pragma unroll
+  for (int c = 0; c < CB; c++) sc[c] = sprow[c][kt0 >> 1];
+#pragma unroll 1
+  for (int t = 0; t < nkt; t++) {
+    int const s = t & 3;
+    proj_bar_sync(1 + s, NSYNC);
+    uint4 v[CB];
+#pragma unroll
+    for (int c = 0; c < CB; c++)
+      v[c] = *reinterpret_cast<uint4 const *>(ring + ((size_t)(s * W + c * NT) + tid) * 16);
+    if (t + 4 < nkt) proj_bar_arrive(5 + s, NSYNC);
+    proj_accum_tile_cb<M, CB>(qsh, acc, v, sc, chunk, t * 16);
+    if ((t & 1) != 0 && t + 1 < nkt) {
+      int const sk = (kt0 + t + 1) >> 1;
+#pragma unroll
+      for (int c = 0; c < CB; c++) sc[c] = sprow[c][sk];
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < CB; c++)
+#pragma unroll
+    for (int i = 0; i < M; i++)
+      partial[((size_t)split * M + i) * R + j[c]] = acc[c][i];
+}
+
+template <int M, int CBV, int TMV>
+static inline void proj_ws_cb_set_attr_one() {
+  cudaFuncSetAttribute(proj_split_ws_cb_kernel<M, 128, 4, CBV, TMV>,
+                       cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 1024);
+}
+
+template <int CBV, int TMV>
+static inline void proj_ws_cb_set_attr_cb() {
+  proj_ws_cb_set_attr_one<1, CBV, TMV>();
+  proj_ws_cb_set_attr_one<2, CBV, TMV>();
+  proj_ws_cb_set_attr_one<3, CBV, TMV>();
+  proj_ws_cb_set_attr_one<4, CBV, TMV>();
+  proj_ws_cb_set_attr_one<5, CBV, TMV>();
+  proj_ws_cb_set_attr_one<6, CBV, TMV>();
+}
+
+extern "C" int proj_prepare(void) {
+  if constexpr (PROJ_TM_LAYOUT != 0) {
+    proj_ws_cb_set_attr_cb<1, 1>();
+    proj_ws_cb_set_attr_cb<2, 1>();
+    proj_ws_cb_set_attr_cb<4, 1>();
+  } else {
+    proj_ws_cb_set_attr_cb<1, 0>();
+    proj_ws_cb_set_attr_cb<2, 0>();
+    proj_ws_cb_set_attr_cb<4, 0>();
+  }
+  return 0;
+}
+
+template <int M, int CBV, int TMV>
+static inline void proj_ws_cb_launch_one(dim3 const grid, size_t const shmem, cudaStream_t const st,
+                                         const float *q, const uint8_t *w16, const float *sp,
+                                         float *partial, int R, int C, int S) {
+  proj_split_ws_cb_kernel<M, 128, 4, CBV, TMV><<<grid, 256, shmem, st>>>(q, w16, sp, partial, R, C, S);
+}
+
+template <int CBV, int TMV>
+static inline void proj_ws_cb_launch_m(int const M, dim3 const grid, size_t const shmem,
+                                       cudaStream_t const st,
+                                       const float *q, const uint8_t *w16, const float *sp,
+                                       float *partial, int R, int C, int S) {
+  switch (M) {
+    case 1: proj_ws_cb_launch_one<1, CBV, TMV>(grid, shmem, st, q, w16, sp, partial, R, C, S); break;
+    case 2: proj_ws_cb_launch_one<2, CBV, TMV>(grid, shmem, st, q, w16, sp, partial, R, C, S); break;
+    case 3: proj_ws_cb_launch_one<3, CBV, TMV>(grid, shmem, st, q, w16, sp, partial, R, C, S); break;
+    case 4: proj_ws_cb_launch_one<4, CBV, TMV>(grid, shmem, st, q, w16, sp, partial, R, C, S); break;
+    case 5: proj_ws_cb_launch_one<5, CBV, TMV>(grid, shmem, st, q, w16, sp, partial, R, C, S); break;
+    default: proj_ws_cb_launch_one<6, CBV, TMV>(grid, shmem, st, q, w16, sp, partial, R, C, S); break;
+  }
+}
+
+extern "C" int proj_launch_ws2(const float *q, const uint8_t *w16, const float *sp,
+                               float *partial, float *out, int M, int S, int R,
+                               int C, int nt, int cb, int tm, void *stream) {
+  int const chunk = C / S;
+  if (C % S != 0 || chunk % 16 != 0 || M < 1 || M > 6 || nt != 128) return -2;
+  if ((cb != 1 && cb != 2 && cb != 4) || tm != PROJ_TM_LAYOUT) return -4;
+  if (((chunk >> 4) % 4) != 0 || (chunk >> 4) < 4) return -4;
+  int const width = 128 * cb;
+  if (R % width != 0) return -2;
+  size_t const shmem = (size_t)M * chunk * sizeof(float) + (size_t)4 * width * 16;
+  if (shmem > 128 * 1024) return -3;
+  cudaStream_t st = (cudaStream_t)stream;
+  dim3 const grid(R / width, S);
+  if constexpr (PROJ_TM_LAYOUT != 0) {
+    if (cb == 1) proj_ws_cb_launch_m<1, 1>(M, grid, shmem, st, q, w16, sp, partial, R, C, S);
+    else if (cb == 2) proj_ws_cb_launch_m<2, 1>(M, grid, shmem, st, q, w16, sp, partial, R, C, S);
+    else proj_ws_cb_launch_m<4, 1>(M, grid, shmem, st, q, w16, sp, partial, R, C, S);
+  } else {
+    if (cb == 1) proj_ws_cb_launch_m<1, 0>(M, grid, shmem, st, q, w16, sp, partial, R, C, S);
+    else if (cb == 2) proj_ws_cb_launch_m<2, 0>(M, grid, shmem, st, q, w16, sp, partial, R, C, S);
+    else proj_ws_cb_launch_m<4, 0>(M, grid, shmem, st, q, w16, sp, partial, R, C, S);
+  }
   int const total = M * R;
   proj_combine_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, M, S, R);
   return (int)cudaGetLastError();
