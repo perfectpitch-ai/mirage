@@ -1363,3 +1363,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - Found two smem bugs when forcing -DSA_V4_STAGE=0: (1) SA_SMEM dropped the 512 B SA_OFF_UF scale area while SA_V4_USTAGE still used it; (2) SA_PROLOGUE_FAST=1 (default) staged non-V4 window rows via SA_OFF_W/SA_OFF_WF even when SA_V4_STAGE=0. Fixing both made standalone opt541c work: 355 exact, 929.36 tok/s, launch 4.63 ms (baseline-level).
 - opt542 (FUSE=1 + DSV41_E2E_FUSE=1 + DSV41_FUSE_ALLOW_LEGACY_KV=1 + DSV41_E2E_T_ALLOW=1 + DSV41_TP_SHARD=0 + -DSA_V4_STAGE=0 + tmix, fresh r337): fused kernels loaded and ran (no smem/illegal-address failure), but block launch 5.54 ms (+0.9 ms vs 4.64), profile 456.67 tok/s, emitted 298 tokens (golden FAIL, ids md5 8aa0851f vs cb15b9f8). Even ignoring golden mismatch, losing TP_SHARD/module sharing makes fused slower. Reverted experimental sparse_attn changes; remote clean at 66725f7.
 - Conclusion: attention+MoE FUSE=1 is now technically runnable on latest stack only with V4 staging disabled + TP_SHARD off, and is both slower and golden-wrong; not a path to 1000.
+
+### Round 55: tmix4/tmix4s row-4 confidence policy ACCEPTED — NEW BEST 949.5 tok/s
+
+- opt544 (DSV41_ADAPT_POLICY=tmix4s, patch impl14-tmix4/01_adapt_tmix4.patch, cache r317): 355 IDs + accept_len=349 exact; profile 949.35, host mean 4.6098, launch 4.58; repeat opt544b: 949.58 / 4.6083 / 4.59 vs opt506 931.23 / 4.7011 / 4.67 and tmix 930.82 / 4.7043 / 4.64 -> confirmed +18 tok/s / -95us host / -50us launch.
+- opt545 (DSV41_ADAPT_POLICY=tmix4, 118 rows saved vs tmix4s 115): 355 IDs + accept_len=349 exact; 949.84 / 4.6091 / launch 4.58 -> tied with tmix4s; keep tmix4s as lower-risk default, tmix4 available.
+- Committed patch 1353aa6 (tmix4/tmix4s). Remaining adaptive oracle gap is 13 rows (~+5 tok/s); need ~230us kernel reduction elsewhere for 1000.
