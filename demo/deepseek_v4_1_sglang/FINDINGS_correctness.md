@@ -30241,3 +30241,14 @@ p90 3.774646 ms vs SUM_STORE_ROWS_HOIST baseline 1134.6936 tok/s, block
 3.732691 ms, verify 3.255644 ms, p90 3.773861 ms: +1.29 tok/s (+0.11%),
 verify -5.0 us, block/p90 effectively flat. Strict80 due at this 5th positive
 since 13.ar.690.
+
+
+### 13.ar.696 SWIGLU_W2_TAIL_SLOTS=5 default on, B-only 1136.83 tok/s
+
+Default-on W2 tail split with five tail slots (previously 4), same tiles and
+entry order, smaller tail claims. Full gate: 560 IDs == serial prefix,
+130 blocks, 424/650 accepted, 8425/8425 dumps byte-identical. B-only on empty
+board: 1136.8328 tok/s, block 3.725601 ms, verify 3.245139 ms, p90 3.774306 ms
+vs IT_KEY2 baseline 1135.9797 tok/s, block 3.732718 ms, verify 3.250628 ms,
+p90 3.774646 ms: +0.85 tok/s (+0.08%), block -7.1 us, verify -5.5 us,
+p90 flat (-0.3 us).
