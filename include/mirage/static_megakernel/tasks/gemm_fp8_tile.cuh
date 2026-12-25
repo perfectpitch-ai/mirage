@@ -550,6 +550,24 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
       uint32_t const sb1w = hop_ld_u32(sfb + 16u * (2 * tig + 1));
       // the thread's weight rows per m tile: r0 = m 16 + gid, r1 = r0 + 8, and
       // their 4 scale bytes (byte FP8_WSF_LINE (r % 32) + 4 (r / 32) + j)
+#if DSV41_WSCALE16
+      // WSCALE16: the staged 16-B line holds all four 32-row block words
+      // (word b at +4*b).  Within one block r0 and r1 share a word, and m tiles
+      // 0,1 / 2,3 (ROWS=128) or one block (ROWS=64) share one/two words: load
+      // them once instead of 2*MT word loads and extract the same bytes.
+      uint32_t wA0, wA1;
+      if constexpr (ROWS == 128) {
+        uint2 ww;
+        asm volatile("ld.shared.v2.u32 {%0, %1}, [%2];"
+                     : "=r"(ww.x), "=r"(ww.y)
+                     : "r"(sfa));
+        wA0 = ww.x;
+        wA1 = ww.y;
+      } else {
+        wA0 = hop_ld_u32(sfa);
+        wA1 = wA0;
+      }
+#else
       uint32_t saw0[MT], saw1[MT];
 #pragma unroll
       for (int m = 0; m < MT; m++) {
@@ -557,17 +575,36 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
         saw0[m] = hop_ld_u32(sfa + (uint32_t)FP8_WSF_LINE * (r0 & 31) + 4u * (r0 >> 5));
         saw1[m] = hop_ld_u32(sfa + (uint32_t)FP8_WSF_LINE * (r1 & 31) + 4u * (r1 >> 5));
       }
+#endif
 #pragma unroll
       for (int k = 0; k < 4; k++) {
         uint32_t const kw = (uint32_t)(k << 5);
         float const sb0 = __uint_as_float(((sb0w >> (8 * k)) & 255u) << 23);
         float const sb1 = __uint_as_float(((sb1w >> (8 * k)) & 255u) << 23);
+#if DSV41_WSCALE16
+        float const saL = __uint_as_float(((wA0 >> (8 * k)) & 255u) << 23);
+        float const saH = __uint_as_float(((wA1 >> (8 * k)) & 255u) << 23);
+        float const pL0 = saL * sb0, pL1 = saL * sb1;
+        float const pH0 = saH * sb0, pH1 = saH * sb1;
+#endif
         uint32_t b[2];
         hop_ldsm_x2(baddr + bRow + (bSwz ^ kw), b);
         HopF16B const bf = hop_cvt_b_e4m3(b[0], b[1]);
         uint32_t const aAddr = waddr + aRow + (aSwz ^ kw);
 #pragma unroll
         for (int m = 0; m < MT; m++) {
+#if DSV41_WSCALE16
+          float const p0 = (ROWS == 128 && m >= 2) ? pH0 : pL0;
+          float const p1 = (ROWS == 128 && m >= 2) ? pH1 : pL1;
+          uint32_t a[4];
+          hop_ldsm_x4(aAddr + (uint32_t)(m * 2048), a);
+          float tmp[4];
+          hop_mma_e4m3_f16b(tmp, a, bf);
+          acc[m][0] = fmaf(tmp[0], p0, acc[m][0]);
+          acc[m][1] = fmaf(tmp[1], p1, acc[m][1]);
+          acc[m][2] = fmaf(tmp[2], p0, acc[m][2]);
+          acc[m][3] = fmaf(tmp[3], p1, acc[m][3]);
+#else
           float const sa0 = __uint_as_float(((saw0[m] >> (8 * k)) & 255u) << 23);
           float const sa1 = __uint_as_float(((saw1[m] >> (8 * k)) & 255u) << 23);
           uint32_t a[4];
@@ -578,6 +615,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
           acc[m][1] = fmaf(tmp[1], sa0 * sb1, acc[m][1]);
           acc[m][2] = fmaf(tmp[2], sa1 * sb0, acc[m][2]);
           acc[m][3] = fmaf(tmp[3], sa1 * sb1, acc[m][3]);
+#endif
         }
       }
     }
