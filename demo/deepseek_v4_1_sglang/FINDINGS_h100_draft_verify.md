@@ -1373,3 +1373,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 ### Round 56: Hopper WOA_PRODUCER_QUANT + rows64 rejected
 
 - opt547 (impl15-woapq 01_hopper_woa_producer_quant.patch + DSV41_WOA_PRODUCER_QUANT=1, tmix4s, fresh r341): 355 IDs + acc349 exact; profile 946.44 / host4.6256 vs opt544b 949.58 / 4.6083 (launch 5.34 vs 4.59) -> slower, reverted. Producer quant wo_a tail/wait offsets fused-act savings on H100. Best remains opt544b/545 tmix4s/tmix4 949-950 tok/s.
+
+### Round 57: 2-CTA/SM + SA_K64 compile gate failed in generated layer.cu
+
+- Applied impl17b patches 01-07 (264-list/occupancy/SMAX2/ACC2/indexer_score/wo_b fixes) + impl17a `07_sparse_attn_k64.patch`, env DSV41_STATIC_MIN_BLOCKS=2 CTAS_PER_SM=2 STATIC_RING_STAGES_T16=2 SMEM_LIMIT=112640, flags RING2/ACC2/SA_K64=1, fresh r343.
+- Build failed in generated attn0_t6/layer.cu line72: `namespace "static_mk::static_mk" has no member "smem_gemm_fp8_tile"` / expected expression / type name not allowed — patch-stack header-code mismatch before nvcc reached resource/spill or occupancy gate. Reverted all; not debugged (full 2CTA rewrite remains far from runnable and register<=128 gate unmeasured).
+- Best remains opt544b/545 tmix4s/tmix4 949.6-949.8 tok/s, 355 IDs/acc349 exact.
