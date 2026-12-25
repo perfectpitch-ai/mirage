@@ -1357,3 +1357,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 ### Round 53: POSTN_DEV retest still falls back (driver failure)
 
 - opt538b (cleared cache r317/postn, tmix + DSV41_POSTN_DEV=1): still `[postn] wrapper unavailable: postn driver: body[0] empty failed rc=1`, falls back to host-selected per-n replay; 925.72 / host4.7297 / launch4.69 (not a valid device-postn measurement). No code changes; remote clean at 9cd9433. Best opt506+tmix 4.64ms/80-block, ~931 profile.
+
+### Round 54: FUSE=1 now loads/runs on latest stack after V4-staging smem fix, but slower + golden wrong
+
+- Found two smem bugs when forcing -DSA_V4_STAGE=0: (1) SA_SMEM dropped the 512 B SA_OFF_UF scale area while SA_V4_USTAGE still used it; (2) SA_PROLOGUE_FAST=1 (default) staged non-V4 window rows via SA_OFF_W/SA_OFF_WF even when SA_V4_STAGE=0. Fixing both made standalone opt541c work: 355 exact, 929.36 tok/s, launch 4.63 ms (baseline-level).
+- opt542 (FUSE=1 + DSV41_E2E_FUSE=1 + DSV41_FUSE_ALLOW_LEGACY_KV=1 + DSV41_E2E_T_ALLOW=1 + DSV41_TP_SHARD=0 + -DSA_V4_STAGE=0 + tmix, fresh r337): fused kernels loaded and ran (no smem/illegal-address failure), but block launch 5.54 ms (+0.9 ms vs 4.64), profile 456.67 tok/s, emitted 298 tokens (golden FAIL, ids md5 8aa0851f vs cb15b9f8). Even ignoring golden mismatch, losing TP_SHARD/module sharing makes fused slower. Reverted experimental sparse_attn changes; remote clean at 66725f7.
+- Conclusion: attention+MoE FUSE=1 is now technically runnable on latest stack only with V4 staging disabled + TP_SHARD off, and is both slower and golden-wrong; not a path to 1000.
