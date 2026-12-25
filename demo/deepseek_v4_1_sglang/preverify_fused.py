@@ -1408,7 +1408,7 @@ class PreVerifyFused:
                                 self.mk_blocks_bf16 = max(1, min(-(-self.V // 128),
                                                                  2 * torch.cuda.get_device_properties(dev).multi_processor_count))
                                 self.markov_bf16 = True
-                                _slots = int(os.environ.get("DSV41_MARKOV_TCACHE_SLOTS", "512"))
+                                _slots = int(os.environ.get("DSV41_MARKOV_TCACHE_SLOTS", "1024"))
                                 self.mk_bf_slots = _slots if _slots > 1 and (_slots & (_slots - 1)) == 0 else 0
                                 self.mk_bf_cache = (torch.empty((self.mk_bf_slots, self.V), dtype=torch.float32, device=dev)
                                                     if self.mk_bf_slots else None)

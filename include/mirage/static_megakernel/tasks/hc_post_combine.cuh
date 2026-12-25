@@ -228,9 +228,12 @@ __device__ __forceinline__ void hcp_cnt_add_relaxed(uint32_t *c, uint32_t v) {
 #ifndef DSV41_HCP_ROLL_EA
 #define DSV41_HCP_ROLL_EA 1
 #endif
-#if DSV41_HCP_ROLL_EA && (defined(HCP_LOOP) || defined(I1C_HCP))
-#error "DSV41_HCP_ROLL_EA: not with HCP_LOOP or I1C_HCP"
+#if DSV41_HCP_ROLL_EA && defined(HCP_LOOP)
+#error "DSV41_HCP_ROLL_EA: not with HCP_LOOP"
 #endif
+// (I1C_HCP + DSV41_HCP_ROLL_EA) compatible: the R values are prefetched into L1 at the task start,
+// then loaded here just before the pre-poll sum-free combine and stored to the shared ea scratch, so
+// they are not live across the coefficient wait or the mailbox poll.
 // (13.ar.579) -DHCP_SS_STAGGER=1 (default off; the fallback mode only): the token's four sums of squares are
 // polled by warp 0 instead of thread 0 alone, in two rounds in flight at once. Round A (lanes 0 .. Q - 1, one
 // part each) is issued as soon as the block barrier has passed, before thread 0 adds the warp sums and stores
@@ -320,7 +323,7 @@ __device__ HC_TASK_INLINE void
   int const c = q * COLS + 8 * v;
   unsigned char const *row =
       g.rv + SOFF + rg_set() + ((size_t)t * H + (size_t)q * COLS) * ELEM_BYTES;
-#if defined(I1C_HCP) && HCP_EPI_EARLY
+#if defined(I1C_HCP) && HCP_EPI_EARLY && !DSV41_HCP_ROLL_EA
   uint4 ru[HC]; // (HCP_EPI_EARLY) R here, as the other kernels hold it: its partial sums are formed before the wait
   if (v < NV) {
 #pragma unroll
@@ -419,6 +422,15 @@ __device__ HC_TASK_INLINE void
     // (attn-bw-issue25) the HCP_EPI_EARLY sum-free part, as a rolled stream
     // loop over the widened residual rf[HC][8]; ea goes to this thread's
     // private column of the dynamic shared scratch (ea_s[(j*8+k)*NV + v]).
+#ifdef I1C_HCP
+    // (I1C_HCP) R was prefetched to L1 at the task start; load it here, after the coefficient wait,
+    // compute the sum-free part into shared scratch, and let these registers die before the poll.
+    uint4 ru[HC];
+#pragma unroll
+    for (int i = 0; i < HC; i++) {
+      ru[i] = *reinterpret_cast<uint4 const *>(res + ((size_t)t * HC + i) * H + c);
+    }
+#endif
     float rf[HC][8];
 #pragma unroll
     for (int q = 0; q < 4; q++) {

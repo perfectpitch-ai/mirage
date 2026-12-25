@@ -154,9 +154,8 @@ constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
 #if DSV41_SA_TAIL_WARM && defined(SA_TIME_NOMERGE) && SA_TIME_NOMERGE
 #error "sparse_attn: DSV41_SA_TAIL_WARM replaces the tail that SA_TIME_NOMERGE skips; not together"
 #endif
-#if DSV41_SA_TAIL_WARM && defined(I1C_SA)
-#error "sparse_attn: DSV41_SA_TAIL_WARM replaces the default split tail; not with I1C_SA"
-#endif
+// (I1C_SA + DSV41_SA_TAIL_WARM) compatible: the staged combine is carried inside sa_tail_split;
+// the dry/stand-in pass skips staging and leaves the K staging area untouched.
 #ifndef SA_PROLOGUE_FAST
 #define SA_PROLOGUE_FAST 0
 #endif
@@ -835,6 +834,64 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
       int const qq = tid >> 2, act = qq < 4 * nb, gq = 4 * b0 + (act ? qq : 0),
                 r = gq >> 4, gi = gq & 15, rh = tid >> 4;
       bool const sumt = (tid & 15) == 0;
+#ifdef I1C_SA
+      // (I1C_SA + DSV41_SA_TAIL_WARM) the other splits' values loaded one split at a time into the
+      // shared K-area staging, the sums held in sv; the dry pass skips the polls and staging.
+      static_assert(NS * 2 * 256 * 16 <= 128 * SA_QLD * 2,
+                    "sparse_attn (I1C_SA): the staged shares fit K's area");
+      float4 *const stg = reinterpret_cast<float4 *>(sm + SA_OFF_K) + tid;
+      float4 sv[NS];
+      {
+        float const *const src = po + 32 * gq + 8 * q4;
+        bool ok[NS], oks[NS];
+#pragma unroll
+        for (int s2 = 0; s2 < NS; s2++) {
+          ok[s2] = !act || s2 == cx.s;
+#if SA_TAIL_COMPACT
+          oks[s2] = !(sumt && (!TC || rh < HL));
+#else
+          oks[s2] = !sumt;
+#endif
+          sv[s2] = make_float4(0.f, 0.f, 1.f, 1.f);
+        }
+        bool all;
+        do {
+          if (real) {
+#pragma unroll
+            for (int s2 = 0; s2 < NS; s2++) {
+              if (!oks[s2]) {
+                sv[s2] = ldf4_poll(pml + (s2 * SA_HPT + rh) * 4);
+              }
+            }
+            all = true;
+#pragma unroll
+            for (int s2 = 0; s2 < NS; s2++) {
+              if (!ok[s2]) {
+                float4 const a0 = ldf4_poll(src + (size_t)s2 * PART_ROWS * D),
+                             a1 = ldf4_poll(src + (size_t)s2 * PART_ROWS * D + 4);
+                if (validf4(a0) && validf4(a1)) {
+                  stg[(2 * s2) * 256] = a0;
+                  stg[(2 * s2 + 1) * 256] = a1;
+                  ok[s2] = true;
+                }
+              }
+              if (!oks[s2]) {
+                oks[s2] = validf4(sv[s2]);
+              }
+              all = all && ok[s2] && oks[s2];
+            }
+          } else {
+            all = true;
+          }
+        } while (real && !all);
+        if (!real) { // the dry pass's stand-ins (0 maxima, unit sums)
+#pragma unroll
+          for (int s2 = 0; s2 < NS; s2++) {
+            sv[s2] = make_float4(0.f, 0.f, 1.f, 1.f);
+          }
+        }
+      }
+#else
       float4 v[NS][2], sv[NS];
       {
         float const *const src = po + 32 * gq + 8 * q4; // + s2 16 D
@@ -883,6 +940,7 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
           }
         }
       }
+#endif
 #if SA_TAIL_COMPACT
       if (sumt && (!TC || rh < HL)) {
 #else
@@ -923,6 +981,30 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
 #if SA_TAIL_COMPACT
         if (!TC || act) {
 #endif
+#ifdef I1C_SA
+        float x[8];
+        float const *const own = os + r * SA_OSLD + 32 * gi + 8 * q4;
+#pragma unroll
+        for (int s2 = 0; s2 < NS; s2++) {
+          float2 const f =
+              *reinterpret_cast<float2 const *>(fac + (s2 * SA_HPT + r) * 2);
+          bool const staged = real && act && s2 != cx.s;
+          float4 const v0 = staged ? stg[(2 * s2) * 256]
+                                   : *reinterpret_cast<float4 const *>(own);
+          float4 const v1 = staged ? stg[(2 * s2 + 1) * 256]
+                                   : *reinterpret_cast<float4 const *>(own + 4);
+          float const y[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+          for (int e = 0; e < 8; e++) {
+            x[e] = s2 == 0
+                       ? y[e]
+                       : (LOCAL_SOFTMAX
+                              ? __fadd_rn(__fmul_rn(x[e], f.x), __fmul_rn(y[e], f.y))
+                              : __fadd_rn(__fmul_rn(__fmul_rn(x[e], f.x), f.y), y[e]));
+          }
+        }
+        quant8(r, gi, x, rs[4 * r + 3], real && act);
+#else
         float x[8];
 #pragma unroll
         for (int s2 = 0; s2 < NS; s2++) {
@@ -946,6 +1028,7 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
           }
         }
         quant8(r, gi, x, rs[4 * r + 3], real && act);
+#endif
 #if SA_TAIL_COMPACT
         }
 #endif

@@ -216,7 +216,7 @@ class PostVerify:
         # the projection, so they ride a side stream under the 128 us main_x GEMM. The three prefix-KV
         # writers still wait for xf (the GEMM RMS) and for those tables. Same kernels, same values.
         self.side_stream = None
-        self.side_on = os.environ.get("DSV41_POSTVERIFY_SIDE_STREAM", "0") == "1"
+        self.side_on = os.environ.get("DSV41_POSTVERIFY_SIDE_STREAM", "1") == "1"
         if self.side_on:
             self.side_stream = torch.cuda.Stream(device=dev)
         # DSV41_FUSED_PV_TABLES (default on since 13.ar.613; 0 restores the torch path): the draft

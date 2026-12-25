@@ -22,7 +22,7 @@ T = int(os.environ.get("STATIC_TOKENS", "8"))   # tokens (rows) per step: the ke
 HID = 5120
 KP = int(os.environ.get("DSV41_HEAD_KP", 1))        # the GEMM's K parts (11-20: 1: 253 tasks, at most 2 an SM: GEMM 52.6 us vs 58.2 at 2, about 61 at 4; a task costs about 2.75 us besides its bytes)
 SEND = int(os.environ.get("DSV41_HEAD_SEND", 148))  # the sends' tasks
-GQ = int(os.environ.get("DSV41_HEAD_GQ", 16))       # the gather's tasks a token
+GQ = int(os.environ.get("DSV41_HEAD_GQ", 20))       # the gather's tasks a token
 ARGMAX = os.environ.get("DSV41_HEAD_ARGMAX", "0") != "0"   # (11-20) the gather also stores each token's greedy next token
 # (12.62.109) mega's target_lm_head_mxfp8: the vocabulary shard streamed as E4M3 codes + a UE8M0 scale per 32 columns (the
 # checkpoint keeps head.weight in bf16). A numerics change: the codes are the bf16 values rounded to 8 bits of mantissa, so

@@ -821,7 +821,7 @@ class StaticAttn(MhcMixin):
         # split combine staged in shared memory one split at a time (fewer spills; its polled loads one after the other).
         # Spill stores / loads in B, TP4 full_r2 timing build 668 / 1136 -> HCP 640 / 1092, both 368 / 604; reindex 20 / 24 ->
         # HCP 4 / 4 (SA would make it 44 / 48); a reuse layer's kernel has none (SA would add 24): not there
-        i1c = os.environ.get("DSV41_I1C", "0")
+        i1c = os.environ.get("DSV41_I1C", "2")
         if i1c != "0" and self.variant in I1C_VARIANTS:
             flags.append("-DI1C_HCP")
             if i1c == "2" and self.variant in ("full_r2", "full_r1"):

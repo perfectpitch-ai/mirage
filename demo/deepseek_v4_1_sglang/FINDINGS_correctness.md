@@ -30470,3 +30470,59 @@ countdown 2 -> 1 (not due).
 
 **Pending negatives/neutral since 13.ar.703 (all reverted, not committed):**
 - (none)
+
+### 13.ar.705 Combined small candidates default on: Markov TCACHE 1024, HEAD_GQ 20, I1C=2 (new HCP/SA compatibility), POSTVERIFY_SIDE_STREAM, B-only 1166.13 tok/s; strict80 80/80
+
+**What was measured.** Four small candidates that were individually neutral or
+compile-blocked were combined and gated together; two header compatibility edits
+made `DSV41_I1C=2` usable with the current default-on flags:
+- `tests/hc_post_combine.cuh`: `I1C_HCP` + `DSV41_HCP_ROLL_EA=1` now coexist: R is
+  prefetched to L1 at task start and loaded after the coefficient wait, just before
+  the pre-poll sum-free combine writes shared ea scratch, so R does not stay live
+  across the coefficient wait or the mailbox poll (same bits; the previous header
+  `#error` removed).
+- `tasks/sparse_attn.cuh`: `I1C_SA` combined with `DSV41_SA_TAIL_WARM=1`: the
+  staged-one-split-at-a-time combine is ported into `sa_tail_split`; the warm dry
+  pass (`real == false`) skips polls and shared-K staging and uses stand-ins, so it
+  does not touch the K area. Same values/order; previous header `#error` removed.
+- Defaults promoted in this commit: `DSV41_SPEC_MARKOV_TCACHE_SLOTS` 512 -> 1024
+  (`preverify_fused.py`), `DSV41_HEAD_GQ` 16 -> 20 (`deepseek_v4_1_moe/demo.py`,
+  `head_demo.py`), `DSV41_I1C` 0 -> 2 (`dsv41_static_layer.py`),
+  `DSV41_POSTVERIFY_SIDE_STREAM` 0 -> 1 (`device_chain_graph.py`).
+
+**Correctness.** Combined-env full gate `e2e40_fmlalink_4yo9awdc.cIJD6n` rc=0:
+560 IDs, serial prefix equal, 130 blocks, 424/650 accepted. Strict80
+`e2e40_fmlalink_03kyw1v4.MTiNoG` rc=0: 80/80 all-rank blocks pass (strict80 due as
+the 5th positive since 13.ar.700; countdown reset to 5). The gates ran with the
+four switches set in the environment to the same values now made default.
+
+**Timing (B-only, empty board, no A).** Combined arm `small_combo2_timing`
+(`e2e40_fmlalink_4yo9awdc.cIJD6n`): **1166.1334 tok/s**, block median
+3.632200 ms, verify median 3.176135 ms, p90 3.676591 ms vs ar704 default
+1163.9142 tok/s, block 3.641413 ms, verify 3.192624 ms, p90 3.678150 ms:
++2.22 tok/s (+0.19%), block -9.2 us, verify -16.5 us, p90 -1.6 us.
+
+**Why the combined arm.** Individual runs before combination: Markov TCACHE 1024
+two B mixed (1164.61 / 1163.37 tok/s, verify -3.5/-5.4 us); HEAD_GQ=20 two B mixed
+(1164.11 / 1162.59 tok/s, verify -4.2/-5.0 us); POSTVERIFY_SIDE_STREAM=1 negative
+(1161.82 tok/s); I1C=2 initially failed to build against the current default-on
+flags. The combined arm improves all reported block/verify/p90 medians; part of the
+verify drop may be ambient drift (recent individual candidate runs clustered
+~3.187-3.189 ms), so the +2.2 tok/s is modest and was evaluated as one combined
+default change rather than isolated per-switch attribution.
+
+**Pending negatives/neutral since 13.ar.704 (all reverted unless noted):**
+- SWIGLU_W2_TAIL_SLOTS=4 on COARSE=4/TILES=1: full gate 560/424 + 8425 dumps identical; B-only 1163.21 tok/s, block 3.63870 ms, verify 3.19217 ms, p90 3.68073 ms vs 1163.91 / 3.64141 / 3.19262 / 3.67815: mixed/negative (-0.70 tok/s, block -2.7 us, p90 +2.6 us); reverted.
+- DSV41_VERIFY_TAIL_OVERLAP=1 (qd6 side stream under argmax tail, H100 port): full gate 560/424 identical; B-only 1163.49 tok/s, block 3.64180 ms, verify 3.18854 ms, p90 3.67758 ms vs 1163.91 / 3.64141 / 3.19262 / 3.67815: verify -4.1 us but mean block +3.1 us / tok -0.42 (mixed/neutral); reverted.
+- proj_fp8 unroll-8 weight prefetch: isolated n2..n6 40.5/48.6/54.5/59.6/58.3 us vs unroll-4 41.9/49.8/58.2/60.1/58.0 (n2..n4 faster, n5/n6 tied); full gate 560/424 identical; B-only 1162.75 tok/s, block 3.64146 ms, verify 3.19126 ms, p90 3.68517 ms: negative/neutral (-1.17 tok/s, block +0.05 us, p90 +7.0 us); reverted.
+- SWIGLU_W2_TAIL_SLOTS=6 on COARSE=4/TILES=1: full gate 560/424 identical; B-only 1163.24 tok/s, block 3.64543 ms, verify 3.18723 ms, p90 3.68494 ms vs default 1163.91 / 3.64141 / 3.19262 / 3.67815: mixed/negative (-0.67 tok/s, block +4.0 us, p90 +6.8 us); reverted.
+- Markov slog store skip (DSV41_SPEC_MARKOV_SLOG=0, null slog in mk_tile_fused_bf16): full gate 560/424 identical; two B-only 1162.14 / 1163.15 tok/s, block medians 3.63677 / 3.63851 ms, verify 3.19354 / 3.18931 ms, p90 3.68196 / 3.68508 ms vs default 1163.91 / 3.64141 / 3.19262 / 3.67815: median block/verify -2.9..-4.6 us but tok -0.76..-1.77 and p90 +3.8..+6.9 us (tails worse); mixed/negative; reverted.
+- sparse_attn PV active loop roll (#pragma unroll 1 on blk/kk in the non-swapab PV branch): full gate 560/424 identical; B-only 1160.38 tok/s, block 3.64718 ms, verify 3.19668 ms, p90 3.69223 ms vs default 1163.91 / 3.64141 / 3.19262 / 3.67815: negative (-3.53 tok/s, block +5.8 us, verify +4.1 us, p90 +14 us); reverted (B300 loop stack/ILP prefers unrolled).
+- FUSE=1 reimplementation on ar704 (StaticFusedLayer, 40 fused kernels, legacy Mega block skipped, new path): full gate 560/424/130 passed; B-only 1027.37 tok/s (TP_SHARD=0, block 4.12209 ms, verify 3.67429 ms), 1050.24 tok/s with TP_SHARD=all + fused module sharing (block 4.03660 ms, verify 3.58195 ms, p90 4.07319 ms), 1049.02 with BALANCE=1 (0 moves): all slower than FUSE=0 1163.91. nsys: fused 40 kernels/block median 91.8 us sum 4.00-4.04 ms span 3.51-3.56 ms vs baseline 80 kernels/block median 50.6 us sum 4.29-4.36 ms span 3.10-3.17 ms; fused compute sum lower but boundary PDL overlap only ~0.48 ms (39 edges) vs ~1.2 ms (79 edges).
+- DSV41_FUSE_LEXBAL=1: full gate 560/424 passed; B-only 993.53 tok/s, block 4.26993 ms, verify 3.81717 ms, p90 4.30897 ms: negative (-56.7 vs plain fused, -170.4 vs FUSE=0); reverted.
+- FUSE=1 diagnostic removing global HC_RES_LATE/GEMM_ACT_PROXY_FENCE: full gate passed; B-only 1052.68 tok/s, block 4.02885 ms, verify 3.57563 ms, p90 4.05792 ms vs plain fused 1050.24: only +2.44 tok/s / verify -6.3 us; flags account for ~6 us of ~389 us gap.
+- FUSE=1 DSV41_FUSE_PAIR=1 (pair heaviest attention SM queue with lightest MoE SM queue): full gate 560/424/130 passed; B-only 1052.30 tok/s, block 4.02444 ms, verify 3.57803 ms, p90 4.06799 ms: neutral (+2.06 tok/s, verify -3.9 us); fused time is dependency/serial-path bound; fused abandoned, patches saved in runs/patches/.
+- DSV41_POSTVERIFY_SIDE_STREAM=1 alone: full gate 560/424/130 passed; B-only 1161.82 tok/s, block 3.64219 ms, verify 3.18902 ms, p90 3.68838 ms vs default: negative/neutral (-2.09 tok/s, p90 +10.2 us); kept in the combined arm where it is part of the promoted bundle.
+- DSV41_SPEC_MARKOV_TCACHE_SLOTS=1024 alone (two B): 1164.61 / 1163.37 tok/s, block 3.63356/3.63931 ms, verify 3.18914/3.18724 ms, p90 3.67344/3.67709 ms: mixed/neutral, promoted only as part of the combined arm.
+- DSV41_HEAD_GQ=20 alone (two B): 1164.11 / 1162.59 tok/s, block 3.63852/3.64017 ms, verify 3.18846/3.18767 ms, p90 3.67458/3.68266 ms: mixed/neutral, promoted only as part of the combined arm. HEAD_GQ=24 invalid (24 does not divide vocab 129280).
+- I1C=2 initial attempt before compatibility patch failed to compile (HCP_ROLL_EA / SA_TAIL_WARM header #errors); compatibility implemented and included in this commit.

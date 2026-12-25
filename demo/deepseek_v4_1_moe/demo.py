@@ -182,7 +182,7 @@ EG_SEND = int(os.environ.get("DSV41_EG_SEND", 25))  # the gathering sends' tasks
 
 HEAD_KP = int(os.environ.get("DSV41_HEAD_KP", 1))        # (head_nodes) the GEMM's K parts (5120 = 40 pieces of 128)
 HEAD_SEND = int(os.environ.get("DSV41_HEAD_SEND", 148))  # the sends' tasks
-HEAD_GQ = int(os.environ.get("DSV41_HEAD_GQ", 16))       # the gather's tasks a token
+HEAD_GQ = int(os.environ.get("DSV41_HEAD_GQ", 20))       # the gather's tasks a token
 
 
 def head_nodes(mpk: StaticMegakernel, a, w: dict, x: str = "x") -> None:
