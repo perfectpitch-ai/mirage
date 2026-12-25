@@ -254,7 +254,7 @@ __device__ __forceinline__ void
 // (bit-exact: exhaustively checked over all 65536 low halves + 200k random
 // 32-bit words). Saves 2 of the 4 instructions per word (32 of the 32-key fill
 // body). Device-only: exact same fallback on the host.
-#define DSV41_IT_KEY2_PRMT 0
+#define DSV41_IT_KEY2_PRMT 1
 #endif
 
 // two bf16 (a 32-bit word) as two keys: the sign bit set -> the key is the inverted bits (0 in bit 15), else

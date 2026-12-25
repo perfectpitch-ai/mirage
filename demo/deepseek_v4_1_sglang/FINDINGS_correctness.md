@@ -30229,3 +30229,15 @@ dumps byte-identical. B-only on empty recovered board: 1134.6936 tok/s, block
 baseline 1133.5345 tok/s, block 3.735400 ms, verify 3.262304 ms,
 p90 3.788451 ms: +1.16 tok/s (+0.10%), block -2.7 us, verify -6.7 us,
 p90 -14.6 us. Strict80 not repeated per every-5-positive policy.
+
+
+### 13.ar.695 DSV41_IT_KEY2_PRMT default on, B-only 1135.98 tok/s
+
+Default-on PRMT sign-extension/LOP3 form of `it_key2` in indexer_topk; same
+ordered bf16 keys, fallback untouched. Full gate: 560 IDs == serial prefix,
+130 blocks, 424/650 accepted, 8425/8425 dumps byte-identical. B-only on empty
+recovered board: 1135.9797 tok/s, block 3.732718 ms, verify 3.250628 ms,
+p90 3.774646 ms vs SUM_STORE_ROWS_HOIST baseline 1134.6936 tok/s, block
+3.732691 ms, verify 3.255644 ms, p90 3.773861 ms: +1.29 tok/s (+0.11%),
+verify -5.0 us, block/p90 effectively flat. Strict80 due at this 5th positive
+since 13.ar.690.
