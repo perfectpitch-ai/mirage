@@ -138,7 +138,7 @@ if [ "${HT}" -lt 8 ]; then
 fi
 # SWIGLU_COARSE=5 since 13.ar.637 (was 8, 13.ar.437/440): same tiles, same per-slot order, only the
 # claim granularity; -20.6% verify GPU time and bit-identical records.
-SWIGLU_COARSE=${SWIGLU_COARSE:-5}
+SWIGLU_COARSE=${SWIGLU_COARSE:-4}
 case "${EXTRA:-}" in *STATIC_SWIGLU_*) SWGLU_FLAG=;; *) SWGLU_FLAG="-DSTATIC_SWIGLU_COARSE=${SWIGLU_COARSE}";; esac
 export DSV41_STATIC_FLAGS="-DSTATIC_RING_STAGES_T16=${RING:-6} ${HTFLAG} ${SWGLU_FLAG} ${DSV41_NBAR_FLAG} ${DSV41_XSETS_FLAG} ${EXTRA:-}"
 export DSV41_E2E_TEARDOWN_S=30 DSV41_HEAD_FP8=0 DSV41_MOE_XQ_Y=1

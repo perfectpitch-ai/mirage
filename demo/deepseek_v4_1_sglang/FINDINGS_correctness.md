@@ -30426,3 +30426,31 @@ on empty board: 1159.8056 tok/s, block 3.654336 ms, verify 3.204947 ms, p90
 
 **Pending negatives/neutral since 13.ar.701 (all reverted, not committed):**
 - (none)
+
+
+### 13.ar.703 SWIGLU_COARSE default 5 -> 4 (W2 claim granularity), B-only 1162.59 tok/s
+
+W2 queue claim granularity changed from 5 to 4 tiles per entry (`STATIC_SWIGLU_COARSE`,
+DSV41_SWIGLU_COARSE default in e2e_decode.py and run_e2e40.sh). Same W2 tiles, same
+per-slot tile order and arithmetic, finer claims over the 148-SM ticket queue. Full
+gate: 560 IDs == serial prefix, 130 blocks, 424/650 accepted, 8425/8425 dumps
+byte-identical vs recovery dump_ref. B-only on empty board: 1162.5947 tok/s, block
+3.642769 ms, verify 3.196997 ms, p90 3.683778 ms vs ar702 baseline 1159.8056 tok/s,
+block 3.654336 ms, verify 3.204947 ms, p90 3.694220 ms: +2.79 tok/s (+0.24%),
+block -11.6 us, verify -8.0 us, p90 -10.4 us. Strict80 countdown 3 -> 2 (not due).
+
+**Pending negatives/neutral since 13.ar.702 (all reverted, not committed):**
+- DSV41_RESET_ACTIVE_DRAFT draft exchange active-set reset (3 per-set ResetFillPlans,
+  read_gen from draft modules; full gate 560/424 and 8425 dumps identical): two B-only
+  runs 1159.67 and 1159.03 tok/s, block medians 3.6515 / 3.6475 ms (vs 3.6543),
+  verify 3.2049 / 3.2086 ms (vs 3.2049), p90 mixed, second mean wall +2.4 us with one
+  3.94 ms block: no consistent throughput gain (within noise); reverted.
+- DSV41_POST_DRAFT_RESET_OVERLAP=1 (skip pre-post wait on the draft reset event; post
+  graph overlaps draft reset fill+rendezvous; full gate 560/424 and 8425 dumps
+  identical; draft reset still ordered before early draft launch by the existing side
+  event wait): B-only 1158.65 tok/s, block 3.6577 ms, verify 3.2067 ms, p90 3.6879 ms
+  vs 1159.81 / 3.6543 / 3.2049 / 3.6942: negative (-1.16 tok/s, +3.4 us block; reset
+  fill/barrier contended with the post projection); reverted.
+- proj_fp8 DSV41_PROJ_FP8_CB=2 isolated benchmark on B300 (same unroll4 source, CB=2
+  warp-specialized kernel): n=2..6 53.6/59.5/66.1/71.6/66.2 us vs default unroll4
+  41.9/49.8/58.2/60.1/58.0 us; slower, not integrated.
