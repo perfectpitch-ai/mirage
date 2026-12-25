@@ -30278,3 +30278,22 @@ dumps byte-identical. B-only on empty board: 1138.7888 tok/s, block
 - HC_GATHER_TRIM (hc_mix_tp_gather only polls/copies 48-read cols, zero-fills tail): full gate
   passed, B-only 1133.77 tok/s, block 3.7444/verify 3.2585/p90 3.7853 ms vs 1135.98 /
   3.7327/3.2506/3.7746: -2.21 tok/s, block +11.7 us, reverted.
+
+
+### 13.ar.698 DSV41_TP_SHARD=all default on (full/reindex hc_mix TP shard), B-only 1140.56 tok/s
+
+Default-on extension of the TP8 hc_mix shard to the remaining 8 target attention
+layers (four reindex and full_r2/full_r1; reuse/swa were already sharded).
+Same task grids, exchange buffer and local mix buffer; arithmetic/order
+unchanged. Full gate: 560 IDs == serial prefix, 130 blocks, 424/650 accepted,
+8425/8425 dumps byte-identical. B-only on empty board: 1140.5583 tok/s, block
+3.710387 ms, verify 3.236861 ms, p90 3.761317 ms vs HC_SSQ baseline 1138.7888
+tok/s, block 3.725713 ms, verify 3.244569 ms, p90 3.771690 ms: +1.77 tok/s
+(+0.16%), block -15.3 us, verify -7.7 us, p90 -10.4 us. Strict80 not repeated
+per every-5-positive policy.
+
+**Pending negatives since 13.ar.697 (reverted, not committed):**
+- SA_QK_ALL8 sparse_attn all-8-warp QK (KW=16 for non-indexer layers): full gate passed
+  560/424/130; B-only 1137.77 tok/s, block 3.7233 ms, verify 3.2468 ms, p90 3.7672 ms
+  vs default 1138.79 / 3.7257 / 3.2446 / 3.7717: mixed/neutral (tok -1.02, block -2.4 us,
+  p90 -4.5 us, verify +2.2 us); reverted.

@@ -229,9 +229,9 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         mpk.max_bufs = getattr(mpk, "max_bufs", MAX_BUFS) + 2
     # TP8 shard of the replicated hc_mix GEMM (H100 struct-tpshard port; default on since 13.ar.666):
     # grid y (32 K parts) split over the 8 GPUs (4 tasks/rank), peers' fp32 parts exchanged and mirrored
-    # into the local hc_mix buffer. "1": reuse/swa target layers; "all": every target attention variant;
-    # "0" disables. Draft stages stay unsharded.
-    _tp_shard = os.environ.get("DSV41_TP_SHARD", "1")
+    # into the local hc_mix buffer. "all" (default since 13.ar.698): every target attention variant;
+    # "1": reuse/swa target layers; "0" disables. Draft stages stay unsharded.
+    _tp_shard = os.environ.get("DSV41_TP_SHARD", "all")
     shard_mix = (_tp_shard not in ("", "0") and not draft_full_context and mpk.num_gpus > 1
                  and (variant in ("reuse", "swa") or _tp_shard == "all"))
     NQ, G = heads * D, heads // 8
