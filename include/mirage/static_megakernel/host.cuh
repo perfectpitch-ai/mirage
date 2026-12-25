@@ -135,7 +135,42 @@ struct GpuState {
   std::map<std::string, std::string> args; // the slot args (static_host_rebind)
   std::map<std::string, void *> tensors;   // the graph tensors by name
 };
-static std::vector<GpuState> g_gpus;
+// (DSV41_SHARE_MODULES v2) one module serves several layers, each with its own host context (G, Maps, buffers,
+// resets, counters): g_gpu_slots[slot][gpu]. g_active_slot selects the context the host functions below act on.
+#ifndef STATIC_HOST_SLOTS
+#define STATIC_HOST_SLOTS 128
+#endif
+static std::vector<std::vector<GpuState>> g_gpu_slots;
+static int g_active_slot = 0;
+static void host_set_active_slot(int slot) {
+  if (slot < 0 || slot >= STATIC_HOST_SLOTS) {
+    fprintf(stderr, "static_host: host slot %d out of range (at most %d)\n", slot, STATIC_HOST_SLOTS);
+    exit(1);
+  }
+  if ((int)g_gpu_slots.size() <= slot) g_gpu_slots.resize((size_t)slot + 1);
+  g_active_slot = slot;
+}
+static std::vector<GpuState> &gpu_slot(int slot = -1) {
+  int const sl = slot < 0 ? g_active_slot : slot;
+  if (sl < 0 || sl >= (int)g_gpu_slots.size()) {
+    fprintf(stderr, "static_host: no host slot %d\n", sl);
+    exit(1);
+  }
+  return g_gpu_slots[(size_t)sl];
+}
+static GpuState &gpu_state(int r, int slot = -1) {
+  std::vector<GpuState> &v = gpu_slot(slot);
+  if (r < 0 || (size_t)r >= v.size()) {
+    fprintf(stderr, "static_host: no GPU %d in host slot %d\n", r, slot < 0 ? g_active_slot : slot);
+    exit(1);
+  }
+  return v[(size_t)r];
+}
+static bool static_host_has_live_slots() {
+  for (size_t i = 0; i < g_gpu_slots.size(); i++)
+    if (!g_gpu_slots[i].empty()) return true;
+  return false;
+}
 
 // ---- tensor maps ----
 // bf16 [rows, K] -> dims {64, rows, K / 64}, box {64, box_rows, 2}, 128-B
@@ -845,10 +880,11 @@ static void static_host_init(StaticContext &ctx,
              recv); // the exchange region's generations (core.cuh EXCHANGE_SET,
                     // EXCHANGE_SETS), zero-filled
   }
-  g_gpus.assign(GPUS, GpuState());
+  host_set_active_slot(0);
+  gpu_slot().assign(GPUS, GpuState());
   for (int r = 0; r < GPUS; r++) {
     StaticGpuView const &v = ctx.gpus[r];
-    GpuState &s = g_gpus[r];
+    GpuState &s = gpu_state(r);
     MKS_CK(cudaSetDevice(v.gpu));
     G &g = s.g;
     g = G{};
@@ -916,9 +952,9 @@ static void
     exit(1);
   }
   MKS_CU(cuInit(0));
-  g_gpus.assign(1, GpuState());
+  gpu_slot().assign(1, GpuState());
   StaticGpuView const &v = ctx.gpus[0];
-  GpuState &s = g_gpus[0];
+  GpuState &s = gpu_state(0);
   MKS_CK(cudaSetDevice(v.gpu));
   G &g = s.g;
   g = G{};
@@ -963,7 +999,7 @@ static void
 // tell which tensor the device actually reads (returns ~0ull when nothing binds the name).
 static unsigned long long static_host_get_binding(int r, std::string const &name) {
   using namespace static_host;
-  GpuState &s = g_gpus[r];
+  GpuState &s = gpu_state(r);
   auto const bufs = slot_args(s.args, "buf.", MAX_BUFS);
   for (int i = 0; i < MAX_BUFS; i++) {
 #if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
@@ -980,7 +1016,7 @@ static unsigned long long static_host_get_binding(int r, std::string const &name
 
 static bool static_host_rebind(int r, std::string const &name, void *p) {
   using namespace static_host;
-  GpuState &s = g_gpus[r];
+  GpuState &s = gpu_state(r);
 #if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
   // Reset exports and captured kernels keep this private allocation's address.
   if (name == "swiglu_moe_experts.ready") return false;
@@ -1002,8 +1038,11 @@ static bool static_host_rebind(int r, std::string const &name, void *p) {
 #endif
   auto const bufs = slot_args(s.args, "buf.", MAX_BUFS);
   for (int i = 0; i < MAX_BUFS; i++) {
-    if (!bufs[i].empty() && bufs[i][0] == "tensor" && bufs[i][1] == name) {
+    if (!bufs[i].empty() && bufs[i][1] == name &&
+        (bufs[i][0] == "tensor" ||
+         ((bufs[i][0] == "out" || bufs[i][0] == "scratch") && s.g.par_bytes[i] == 0))) {
       s.g.buf[i] = p;
+      s.bufs[name] = p;
       found = true;
     }
   }
@@ -1023,7 +1062,16 @@ static bool static_host_rebind(int r, std::string const &name, void *p) {
 #endif
   auto const ms = slot_args(s.args, "map.", MAX_MAPS);
   for (int i = 0; i < MAX_MAPS; i++) {
-    if (!ms[i].empty() && ms[i][1] == "t:" + name) {
+    if (ms[i].empty()) continue;
+    std::string const &src = ms[i][1];
+    bool hit = (src == "t:" + name);
+    if (!hit && src.compare(0, 2, "b:") == 0) {
+      size_t const plus = src.find('+');
+      int const sl = std::stoi(src.substr(2, plus - 2));
+      hit = (sl >= 0 && sl < MAX_BUFS && !bufs[sl].empty() && bufs[sl][1] == name &&
+             s.g.par_bytes[sl] == 0);
+    }
+    if (hit) {
       build_map(s.maps, s, s.tensors, ms[i], i);
       found = true;
     }
@@ -1039,7 +1087,7 @@ static void static_host_reset(int r,
                               unsigned long long launch_number) {
 #ifndef STATIC_RESET_IN_KERNEL
   using namespace static_host;
-  GpuState &s = g_gpus[r];
+  GpuState &s = gpu_state(r);
   G &g = s.g;
   for (BufReset const &b : s.resets) {
     fill_buf_reset(b, st);
@@ -1061,8 +1109,9 @@ static void static_host_reset(int r,
 // (measured in 13.ar.248, this is the cheaper subset).
 static void static_host_collect_resets(int r, std::vector<static_host::ResetEntry> &e, int mode = 0) {
   using namespace static_host;
-  if (r < 0 || (size_t)r >= g_gpus.size()) return;
-  GpuState &s = g_gpus[(size_t)r];
+  std::vector<GpuState> &sl = gpu_slot();
+  if (r < 0 || (size_t)r >= sl.size()) return;
+  GpuState &s = sl[(size_t)r];
   unsigned char *rv0 = reinterpret_cast<unsigned char *>(s.g.rv);
   unsigned char *rv1 = rv0 + (size_t)static_mk::EXCHANGE_SETS * static_mk::EXCHANGE_SET;
   for (BufReset const &b : s.resets) {
@@ -1080,8 +1129,9 @@ static void static_host_collect_resets(int r, std::vector<static_host::ResetEntr
 
 static void static_host_reset_state(int r, cudaStream_t st, int mode = 0) {
   using namespace static_host;
-  if (r < 0 || (size_t)r >= g_gpus.size()) return;
-  GpuState &s = g_gpus[(size_t)r];
+  std::vector<GpuState> &sl = gpu_slot();
+  if (r < 0 || (size_t)r >= sl.size()) return;
+  GpuState &s = sl[(size_t)r];
   if (s.resets_dev == nullptr) {   // first call: s.resets is final (init has filled it once already)
     std::vector<ResetEntry> e;
     static_host_collect_resets(r, e, mode);
@@ -1101,8 +1151,9 @@ static void static_host_reset_state(int r, cudaStream_t st, int mode = 0) {
 // fires that module s kernel once a step. 80 host launches and their per-module enqueue become one.
 static void static_host_reset_share(int r, void const *data, size_t bytes) {
   using namespace static_host;
-  if (r < 0 || (size_t)r >= g_gpus.size()) return;
-  GpuState &s = g_gpus[(size_t)r];
+  std::vector<GpuState> &sl = gpu_slot();
+  if (r < 0 || (size_t)r >= sl.size()) return;
+  GpuState &s = sl[(size_t)r];
   if (s.resets_dev != nullptr) {
     cudaFree(s.resets_dev);
     s.resets_dev = nullptr;
@@ -1136,8 +1187,9 @@ static const char *static_host_ready_stream(int r, cudaStream_t stream) {
 
 static void static_host_reset_fire(int r, cudaStream_t st) {
   using namespace static_host;
-  if (r < 0 || (size_t)r >= g_gpus.size()) return;
-  GpuState &s = g_gpus[(size_t)r];
+  std::vector<GpuState> &sl = gpu_slot();
+  if (r < 0 || (size_t)r >= sl.size()) return;
+  GpuState &s = sl[(size_t)r];
   if (s.resets_dev_n > 0) {
     static_reset_fill_kernel<<<static_mk::NSM, 256, 0, st>>>(s.resets_dev, s.resets_dev_n);
   }
@@ -1153,7 +1205,7 @@ static void static_host_prelude(int r,
                                 size_t flush_bytes,
                                 unsigned round) {
   using namespace static_host;
-  GpuState &s = g_gpus[r];
+  GpuState &s = gpu_state(r);
   if (flush_bytes > 0) {
     if (s.flush_bytes < flush_bytes + 4) {
       if (s.flush) {
@@ -1172,7 +1224,7 @@ static void static_host_prelude(int r,
   if (GPUS > 1) {
     AlignSlots a{};
     for (int q = 0; q < GPUS; q++) {
-      a.p[q] = (unsigned *)(g_gpus[q].g.rv + EXCHANGE_HELLO);
+      a.p[q] = (unsigned *)(gpu_state(q).g.rv + EXCHANGE_HELLO);
     }
     static_align_kernel<<<1, 32, 0, st>>>(a, r, round);
     MKS_CK(cudaGetLastError());
@@ -1190,7 +1242,7 @@ static void static_host_buffer(int r,
                                void const *&p,
                                size_t &bytes) {
   using namespace static_host;
-  G const &g = g_gpus[r].g;
+  G const &g = gpu_state(r).g;
   p = nullptr;
   bytes = 0;
   if (name == "counters") {
@@ -1205,7 +1257,7 @@ static void static_host_buffer(int r,
   } else if (name.compare(0, 4, "buf:") == 0) {
     // Read-only diagnostics for runtime-owned out/scratch node buffers.
     // Use the live G slot, not a torch stand-in or a guessed allocation.
-    auto const bufs = slot_args(g_gpus[r].args, "buf.", MAX_BUFS);
+    auto const bufs = slot_args(gpu_state(r).args, "buf.", MAX_BUFS);
     std::string const wanted = name.substr(4);
     for (int i = 0; i < MAX_BUFS; ++i) {
       if (!bufs[i].empty() && bufs[i][1] == wanted &&
@@ -1218,16 +1270,21 @@ static void static_host_buffer(int r,
   }
 }
 
-static void static_host_finalize(StaticContext &ctx) {
+static void static_host_finalize(StaticContext &ctx, int only_slot = -1) {
   using namespace static_host;
-  for (size_t r = 0; r < g_gpus.size(); r++) {
-    cudaSetDevice(ctx.gpus[r].gpu);
-    for (void *p : g_gpus[r].owned) {
-      cudaFree(p);
+  for (size_t sl = 0; sl < g_gpu_slots.size(); sl++) {
+    if (only_slot >= 0 && (int)sl != only_slot) continue;
+    std::vector<GpuState> &v = g_gpu_slots[sl];
+    for (size_t r = 0; r < v.size(); r++) {
+      cudaSetDevice(ctx.gpus.size() > r ? ctx.gpus[r].gpu : ctx.gpus[0].gpu);
+      for (void *p : v[r].owned) {
+        cudaFree(p);
+      }
+      if (v[r].flush) {
+        cudaFree(v[r].flush);
+      }
     }
-    if (g_gpus[r].flush) {
-      cudaFree(g_gpus[r].flush);
-    }
+    v.clear();
   }
-  g_gpus.clear();
+  if (only_slot < 0) g_gpu_slots.clear();
 }

@@ -30400,3 +30400,29 @@ p90 -7.8 us. Strict80 countdown 5 -> 4 (not due).
 - DSV41_DRAFT_HEAD_FP8=1 (draft-head-only FP8 weights, serial-prefix fixture):
   full gate failed: accepted 419/650 vs baseline 424/650, emitted 555 vs 560
   tokens (serial prefix equal True). Accuracy regression; reverted.
+
+
+### 13.ar.702 DSV41_SHARE_MODULES v2 per-slot host contexts default on (H100 port), B-only 1159.81 tok/s
+
+Ports H100 module-sharing v2: same-kind layers whose generated layer.cu/flags/device/rank
+match share one compiled module and task table, but each layer gets its own host
+context slot (G, Maps, out/scratch buffers, resets, counters, gen state, exchange
+region, argument bindings). host.cuh: g_gpu_slots[slot][gpu] with active-slot
+selectors; static_host_rebind also binds out/scratch buffer slots and `b:`
+map sources; static_host_finalize per slot. static_schedule.py: generated host
+functions take a slot argument, init_rank_slot_func, StaticKernel.with_slot,
+read_gen/finalize METH_VARARGS. dsv41_static_layer.py: `_build_shared` calls
+`with_slot` on a module hit; `_init_binds` only records this slot's tensors;
+`_own` is a no-op (no rebinding between layers). Default on
+(`DSV41_SHARE_MODULES`, 0 disables). With sharing, the 40-layer target builds 11
+distinct attention/MoE modules instead of 80 (rank0: attn0,1,2,3,13,20,21,24,
+moe0,1,39), and draft stages compile separately as before. Full gate:
+560 IDs == serial prefix, 130 blocks, 424/650 accepted, spanbase per-block
+records identical, 8425/8425 dumps byte-identical vs recovery dump_ref. B-only
+on empty board: 1159.8056 tok/s, block 3.654336 ms, verify 3.204947 ms, p90
+3.694220 ms vs ar701 baseline 1149.9468 tok/s, block 3.684504 ms, verify
+3.233698 ms, p90 3.729532 ms: +9.86 tok/s (+0.86%), block -30.2 us, verify
+-28.8 us, p90 -35.3 us. Strict80 countdown 4 -> 3 (not due).
+
+**Pending negatives/neutral since 13.ar.701 (all reverted, not committed):**
+- (none)

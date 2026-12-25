@@ -613,13 +613,13 @@ def host_code(pk, schedules: List[dict], profile: bool = False, projection_slots
     resume_slots = () if compose else (projection_slots or collect_slots[1:])
     stage_launch = ""
     if mega:
-        stage_launch = ("launch_mega_attention(s.stream, static_host::g_gpus[gpu].g);\n    " +
+        stage_launch = ("launch_mega_attention(s.stream, static_host::gpu_state(gpu).g);\n    " +
                         launch_code(cs).replace("layer_kernel", "layer_kernel_resume"))
     elif compose:
         if MAPS_PTR:
             raise ValueError("the dedicated MoE stage takes the maps by value (STATIC_MAPS_PTR off)")
         post_name, _, post_lists, post_width, _ = collect_slots[1]
-        chain = ["launch_moe_stage(s.stream, static_host::g_gpus[gpu].maps, static_host::g_gpus[gpu].g);"]
+        chain = ["launch_moe_stage(s.stream, static_host::gpu_state(gpu).maps, static_host::gpu_state(gpu).g);"]
         if moe_mid:
             chain.append(launch_code(post_width, name=moe_mid))
         chain.append(launch_code(post_width, name=post_name, grid=len(post_lists)))
@@ -627,7 +627,7 @@ def host_code(pk, schedules: List[dict], profile: bool = False, projection_slots
     elif moe_stage:
         if MAPS_PTR:
             raise ValueError("the dedicated MoE stage takes the maps by value (STATIC_MAPS_PTR off)")
-        stage_launch = ("launch_moe_stage(s.stream, static_host::g_gpus[gpu].maps, static_host::g_gpus[gpu].g);\n    " +
+        stage_launch = ("launch_moe_stage(s.stream, static_host::gpu_state(gpu).maps, static_host::gpu_state(gpu).g);\n    " +
                         launch_code(cs).replace("layer_kernel", "layer_kernel_resume"))
     if resume_slots:
         stage_launch = "\n    ".join(launch_code(width, name=name, grid=len(lists), smem=smem)
@@ -688,8 +688,8 @@ def host_code(pk, schedules: List[dict], profile: bool = False, projection_slots
         "@CLUSTER@": str(cs),
         "@INIT@": f"static_host_init(g_ctx, std::map<std::string, std::string>{{{args_code}}});",
         "@ARGS@": f"std::map<std::string, std::string>{{{args_code}}}",
-        "@LAUNCH_ARGS@": "g_st[gpu].maps_dev, static_host::g_gpus[gpu].g" if MAPS_PTR
-                         else "static_host::g_gpus[gpu].maps, static_host::g_gpus[gpu].g",
+        "@LAUNCH_ARGS@": "g_st[gpu].maps_dev, static_host::gpu_state(gpu).g" if MAPS_PTR
+                         else "static_host::gpu_state(gpu).maps, static_host::gpu_state(gpu).g",
         "@MAPS_PTR@": "true" if MAPS_PTR else "false",
         "@THREADS@": str(THREADS), "@SMEM@": "STATIC_SMEM_BYTES",
         "@TASKS@": ", ".join(f"static_tasks_gpu{g}" for g in range(num_gpus)),
@@ -1021,7 +1021,7 @@ static void static_maps_alloc() {
   for (size_t g = 0; g < g_st.size(); g++) {
     ST_CK(cudaSetDevice(g_dev0 + (int)g));
     ST_CK(cudaMalloc(reinterpret_cast<void **>(&g_st[g].maps_dev), sizeof(static_mk::Maps)));
-    ST_CK(cudaMemcpy(g_st[g].maps_dev, &g_gpus[g].maps, sizeof(static_mk::Maps), cudaMemcpyHostToDevice));
+    ST_CK(cudaMemcpy(g_st[g].maps_dev, &static_host::gpu_state(g).maps, sizeof(static_mk::Maps), cudaMemcpyHostToDevice));
     g_st[g].maps_dirty = false;
   }
 }
@@ -1035,7 +1035,7 @@ static void static_maps_flush() {
   for (size_t g = 0; g < g_st.size(); g++) {
     if (!g_st[g].maps_dirty) continue;
     ST_CK(cudaSetDevice(g_dev0 + (int)g));
-    ST_CK(cudaMemcpyAsync(g_st[g].maps_dev, &g_gpus[g].maps, sizeof(static_mk::Maps), cudaMemcpyHostToDevice,
+    ST_CK(cudaMemcpyAsync(g_st[g].maps_dev, &static_host::gpu_state(g).maps, sizeof(static_mk::Maps), cudaMemcpyHostToDevice,
                           g_st[g].stream));
     g_st[g].maps_dirty = false;
   }
@@ -1131,6 +1131,7 @@ static void static_init_rank(int rank, std::map<std::string, void *> const &tens
     fprintf(stderr, "layer: rank %d of %d GPUs\n", rank, static_mk::GPUS);
     exit(1);
   }
+  static_host::host_set_active_slot(0);
   g_st.assign(1, StaticGpu());
   g_ctx.num_gpus = 1;
   g_ctx.num_lists = static_mk::NSM;
@@ -1141,15 +1142,40 @@ static void static_init_rank(int rank, std::map<std::string, void *> const &tens
   static_alloc_times();
 }
 
+// (DSV41_SHARE_MODULES v2) one more layer of this module's kind: its own host context (G, Maps, buffers, resets,
+// counters, exchange region) under `slot`; the task table, streams and code are shared (identical layer.cu and rank).
+static void static_init_rank_slot(int slot, int rank, std::map<std::string, void *> const &tensors, unsigned char *mc,
+                                  unsigned char *rv, std::vector<unsigned char *> const &peers) {
+  if (rank < 0 || rank >= static_mk::GPUS) {
+    fprintf(stderr, "layer: rank %d of %d GPUs\n", rank, static_mk::GPUS);
+    exit(1);
+  }
+  static_host::host_set_active_slot(slot);
+  if (g_st.empty()) {
+    g_st.assign(1, StaticGpu());
+    g_ctx.num_gpus = 1;
+    g_ctx.num_lists = static_mk::NSM;
+    g_ctx.gpus.assign(1, StaticGpuView());
+    static_setup_gpu(0, rank, tensors);
+    static_host_init_rank(g_ctx, @ARGS@, rank, mc, rv, peers);
+    static_maps_alloc();
+    static_alloc_times();
+  } else {
+    g_ctx.gpus[0].tensors = tensors;
+    static_host_init_rank(g_ctx, @ARGS@, rank, mc, rv, peers);
+  }
+}
+
 // one launch on every GPU: per GPU the resets on its stream; wait for every GPU (so all GPUs start together); then per
 // GPU: event, kernel, event. Serving mode (STATIC_RESET_IN_KERNEL: the kernel resets its own buffers): no host step and no
 // host wait; per GPU on its stream the flush of flush_bytes (> 0; L2 emptied) and the GPUs' line-up (host.cuh
 // static_host_prelude), then event, kernel, event (the events time the launch as a server sees it: static_elapsed)
-static void static_launch(size_t flush_bytes) {
+static void static_launch(size_t flush_bytes, int slot = 0) {
 #if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
   fprintf(stderr, "MoE ready-send requires the STEP_RESET launch_stream path, not static_launch\\n");
   abort();
 #endif
+  static_host::host_set_active_slot(slot);
   int const n = (int)g_st.size();
   static_maps_flush();   // (STATIC_MAPS_PTR) a rebind since the last launch, on each GPU's own stream
   for (int g = 0; g < n; g++) {
@@ -1183,11 +1209,12 @@ static void static_launch(size_t flush_bytes) {
 // -DSTATIC_RESET_IN_KERNEL: the kernel resets its own buffers): no host resets, no sync, no event, so a CUDA graph can capture
 // it between the framework's kernels. pdl: a programmatic launch (PDL): the kernel's start (its resets, the barrier over the
 // SMs) overlaps the previous kernel; it waits for that kernel before reading its output (core.cuh kernel_begin).
-static const char *static_launch_stream(cudaStream_t stream, bool pdl) {
+static const char *static_launch_stream(cudaStream_t stream, bool pdl, int slot = 0) {
 #ifndef STATIC_RESET_IN_KERNEL
   return "launch_stream needs the serving build (-DSTATIC_RESET_IN_KERNEL)";
 #else
   if (g_st.size() != 1) return "launch_stream: one GPU in this process (a layer built for one GPU, or init_rank_func)";
+  static_host::host_set_active_slot(slot);
 #if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
   if (const char *e = static_host_ready_stream(0, stream)) return e;
 #endif
@@ -1237,8 +1264,9 @@ static const char *static_launch_stream(cudaStream_t stream, bool pdl) {
 static const char *static_set_slot(int r, unsigned slot) {
 #ifdef STATIC_NO_START_BARRIER
   if (slot >= STATIC_SHARE_SLOTS) return "set_slot: slot out of range";
-  if (r < 0 || (size_t)r >= static_host::g_gpus.size()) return "set_slot: no such GPU";
-  static_host::GpuState &s = static_host::g_gpus[(size_t)r];
+  std::vector<static_host::GpuState> &sl = static_host::gpu_slot();
+  if (r < 0 || (size_t)r >= sl.size()) return "set_slot: no such GPU";
+  static_host::GpuState &s = sl[(size_t)r];
   s.g.gen_sm = s.gen_sm_all + (size_t)slot * static_mk::NSM;
 #ifdef STATIC_RESET_IN_KERNEL
   s.g.gen_ptr = s.gen_ptr_all + slot;
@@ -1254,7 +1282,7 @@ static const char *static_set_slot(int r, unsigned slot) {
 static const char *static_reset_gen(cudaStream_t stream) {
 #ifdef STATIC_RESET_IN_KERNEL
   if (g_st.size() != 1) return "reset_gen: one GPU in this process (a layer built for one GPU, or init_rank_func)";
-  static_host::GpuState &s = static_host::g_gpus[0];
+  static_host::GpuState &s = static_host::gpu_state(0);
   ST_CK(cudaSetDevice(g_dev0));
   // (13.ar.108) every slot: with a shared module one slot belongs to each layer of the kind, and a replay that
   // reset one of them alone would start the others from the previous replay's count.
@@ -1279,7 +1307,7 @@ static const char *static_zero_gen_sm(cudaStream_t stream, unsigned value) {
 #endif
 #ifdef STATIC_RESET_IN_KERNEL
   if (g_st.size() != 1) return "zero_gen_sm: one GPU in this process (a layer built for one GPU, or init_rank_func)";
-  static_host::GpuState &s = static_host::g_gpus[0];
+  static_host::GpuState &s = static_host::gpu_state(0);
   ST_CK(cudaSetDevice(g_dev0));
   // one unsigned a SM: the launch after this one reads value + 1. The source must outlive the copy -- this is an
   // async H2D on the caller's stream, and a local buffer dies before the copy runs (that mistake made the fill take
@@ -1302,7 +1330,7 @@ static const char *static_zero_gen_sm(cudaStream_t stream, unsigned value) {
 static const char *static_read_gen(unsigned *out) {
 #ifdef STATIC_RESET_IN_KERNEL
   if (g_st.size() != 1) return "read_gen: one GPU in this process (a layer built for one GPU, or init_rank_func)";
-  static_host::GpuState &s = static_host::g_gpus[0];
+  static_host::GpuState &s = static_host::gpu_state(0);
   ST_CK(cudaSetDevice(g_dev0));
   // STATIC_NO_START_BARRIER keeps the launch number per SM (core.cuh: gen_sm), and that is the one that decides
   // dbuf_par in that build; gen_ptr is only the pre-barrier counter and reads 0 here.
@@ -1375,8 +1403,9 @@ static cudaError_t static_read(int g, std::string const &name, std::vector<char>
   return e;
 }
 
-static void static_finalize() {
-  static_host_finalize(g_ctx);
+static void static_finalize(int slot = 0) {
+  static_host_finalize(g_ctx, slot);
+  if (static_host::static_host_has_live_slots()) return;   // other layer slots of a shared module remain
   for (size_t g = 0; g < g_st.size(); g++) {
     StaticGpu &s = g_st[g];
     cudaSetDevice(g_dev0 + (int)g);
@@ -1440,13 +1469,44 @@ static PyObject *py_init_rank(PyObject *self, PyObject *args) {
     tensors[s] = PyLong_AsVoidPtr(PyList_GetItem(pl, i));
   }
   if (PyErr_Occurred()) return NULL;
+  static_host::host_set_active_slot(0);
   static_init_rank(rank, tensors, reinterpret_cast<unsigned char *>(mc), reinterpret_cast<unsigned char *>(rv), peers);
+  Py_RETURN_NONE;
+}
+static PyObject *py_init_rank_slot(PyObject *self, PyObject *args) {
+  int slot, rank;
+  PyObject *nl, *pl;
+  unsigned long long mc, rv;
+  PyObject *pv = NULL;
+  if (!PyArg_ParseTuple(args, "iiOOKK|O", &slot, &rank, &nl, &pl, &mc, &rv, &pv)) return NULL;
+  std::vector<unsigned char *> peers;
+  if (pv != NULL && pv != Py_None) {
+    if (!PyList_Check(pv)) {
+      PyErr_SetString(PyExc_TypeError, "peers: a list of every rank's exchange region address");
+      return NULL;
+    }
+    for (Py_ssize_t i = 0; i < PyList_Size(pv); i++)
+      peers.push_back(reinterpret_cast<unsigned char *>(PyLong_AsUnsignedLongLong(PyList_GetItem(pv, i))));
+  }
+  if (!PyList_Check(nl) || !PyList_Check(pl) || PyList_Size(nl) != PyList_Size(pl)) {
+    PyErr_SetString(PyExc_TypeError, "names / pointers: this GPU's lists");
+    return NULL;
+  }
+  std::map<std::string, void *> tensors;
+  for (Py_ssize_t i = 0; i < PyList_Size(nl); i++) {
+    const char *s = PyUnicode_AsUTF8(PyList_GetItem(nl, i));
+    if (!s) return NULL;
+    tensors[s] = PyLong_AsVoidPtr(PyList_GetItem(pl, i));
+  }
+  if (PyErr_Occurred()) return NULL;
+  static_init_rank_slot(slot, rank, tensors, reinterpret_cast<unsigned char *>(mc), reinterpret_cast<unsigned char *>(rv), peers);
   Py_RETURN_NONE;
 }
 static PyObject *py_launch(PyObject *self, PyObject *args) {
   unsigned long long flush_bytes = 0;
-  if (!PyArg_ParseTuple(args, "|K", &flush_bytes)) return NULL;
-  static_launch((size_t)flush_bytes);
+  int slot = 0;
+  if (!PyArg_ParseTuple(args, "|Ki", &flush_bytes, &slot)) return NULL;
+  static_launch((size_t)flush_bytes, slot);
   Py_RETURN_NONE;
 }
 static PyObject *py_elapsed(PyObject *self, PyObject *args) {
@@ -1466,16 +1526,20 @@ static PyObject *py_set_device(PyObject *self, PyObject *args) {
 }
 static PyObject *py_get_binding(PyObject *self, PyObject *args) {
   const char *name;
-  if (!PyArg_ParseTuple(args, "s", &name)) return NULL;
+  int slot = 0;
+  if (!PyArg_ParseTuple(args, "s|i", &name, &slot)) return NULL;
   if (g_st.size() != 1) { PyErr_SetString(PyExc_RuntimeError, "get_binding: a layer built for one GPU"); return NULL; }
+  static_host::host_set_active_slot(slot);
   unsigned long long p = static_host_get_binding(0, name);
   return PyLong_FromUnsignedLongLong(p);
 }
 static PyObject *py_rebind(PyObject *self, PyObject *args) {
   const char *name;
   unsigned long long ptr;
-  if (!PyArg_ParseTuple(args, "sK", &name, &ptr)) return NULL;
+  int slot = 0;
+  if (!PyArg_ParseTuple(args, "sK|i", &name, &ptr, &slot)) return NULL;
   if (g_st.size() != 1) { PyErr_SetString(PyExc_RuntimeError, "rebind: a layer built for one GPU"); return NULL; }
+  static_host::host_set_active_slot(slot);
   ST_CK(cudaSetDevice(g_dev0));
   if (!static_host_rebind(0, name, reinterpret_cast<void *>(ptr))) {
     PyErr_Format(PyExc_KeyError, "rebind: no buffer slot or tensor map reads graph tensor %s", name);
@@ -1486,42 +1550,47 @@ static PyObject *py_rebind(PyObject *self, PyObject *args) {
 }
 static PyObject *py_reset_state(PyObject *self, PyObject *args) {
   (void)self;
-  int gpu = 0;
+  int gpu = 0, slot = 0;
   unsigned long long stream;
-  if (!PyArg_ParseTuple(args, "iK", &gpu, &stream)) return NULL;
+  if (!PyArg_ParseTuple(args, "iK|i", &gpu, &stream, &slot)) return NULL;
+  static_host::host_set_active_slot(slot);
   static_host_reset_state(gpu, reinterpret_cast<cudaStream_t>(stream), 0);
   Py_RETURN_NONE;
 }
 static PyObject *py_reset_state_mode(PyObject *self, PyObject *args) {
   (void)self;
-  int gpu = 0, mode = 0;
+  int gpu = 0, mode = 0, slot = 0;
   unsigned long long stream;
-  if (!PyArg_ParseTuple(args, "iKi", &gpu, &stream, &mode)) return NULL;
+  if (!PyArg_ParseTuple(args, "iKi|i", &gpu, &stream, &mode, &slot)) return NULL;
+  static_host::host_set_active_slot(slot);
   static_host_reset_state(gpu, reinterpret_cast<cudaStream_t>(stream), mode);
   Py_RETURN_NONE;
 }
 static PyObject *py_reset_export(PyObject *self, PyObject *args) {
   (void)self;
-  int gpu = 0, mode = 0;
-  if (!PyArg_ParseTuple(args, "i|i", &gpu, &mode)) return NULL;
+  int gpu = 0, mode = 0, slot = 0;
+  if (!PyArg_ParseTuple(args, "i|ii", &gpu, &mode, &slot)) return NULL;
+  static_host::host_set_active_slot(slot);
   std::vector<static_host::ResetEntry> e;
   static_host_collect_resets(gpu, e, mode);
   return PyBytes_FromStringAndSize((char const *)e.data(), (Py_ssize_t)(sizeof(static_host::ResetEntry) * e.size()));
 }
 static PyObject *py_reset_share(PyObject *self, PyObject *args) {
   (void)self;
-  int gpu = 0;
+  int gpu = 0, slot = 0;
   Py_buffer buf;
-  if (!PyArg_ParseTuple(args, "iy*", &gpu, &buf)) return NULL;
+  if (!PyArg_ParseTuple(args, "iy*|i", &gpu, &buf, &slot)) return NULL;
+  static_host::host_set_active_slot(slot);
   static_host_reset_share(gpu, buf.buf, (size_t)buf.len);
   PyBuffer_Release(&buf);
   Py_RETURN_NONE;
 }
 static PyObject *py_reset_fire(PyObject *self, PyObject *args) {
   (void)self;
-  int gpu = 0;
+  int gpu = 0, slot = 0;
   unsigned long long stream;
-  if (!PyArg_ParseTuple(args, "iK", &gpu, &stream)) return NULL;
+  if (!PyArg_ParseTuple(args, "iK|i", &gpu, &stream, &slot)) return NULL;
+  static_host::host_set_active_slot(slot);
 #if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
   if (const char *e = static_host_ready_stream(gpu, reinterpret_cast<cudaStream_t>(stream))) {
     PyErr_SetString(PyExc_RuntimeError, e); return NULL;
@@ -1533,14 +1602,17 @@ static PyObject *py_reset_fire(PyObject *self, PyObject *args) {
 static PyObject *py_launch_stream(PyObject *self, PyObject *args) {
   unsigned long long stream;
   int pdl;
-  if (!PyArg_ParseTuple(args, "Kp", &stream, &pdl)) return NULL;
-  const char *err = static_launch_stream(reinterpret_cast<cudaStream_t>(stream), pdl != 0);
+  int slot = 0;
+  if (!PyArg_ParseTuple(args, "Kp|i", &stream, &pdl, &slot)) return NULL;
+  const char *err = static_launch_stream(reinterpret_cast<cudaStream_t>(stream), pdl != 0, slot);
   if (err) { PyErr_SetString(PyExc_RuntimeError, err); return NULL; }
   Py_RETURN_NONE;
 }
 static PyObject *py_reset_gen(PyObject *self, PyObject *args) {
   unsigned long long stream;
-  if (!PyArg_ParseTuple(args, "K", &stream)) return NULL;
+  int slot = 0;
+  if (!PyArg_ParseTuple(args, "K|i", &stream, &slot)) return NULL;
+  static_host::host_set_active_slot(slot);
   const char *err = static_reset_gen(reinterpret_cast<cudaStream_t>(stream));
   if (err) { PyErr_SetString(PyExc_RuntimeError, err); return NULL; }
   Py_RETURN_NONE;
@@ -1548,22 +1620,28 @@ static PyObject *py_reset_gen(PyObject *self, PyObject *args) {
 static PyObject *py_zero_gen_sm(PyObject *self, PyObject *args) {
   unsigned long long stream;
   unsigned value = 0;
-  if (!PyArg_ParseTuple(args, "K|I", &stream, &value)) return NULL;
+  int slot = 0;
+  if (!PyArg_ParseTuple(args, "K|Ii", &stream, &value, &slot)) return NULL;
+  static_host::host_set_active_slot(slot);
   const char *err = static_zero_gen_sm(reinterpret_cast<cudaStream_t>(stream), value);
   if (err) { PyErr_SetString(PyExc_RuntimeError, err); return NULL; }
   Py_RETURN_NONE;
 }
 static PyObject *py_set_slot(PyObject *self, PyObject *args) {
   (void)self;
-  int r = 0;
+  int r = 0, hs = 0;
   unsigned slot = 0;
-  if (!PyArg_ParseTuple(args, "iI", &r, &slot)) return NULL;
+  if (!PyArg_ParseTuple(args, "iI|i", &r, &slot, &hs)) return NULL;
+  static_host::host_set_active_slot(hs);
   const char *err = static_set_slot(r, slot);
   if (err) { PyErr_SetString(PyExc_RuntimeError, err); return NULL; }
   Py_RETURN_NONE;
 }
 static PyObject *py_read_gen(PyObject *self, PyObject *args) {
-  (void)self; (void)args;
+  (void)self;
+  int slot = 0;
+  if (!PyArg_ParseTuple(args, "|i", &slot)) return NULL;
+  static_host::host_set_active_slot(slot);
   unsigned v = 0;
   const char *err = static_read_gen(&v);
   if (err) { PyErr_SetString(PyExc_RuntimeError, err); return NULL; }
@@ -1586,8 +1664,10 @@ static PyObject *py_done(PyObject *self, PyObject *args) {
 static PyObject *py_read(PyObject *self, PyObject *args) {
   int g;
   const char *name;
-  if (!PyArg_ParseTuple(args, "is", &g, &name)) return NULL;
+  int slot = 0;
+  if (!PyArg_ParseTuple(args, "is|i", &g, &name, &slot)) return NULL;
   if (g < 0 || g >= (int)g_st.size()) { PyErr_Format(PyExc_IndexError, "GPU %d: the layer runs on %zu", g, g_st.size()); return NULL; }
+  static_host::host_set_active_slot(slot);
   std::vector<char> h;
   cudaError_t const err = static_read(g, name, h);
   if (err == cudaErrorInvalidValue) { PyErr_Format(PyExc_KeyError, "no instrumentation buffer %s", name); return NULL; }
@@ -1609,11 +1689,18 @@ static PyObject *py_layout(PyObject *self, PyObject *args) {
                        "stamp_end", STAMP_END, "profile", STATIC_PROFILE ? Py_True : Py_False,
                        "max_tasks", (int)(@MAX_TASKS@), "time_slots", @SLOTS@, "warps", @WARPS@, "serving", serving);
 }
-static PyObject *py_finalize(PyObject *self, PyObject *args) { static_finalize(); Py_RETURN_NONE; }
+static PyObject *py_finalize(PyObject *self, PyObject *args) {
+  int slot = 0;
+  if (!PyArg_ParseTuple(args, "|i", &slot)) return NULL;
+  static_finalize(slot);
+  Py_RETURN_NONE;
+}
 static PyMethodDef StaticMethods[] = {
   {"init_func", py_init, METH_VARARGS, "the graph's tensors of every GPU (names, pointers): the buffers and maps"},
   {"init_rank_func", py_init_rank, METH_VARARGS,
    "(rank, names, pointers, multicast address, local address[, every rank's address]): one GPU of the layer in a process of its own, the exchange region the caller's"},
+  {"init_rank_slot_func", py_init_rank_slot, METH_VARARGS,
+   "(slot, rank, names, pointers, multicast address, local address[, every rank's address]): one more layer's host context in this module (DSV41_SHARE_MODULES)"},
   {"launch_func", py_launch, METH_VARARGS, "one launch on every GPU ([flush bytes]: serving mode, L2 emptied on the stream first)"},
   {"elapsed_func", py_elapsed, METH_NOARGS, "per GPU the microseconds between the events around the last launch's kernel"},
   {"set_device_func", py_set_device, METH_VARARGS, "(device): the CUDA device of GPU 0, before init_func"},
@@ -1634,7 +1721,7 @@ static PyMethodDef StaticMethods[] = {
   {"set_slot_func", py_set_slot, METH_VARARGS,
    "(gpu, slot): point GPU gpu's launch number and arrival count at slot's copy (DSV41_SHARE_MODULES: one slot a layer, "
    "so a shared module's counters advance once a step per layer as they did when each layer owned a module)"},
-  {"read_gen_func", py_read_gen, METH_NOARGS,
+  {"read_gen_func", py_read_gen, METH_VARARGS,
    "the launch number GPU 0's layer has reached: after a replay, how many launches that replay advanced it by"},
   {"rebind_func", py_rebind, METH_VARARGS, "(name, pointer): graph tensor name read at that address from the next launch on (one GPU)"},
   {"get_binding_func", py_get_binding, METH_VARARGS, "(name) -> the address the kernel's slot holds"},
@@ -1642,7 +1729,7 @@ static PyMethodDef StaticMethods[] = {
   {"done_func", py_done, METH_NOARGS, "whether every GPU has finished the last launch (no wait)"},
   {"read_func", py_read, METH_VARARGS, "(gpu, name): an instrumentation buffer's bytes (also while a launch has not finished)"},
   {"layout_func", py_layout, METH_NOARGS, "the sizes of the instrumentation buffers"},
-  {"finalize_func", py_finalize, METH_NOARGS, "free everything"},
+  {"finalize_func", py_finalize, METH_VARARGS, "free everything"},
   {NULL, NULL, 0, NULL}};
 static struct PyModuleDef StaticModuleDef = {PyModuleDef_HEAD_INIT, "__mirage_static_launcher", NULL, -1, StaticMethods, NULL, NULL, NULL, NULL};
 PyMODINIT_FUNC PyInit___mirage_static_launcher(void) { return PyModule_Create(&StaticModuleDef); }
@@ -1653,18 +1740,30 @@ class StaticKernel:
     """The built layer, driving len(schedule_paths) GPUs from this process: launch, wait, and the kernel's instrumentation buffers
     for a test harness (static_harness.Harness: L2 emptied, timeout, spans, task times)."""
 
-    def __init__(self, module, num_gpus: int, cu_path: str, so_path: str):
+    def __init__(self, module, num_gpus: int, cu_path: str, so_path: str, slot: int = 0):
         self.module = module
         self.num_gpus = num_gpus
         self.cu_path = cu_path
         self.so_path = so_path
+        self.slot = int(slot)   # (DSV41_SHARE_MODULES v2) this layer's host context in a shared module
         self._finalized = False
+
+    def with_slot(self, slot: int, gpu_tensors, device: int, rank: int, exchange):
+        """(DSV41_SHARE_MODULES v2) one more layer of this module's kind: initialise its own host context (G, Maps,
+        buffers, resets, counters, exchange region) under `slot`, sharing the compiled code and task table. Returns a
+        StaticKernel view for the new slot; bit-exact with a module of its own."""
+        assert rank is not None and len(gpu_tensors) == 1 and exchange is not None
+        names = list(gpu_tensors[0].keys())
+        pointers = [t.data_ptr() for t in gpu_tensors[0].values()]
+        self.module.init_rank_slot_func(int(slot), int(rank), names, pointers, int(exchange[0]), int(exchange[1]),
+                                        [int(x) for x in exchange[2]] if len(exchange) > 2 else None)
+        return StaticKernel(self.module, 1, self.cu_path, self.so_path, slot)
 
     def launch(self, flush_bytes: int = 0):
         """One launch on every GPU: per GPU the resets, then (every GPU's resets done) the kernel. Serving mode (layout()
         "serving": built with -DSTATIC_RESET_IN_KERNEL): the kernel resets its own buffers, no host step or wait; flush_bytes > 0:
         L2 emptied on each GPU's stream first, then the GPUs lined up (more than one), then the kernel."""
-        self.module.launch_func(int(flush_bytes))
+        self.module.launch_func(int(flush_bytes), int(self.slot))
 
     def elapsed_us(self) -> List[float]:
         """Per GPU the microseconds between the events right before and after the last launch's kernel (after wait). In serving
@@ -1675,62 +1774,62 @@ class StaticKernel:
         """The address this layer's compiled kernel holds for graph tensor `name` right now (~0 if none).
         A CUDA graph replays the binding its capture saw, so this is how to tell which tensor the
         device actually reads."""
-        return int(self.module.get_binding_func(name))
+        return int(self.module.get_binding_func(name, int(self.slot)))
 
     def rebind(self, name: str, ptr: int):
         """Graph tensor `name` (read by pointer or through a tensor map) at device address ptr from the next launch on (one GPU):
         a layer inside another framework's step reads the framework's own buffers, no copy. A CUDA graph captures the address
         bound at its capture."""
-        self.module.rebind_func(name, int(ptr))
+        self.module.rebind_func(name, int(ptr), int(self.slot))
 
     def launch_stream(self, stream: int, pdl: bool = True):
         """One launch on the caller's CUDA stream (torch.cuda.current_stream().cuda_stream), capturable in a CUDA graph: a layer
         built for one GPU with -DSTATIC_RESET_IN_KERNEL, inside another framework's step; pdl: a programmatic launch."""
-        self.module.launch_stream_func(int(stream), bool(pdl))
+        self.module.launch_stream_func(int(stream), bool(pdl), int(self.slot))
 
     def reset_gen(self, stream: int):
         """Zero the launch number, this GPU's arrival count and its hello slot, on the caller's stream (captured in a
         whole-step CUDA graph: the start barrier is `hello >= gen` on a counter that only grows, so without this the
         second replay of a graph does not wait for its peers at all -- FINDINGS 12.45.4)."""
-        self.module.reset_gen_func(int(stream))
+        self.module.reset_gen_func(int(stream), int(self.slot))
 
     def reset_state(self, stream: int):
         """(rebuild 2026-12-10) Queue this layer s per-step reset on the caller s stream: every buffer the host-reset
         build resets before each launch (the node counters, the exchange generations, the 0xFF-prefilled slots).
         The serving build s kernel_begin does not reset them (13.ar.242), so without this a decode step recomputes
         the previous one; with it the step s launches are ordered behind a single reset."""
-        self.module.reset_state_func(0, int(stream))
+        self.module.reset_state_func(0, int(stream), int(self.slot))
 
     def reset_export(self, mode: int = 0) -> bytes:
         """(rebuild 2026-12-10) this module s reset entries as bytes (12-16 B records): the harness concatenates every
         layer s and hands the blob to one module, so a step s reset is ONE launch (13.ar.251)."""
-        return self.module.reset_export_func(0, int(mode))
+        return self.module.reset_export_func(0, int(mode), int(self.slot))
 
     def reset_share(self, blob: bytes):
         """Make `blob` this module s shared reset list (the fill kernel fired once a step)."""
-        self.module.reset_share_func(0, blob)
+        self.module.reset_share_func(0, blob, int(self.slot))
 
     def reset_fire(self, stream: int):
         """Launch the shared reset list s fill kernel once on the caller s stream."""
-        self.module.reset_fire_func(0, int(stream))
+        self.module.reset_fire_func(0, int(stream), int(self.slot))
 
     def reset_state_mode(self, stream: int, mode: int = 0):
         """reset_state with a mode: 2 skips the exchange region (only the counters and the 0xFF slots)."""
-        self.module.reset_state_mode_func(0, int(stream), int(mode))
+        self.module.reset_state_mode_func(0, int(stream), int(mode), int(self.slot))
 
     def zero_gen_sm(self, stream: int, value: int = 0):
         """Set the per-SM launch number to `value` on the caller's stream (13.ar.21). The launch after this one reads
         `value + 1`, so value = 1 makes it 2: the even side, measured 760 us faster a replay than the odd side."""
-        self.module.zero_gen_sm_func(int(stream), int(value))
+        self.module.zero_gen_sm_func(int(stream), int(value), int(self.slot))
 
     def set_slot(self, slot: int, gpu: int = 0):
         """(13.ar.108) Point this GPU's launch number and arrival count at `slot`'s copy. One slot a layer of a shared
         module: each then advances once a step, as it did when the layer had a module of its own."""
-        self.module.set_slot_func(int(gpu), int(slot))
+        self.module.set_slot_func(int(gpu), int(slot), int(self.slot))
 
     def read_gen(self) -> int:
         """The launch number this GPU's layer has reached (after a replay: how many launches it advanced)."""
-        return int(self.module.read_gen_func())
+        return int(self.module.read_gen_func(int(self.slot)))
 
     def wait(self):
         """Wait for every GPU; RuntimeError if a kernel failed."""
@@ -1747,7 +1846,7 @@ class StaticKernel:
         "start_barrier"  int64 [1], globaltimer ns of the last SM past the start barrier
         "task_times"     timing build: uint64 [num_sms][max_tasks][time_slots] per list entry: start, each warp's end, 2 stage
                          stamps"""
-        return self.module.read_func(int(gpu), name)
+        return self.module.read_func(int(gpu), name, int(self.slot))
 
     def layout(self) -> dict:
         """The sizes of the instrumentation buffers (read)."""
@@ -1755,7 +1854,7 @@ class StaticKernel:
 
     def finalize(self):
         if not self._finalized:
-            self.module.finalize_func()
+            self.module.finalize_func(int(self.slot))
             self._finalized = True
 
 
