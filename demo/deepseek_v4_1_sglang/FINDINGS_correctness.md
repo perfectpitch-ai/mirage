@@ -30454,3 +30454,19 @@ block -11.6 us, verify -8.0 us, p90 -10.4 us. Strict80 countdown 3 -> 2 (not due
 - proj_fp8 DSV41_PROJ_FP8_CB=2 isolated benchmark on B300 (same unroll4 source, CB=2
   warp-specialized kernel): n=2..6 53.6/59.5/66.1/71.6/66.2 us vs default unroll4
   41.9/49.8/58.2/60.1/58.0 us; slower, not integrated.
+
+
+### 13.ar.704 SWIGLU_W2_TAIL_TILES default 2 -> 1 (one-tile W2 tail claims), B-only 1163.91 tok/s
+
+With COARSE=4, the last five W2 slots are cut into 1-tile claims instead of
+2-tile claims (SWIGLU_W2_TAIL_TILES default 1 in tasks/swiglu_moe_experts.cuh).
+Same W2 tiles, per-slot order and arithmetic; finer tail claims. Full gate:
+560 IDs == serial prefix, 130 blocks, 424/650 accepted, 8425/8425 dumps
+byte-identical vs recovery dump_ref. B-only on empty board: 1163.9142 tok/s,
+block 3.641413 ms, verify 3.192624 ms, p90 3.678150 ms vs ar703 baseline
+1162.5947 tok/s, block 3.642769 ms, verify 3.196997 ms, p90 3.683778 ms:
++1.32 tok/s (+0.11%), block -1.4 us, verify -4.4 us, p90 -5.6 us. Strict80
+countdown 2 -> 1 (not due).
+
+**Pending negatives/neutral since 13.ar.703 (all reverted, not committed):**
+- (none)
