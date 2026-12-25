@@ -1338,3 +1338,7 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt534 (impl12-head `01_l39_head_qic_trim_fixed.patch` + `02_l39_head_publish.patch`, DSV41_L39_QIC=1 HEAD_TRIM=1 L39_HEAD_PUBLISH=1): 355 exact, 927.03 / host4.7207 / launch6.15 -> slower, reverted.
 - impl12-specattn verdict: article's CSA2 union / cross-step KV warm-up / draft indexer skip all inapplicable; only small exact items candidate-balanced score (-12..20us) and topk all-inf skip (-2..6us) remain untested.
 - Remote tree clean at b16defd (code 4cd2c64). Best remains opt506+tmix: 80-block 4.64ms, profile ~931 tok/s, 355 IDs exact.
+
+### Round 50: opt535 topk all-inf skip neutral
+
+- opt535 (impl12-specattn 01_indexer_topk_skip_ninf.patch, -DIT_SKIP_NINF=1, fresh r329): 355 IDs exact, 930.26 / host4.705 / launch4.67 vs opt506 931.23/4.7011/4.67 -> neutral/no confirmed gain, reverted. Remote tree clean at 8d254b4. Best opt506+tmix 4.64ms/80-block, ~931 profile.
