@@ -1318,3 +1318,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt527 (DSV41_DRAFT_KV_WRITER_WKV_PARTS=4 writer-only; fresh r320): 355 IDs exact but blocks md5 changed, 920.65 / 4.7572 -> slower, rejected.
 - impl11-l39 delivered 01_l39_head_qic_trim.patch (L39 hx_q fused into post + head weight valid-row trim), honest estimate only 1-3us/block; not tested (too small vs build/risk). 2-CTA attention judged unsound (smem/regs).
 - Remote tree clean at 3c9a746. Best remains opt506 ~931 tok/s, 355 IDs exact. Further gains require >100us structural change not achievable by remaining agent arms.
+
+### Round 47: tmix policy re-tested with debug — small 80-block improvement, committed
+
+- opt524 first profile run 921.36 was profile noise/outlier; opt524b (debug=1) and opt524c (cached repeat) both give 80-block launch mean **4.64 ms** vs opt506/opt528 4.67 ms (opt524 initial 4.66); debug T distribution `{T6:56,T2:13,T5:6,T1:3,T4:1,T3:1}` matches simulation; output IDs 355 exact md5 cb15b9f8, correct_drafts=269 / accept_len=349 identical to opt506 (blocks md5 differs only because T grouping shifts).
+- 24-block profile remains noisy around ~930-931 tok/s (opt524b 930.82 vs opt506 931.23), but 80-block launch consistent -20..-30 us/block. Committed tmix policy as default-off env `DSV41_ADAPT_POLICY=tmix` (commit 4cd2c64); best launch config now opt524b/c = opt506 + tmix env.
+- Remote tree code at 4cd2c64; FINDINGS this commit follows. Still far from 1000 tok/s (~940 real 80-block throughput).
