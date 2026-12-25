@@ -1328,3 +1328,13 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 ### Round 48: opt529 L39 QIC+trim rejected (builder error)
 
 - opt529 (impl11-l39 01_l39_head_qic_trim.patch, DSV41_L39_QIC=1 DSV41_HEAD_TRIM=1, fresh r321): builder failed before compile: `allreduce_send_layer: the input must be a node's output buffer whose node counts its tasks... it comes from the graph inputs` (hx_q ghost input wiring); expected gain only 1-3us so not debugged; patch reverted. Remote tree clean at 7282b1b (code 4cd2c64 tmix). Best remains opt506+tmix: 80-block launch 4.64ms, profile ~931 tok/s, 355 IDs exact.
+
+### Round 49: impl12 agent patches opt530-534 (all rejected)
+
+- opt530/530b (impl12-route `01_route_record_publish.patch`: topk_route last task builds/publishes routing record once, swiglu warp2 loads; fixed inline asm constraint typo): opt530 compile fail, opt530b 355 exact but 929.68 / host4.7105 / launch4.67 vs opt506 931.23/4.7011/4.67 -> neutral/slower, reverted.
+- opt531 (impl12-indexer P6 two-way topk, 5 patches, -DIT_TWOWAY=1): 355 exact, 921.96 / host4.7485 / launch4.71 (-47us slower), reverted.
+- opt532/532b (impl12-qnorm `01_fused_qnorm_in_wqb.patch`, DSV41_FUSED_QNORM=1; fixed non-dependent static_assert for draft T5): 355 exact but 883.23 / host4.9576 / launch4.92 (+256us slower) -> reject/reverted.
+- opt533 (impl12-qnorm `02_qnorm_kvpost_shfl_uniform.patch`): 355 exact, 919.20 / host4.7603 / launch4.72 -> slower, reverted.
+- opt534 (impl12-head `01_l39_head_qic_trim_fixed.patch` + `02_l39_head_publish.patch`, DSV41_L39_QIC=1 HEAD_TRIM=1 L39_HEAD_PUBLISH=1): 355 exact, 927.03 / host4.7207 / launch6.15 -> slower, reverted.
+- impl12-specattn verdict: article's CSA2 union / cross-step KV warm-up / draft indexer skip all inapplicable; only small exact items candidate-balanced score (-12..20us) and topk all-inf skip (-2..6us) remain untested.
+- Remote tree clean at b16defd (code 4cd2c64). Best remains opt506+tmix: 80-block 4.64ms, profile ~931 tok/s, 355 IDs exact.
