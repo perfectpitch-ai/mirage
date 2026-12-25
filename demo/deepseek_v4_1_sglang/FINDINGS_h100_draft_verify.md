@@ -1324,3 +1324,7 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt524 first profile run 921.36 was profile noise/outlier; opt524b (debug=1) and opt524c (cached repeat) both give 80-block launch mean **4.64 ms** vs opt506/opt528 4.67 ms (opt524 initial 4.66); debug T distribution `{T6:56,T2:13,T5:6,T1:3,T4:1,T3:1}` matches simulation; output IDs 355 exact md5 cb15b9f8, correct_drafts=269 / accept_len=349 identical to opt506 (blocks md5 differs only because T grouping shifts).
 - 24-block profile remains noisy around ~930-931 tok/s (opt524b 930.82 vs opt506 931.23), but 80-block launch consistent -20..-30 us/block. Committed tmix policy as default-off env `DSV41_ADAPT_POLICY=tmix` (commit 4cd2c64); best launch config now opt524b/c = opt506 + tmix env.
 - Remote tree code at 4cd2c64; FINDINGS this commit follows. Still far from 1000 tok/s (~940 real 80-block throughput).
+
+### Round 48: opt529 L39 QIC+trim rejected (builder error)
+
+- opt529 (impl11-l39 01_l39_head_qic_trim.patch, DSV41_L39_QIC=1 DSV41_HEAD_TRIM=1, fresh r321): builder failed before compile: `allreduce_send_layer: the input must be a node's output buffer whose node counts its tasks... it comes from the graph inputs` (hx_q ghost input wiring); expected gain only 1-3us so not debugged; patch reverted. Remote tree clean at 7282b1b (code 4cd2c64 tmix). Best remains opt506+tmix: 80-block launch 4.64ms, profile ~931 tok/s, 355 IDs exact.
