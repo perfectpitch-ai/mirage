@@ -53,6 +53,11 @@ namespace static_mk {
 #ifndef TR_STAGE1_REDUX
 #define TR_STAGE1_REDUX 1
 #endif
+#ifndef TR_STAGE2_PAR4
+// (13.ar.706) 4 lanes per candidate rank the NCAND candidates in 12 comparisons each;
+// integer rank sums via shfl_xor 1/2 reproduce the serial rank bit-exactly.
+#define TR_STAGE2_PAR4 1
+#endif
 #if TR_STAGE1_REDUX
 __device__ __forceinline__ uint32_t tr_warp_max_u32(uint32_t v) {
   uint32_t r;
@@ -491,8 +496,23 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
 #ifdef WS_ON
     WS_AT(2, threadIdx.x == 0) // wait-split: stage 1 (each warp's top K) done
 #endif
-    // stage 2: NCAND threads rank the NCAND candidates; rank < K -> sel_s[rank]
-    // (keys are unique, so ranks are unique)
+    // stage 2: select the K largest candidates (keys unique, same order as ranking)
+#if TR_STAGE2_PAR4
+    if (threadIdx.x < NCAND * 4) { // 4 lanes per candidate: 12 comparisons each instead of 48
+      int const c = threadIdx.x >> 2, part = threadIdx.x & 3;
+      unsigned long long const mine = cand_s[c];
+      int rk = 0;
+#pragma unroll
+      for (int j = part; j < NCAND; j += 4) {
+        rk += (cand_s[j] > mine);
+      }
+      rk += __shfl_xor_sync(0xffffffffu, rk, 1);
+      rk += __shfl_xor_sync(0xffffffffu, rk, 2);
+      if (part == 0 && rk < K) {
+        sel_s[rk] = (int)(0xFFFFFFFFu - (uint32_t)(mine & 0xFFFFFFFFull));
+      }
+    }
+#else
     if (threadIdx.x < NCAND) {
       unsigned long long const mine = cand_s[threadIdx.x];
       int rk = 0;
@@ -504,6 +524,7 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
         sel_s[rk] = (int)(0xFFFFFFFFu - (uint32_t)(mine & 0xFFFFFFFFull));
       }
     }
+#endif
     __syncthreads();
     if (threadIdx.x == 0) { // a guard: the ranks above always fill sel_s
       for (int j = 0; j < K; j++) {

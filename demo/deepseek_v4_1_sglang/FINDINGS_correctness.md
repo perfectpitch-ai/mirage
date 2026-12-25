@@ -30526,3 +30526,43 @@ default change rather than isolated per-switch attribution.
 - DSV41_SPEC_MARKOV_TCACHE_SLOTS=1024 alone (two B): 1164.61 / 1163.37 tok/s, block 3.63356/3.63931 ms, verify 3.18914/3.18724 ms, p90 3.67344/3.67709 ms: mixed/neutral, promoted only as part of the combined arm.
 - DSV41_HEAD_GQ=20 alone (two B): 1164.11 / 1162.59 tok/s, block 3.63852/3.64017 ms, verify 3.18846/3.18767 ms, p90 3.67458/3.68266 ms: mixed/neutral, promoted only as part of the combined arm. HEAD_GQ=24 invalid (24 does not divide vocab 129280).
 - I1C=2 initial attempt before compatibility patch failed to compile (HCP_ROLL_EA / SA_TAIL_WARM header #errors); compatibility implemented and included in this commit.
+
+### 13.ar.706 topk_route stage2 4-lane parallel rank default on, B-only 1167.94 tok/s (two B); correctness 560/424/130
+
+**What was measured.** `tasks/topk_route.cuh` stage 2 (rank the 8*K = 48 candidates of
+each token): the previous code let 48 threads each compare their candidate against all
+48 candidates serially. The candidate now maps 4 lanes to each candidate (192 threads,
+6 complete warps), each lane compares stride-4 j (12 comparisons), and the four integer
+partial ranks are summed with `__shfl_xor_sync` 1/2; the chosen K keys (`sel_s`) are
+written by lane part==0. Keys are unique `(score_bits<<32 | ~expert_id)`, so integer
+rank sums and tie order are unchanged (bit-exact). Default on (`TR_STAGE2_PAR4=1`,
+0 restores the serial rank).
+
+**Correctness.** Both timing runs passed the full gate: 560 IDs, serial prefix equal,
+130 blocks, 424/650 accepted:
+`e2e40_fmlalink_621tfyz2.KX4DmJ` (B1), `e2e40_fmlalink_ne7i81ck.4oXtZq` (B2).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar705 default | 1166.1334 | 3.632200 ms | 3.176135 ms | 3.676591 ms |
+| B1 (`tr_par4_timing`) | 1167.0765 | 3.625629 ms | 3.173782 ms | 3.665127 ms |
+| B2 (`tr_par4_timing_b2`) | 1167.9355 | 3.626826 ms | 3.172652 ms | 3.669306 ms |
+
+Two B mean +1.38 tok/s (+0.12%), block -5.4..-6.6 us, verify -2.4..-3.5 us,
+p90 -7.3..-11.5 us; both runs positive on all metrics. Strict80 countdown 5 -> 4
+(not due).
+
+**Pending negatives/neutral since 13.ar.705 (all reverted):**
+- topk_route stage2 warp-reduce K-round selection (first implementation, warp0 redux max
+  + clear winner): full gate 560/424/130 passed; B-only 1165.90 tok/s, block 3.63356 ms,
+  verify 3.18143 ms, p90 3.67665 ms vs ar705 1166.13 / 3.63220 / 3.17614 / 3.67659:
+  neutral/slightly negative (tok -0.24, block +1.4 us, verify +5.3 us); replaced by the
+  4-lane rank above.
+- SA_COMPRESSED64 T6/H8/HL4 extension (CK=64, splits NS=9): bit-exactness blocked by
+  PV accumulation order (splitting a 128-key pair into two 64-key tasks changes the MMA
+  rescale/accumulate rounding; first-step dump identical but long gate diverged at block
+  18 offset 91: actual 201 vs expected 396, IDs=94, accepted 69/95). Speed-only test
+  (reference check bypassed): 1027.38 tok/s, block 4.17706 ms, verify 3.71142 ms,
+  p90 4.21877 ms, accepted 427/650 — slower than ar705 (+0.545 ms block, +0.535 ms
+  verify), so rejected even without bit-exactness; all experimental edits reverted.
