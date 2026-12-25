@@ -1369,3 +1369,7 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt544 (DSV41_ADAPT_POLICY=tmix4s, patch impl14-tmix4/01_adapt_tmix4.patch, cache r317): 355 IDs + accept_len=349 exact; profile 949.35, host mean 4.6098, launch 4.58; repeat opt544b: 949.58 / 4.6083 / 4.59 vs opt506 931.23 / 4.7011 / 4.67 and tmix 930.82 / 4.7043 / 4.64 -> confirmed +18 tok/s / -95us host / -50us launch.
 - opt545 (DSV41_ADAPT_POLICY=tmix4, 118 rows saved vs tmix4s 115): 355 IDs + accept_len=349 exact; 949.84 / 4.6091 / launch 4.58 -> tied with tmix4s; keep tmix4s as lower-risk default, tmix4 available.
 - Committed patch 1353aa6 (tmix4/tmix4s). Remaining adaptive oracle gap is 13 rows (~+5 tok/s); need ~230us kernel reduction elsewhere for 1000.
+
+### Round 56: Hopper WOA_PRODUCER_QUANT + rows64 rejected
+
+- opt547 (impl15-woapq 01_hopper_woa_producer_quant.patch + DSV41_WOA_PRODUCER_QUANT=1, tmix4s, fresh r341): 355 IDs + acc349 exact; profile 946.44 / host4.6256 vs opt544b 949.58 / 4.6083 (launch 5.34 vs 4.59) -> slower, reverted. Producer quant wo_a tail/wait offsets fused-act savings on H100. Best remains opt544b/545 tmix4s/tmix4 949-950 tok/s.
