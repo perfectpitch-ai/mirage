@@ -1276,3 +1276,19 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt503 (l39-head28 head exp flags: HEAD_FP8_L2PF=8 + HEAD_POLL_SLEEP_NS=128 + HEAD_REFINE_PER_TOKEN=1): 355 exact, mean4.7333/steady4.7801/launch4.7174 vs opt437 4.7303/4.7768/4.7051 -> slightly slower, reject.
 - opt504 (major-draft Markov anchor tcache prefetch, DSV41_MARKOV_PREFETCH_ANCHOR=1): 355 exact but mean4.7935/launch4.7737 (+68us slower) -> side-stream prefetch contends with proj, reject.
 - Remote code clean at 0a2dfd1 (adapt_policy t2t4 accepted as small best opt499/501: launch -28..-34us/80-block, 355 IDs exact; ~930 tok/s real). All major kernel redesign attempts exhausted; 1000 tok/s not reached.
+
+### Round 43: 10-agent verify wave + opt506 WSCALE16 decode ACCEPTED (-40us, 931 tok/s), rest negative
+
+- 10 read-only agents analyzed verify (attention mem/sched, MoE, indexer, proj, non-GEMM, block pipeline, bandwidth model, codegen, structural redesign). Main outputs: verify not globally HBM-bound (1.23 TB/s of 2.25; attention 1.17GB HBM at 0.59TB/s issue/latency-bound; MoE near roofline); structural ideas listed in agents/vrf10-*/SPEC.md.
+- **opt506/506b ACCEPTED (NEW BEST)**: applied `agents/opt506_o1/01_wscale16_decode.patch` (gemm_fp8_tile.cuh, DSV41_WSCALE16): load the 1-2 staged 16-B block-scale words once per at and reuse the exact sa*sb products across m tiles sharing a 32-row block (2*MT LDS + repeated byte extracts/FMULs removed). Bit-exact: same bytes, same FMUL/FMA chain. Decode profile rank0 24 blocks: opt501 baseline 923.13 tok/s / host mean 4.7425ms -> opt506 931.23 / 4.7011, opt506b 930.85 / 4.7038 (+8 tok/s, -39..-41us); 355 IDs and spec_blocks md5 identical both runs. Committed 16476f3.
+- opt507/507b (DSV41_DATA_POLL_NS=64): 355 exact, 932.36 / 928.99 (avg 930.68) vs opt506 931.04 -> no confirmed gain, reject.
+- opt508/508b (sparse split-tail group counters one per 128B line; needed max_counter_lines 48): 355 exact but 924.56 (-34us vs opt506) -> reject/reverted.
+- opt509 (plan_rebalance LAT["hc_coef"] 4.0->11.0): 355 exact, 929.24 (-9us) -> reject/reverted.
+- opt510 (03_poll_pause_ns.patch + -DHCP_POLL_PAUSE_NS=256): 355 exact, 925.09 (-30us) -> reject/reverted.
+- opt511/511b (wo_a-only epilogue late L2 prefetch; compile guard fixed to runtime condition): 355 exact, 930.58 (neutral) -> reject/reverted.
+- opt512 (compressor_early plan pass): deadlock check skipped all 6 inserts on all layers; no schedule change, 925.14 run variance -> reject/reverted.
+- opt513 (DSV41_MOE_MEGA_SHARED_FOLD=1): compile error, incompatible with FP8_FUSED_ACT_ALL_LOADS=1 (constant stage count static_assert) -> not run.
+- opt514 (SWIGLU_COARSE=3): 999.15 profile BUT golden FAIL: 24-block tokens 116 vs 106, output ids md5 ed7d01c2 / blocks md5 changed -> numerical output changed, reject.
+- opt515 (topk pass-0 uniform-run atomics): 355 exact, 923.73 (-37us) -> reject/reverted.
+- opt516 (GRID_OVERRIDE=x_q=6,5): builder ValueError on draft T=5 layer (grid (6,5,1) not candidate) -> not run; need T=6-only scoping.
+- Remote tree clean at 16476f3. Best now opt506 ~931 tok/s (~8 tok/s over opt499/501 baseline), 355 IDs exact. 1000 tok/s still ~350us away; verified negatives above close out agent-list small arms.
