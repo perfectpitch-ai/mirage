@@ -1348,3 +1348,8 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt536 (impl13-score 01_indexer_score_cand_bal.patch, -DIS_CAND_BAL=1, fresh r330): compiled but runtime cudaErrorIllegalAddress before profile; reverted (offset/index bug; expected only -17..-23us anyway).
 - opt537 (impl13-headsplit 01_l39_head_kernel.patch, DSV41_L39_HEAD_KERNEL=1, fresh r331): hung after block 4 (last log block4 accepted 3/5; no progress 20min); killed processes and reverted. Separate head kernel/custom plan deadlocked on adaptive/PDL path.
 - Remote tree clean at 1a0f0b1 (code 4cd2c64 tmix). Best remains opt506+tmix: 80-block 4.64ms, profile ~931 tok/s, 355 IDs exact; no active GPU jobs/agents.
+
+### Round 52: FUSE=1 retested on latest opt506+tmix stack (blocked by smem); POSTN_DEV cache issue
+
+- opt538 (tmix + DSV41_POSTN_DEV=1, reused cache r317): postn wrapper .so file too short -> fell back to host-selected per-n replay; 928.73 / host4.7127 / launch4.69 -> not a valid POSTN_DEV test; would need fresh cache.
+- opt539 (FUSE=1 DSV41_E2E_FUSE=1 DSV41_FUSE_ALLOW_LEGACY_KV=1 DSV41_E2E_T_ALLOW=1 DSV41_TP_SHARD=0, tmix, fresh r332): built fused attn+MoE layers (queued through L35, each ~0.6-0.7 min) but failed at load: `cudaFuncSetAttribute(layer_kernel, MaxDynamicSharedMemorySize, STATIC_SMEM_BYTES) invalid argument` on fused layers; generated STATIC_SMEM_BYTES passes static_assert <=227*1024 but combined static+dynamic (sparse_attn 223.5KB dynamic + both tasks' static) exceeds H100 max; also TP_SHARD disabled and StaticFusedLayer bypasses SHARE_MODULES. FUSE=1 still not viable without sparse_attn smem reduction.
