@@ -1309,3 +1309,12 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt522 (impl10-moe-front 02_poll_record_warp_bitmask.patch: per-expert token bitmask/route_rows, parallel pair loads, no placement atomics; static_assert T<=32): 355 exact, 931.00 tok/s / host mean 4.6997 vs opt506 931.23 / 4.7011 -> tied/no confirmed gain, reverted.
 - opt523 (manual adaptation of impl10-moe-front 03: prefetch W13T/W13TX2 trim maps instead of unused W13/W13X2 under HOP_MOE_TRIM && SWIGLU_W13_SPLIT32>=2): 355 exact, 922.28 / host mean 4.7479 (-9 tok/s slower) -> rejected/reverted.
 - Remote tree clean at 559e690. Best remains opt506 WSCALE16 decode ~931 tok/s, 355 IDs exact. All 10-agent top candidate follow-ups (507-523) now tested and negative except opt506; remaining gap to 1000 tok/s requires large structural/algorithmic work (2-CTA attention redesign or acceptance/verify T change).
+
+### Round 46: adaptive tmix + draft arms opt524-527 (all rejected)
+
+- opt524 (impl11-big 01_adapt_tmix.patch, DSV41_ADAPT_POLICY=tmix, T in {1..6} lossless precedence rules, fresh r317): 355 output IDs exact (ids md5 cb15b9f8), blocks md5 changed (expected T grouping shift); profile 921.36 tok/s / host mean 4.7521 (skip first block 4.7136) vs opt506 931.23 / 4.7011 -> slower, no gain; reverted.
+- opt525 (DSV41_DRAFT_WKV_PARTS=4, draft attn 3 stages + writer; fresh r318): 355 IDs exact but blocks md5 changed, 930.33 / 4.7056 vs 931.23 / 4.7011 -> neutral/slower, rejected.
+- opt526 (impl11-draft 01_draft_aux_env.patch + DSV41_DRAFT_WOA_GRID=16,4; fresh r319): 930.54 / 4.7069 and spec_output_ids md5 changed 9eeed590 -> golden FAIL + no gain, rejected/reverted.
+- opt527 (DSV41_DRAFT_KV_WRITER_WKV_PARTS=4 writer-only; fresh r320): 355 IDs exact but blocks md5 changed, 920.65 / 4.7572 -> slower, rejected.
+- impl11-l39 delivered 01_l39_head_qic_trim.patch (L39 hx_q fused into post + head weight valid-row trim), honest estimate only 1-3us/block; not tested (too small vs build/risk). 2-CTA attention judged unsound (smem/regs).
+- Remote tree clean at 3c9a746. Best remains opt506 ~931 tok/s, 355 IDs exact. Further gains require >100us structural change not achievable by remaining agent arms.
