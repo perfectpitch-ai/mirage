@@ -1303,3 +1303,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
   - opt521 first run 13.8ms/block because pf_evict_last_lines was called by every CTA over the whole list (~132x redundant prefetch).
   - fixed to grid-strided one-line-once; opt521b ran bit-exact 355 IDs but 5.204ms/block (842 tok/s, +0.5ms vs opt506). 39*24.6MB=960MB extra HBM read ≈+0.48ms at 2TB/s, so prefetched lines did not survive the MoE stream / could not offset the prefetch bandwidth; attention issue-bound. Cross-layer L2 residency rejected and reverted.
 - Remote tree clean at 989cccb. Best remains opt506 ~931 tok/s, 355 IDs exact.
+
+### Round 45: MoE front follow-ups opt522-523 (tied/slower)
+
+- opt522 (impl10-moe-front 02_poll_record_warp_bitmask.patch: per-expert token bitmask/route_rows, parallel pair loads, no placement atomics; static_assert T<=32): 355 exact, 931.00 tok/s / host mean 4.6997 vs opt506 931.23 / 4.7011 -> tied/no confirmed gain, reverted.
+- opt523 (manual adaptation of impl10-moe-front 03: prefetch W13T/W13TX2 trim maps instead of unused W13/W13X2 under HOP_MOE_TRIM && SWIGLU_W13_SPLIT32>=2): 355 exact, 922.28 / host mean 4.7479 (-9 tok/s slower) -> rejected/reverted.
+- Remote tree clean at 559e690. Best remains opt506 WSCALE16 decode ~931 tok/s, 355 IDs exact. All 10-agent top candidate follow-ups (507-523) now tested and negative except opt506; remaining gap to 1000 tok/s requires large structural/algorithmic work (2-CTA attention redesign or acceptance/verify T change).
