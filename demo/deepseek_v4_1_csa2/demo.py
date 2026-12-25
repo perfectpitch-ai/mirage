@@ -818,10 +818,31 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     # (DSV41_ENGRAM=2) Engram's kv tasks behind the nodes before sparse_attn, round robin over the SMs without a sparse_attn
     # task, ahead of the nodes after it: they run while sparse_attn's inputs and o_q are computed (wo_a / wo_b wait for o_q).
     # DSV41_EG_PLACE=wob: instead just ahead of each SM's first wo_b task (wo_a's weights load first; wo_b waits for oa_q)
-    eg_wob = os.environ.get("DSV41_EG_PLACE", "front") == "wob"
+    eg_mode = os.environ.get("DSV41_EG_PLACE", "hybrid")
+    eg_wob = eg_mode == "wob"
     egq = [tk for tk in egt if names[tk[0]] == "eg_q"]   # (act_quant of the n-gram rows: always early)
-    for i, tk in enumerate(egq if eg_wob else egt):
-        lists[m + i % (sms - m)].append(tk)
+    if eg_mode in ("sparse", "hybrid") and egt and m == n and n >= 32:
+        # H100 EG placement: Engram's kv chain reads only graph tensors; run it at
+        # the head of the sparse_attn SMs (which poll wq_b), instead of behind the
+        # before-tasks on SMs m...  hybrid: at most one task per sparse SM before
+        # sparse_attn, leftovers and sends after the after-chain.
+        egk = [tk for tk in egt if names[tk[0]] == "eg_kv"]
+        egb = [tk for tk in egt if names[tk[0]] != "eg_kv"]
+        front = [[] for _ in range(n)]
+        if eg_mode == "hybrid":
+            for i, tk in enumerate(egb[:n]):
+                front[i].append(tk)
+        else:
+            for i, tk in enumerate(egb):
+                front[i % n].append(tk)
+        for sm in range(n):
+            lists[sm] = front[sm] + lists[sm]
+        if eg_mode == "sparse":
+            for i, tk in enumerate(egk):
+                lists[i % n].append(tk)
+    else:
+        for i, tk in enumerate(egq if eg_wob else egt):
+            lists[m + i % (sms - m)].append(tk)
     for i, tk in enumerate(rows):   # (DSV41_EG_ROWS=1) the lookup first on its SMs: it waits for nothing, the act_quant polls
         lists[sms - 1 - i].insert(0, tk)   # its rows from every GPU (the last SMs: no sparse_attn task)
     # mHC's coefficients between the nodes before sparse_attn and those after it, on the SMs that wait for o_q anyway
@@ -901,6 +922,16 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
             # behind it waits for that hold. TOPK_SM_EXCL keeps the nodes after sparse_attn off its SMs: measured,
             # L20s last gemm_tile was queued behind it and set the layer span at topk_end + 5 us.
             lists[a_off + (i % a_mod)].append(tk)
+    if egt and eg_mode == "hybrid" and m == n and n >= 32:
+        egk = [tk for tk in egt if names[tk[0]] == "eg_kv"]
+        egb = [tk for tk in egt if names[tk[0]] != "eg_kv"]
+        over = egb[n:]
+        if over:
+            pool = sorted(range(n, sms), key=lambda x: (len(lists[x]), x))
+            for i, tk in enumerate(over):
+                lists[pool[i % len(pool)]].append(tk)
+        for i, tk in enumerate(egk):
+            lists[i % n].append(tk)
     if egt and eg_wob:
         wob = next(idx for idx, name in names.items() if idx in publishers or name == "wo_b_part")
         cand = [sm for sm in range(m, sms) if any(t[0] == wob for t in lists[sm])]

@@ -30342,3 +30342,38 @@ every-5-positive policy (countdown now 1).
   per-n post graph replay inside _block_launch): gate passed, B-only 1140.16 and
   1139.38 tok/s (block +2.4/+7.0 us): neutral/negative; nsys writer->head gap is
   a CUPTI host-slowing artifact, not a real critical-path gap.
+
+
+### 13.ar.700 DSV41_EG_PLACE=hybrid default on (Engram kv placement), B-only 1146.40 tok/s; strict80 80/80
+
+Default-on Engram placement (H100 opt435/436 port): on layers with m == n
+(reuse/swa), at most one Engram task per sparse SM is placed ahead of
+sparse_attn; leftover eg_part tasks go behind the whole after-chain on the
+lightest non-sparse SM lists and eg_kv sends after the after-chain on sparse
+SMs. Same tasks/arithmetic; placement only. Full gate: 560 IDs == serial
+prefix, 130 blocks, 424/650 accepted, 8425/8425 dumps byte-identical. Strict80
+(due as 5th positive since 13.ar.695): 80/80 all-rank blocks pass
+(runs/e2e40_fmlalink_xstyi10i.IhahKD). B-only on empty board: 1146.4045 tok/s,
+block 3.688996 ms, verify 3.234015 ms, p90 3.737362 ms vs reset-active
+baseline 1145.9600 tok/s, block 3.691541 ms, verify 3.240799 ms, p90 3.739687 ms:
++0.44 tok/s (+0.04%), block -2.5 us, verify -6.8 us, p90 -2.3 us. Strict80
+countdown resets to 5.
+
+**Pending negatives/neutral since 13.ar.699 (all reverted, not committed):**
+- sparse_attn_part reset trim (1.966MB->491520B x38, dumps 8425 identical):
+  two B 1144.28 / 1147.10 tok/s, block 3.7004/3.6944 ms, p90 3.7480/3.7375:
+  neutral vs reset-active; reverted.
+- DSV41_RESET_SKIP_ROUTED=1 (40 routed_rows 737280B entries, 29.49 MB): full gate
+  passed; B-only 1146.13 tok/s, block 3.6934 ms, verify 3.2390 ms, p90 3.7409 ms:
+  neutral (+2 us block), reverted.
+- DSV41_RESET_FILL_STORE=cs: full gate passed; B-only 1145.54 tok/s, block
+  3.7000 ms, verify 3.2422 ms, p90 3.7332 ms: mixed/neutral (+8.5 us block,
+  -6.5 us p90); reverted.
+- DSV41_RESET_FILL_GRID=296 persistent reset fill grid: full gate passed;
+  B-only 1140.80 tok/s, block 3.7116 ms, verify 3.2405 ms, p90 3.7634 ms:
+  negative (-5.16 tok, +20 us block); reverted.
+- SWIGLU_SWITCH_POLL_EARLY=1: full gate passed; B-only 1145.73 tok/s, block
+  3.6957 ms, verify 3.2432 ms, p90 3.7433 ms: neutral/slightly negative; reverted.
+- DSV41_PROJ_FP8_N1=1 (n=1 post projection fp8 split-K): full gate passed;
+  B-only 1145.76 tok/s, block 3.6977 ms, verify 3.2423 ms, p90 3.7386 ms:
+  mixed/neutral (+6.2 us block); reverted.
