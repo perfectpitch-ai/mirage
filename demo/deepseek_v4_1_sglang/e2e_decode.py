@@ -3141,6 +3141,116 @@ def _p2p_barrier():
     return get_p2p_barrier(GROUP, dev)
 
 
+# DSV41_RESET_ACTIVE_SET=1 (default 0): reset the target modules' non-exchange
+# entries every step but only the one exchange generation set (of EXCHANGE_SETS=3)
+# that the next verify replay will use.  Every target module launches once in the
+# verify graph, so its per-SM launch generation advances by one each block; the
+# exchange triple entries of each module's reset export are split into per-set
+# ResetFillPlans.  Same bytes/values for the set in use; the unused two sets are
+# not read by the next launch (core.cuh egen = gen % EXCHANGE_SETS).
+_RESET_ACTIVE_FLAG = os.environ.get("DSV41_RESET_ACTIVE_SET", "1") == "1"
+_RESET_ACTIVE = {"enabled": False, "init": False, "next_set": 0, "disabled": ""}
+_RESET_ENTRY_STRUCT = None
+
+
+def _reset_entry_struct():
+    global _RESET_ENTRY_STRUCT
+    if _RESET_ENTRY_STRUCT is None:
+        import struct as _struct
+        _RESET_ENTRY_STRUCT = _struct.Struct("@PQI4x")
+        if _RESET_ENTRY_STRUCT.size != 24:
+            raise RuntimeError("reset-active: unsupported ResetEntry ABI")
+    return _RESET_ENTRY_STRUCT
+
+
+def _reset_record_blob(records):
+    _rec = _reset_entry_struct()
+    return b"".join(_rec.pack(p, n, w) for p, n, w in records)
+
+
+def _reset_parse_module(blob):
+    """Split one module reset blob into (non_exchange_records, exchange_sets[3]).
+    host.cuh build_bufs pushes each exchange buffer's EXCHANGE_SETS=3 generation
+    entries consecutively (same nbytes/value 0xFF, pointers p, p+SET, p+2*SET); a
+    triple with a consistent 4096-byte-aligned stride is an exchange generation
+    triple.  Returns None on a non-conforming blob length."""
+    _rec = _reset_entry_struct()
+    if len(blob) % _rec.size:
+        return None
+    rs = list(_rec.iter_unpack(blob))
+    non_ex = []
+    ex = [[], [], []]
+    stride = None
+    i = 0
+    while i < len(rs):
+        if i + 2 < len(rs):
+            a, b, c = rs[i], rs[i + 1], rs[i + 2]
+            d = b[0] - a[0]
+            if (a[1] == b[1] == c[1] and a[2] == b[2] == c[2] == 0xffffffff
+                    and a[0] < b[0] < c[0] and d == c[0] - b[0] and d > 0 and d % 4096 == 0
+                    and (stride is None or d == stride)):
+                if stride is None:
+                    stride = d
+                ex[0].append(a)
+                ex[1].append(b)
+                ex[2].append(c)
+                i += 3
+                continue
+        non_ex.append(rs[i])
+        i += 1
+    return non_ex, ex
+
+
+def _reset_prepare_plans(mod_blobs, device):
+    """Build the full ResetFillPlan (fallback) and, when DSV41_RESET_ACTIVE_SET=1,
+    three per-exchange-set plans.  Any unexpected layout disables only the
+    opt-in reduction and keeps the full plan."""
+    from target_commit_gpu import ResetFillPlan
+    parsed = []
+    for blob in mod_blobs:
+        pr = _reset_parse_module(blob)
+        if pr is None:
+            parsed = None
+            break
+        parsed.append(pr)
+    if parsed is None:
+        _RESET_ACTIVE["disabled"] = "reset blob parse failed"
+        globals()["_SRST_FILL_PLAN"] = ResetFillPlan(b"".join(mod_blobs), device)
+        globals()["_SRST_FILL_PLANS"] = None
+        return
+    full_recs = []
+    nex_total = 0
+    for non_ex, ex in parsed:
+        full_recs.extend(non_ex)
+        for s in range(3):
+            full_recs.extend(ex[s])
+        nex_total += len(ex[0])
+    globals()["_SRST_FILL_PLAN"] = ResetFillPlan(_reset_record_blob(full_recs), device)
+    if RANK == 0 and _RESET_ACTIVE_FLAG:
+        ne_bytes = sum(n for non_ex, _ in parsed for _, n, _ in non_ex)
+        ex_bytes = sum(n for _, ex in parsed for _, n, _ in ex[0])
+        log("[reset-active] parsed %d modules: %d exchange triples, %.2f MB non-exchange + %.2f MB exchange per set (full %.2f MB)"
+            % (len(parsed), nex_total, ne_bytes / 1e6, ex_bytes / 1e6, (ne_bytes + 3 * ex_bytes) / 1e6))
+    globals()["_SRST_FILL_PLANS"] = None
+    if not _RESET_ACTIVE_FLAG:
+        return
+    if nex_total < 1:
+        _RESET_ACTIVE["disabled"] = "no exchange triples found"
+        if RANK == 0:
+            log("[reset-active] disabled: %s; the full reset list is kept" % _RESET_ACTIVE["disabled"])
+        return
+    plans = []
+    for s in range(3):
+        recs = []
+        for non_ex, ex in parsed:
+            recs.extend(non_ex)
+            recs.extend(ex[s])
+        plans.append(ResetFillPlan(_reset_record_blob(recs), device))
+    globals()["_SRST_FILL_PLANS"] = plans
+    if RANK == 0:
+        log("[reset-active] built 3 exchange-set plans, chunks %s" % ([p.n_chunks for p in plans],))
+
+
 def _reset_step_modules(rendezvous=True, target_fill=True):
     """Reset all executed target modules, on the current launch stream, before a whole-chain pass.
     target_fill=False (DSV41_RESET_SIDE_EARLY): the target modules' fill was already queued on the
@@ -3168,7 +3278,8 @@ def _reset_step_modules(rendezvous=True, target_fill=True):
             # (rebuild 2026-12-10, 13.ar.251) ONE LAUNCH A STEP: every module s entries collected once, the blob
             # handed to the first module, whose fill kernel the step fires. 80 launches -> 1.
             if globals().get("_SRST_OWNER") is None:
-                _blob = b"".join(_la.sk.reset_export(1) for _la in _mods)
+                _mod_blobs = [_la.sk.reset_export(1) for _la in _mods]
+                _blob = b"".join(_mod_blobs)
                 if _MOE_READY_SEND:
                     # Native ResetEntry is {void*, uint64, uint32} + ABI padding.
                     # Check the actual exported address, length and zero fill;
@@ -3189,8 +3300,7 @@ def _reset_step_modules(rendezvous=True, target_fill=True):
                 _owner = _mods[0]
                 _owner.sk.reset_share(_blob)
                 if os.environ.get("DSV41_FAST_RESET_FILL", "1") == "1":
-                    from target_commit_gpu import ResetFillPlan
-                    globals()["_SRST_FILL_PLAN"] = ResetFillPlan(_blob, dev)
+                    _reset_prepare_plans(_mod_blobs, dev)
                 torch.cuda.synchronize(dev)
                 globals()["_SRST_OWNER"] = _owner
                 if RANK == 0:
@@ -5193,6 +5303,46 @@ if _GEN_N > 0:
 
         _skip_verify_prep_sync = os.environ.get("DSV41_SPEC_SKIP_VERIFY_PREP_SYNC", "0") == "1"
 
+        def _reset_srst_launch():
+            _plans = globals().get("_SRST_FILL_PLANS")
+            if _RESET_ACTIVE["enabled"] and _plans:
+                _plans[_RESET_ACTIVE["next_set"] % 3].launch()
+            else:
+                globals()["_SRST_FILL_PLAN"].launch()
+
+        def _reset_active_begin_verify():
+            if not _RESET_ACTIVE_FLAG or _RESET_ACTIVE["init"]:
+                return
+            _RESET_ACTIVE["init"] = True
+            if not (_EAGER3["on"] and not _EAGER3["audit"] and _reset_side_enabled() and _POST_SIDE_LATE):
+                _RESET_ACTIVE["disabled"] = "requires the steady POST_SIDE_LATE + side-reset path"
+            elif not globals().get("_SRST_FILL_PLANS"):
+                _RESET_ACTIVE["disabled"] = "active plans not built"
+            else:
+                _mods = globals().get("_STEP_RESET_MODS") or []
+                try:
+                    torch.cuda.synchronize(dev)
+                    _gens = [int(m.sk.read_gen()) for m in _mods]
+                except Exception as e:
+                    _gens = None
+                    _RESET_ACTIVE["disabled"] = "read_gen failed: %r" % (e,)
+                if _gens is not None:
+                    if len(set(_gens)) != 1:
+                        _RESET_ACTIVE["disabled"] = "per-module gen mismatch: %s" % (sorted(set(_gens))[:8],)
+                    else:
+                        _RESET_ACTIVE["next_set"] = (_gens[0] + 1) % 3
+                        _RESET_ACTIVE["enabled"] = True
+                        if RANK == 0:
+                            log("[reset-active] on: %d modules at gen %d; next verify uses exchange set %d (chunks %s)"
+                                % (len(_mods), _gens[0], _RESET_ACTIVE["next_set"],
+                                   [p.n_chunks for p in globals()["_SRST_FILL_PLANS"]]))
+            if not _RESET_ACTIVE["enabled"] and RANK == 0 and _RESET_ACTIVE["disabled"]:
+                log("[reset-active] disabled: %s; the full reset list is kept" % _RESET_ACTIVE["disabled"])
+
+        def _reset_active_advance():
+            if _RESET_ACTIVE["enabled"]:
+                _RESET_ACTIVE["next_set"] = (_RESET_ACTIVE["next_set"] + 1) % 3
+
         def _reset_side_begin():
             """DSV41_RESET_SIDE_EARLY: after the verify graph replay is queued on the main stream, record
             its completion event, fork the draft reset fill + ch1 rendezvous + target reset fill onto a
@@ -5201,7 +5351,8 @@ if _GEN_N > 0:
             _ok = (_reset_side_enabled()
                    and _dg is not None and globals().get("__DRAFT_HEAD") is not None
                    and getattr(_dg, "tail_graph", None) is not None
-                   and globals().get("_SRST_FILL_PLAN") is not None
+                   and (globals().get("_SRST_FILL_PLAN") is not None
+                        or globals().get("_SRST_FILL_PLANS") is not None)
                    and getattr(_dg, "_reset_plan", None) is not None)
             if not _ok:
                 globals()["_RESET_SIDE_PENDING"] = False
@@ -5229,7 +5380,7 @@ if _GEN_N > 0:
                 _dg.reset_drain()
                 if _POST_SIDE_LATE and not _BAR_STRUCT:
                     globals()["_RESET_SIDE_DRAFT_EVENT"].record(_rside)
-                globals()["_SRST_FILL_PLAN"].launch()
+                _reset_srst_launch()
             globals()["_RESET_SIDE_EVENT"].record(_rside)
             globals()["_RESET_SIDE_PENDING"] = True
             if not globals().get("_RESET_SIDE_LOGGED"):
@@ -5451,8 +5602,10 @@ if _GEN_N > 0:
             else:
                 Lm.set_launch_stream()
                 _fe0, _fe1 = torch.cuda.Event(True), torch.cuda.Event(True)
+            _reset_active_begin_verify()
             for _g in _G:
                 _g.replay()
+            _reset_active_advance()
 
         def _block_launch(_toks, _P):
             """One launch verifying _toks (rows 0.._NB-1) at positions _P..: returns the rows' argmax."""

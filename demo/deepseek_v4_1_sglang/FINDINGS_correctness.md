@@ -30297,3 +30297,48 @@ per every-5-positive policy.
   560/424/130; B-only 1137.77 tok/s, block 3.7233 ms, verify 3.2468 ms, p90 3.7672 ms
   vs default 1138.79 / 3.7257 / 3.2446 / 3.7717: mixed/neutral (tok -1.02, block -2.4 us,
   p90 -4.5 us, verify +2.2 us); reverted.
+
+
+### 13.ar.699 DSV41_RESET_ACTIVE_SET default on (one exchange generation per step), B-only 1145.96 tok/s
+
+Default-on target reset reduction: the 80 target modules' reset export is
+parsed into non-exchange entries plus per-module exchange-generation triples
+(3 sets of 48.75 MB each for 161 triples; 147.49 MB non-exchange; full
+293.73 MB). On the steady POST_SIDE_LATE side-reset path the step launches the
+plan for the exchange set the next verify replay will use (read_gen at the
+first verify, then advanced by one per verify replay since every module
+launches once in the verify graph); the two unused sets are not read by the
+next launch (core.cuh egen = gen % EXCHANGE_SETS). Same bytes/values/order for
+the set in use; parse failure or gen mismatch falls back to the full plan.
+Full gate: 560 IDs == serial prefix, 130 blocks, 424/650 accepted, 8425/8425
+dumps byte-identical. B-only on empty board: 1145.9600 tok/s, block 3.691541 ms,
+verify 3.240799 ms, p90 3.739687 ms vs TP_SHARD=all baseline 1140.5583 tok/s,
+block 3.710387 ms, verify 3.236861 ms, p90 3.761317 ms: +5.40 tok/s (+0.47%),
+block -18.8 us, p90 -21.6 us, verify +3.9 us. Strict80 not repeated per
+every-5-positive policy (countdown now 1).
+
+**Pending negatives/neutral since 13.ar.698 (all reverted, not committed):**
+- HC_SSQ_UNROLL=4: full gate passed; B-only 1139.84 tok/s, block 3.7178 ms,
+  verify 3.2367 ms, p90 3.7621 ms vs default 1140.56 / 3.7104 / 3.2369 / 3.7613:
+  negative/neutral (+7.4 us block).
+- SWIGLU_W2_TAIL_SLOTS=6: full gate passed; B-only 1140.74 tok/s, block
+  3.7171 ms, verify 3.2339 ms, p90 3.7561 ms: mixed/neutral (block +6.7 us).
+- SWIGLU_W2_PAD_SKIP=1 (skip zero-padded W2 K32 MMA chunks past I): full gate
+  passed; B-only 1140.46 tok/s, block 3.7155 ms, verify 3.2348 ms, p90
+  3.7622 ms: neutral/mixed (W2 not MMA-issue bound).
+- HC_FN64 (hc_fn_w 128->64 rows, N=64 gemm tile + zero-padded 128-col local
+  buffer): full gate passed; B-only 1140.53 tok/s, block 3.7162 ms, verify
+  3.2388 ms, p90 3.7641 ms: neutral (hc_mix not on critical path after TP shard).
+- DSV41_DRAFT_HEAD_SIDE_COPY=0: full gate passed; B-only 1137.78 tok/s, block
+  3.7241 ms, verify 3.2398 ms, p90 3.7682 ms: negative (-2.78 tok, +13.7 us block).
+- DSV41_MARKOV_TCACHE_SLOTS=2048: full gate passed; B-only 1139.20 tok/s, block
+  3.7158 ms, verify 3.2391 ms, p90 3.7621 ms: negative/neutral (+5.4 us block).
+- DSV41_SPEC_HEAD_IN_POSTVERIFY=1 retest: full gate failed at block 1 offset10
+  (actual 81118 vs expected 710), prefix mismatch; incompatible/stale with the
+  current device-chain/early-draft path, not timed.
+- proj_fp8 one-ahead weight prefetch: isolated n=2 -5.4 us / n=5 -9.6 us but
+  n=3 +4.7 us / n=6 +5.2 us; weighted net ~1.5 us/block; not integrated.
+- Host-path trims (numpy pinned writes + no _hist list build, and POST_HOT_LAUNCH
+  per-n post graph replay inside _block_launch): gate passed, B-only 1140.16 and
+  1139.38 tok/s (block +2.4/+7.0 us): neutral/negative; nsys writer->head gap is
+  a CUPTI host-slowing artifact, not a real critical-path gap.
