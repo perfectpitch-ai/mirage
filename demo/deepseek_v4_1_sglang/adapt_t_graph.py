@@ -12,8 +12,11 @@ It reproduces the reference arithmetic (patch 01's torch ops / checkpoint forwar
     conf[k]  = dot(cat(x[k], emb[k]), confidence_head.proj.weight)            # fp32
     score    = conf[3] (MODE 0) | min(conf[0..3]) (MODE 1) | mean(conf[0..3]) (MODE 2)
 
-Only rows k=0..3 are computed: every score mode reads conf[0..3] only (row 4's d3 is unused), and the
-per-row math is independent.  so5 is the bf16 view [5, HC, HID] of the draft stage-2 streams_out,
+Rows k=0..3 are always computed (every score mode reads conf[0..3] only).  POLICY>=4 (tmix4/tmix4s)
+also computes row k=4 inside the same kernel (no extra launch): x[4] from h_pre[4] and so5[4],
+emb[4] from markov_head.embed[dt[3]] (the draft token d3 at row 4's input), conf[4], and the per-row
+hidden/embedding dot split hd[k]=dot(x[k],wconf[:HID]), ed[k]=dot(emb[k],wconf[HID:]) plus
+xnorm[k]=||x[k]|| for k=0..3.  so5 is the bf16 view [5, HC, HID] of the draft stage-2 streams_out,
 h_pre is [5, HC] fp32, markov embed is [vocab, 256] fp32, wconf is [HID + 256] fp32.
 
 With DECIDE=1 the same launch performs patch 03's threshold/force decision over the score:
@@ -46,7 +49,29 @@ i.e. correct_drafts <= T-1; NaN/guard miss keeps T_HIGH):
                        T5 2*c2+c3<=-0.953
                        T1 2*c0-0.5*c1<=0.797 & c1>=1.30
                      else T_HIGH.  Encoded as reverse-order tl.where so earlier rules win.
-FORCE in {1,2,3,4,5,6} (2 only with POLICY=2; any T with POLICY=3) overrides the policy for A/B.
+  * POLICY=4 (tmix4) / POLICY=5 (tmix4s): tmix rules above, then row4/cheap-feature pair rules that
+                     fire ONLY on blocks tmix leaves at T_HIGH (so every existing tmix T choice is
+                     bit-exact).  Requires dt to have >= 4 entries (dt[3] = d3 is row 4's embed id).
+                     Features (all computed in this kernel, no extra launch): c0..c4; hd0..hd4 =
+                     hidden dot split; ed0..ed3 = embedding dot split (ed_mean4 = mean ed0..ed3);
+                     xn0..xn3 = ||x[k]||.  Calibrated on conf_opt320 (clean T=6 80-block dump);
+                     zero violations on clean and shifted (conf80) traces; see SPEC.md for margins.
+                     Rules in precedence order (T1 -> T5, gated on t == T_HIGH):
+                       T1  hd3<=-0.401 & xn1<=10.3
+                       T2  c0<=2.47 & c4-c3<=-1.63
+                       T2  logsig5<=-0.907 & hd4>=0.44
+                       T3  xn3<=8.26 & ed_mean4>=1.37
+                       T3  c0>=2.47 & xn0<=13.7
+                       T4  c2>=5.65 & c4<=0.603
+                       T4  c2<=2.65 & c4-c3>=0.767
+                       T4  hd3<=1.26 & xn2>=15.4                     (POLICY=4 only)
+                       T4  min4<=0.0556 & hd0>=7.97
+                       T5  c2>=4.09 & hd4<=0.44
+                       T5  mean4<=3.69 & max5>=8.43
+                       T5  c2<=1.43 & logsig5>=-1.30                 (POLICY=4 only)
+                     where logsig5 = sum_{k=0..4} log(sigmoid(c_k)).  POLICY=5 drops the two
+                     lowest-margin pairs (T4 hd3/xn2 and T5 c2/logsig5); non-finite features -> T=6.
+FORCE in {1,2,3,4,5,6} (2 only with POLICY=2; any T with POLICY in {3,4,5}) overrides the policy for A/B.
 With WRITE_SCORE_HOST=1 the score itself is stored to the mapped-pinned host float32 scalar through
 SCORE_HOST_PTR (an int64 tensor holding the device pointer), so the captured tail graph needs no D2H
 copy node either: one kernel launch per block, no host sync, no allocations at launch.
@@ -98,6 +123,17 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
     acc1 = tl.zeros([BLOCK], dtype=tl.float32)
     acc2 = tl.zeros([BLOCK], dtype=tl.float32)
     acc3 = tl.zeros([BLOCK], dtype=tl.float32)
+    if POLICY == 4 or POLICY == 5:
+        # (tmix4) row 4 (input d3, predicts draft d4) + xnorm accumulators for rows 0..3
+        h40 = tl.load(H_PRE + (4 * HC + 0))
+        h41 = tl.load(H_PRE + (4 * HC + 1))
+        h42 = tl.load(H_PRE + (4 * HC + 2))
+        h43 = tl.load(H_PRE + (4 * HC + 3))
+        acc4 = tl.zeros([BLOCK], dtype=tl.float32)
+        xn0 = tl.zeros([BLOCK], dtype=tl.float32)
+        xn1 = tl.zeros([BLOCK], dtype=tl.float32)
+        xn2 = tl.zeros([BLOCK], dtype=tl.float32)
+        xn3 = tl.zeros([BLOCK], dtype=tl.float32)
     # hidden-state dot: x = bf16(sum_j h_pre*streams_out), read at fp32, dot wconf[0:HID]
     for k0 in tl.static_range(0, HID, BLOCK):
         idx = k0 + offs
@@ -109,28 +145,56 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
         p3 = tl.load(SO5 + b + 3 * HID + idx).to(tl.float32)
         # left-assoc sum, same order as the reference torch.add chain
         s = ((h00 * p0 + h01 * p1) + h02 * p2) + h03 * p3
-        acc0 += s.to(tl.bfloat16).to(tl.float32) * w
+        if POLICY == 4 or POLICY == 5:
+            x0f = s.to(tl.bfloat16).to(tl.float32)
+            acc0 += x0f * w
+            xn0 += x0f * x0f
+        else:
+            acc0 += s.to(tl.bfloat16).to(tl.float32) * w
         b = (1 * HC) * HID
         p0 = tl.load(SO5 + b + 0 * HID + idx).to(tl.float32)
         p1 = tl.load(SO5 + b + 1 * HID + idx).to(tl.float32)
         p2 = tl.load(SO5 + b + 2 * HID + idx).to(tl.float32)
         p3 = tl.load(SO5 + b + 3 * HID + idx).to(tl.float32)
         s = ((h10 * p0 + h11 * p1) + h12 * p2) + h13 * p3
-        acc1 += s.to(tl.bfloat16).to(tl.float32) * w
+        if POLICY == 4 or POLICY == 5:
+            x1f = s.to(tl.bfloat16).to(tl.float32)
+            acc1 += x1f * w
+            xn1 += x1f * x1f
+        else:
+            acc1 += s.to(tl.bfloat16).to(tl.float32) * w
         b = (2 * HC) * HID
         p0 = tl.load(SO5 + b + 0 * HID + idx).to(tl.float32)
         p1 = tl.load(SO5 + b + 1 * HID + idx).to(tl.float32)
         p2 = tl.load(SO5 + b + 2 * HID + idx).to(tl.float32)
         p3 = tl.load(SO5 + b + 3 * HID + idx).to(tl.float32)
         s = ((h20 * p0 + h21 * p1) + h22 * p2) + h23 * p3
-        acc2 += s.to(tl.bfloat16).to(tl.float32) * w
+        if POLICY == 4 or POLICY == 5:
+            x2f = s.to(tl.bfloat16).to(tl.float32)
+            acc2 += x2f * w
+            xn2 += x2f * x2f
+        else:
+            acc2 += s.to(tl.bfloat16).to(tl.float32) * w
         b = (3 * HC) * HID
         p0 = tl.load(SO5 + b + 0 * HID + idx).to(tl.float32)
         p1 = tl.load(SO5 + b + 1 * HID + idx).to(tl.float32)
         p2 = tl.load(SO5 + b + 2 * HID + idx).to(tl.float32)
         p3 = tl.load(SO5 + b + 3 * HID + idx).to(tl.float32)
         s = ((h30 * p0 + h31 * p1) + h32 * p2) + h33 * p3
-        acc3 += s.to(tl.bfloat16).to(tl.float32) * w
+        if POLICY == 4 or POLICY == 5:
+            x3f = s.to(tl.bfloat16).to(tl.float32)
+            acc3 += x3f * w
+            xn3 += x3f * x3f
+            # row 4 hidden state (input d3, predicts draft d4)
+            b = (4 * HC) * HID
+            q0 = tl.load(SO5 + b + 0 * HID + idx).to(tl.float32)
+            q1 = tl.load(SO5 + b + 1 * HID + idx).to(tl.float32)
+            q2 = tl.load(SO5 + b + 2 * HID + idx).to(tl.float32)
+            q3 = tl.load(SO5 + b + 3 * HID + idx).to(tl.float32)
+            s4 = ((h40 * q0 + h41 * q1) + h42 * q2) + h43 * q3
+            acc4 += s4.to(tl.bfloat16).to(tl.float32) * w
+        else:
+            acc3 += s.to(tl.bfloat16).to(tl.float32) * w
     # markov embeddings: ids = [anchor, dt[0], dt[1], dt[2]] for rows 0..3
     id0 = tl.load(ANCHOR)
     id1 = tl.load(DT + 0)
@@ -141,10 +205,34 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
     e1 = tl.load(MW1 + id1 * EMB + eoffs)
     e2 = tl.load(MW1 + id2 * EMB + eoffs)
     e3 = tl.load(MW1 + id3 * EMB + eoffs)
-    c0 = tl.sum(acc0, axis=0) + tl.sum(e0 * we, axis=0)
-    c1 = tl.sum(acc1, axis=0) + tl.sum(e1 * we, axis=0)
-    c2 = tl.sum(acc2, axis=0) + tl.sum(e2 * we, axis=0)
-    c3 = tl.sum(acc3, axis=0) + tl.sum(e3 * we, axis=0)
+    if POLICY == 4 or POLICY == 5:
+        # (tmix4) row 4 uses embed[dt[3]] = embed[d3]; keep hd/ed splits and xnorm features
+        id4 = tl.load(DT + 3)
+        e4 = tl.load(MW1 + id4 * EMB + eoffs)
+        hd0 = tl.sum(acc0, axis=0)
+        hd1 = tl.sum(acc1, axis=0)
+        hd2 = tl.sum(acc2, axis=0)
+        hd3 = tl.sum(acc3, axis=0)
+        hd4 = tl.sum(acc4, axis=0)
+        ed0 = tl.sum(e0 * we, axis=0)
+        ed1 = tl.sum(e1 * we, axis=0)
+        ed2 = tl.sum(e2 * we, axis=0)
+        ed3 = tl.sum(e3 * we, axis=0)
+        ed4 = tl.sum(e4 * we, axis=0)
+        c0 = hd0 + ed0
+        c1 = hd1 + ed1
+        c2 = hd2 + ed2
+        c3 = hd3 + ed3
+        c4 = hd4 + ed4
+        xn0v = tl.sqrt(tl.sum(xn0, axis=0))
+        xn1v = tl.sqrt(tl.sum(xn1, axis=0))
+        xn2v = tl.sqrt(tl.sum(xn2, axis=0))
+        xn3v = tl.sqrt(tl.sum(xn3, axis=0))
+    else:
+        c0 = tl.sum(acc0, axis=0) + tl.sum(e0 * we, axis=0)
+        c1 = tl.sum(acc1, axis=0) + tl.sum(e1 * we, axis=0)
+        c2 = tl.sum(acc2, axis=0) + tl.sum(e2 * we, axis=0)
+        c3 = tl.sum(acc3, axis=0) + tl.sum(e3 * we, axis=0)
     if MODE == 0:
         s = c3
     elif MODE == 1:
@@ -163,7 +251,7 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
         finite = (s == s) & (s > -3.0e38) & (s < 3.0e38)
         if POLICY == 0:
             t = tl.where(finite & (s <= THR), T_LOW, T_HIGH)
-        elif POLICY == 3:
+        elif POLICY == 3 or POLICY == 4 or POLICY == 5:
             # (tmix) lossless precedence policy labelled by T (see the module docstring); apply the
             # rules in reverse precedence with tl.where so the earlier rule wins.  Thresholds were
             # calibrated on the clean 80-block T=6 confidence dump (conf_opt320); every lowered-T
@@ -191,6 +279,41 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
             t = tl.where(ok3, 3, t)
             t = tl.where(ok2, 2, t)
             t = tl.where(ok1, 1, t)
+            if POLICY == 4 or POLICY == 5:
+                # (tmix4/tmix4s) row4 / cheap-feature pair rules.  Fire only when tmix left T_HIGH,
+                # so every tmix-selected T is bit-exact.  Features (all from this kernel's rows):
+                # c0..c4, hd0..hd4/ed0..ed4 dot splits, xn0..xn3 hidden norms, logsig5.
+                ls5 = ((-tl.log(1.0 + tl.exp(-c0))) + (-tl.log(1.0 + tl.exp(-c1)))
+                       + (-tl.log(1.0 + tl.exp(-c2))) + (-tl.log(1.0 + tl.exp(-c3)))
+                       + (-tl.log(1.0 + tl.exp(-c4))))
+                c43 = c4 - c3
+                mean4 = s_mean
+                min4 = tl.minimum(tl.minimum(c0, c1), tl.minimum(c2, c3))
+                max5 = tl.maximum(tl.maximum(tl.maximum(c0, c1), tl.maximum(c2, c3)), c4)
+                ed_mean4 = ((ed0 + ed1) + ed2 + ed3) * 0.25
+                fin4 = ((c0 > -3.0e38) & (c0 < 3.0e38) & (c1 > -3.0e38) & (c1 < 3.0e38)
+                        & (c2 > -3.0e38) & (c2 < 3.0e38) & (c3 > -3.0e38) & (c3 < 3.0e38)
+                        & (c4 > -3.0e38) & (c4 < 3.0e38)
+                        & (hd0 > -3.0e38) & (hd0 < 3.0e38) & (hd3 > -3.0e38) & (hd3 < 3.0e38)
+                        & (hd4 > -3.0e38) & (hd4 < 3.0e38)
+                        & (ed0 > -3.0e38) & (ed0 < 3.0e38) & (ed1 > -3.0e38) & (ed1 < 3.0e38)
+                        & (ed2 > -3.0e38) & (ed2 < 3.0e38) & (ed3 > -3.0e38) & (ed3 < 3.0e38)
+                        & (xn0v > -3.0e38) & (xn0v < 3.0e38) & (xn1v > -3.0e38) & (xn1v < 3.0e38)
+                        & (xn2v > -3.0e38) & (xn2v < 3.0e38) & (xn3v > -3.0e38) & (xn3v < 3.0e38))
+                t = tl.where(fin4 & (t == T_HIGH) & (hd3 <= -0.401) & (xn1v <= 10.3), 1, t)
+                t = tl.where(fin4 & (t == T_HIGH) & (c0 <= 2.47) & (c43 <= -1.63), 2, t)
+                t = tl.where(fin4 & (t == T_HIGH) & (ls5 <= -0.907) & (hd4 >= 0.44), 2, t)
+                t = tl.where(fin4 & (t == T_HIGH) & (xn3v <= 8.26) & (ed_mean4 >= 1.37), 3, t)
+                t = tl.where(fin4 & (t == T_HIGH) & (c0 >= 2.47) & (xn0v <= 13.7), 3, t)
+                t = tl.where(fin4 & (t == T_HIGH) & (c2 >= 5.65) & (c4 <= 0.603), 4, t)
+                t = tl.where(fin4 & (t == T_HIGH) & (c2 <= 2.65) & (c43 >= 0.767), 4, t)
+                if POLICY == 4:
+                    t = tl.where(fin4 & (t == T_HIGH) & (hd3 <= 1.26) & (xn2v >= 15.4), 4, t)
+                t = tl.where(fin4 & (t == T_HIGH) & (min4 <= 0.0556) & (hd0 >= 7.97), 4, t)
+                t = tl.where(fin4 & (t == T_HIGH) & (c2 >= 4.09) & (hd4 <= 0.44), 5, t)
+                t = tl.where(fin4 & (t == T_HIGH) & (mean4 <= 3.69) & (max5 >= 8.43), 5, t)
+                if POLICY == 4:
+                    t = tl.where(fin4 & (t == T_HIGH) & (c2 <= 1.43) & (ls5 >= -1.3), 5, t)
         else:
             # new calibrated multi-level policy: score is always conf_mean03 (lexicographic
             # left-associated sum, same arithmetic as MODE 2), guard is conf row 1 (c1).
@@ -220,8 +343,11 @@ def launch_fused_scorer(h_pre, so5, mw1, wconf, anchor, dt,
     """Launch the fused scorer (+ optional decision) as one 1-CTA Triton kernel.
 
     policy=0 keeps the legacy single-threshold decision bit-identically; policy=1 is the T=4/T=6
-    selector, policy=2 is the T=2/T=4/T=6 selector (both use mean03 + conf[1] guards), and policy=3
-    is the lossless tmix precedence policy over T in {1..6} (see the module docstring)."""
+    selector, policy=2 is the T=2/T=4/T=6 selector (both use mean03 + conf[1] guards), policy=3
+    is the lossless tmix precedence policy over T in {1..6}, policy=4 (tmix4) adds the row4 /
+    cheap-feature pair rules on top of tmix, and policy=5 (tmix4s) is the high-margin subset
+    (see the module docstring).  policy>=4 reads dt[3] (row 4's markov embed id) and so5/h_pre
+    row 4, so `dt` must have at least 4 entries (n_draft == 5)."""
     if int(hid) % int(block) != 0:
         raise ValueError("fused scorer needs HID divisible by BLOCK, got %r / %r" % (hid, block))
     _adapt_fused_kernel[(1,)](
