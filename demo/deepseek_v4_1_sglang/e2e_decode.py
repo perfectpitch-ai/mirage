@@ -1066,11 +1066,14 @@ else:
     except ValueError:
         _ADAPT_THR, _ADAPT_THR_AUTO = _adapt_auto_threshold(_ADAPT_SCORE_MODE), True
 
-# (acceptancy-big28) default-off multi-level adaptive policy (DSV41_ADAPT_POLICY=t4|t2t4).
+# (acceptancy-big28) default-off multi-level adaptive policies (DSV41_ADAPT_POLICY=t4|t2t4|tmix).
 # Calibrated on the 80-block opt320/opt437 confidence-head dump: every lowered-T block is lossless
 # (T=2 needs true correct_drafts <= 1; T=4 needs <= 3), otherwise T=6.  Requires runtime rows
 # (DSV41_ADAPT_RUNTIME_ROWS=1) and DSV41_ADAPT_SCORE=conf_mean03 (the policy uses conf_mean03 +
 # conf row 1 guard); legacy (unset / "legacy") keeps the exact single-threshold behaviour.
+# tmix (policy id 3) is a lossless precedence policy over T in {1,2,3,4,5,6} calibrated on the clean
+# T=6 dump (conf_opt320/accept_k); its rules live in adapt_t_graph._adapt_fused_kernel.  T=1/3/5
+# need only the runtime-rows plumbing (topk_route RT_ROWS live=1..6 and postn cap=0..5).
 _ADAPT_POLICY = (os.environ.get("DSV41_ADAPT_POLICY", "legacy") or "legacy").strip().lower()
 def _adapt_env_float(_name, _default):
     try:
@@ -1087,11 +1090,11 @@ _ADAPT = {
     "runtime": os.environ.get("DSV41_ADAPT_RUNTIME_ROWS", "0") == "1",   # patch 03: device runtime-rows dispatch
     "host_wait": False,                         # host-decided mode (patch 01) forces the draft-tail wait
     "t_low": 4,                                  # the variant verify row count (runtime rows / rows_variant(4))
-    "force": int(os.environ.get("DSV41_ADAPT_FORCE_T", "0") or 0),   # 0 auto, 4, 6 (2 with policy t2t4; A/B + bring-up)
+    "force": int(os.environ.get("DSV41_ADAPT_FORCE_T", "0") or 0),   # 0 auto, 4, 6 (2 with policy t2t4; 1..6 with policy tmix; A/B + bring-up)
     "score_mode": _ADAPT_SCORE_MODE,
     "thresh": _ADAPT_THR, "thresh_auto": _ADAPT_THR_AUTO,
     "policy": _ADAPT_POLICY,
-    "policy_id": {"legacy": 0, "t4": 1, "t2t4": 2}.get(_ADAPT_POLICY, 0),
+    "policy_id": {"legacy": 0, "t4": 1, "t2t4": 2, "tmix": 3}.get(_ADAPT_POLICY, 0),
     "t2_thr": _ADAPT_T2_THR, "t2_c1_max": _ADAPT_T2_C1_MAX,
     "t4_thr": _ADAPT_T4_THR, "t4_c1_max": _ADAPT_T4_C1_MAX,
     "debug": os.environ.get("DSV41_ADAPT_DEBUG", "0") == "1",
@@ -1103,7 +1106,7 @@ _ADAPT = {
     "decision_obj": None,
     "vplans": None, "v_gen": 0, "aplan": None, "mplan": None, "p_cache": None, "mp_cache": None,
     "moe6_gen": None, "moe6_next_set": None, "plans_ready": False, "err": None,
-    "stats": {"n": 0, "t4": 0, "t2": 0},
+    "stats": {"n": 0, "t4": 0, "t2": 0, "t1": 0, "t3": 0, "t5": 0},
 }
 _ADAPT["pre_ok"] = bool(
     _ADAPT["on"] and int(T) == 6 and GRAPH and MHC
@@ -1145,8 +1148,9 @@ _ADAPT["pre_ok"] = bool(
     and os.environ.get("DSV41_E2E_TFORCE", "0") == "0"
     and float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0") or 0) == 0.0
     and (_ADAPT["force"] in (0, 4, 6)
-         or (_ADAPT["force"] == 2 and _ADAPT["policy"] == "t2t4"))
-    and _ADAPT["policy"] in ("legacy", "t4", "t2t4")
+         or (_ADAPT["force"] == 2 and _ADAPT["policy"] == "t2t4")
+         or (_ADAPT["force"] in (1, 2, 3, 4, 5, 6) and _ADAPT["policy"] == "tmix"))
+    and _ADAPT["policy"] in ("legacy", "t4", "t2t4", "tmix")
     and (_ADAPT["policy"] == "legacy" or _ADAPT["runtime"])
     and (_ADAPT["policy"] == "legacy" or _ADAPT["score_mode"] == "conf_mean03")
     and _ADAPT["score_mode"] in ("conf3", "conf_min03", "conf_mean03")
@@ -1532,6 +1536,8 @@ def _adapt_read_decision(_P=None):
     _allowed = {int(_ADAPT["t_low"]), int(T)}
     if _ADAPT.get("policy", "legacy") == "t2t4" or int(_ADAPT.get("force", 0) or 0) == 2:
         _allowed.add(2)
+    if _ADAPT.get("policy", "legacy") == "tmix":
+        _allowed = set(range(1, int(T) + 1))   # tmix emits T in {1..T}
     if t not in _allowed:
         t = int(T)   # golden-safe fallback: unknown / corrupt / non-finite decision -> T=6
     _ADAPT["t_cur"] = t
@@ -1539,8 +1545,10 @@ def _adapt_read_decision(_P=None):
     _st["n"] = int(_st["n"]) + 1
     if t != int(T):
         _st["t4"] = int(_st["t4"]) + 1
-    if t == 2:
-        _st["t2"] = int(_st.get("t2", 0)) + 1
+    for _tt in (1, 2, 3, 4, 5):
+        if t == _tt:
+            _kk = "t%d" % _tt
+            _st[_kk] = int(_st.get(_kk, 0)) + 1
     if _ADAPT.get("check_decision", False):
         _all = [None] * WORLD
         dist.all_gather_object(_all, int(t), group=GROUP)
@@ -1555,7 +1563,9 @@ def _adapt_read_decision(_P=None):
         except Exception:
             pass
         _pext = ""
-        if _ADAPT.get("policy", "legacy") != "legacy":
+        if _ADAPT.get("policy", "legacy") == "tmix":
+            _pext = " policy=tmix"
+        elif _ADAPT.get("policy", "legacy") != "legacy":
             _pext = (" policy=%s t2(mean<=%.3f&c1<=%.3f) t4(mean<=%.3f&c1<=%.3f)"
                      % (_ADAPT["policy"], float(_ADAPT["t2_thr"]), float(_ADAPT["t2_c1_max"]),
                         float(_ADAPT["t4_thr"]), float(_ADAPT["t4_c1_max"])))
@@ -1621,6 +1631,11 @@ def _adapt_activate():
                     "(score %s, thr=%+.4f%s, force=%s); single T=6 verify graph, topk_route runtime rows; no host draft-tail wait"
                     % (int(_ADAPT["t_low"]), int(T), _ADAPT["score_mode"], float(_ADAPT["thresh"]),
                        " auto" if _ADAPT.get("thresh_auto", False) else "", str(_ADAPT["force"] or "auto")))
+            elif _ADAPT["policy"] == "tmix":
+                log("[adapt-t] ENABLED (runtime rows, policy tmix): verify T in {1,2,3,4,5,6} via fused scorer+decision kernel "
+                    "in the draft tail (lossless precedence rules calibrated on conf_opt320 T=6 dump; force=%s); "
+                    "single T=6 verify graph, topk_route runtime rows; no host draft-tail wait"
+                    % (str(_ADAPT["force"] or "auto"),))
             else:
                 _lv = "{2,4,6}" if _ADAPT["policy"] == "t2t4" else "{4,6}"
                 log("[adapt-t] ENABLED (runtime rows, policy %s): verify T in %s via fused scorer+decision kernel in the draft tail "

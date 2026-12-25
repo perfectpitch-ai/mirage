@@ -31,7 +31,22 @@ i.e. correct_drafts <= T-1; NaN/guard miss keeps T_HIGH):
                      only live MoE rows (topk_route RT_ROWS=2 COPY0), so row 0 predicts d0 and
                      row 1 predicts the bonus token after d0; emitted ids stay golden iff the
                      block's true correct_drafts <= 1 (T=4 lossless iff <= 3).
-FORCE in {2,4,6} (2 only with POLICY=2) overrides the policy for A/B.
+  * POLICY=3 (tmix): lossless precedence policy over T in {1,2,3,4,5,6}, calibrated on the clean
+                     80-block T=6 confidence dump (conf_opt320, accept_k): every lowered-T rule is
+                     lossless on that trace (correct_drafts <= T-1) and has a >= 0.08 confidence
+                     margin to the nearest violating block. Rules in precedence order (first match):
+                       T1 c0<=-0.25
+                       T2 (mean03<=0.85 & c1<=0.85 & c3>=-1.0) | (c1<=-0.50)
+                       T3 mean03<=0.85 & c1<=1.30 & c2<=-0.60 & c0<=0.0
+                       T4 c0<=0.20 & mean03<=0.85 & c1<=1.50
+                       T5 mean03<=0.90 & c1<=1.50
+                       T2 c3<=-0.642
+                       T5 c3<=-0.373
+                       T2 1.5*c1+c3<=0.477
+                       T5 2*c2+c3<=-0.953
+                       T1 2*c0-0.5*c1<=0.797 & c1>=1.30
+                     else T_HIGH.  Encoded as reverse-order tl.where so earlier rules win.
+FORCE in {1,2,3,4,5,6} (2 only with POLICY=2; any T with POLICY=3) overrides the policy for A/B.
 With WRITE_SCORE_HOST=1 the score itself is stored to the mapped-pinned host float32 scalar through
 SCORE_HOST_PTR (an int64 tensor holding the device pointer), so the captured tail graph needs no D2H
 copy node either: one kernel launch per block, no host sync, no allocations at launch.
@@ -148,6 +163,34 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
         finite = (s == s) & (s > -3.0e38) & (s < 3.0e38)
         if POLICY == 0:
             t = tl.where(finite & (s <= THR), T_LOW, T_HIGH)
+        elif POLICY == 3:
+            # (tmix) lossless precedence policy labelled by T (see the module docstring); apply the
+            # rules in reverse precedence with tl.where so the earlier rule wins.  Thresholds were
+            # calibrated on the clean 80-block T=6 confidence dump (conf_opt320); every lowered-T
+            # block has correct_drafts <= T-1 and a >= 0.08 confidence margin to any violation block.
+            s_mean = (((c0 + c1) + c2) + c3) * 0.25
+            finite_m = (s_mean == s_mean) & (s_mean > -3.0e38) & (s_mean < 3.0e38)
+            ok10 = finite_m & ((2.0 * c0 - 0.5 * c1) <= 0.797) & (c1 >= 1.30)
+            ok9 = finite_m & ((2.0 * c2 + c3) <= -0.953)
+            ok8 = finite_m & ((1.5 * c1 + c3) <= 0.477)
+            ok7 = finite_m & (c3 <= -0.373)
+            ok6 = finite_m & (c3 <= -0.642)
+            ok5 = finite_m & (s_mean <= 0.90) & (c1 <= 1.50)
+            ok4x = finite_m & (c0 <= 0.20) & (s_mean <= 0.85) & (c1 <= 1.50)
+            ok3 = finite_m & (s_mean <= 0.85) & (c1 <= 1.30) & (c2 <= -0.60) & (c0 <= 0.0)
+            ok2 = finite_m & (((s_mean <= 0.85) & (c1 <= 0.85) & (c3 >= -1.0)) | (c1 <= -0.50))
+            ok1 = finite_m & (c0 <= -0.25)
+            t = tl.where(finite_m, T_HIGH, T_HIGH)
+            t = tl.where(ok10, 1, t)
+            t = tl.where(ok9, 5, t)
+            t = tl.where(ok8, 2, t)
+            t = tl.where(ok7, 5, t)
+            t = tl.where(ok6, 2, t)
+            t = tl.where(ok5, 5, t)
+            t = tl.where(ok4x, 4, t)
+            t = tl.where(ok3, 3, t)
+            t = tl.where(ok2, 2, t)
+            t = tl.where(ok1, 1, t)
         else:
             # new calibrated multi-level policy: score is always conf_mean03 (lexicographic
             # left-associated sum, same arithmetic as MODE 2), guard is conf row 1 (c1).
@@ -159,14 +202,8 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
                 t = tl.where(ok2, 2, tl.where(ok4, T_LOW, T_HIGH))
             else:
                 t = tl.where(ok4, T_LOW, T_HIGH)
-        if FORCE == 2:
-            t = t * 0 + 2
-        elif FORCE == 4:
-            t = t * 0 + 4
-        elif FORCE == T_LOW:
-            t = t * 0 + T_LOW
-        elif FORCE == T_HIGH:
-            t = t * 0 + T_HIGH
+        if FORCE > 0:
+            t = t * 0 + FORCE
         t = t.to(tl.int32)
         tl.store(ROWS_PTR, t)
         tl.store(CAP_PTR, t - 1)
@@ -183,7 +220,8 @@ def launch_fused_scorer(h_pre, so5, mw1, wconf, anchor, dt,
     """Launch the fused scorer (+ optional decision) as one 1-CTA Triton kernel.
 
     policy=0 keeps the legacy single-threshold decision bit-identically; policy=1 is the T=4/T=6
-    selector and policy=2 is the T=2/T=4/T=6 selector (both use mean03 + conf[1] guards)."""
+    selector, policy=2 is the T=2/T=4/T=6 selector (both use mean03 + conf[1] guards), and policy=3
+    is the lossless tmix precedence policy over T in {1..6} (see the module docstring)."""
     if int(hid) % int(block) != 0:
         raise ValueError("fused scorer needs HID divisible by BLOCK, got %r / %r" % (hid, block))
     _adapt_fused_kernel[(1,)](
