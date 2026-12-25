@@ -30252,3 +30252,29 @@ board: 1136.8328 tok/s, block 3.725601 ms, verify 3.245139 ms, p90 3.774306 ms
 vs IT_KEY2 baseline 1135.9797 tok/s, block 3.732718 ms, verify 3.250628 ms,
 p90 3.774646 ms: +0.85 tok/s (+0.08%), block -7.1 us, verify -5.5 us,
 p90 flat (-0.3 us).
+
+
+### 13.ar.697 HC_SSQ_UNROLL=2 default on, B-only 1138.79 tok/s
+
+Default-on unroll of `hc_coef_task`'s sum-of-squares load loop to keep two
+independent relaxed 16-B loads in flight; same additions in the same order.
+Full gate: 560 IDs == serial prefix, 130 blocks, 424/650 accepted, 8425/8425
+dumps byte-identical. B-only on empty board: 1138.7888 tok/s, block
+3.725713 ms, verify 3.244569 ms, p90 3.771690 ms vs W2 TAIL_SLOTS=5 baseline
+1136.8328 tok/s, block 3.725601 ms, verify 3.245139 ms, p90 3.774306 ms:
++1.96 tok/s (+0.17%), p90 -2.6 us, block/verify flat.
+
+**Pending negatives since 13.ar.690 (all reverted, not committed):**
+- NCH23 reindex-score chunking (`DSV41_NCH23=1`, reindex NCH 19->23, CH 6->5 halves): full gate
+  passed (560/424/130), B-only 568.54 tok/s due 8/96 blocks with 28-135 ms host walls; block median
+  3.7277/verify 3.2546/p90 3.8106 ms vs 1134.69 / 3.727/3.2556/3.7739 baseline; invalid/negative,
+  reverted.
+- indexer_q SP4 head split (`DSV41_INDEXER_Q_SPLIT=4`, grid T,4,1, score q wait target4): full gate
+  passed, B-only 1133.07 tok/s, block 3.7333/verify 3.2545/p90 3.7808 ms vs 1134.69 /
+  3.7327/3.2556/3.7739: -1.62 tok/s, p90 +6.9 us, reverted.
+- DSV41_SA_DIV8 shared reciprocal+Newton in sparse_attn: full gate passed, B-only 1124.92 tok/s,
+  block 3.7723/verify 3.2881/p90 3.8167 ms vs 1134.69 / 3.7327/3.2556/3.7739: -9.78 tok/s,
+  verify +32.5 us, reverted.
+- HC_GATHER_TRIM (hc_mix_tp_gather only polls/copies 48-read cols, zero-fills tail): full gate
+  passed, B-only 1133.77 tok/s, block 3.7444/verify 3.2585/p90 3.7853 ms vs 1135.98 /
+  3.7327/3.2506/3.7746: -2.21 tok/s, block +11.7 us, reverted.

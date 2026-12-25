@@ -27,6 +27,11 @@ namespace static_mk {
 #ifndef HC_SSQ_BATCH
 #define HC_SSQ_BATCH 0
 #endif
+#ifndef HC_SSQ_UNROLL
+// Default 1: unroll factor of the sum-of-squares load loop; 2 keeps two
+// independent relaxed loads in flight (same additions in the same order).
+#define HC_SSQ_UNROLL 2
+#endif
 
 #ifndef HC_STAMP0
 #define HC_STAMP0 0
@@ -116,7 +121,11 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
       }
       return s;
     }
+#if HC_SSQ_UNROLL >= 2
+#pragma unroll 2
+#else
 #pragma unroll 1
+#endif
     for (int i = 0; i < (HC * H) / 256 / 8; i++) {
       uint4 const v = ld16_relaxed(rb + 16 * i);
       float2 const f0 = __bfloat1622float2(
