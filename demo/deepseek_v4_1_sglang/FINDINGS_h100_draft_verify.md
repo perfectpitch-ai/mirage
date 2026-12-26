@@ -1565,3 +1565,11 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt615 (nsys --cuda-graph-trace=graph diagnostic, opt563c cache r358): nsys graph mode records only graph-level events (CUPTI 960 non-graph kernels; verify layer kernels not expanded), so it cannot resolve inter-layer gaps; no actionable data. Run itself golden exact 933.42 tok/s (instrumented).
 - opt616 (01_draft_scale_knob.patch, DSV41_DRAFT_LOGIT_SCALE=0.75, alpha=1.0, cache r358): emitted 323 tokens (md5 01f48675, acc 238) vs golden 354/acc 269; throughput 853.10 tok/s / 4.59ms, steady 95 tok/4.599ms. Lower acceptance; beta ratio 0.75 equivalent stronger Markov relative to draft logits (between alpha=1 and alpha=2 which was also worse); beta=1 remains optimal, rejected/reverted.
 - Remote tracked tree clean at e1b55ca; best remains opt563c: 954.41 tok/s, 4.56 ms, 354 emitted tokens md5 3b6bf73ef631ee7baffbe48d536d6ae7, acc 269.
+
+### Round 82: sparse_attn dry-pass hybrid hang fixed; dry on index layers much slower; pin precopy slower
+
+- SA_DRY defaults to 0 in run_e2e40.sh, so baseline already has dry=false on all sparse_attn nodes (opt619 SA_DRY=0 was a baseline repeat: 952.94/4.57, neutral).
+- opt620 (SA_DRY=0 DSV41_SA_DRY_IDX=1, fresh r379: dry=true only for full_r2/full_r1/reindex L2,8,14,20,24,28,32,36): hung at GPU 100% after first dump during capture warmup. Root cause (fix-sadry-idx agent): sparse_attn.cuh `#if DSV41_SA_TAIL_WARM` split-tail calls hardcoded `real=true`; pass 0 dry pass did real global stores + cnt_add/cnt_wait(NS), advancing counters early -> real pass read stale partials and warmup spin deadlocked. Fix: 2-line `true` -> `real` (patch 01_sa_tail_warm_use_real_flag.patch).
+- opt624 (fix + SA_DRY_IDX=1, fresh r380): hang fixed, golden exact 354/md5 3b6bf73e..., acc 269, but 902.03 tok/s / launch 4.83 / median 4.959 / steady 4.856 vs baseline 954.41 / 4.56 / 4.674 / 4.587 -> ~+270us slower (dry pass on index layers now costs ~34us/layer under current TAIL_CLEAN/TAIL_WARM/PV_ROLL flags; old TP4 speedup does not transfer). Rejected/reverted.
+- opt621 OOM invalid (ran concurrent with opt620); opt622 (DSV41_POST_PIN_PRECOPY=1, cache r358): golden exact, 951.72/4.58 median 4.678 steady 4.600 -> slower, rejected.
+- Remote tracked tree clean at 00fe5ad; best remains opt563c 954.41 tok/s / 4.56ms / golden exact.
