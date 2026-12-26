@@ -670,6 +670,7 @@ template <int H, int D, int NS, int HL, bool BF16O, bool V4
 #if SA_TAIL_COMPACT
           , bool TC
 #endif
+          , bool DIRECT_PO = false
 >
 __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, bool real, float bs0, float bs1) {
   constexpr int G = H / HL;
@@ -793,17 +794,22 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
       size_t const grp = (size_t)(cx.t * G + cx.g) * NS;
       float *const po = cx.part + grp * (PART_ROWS * D);
       float *const fac = reinterpret_cast<float *>(sm + SA_OFF_Y); // [NS][16]
-      if (real) {
-        for (int i = tid; i < PART_ROWS * D / 4; i += 256) {
-          int const r = i / (D / 4), c = 4 * (i % (D / 4)),
-                    b = (r * D + c) / 128;
-          if (b < b0 || b >= b1) {
-            *reinterpret_cast<float4 *>(po + ((size_t)cx.s * PART_ROWS + r) * D + c) =
-                *reinterpret_cast<float4 const *>(os + r * SA_OSLD + c);
+      // (D2) direct: the non-owned partial blocks were published from the PV accumulators before the
+      // epilogue's os barrier; there is nothing to copy or wait for here. Otherwise the old os -> po
+      // copy loop and its barrier.
+      if constexpr (!DIRECT_PO) {
+        if (real) {
+          for (int i = tid; i < PART_ROWS * D / 4; i += 256) {
+            int const r = i / (D / 4), c = 4 * (i % (D / 4)),
+                      b = (r * D + c) / 128;
+            if (b < b0 || b >= b1) {
+              *reinterpret_cast<float4 *>(po + ((size_t)cx.s * PART_ROWS + r) * D + c) =
+                  *reinterpret_cast<float4 const *>(os + r * SA_OSLD + c);
+            }
           }
         }
+        __syncthreads();
       }
-      __syncthreads();
       if (real) {
         if ((tid & 15) == 0) {
 #if defined(SA_XFENCE) && SA_XFENCE == 2 // measurement: the sums as one atomic exchange
@@ -1948,6 +1954,34 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       SA_TAIL_COMPACT_ON || (!SPLIT && !WINDOW_CLUSTER && !LOCAL_SOFTMAX && !V4_TILE && !BF16K &&
                              DRAFT_TAIL == 0 && !COMPACT_PARTIALS);
 #endif
+  // (D2) publish a split's non-owned 128-column partial blocks straight from the PV accumulators in the
+  // O epilogue (the same fp32 values the tail's os -> po copy stored), so the tail's copy loop and its
+  // barrier disappear; owned blocks still go to os and the os barrier stays for the merge. Only the
+  // DSV41_SA_TAIL_WARM default split tail is routed this way; the other split modes keep their copy.
+  // The reindex index variant (CNODE && !CCNODE) keeps its copy: the extra global address in the
+  // epilogue tips ptxas's allocation there (attn24 spill stores 76 -> 80 B), while reuse, full/I1C_SA,
+  // engram and SWA kernels are unchanged.
+#if DSV41_SA_TAIL_WARM
+  constexpr bool SA_PART_DIRECT =
+      SPLIT && !WINDOW_CLUSTER && !LOCAL_SOFTMAX && !COMPRESSED64 && !COMPACT_PARTIALS &&
+      !TILE_SOFTMAX && !V4_TILE && !BF16K && DRAFT_TAIL == 0 && !(CNODE && !CCNODE)
+#if defined(SA_TIME_NOMERGE) && SA_TIME_NOMERGE
+      && false
+#endif
+      ;
+#if SA_TAIL_COMPACT
+  constexpr int SA_PART_PR = SA_TAIL_COMPACT_ON ? HL : SA_HPT;
+  constexpr int SA_PART_NB = SA_TAIL_COMPACT_ON ? HL * D / 128 : SA_HPT * D / 128;
+#else
+  constexpr int SA_PART_PR = SA_HPT;
+  constexpr int SA_PART_NB = SA_HPT * D / 128;
+#endif
+  static_assert(!SA_PART_DIRECT || (D % 128 == 0 && SA_PART_NB == SA_PART_PR * (D / 128)),
+                "sparse_attn (D2): partial rows and 128-column blocks");
+#else
+  constexpr bool SA_PART_DIRECT = false;
+  constexpr int SA_PART_PR = SA_HPT, SA_PART_NB = SA_HPT * D / 128;
+#endif
   uint32_t peer = 0;
   if constexpr (WINDOW_CLUSTER) {
     asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(peer));
@@ -2162,6 +2196,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #if SA_TAIL_COMPACT
                        , SA_TAIL_COMPACT_ON
 #endif
+                       , SA_PART_DIRECT
                        >(cx, false, 0.f, 0.f);
       }
     }
@@ -3182,38 +3217,84 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       SA_DMARK(38)
     }
     // O -> fp32 rows os [16][SA_OSLD]; tile-local PV writes these from TMEM.
+    // (D2) SA_PART_DIRECT: a split's non-owned 128-column blocks go straight to its partial po from
+    // the accumulators (the same values and locations the tail's os -> po copy wrote), in 8-byte
+    // float2 stores like the os writes; the split's own share blocks still go to os.
     if constexpr (!TILE_SOFTMAX) {
-#if SA_TAIL_COMPACT
-    if constexpr (SA_TAIL_COMPACT_ROWS) {
-      if (gr < HL) {
+      int const pb0 = SA_PART_DIRECT ? s * SA_PART_NB / NS : 0,
+                pb1 = SA_PART_DIRECT ? (s + 1) * SA_PART_NB / NS : 0;
+      float *const ppo =
+          SA_PART_DIRECT ? part + (size_t)((t * G + g) * NS + s) * (SA_PART_PR * D) : nullptr;
+      auto sa_o_lo = [&](int r) {
+        if constexpr (SA_PART_DIRECT) {
+          int const b = 4 * r + (w >> 1);
+          if (b < pb0 || b >= pb1) {
+            if (real) {
+              float *const dst = ppo + (size_t)r * D + 64 * w + 2 * qd;
+#pragma unroll
+              for (int j = 0; j < 8; j++) {
+                *reinterpret_cast<float2 *>(dst + 8 * j) =
+                    make_float2(acc[j][0], acc[j][1]);
+              }
+            }
+            return;
+          }
+        }
 #pragma unroll
         for (int j = 0; j < 8; j++) {
           int const c = 64 * w + 8 * j + 2 * qd;
-          *reinterpret_cast<float2 *>(os + gr * SA_OSLD + c) =
+          *reinterpret_cast<float2 *>(os + r * SA_OSLD + c) =
               make_float2(acc[j][0], acc[j][1]);
         }
+      };
+      auto sa_o_hi = [&](int r) {
+        if constexpr (SA_PART_DIRECT) {
+          int const b = 4 * r + (w >> 1);
+          if (b < pb0 || b >= pb1) {
+            if (real) {
+              float *const dst = ppo + (size_t)r * D + 64 * w + 2 * qd;
+#pragma unroll
+              for (int j = 0; j < 8; j++) {
+                *reinterpret_cast<float2 *>(dst + 8 * j) =
+                    make_float2(acc[j][2], acc[j][3]);
+              }
+            }
+            return;
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          int const c = 64 * w + 8 * j + 2 * qd;
+          *reinterpret_cast<float2 *>(os + r * SA_OSLD + c) =
+              make_float2(acc[j][2], acc[j][3]);
+        }
+      };
+#if SA_TAIL_COMPACT
+    if constexpr (SA_TAIL_COMPACT_ROWS) {
+      if (gr < HL) {
+        sa_o_lo(gr);
       }
       if constexpr (HL > 8) {
         if (gr + 8 < HL) {
-#pragma unroll
-          for (int j = 0; j < 8; j++) {
-            int const c = 64 * w + 8 * j + 2 * qd;
-            *reinterpret_cast<float2 *>(os + (gr + 8) * SA_OSLD + c) =
-                make_float2(acc[j][2], acc[j][3]);
-          }
+          sa_o_hi(gr + 8);
         }
       }
     } else
 #endif
     {
+      if constexpr (SA_PART_DIRECT) {
+        sa_o_lo(gr);
+        sa_o_hi(gr + 8);
+      } else {
 #pragma unroll
-    for (int j = 0; j < 8; j++) {
-      int const c = 64 * w + 8 * j + 2 * qd;
-      *reinterpret_cast<float2 *>(os + gr * SA_OSLD + c) =
-          make_float2(acc[j][0], acc[j][1]);
-      *reinterpret_cast<float2 *>(os + (gr + 8) * SA_OSLD + c) =
-          make_float2(acc[j][2], acc[j][3]);
-    }
+        for (int j = 0; j < 8; j++) {
+          int const c = 64 * w + 8 * j + 2 * qd;
+          *reinterpret_cast<float2 *>(os + gr * SA_OSLD + c) =
+              make_float2(acc[j][0], acc[j][1]);
+          *reinterpret_cast<float2 *>(os + (gr + 8) * SA_OSLD + c) =
+              make_float2(acc[j][2], acc[j][3]);
+        }
+      }
     }
     }
     __syncthreads();
@@ -3436,7 +3517,8 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #if SA_TAIL_COMPACT
                        , SA_TAIL_COMPACT_ON
 #endif
-                       >(cx, true, bs0, bs1);
+                       , SA_PART_DIRECT
+                       >(cx, real, bs0, bs1);
       }
 #if SA_TAIL_COMPACT
       lb0 = s * SA_TAIL_NB / NS;

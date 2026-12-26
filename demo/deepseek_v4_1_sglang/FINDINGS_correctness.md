@@ -30653,3 +30653,25 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 **Pending negatives/neutral since 13.ar.709 (all reverted/off):**
 - WOA producer quantization, true enablement (`DSV41_WOA_PRODUCER_QUANT=1` + `-DWOA_PRODUCER_QUANT=1` ran in the dedicated timing build): full gate 560/424/130 passed; B-only 1143.11 tok/s, block 3.70085 ms, verify 3.25324 ms, p90 3.74487 ms vs ar709 1179.42 / 3.59045 / 3.13972 / 3.62429: negative (-36.3 tok/s, block +110.4 us, verify +113.5 us, p90 +120.6 us); kept off (code unchanged). A macro-only earlier run (runtime env missing, producer path inactive) measured 1180.81/3.58460/3.13624/3.61944, i.e. plain B-only noise, not producer-quant.
 - M1 separate-cache-line completion counters (`MOE_CNT_SHARDS=4` default on: expert->sum_store 148 releases split across 4 distinct 128-B lines, hc_post->Engram/head 24 releases across 4 lines; config/runtime/swiglu/sum_store/hc_post/engram/gemm_tile/static_schedule changes): full gate 560/424/130 passed; B-only 1171.86 tok/s, block 3.61446 ms, verify 3.16125 ms, p90 3.65213 ms vs ar709 default 1179.42 / 3.59045 / 3.13972 / 3.62429: negative (-7.56 tok/s, block +24.0 us, verify +21.5 us, p90 +27.8 us); reverted to clean 16424b9. Patch saved `/home/saboxu/runs/patches/moe_cnt_shards_ar709.patch`.
+
+### 13.ar.711 sparse split-tail D2 direct partial publish from PV accumulators, B-only 1181.59 tok/s; correctness 560/424/130
+
+**What was measured.** `tasks/sparse_attn.cuh` (`sa_tail_split` + PV epilogue): when the split-tail direct-publish predicate holds (default `DSV41_SA_TAIL_WARM` split path, TC/HL layout, excluding WINDOW_CLUSTER, LOCAL_SOFTMAX, COMPRESSED64, COMPACT_PARTIALS, TILE_SOFTMAX, V4_TILE, BF16K, DRAFT_TAIL, SA_TIME_NOMERGE and the reindex instantiation `CNODE && !CCNODE`):
+- The old `os -> po` float4 copy loop and its `__syncthreads()` are skipped (`DIRECT_PO`).
+- In the PV epilogue, each output row/column pair checks whether its 128-column block `b = 4*r + (w>>1)` belongs to this split's share `[s*NB/NS, (s+1)*NB/NS)`; non-owned blocks are stored directly to `po + s*PR*D + r*D + 64*w + 8*j + 2*qd` as `float2` (guarded by `real`), owned blocks remain in `os`. The existing epilogue `__syncthreads()` is kept; partial/merge/quantization values and order are unchanged, and the tail polls `validf4` as before (a partially written float4 still contains `0xFFFFFFFF` until both stores land).
+- Dry pass: direct stores and copy loop are `real`-guarded; the latent `sa_tail_split` real call passed a literal `true` is fixed to pass `real`.
+- Reindex (`attn24` etc.) keeps the old copy loop to preserve ptxas zero-spill-regression (direct-store instantiation moved 76/84 -> 80/88 B spills in an unrelated inlined q_norm path); reuse/full/engram cores (34/38 compressed layers) use direct publish. CPU nvcc compile of attn3/attn2/attn24/attn0/attn13/attn20 and variants all exit 0 with identical regs/stack/spills/smem to baseline.
+
+**Correctness.** Full gate `e2e40_fmlalink_wp8huerc.ivY6ad` (`d2_sparse_tail_pub_corr`) rc=0: 560 IDs, serial prefix equal, 130 blocks, 424/650 accepted. Timing run `e2e40_fmlalink_9pcuphwr.VtU5Or` passed same gate.
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar710 default (C1) | 1181.0967 | 3.584305 ms | 3.133921 ms | 3.622151 ms |
+| D2 sparse tail publish | 1181.5906 | 3.580915 ms | 3.132200 ms | 3.624592 ms |
+
++0.49 tok/s (+0.04%), block -3.4 us, verify -1.7 us, p90 +2.4 us (small mixed tail; single B-only per no-auto-repeat policy). Strict80 countdown 5 -> 4 (not due). Patch saved `/home/saboxu/runs/patches/sparse_tail_publish_ar709.patch`.
+
+**Pending negatives/neutral since 13.ar.710 (reverted):**
+- E2 swiglu issuer non-owner `fence_after()` trim (`runtime.cuh issue_job_warp` + `swiglu_moe_experts.cuh issue_w2_job/issue_w2_pair_job`; owner and SCALE_ONCE first-tile/pair cp_sf fences preserved): full gate 560/424/130 passed; B-only 1180.93 tok/s, block 3.58178 ms, verify 3.13434 ms, p90 3.63054 ms vs ar710 1181.10 / 3.58430 / 3.13392 / 3.62215: neutral/mixed (-0.17 tok/s, block -2.5 us, verify +0.4 us, p90 +8.4 us); reverted. Patch saved `/home/saboxu/runs/patches/swiglu_fence_trim_ar709.patch`.
+- C1-alt stronger indexer score/q hoist (`DSV41_STATIC_INDEXER_HOIST=1` on ar710; score blocked by non-ancestor 56 -> 0 vs main C1 55 -> 5, q moved to sparse-only fronts): full gate 560/424/130 passed; B-only 1180.44 tok/s, block 3.58599 ms, verify 3.13175 ms, p90 3.62670 ms vs ar710 1181.10 / 3.58430 / 3.13392 / 3.62215: neutral/mixed (-0.65 tok/s, block +1.7 us, verify -2.2 us, p90 +4.6 us); reverted. Patch saved `/home/saboxu/runs/patches/indexer_score_hoist_alt_ar709.patch`.
