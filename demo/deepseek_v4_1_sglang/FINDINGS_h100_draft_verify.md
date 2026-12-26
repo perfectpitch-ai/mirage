@@ -1594,3 +1594,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt637 repeat (cached r383): golden exact; profile 964.41 tok/s, median 4.616ms, steady 4.538ms.
 - Two-run avg 964.09 tok/s, median 4.616, steady 4.539 vs opt633/634 avg 963.25 / 4.623 / 4.543 -> +0.85 tok/s repeatable (both runs above prior best max 963.70); accepted. Remote HEAD includes both patches; launch /home/zhiyuan.xu/h100run/launch_opt635.sh (cache r383). Best: 964.1 tok/s golden exact.
 - opt636 (merged draft_head_in_post on 30dd887, feature active) was neutral/slower (962.65/4.613/4.546) and reverted; note old opt607 had a gate bug so feature had never actually run before opt636.
+
+### Round 86: six-neutral stacked on new best ACCEPTED — 966.5 tok/s
+
+- opt638 (opt635/637 best + six old neutral patches stacked: DSV41_ADAPT_IN_PVF=1 [DSV41_ADAPT_IN_PVF.patch], DSV41_MARKOV_PDL=1 [01_draft_stage5_markov_pdl.patch], DSV41_SWA_WOA_FUSE=1 [01_swa_woa_fused.patch], -DSA_STAGE_FUSED=1 [01_sparse_attn_stage_fused.patch], DSV41_SA_IDLE_EXIT=1 [01_sa_idle_rows_exit.patch], DSV41_W13_SCALE_HALF=1 [02_w13_scale_half.patch], fresh r385): golden exact 354/md5 3b6bf73e..., acc 269; profile 967.11 tok/s, median host_wall 4.599ms, steady 4.526ms.
+- opt639 repeat (cached r385): golden exact same md5/acc; profile 965.89 tok/s, median 4.599ms, steady 4.529ms.
+- Two-run avg 966.50 tok/s, median 4.599, steady 4.5275 vs opt635/637 964.09 / 4.616 / 4.539 -> +2.4 tok/s repeatable; accepted. Remote HEAD includes all six patches; launch /home/zhiyuan.xu/h100run/launch_opt638.sh (cache r385). Best: 966.5 tok/s golden exact.
