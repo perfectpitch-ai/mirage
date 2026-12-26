@@ -1600,3 +1600,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt638 (opt635/637 best + six old neutral patches stacked: DSV41_ADAPT_IN_PVF=1 [DSV41_ADAPT_IN_PVF.patch], DSV41_MARKOV_PDL=1 [01_draft_stage5_markov_pdl.patch], DSV41_SWA_WOA_FUSE=1 [01_swa_woa_fused.patch], -DSA_STAGE_FUSED=1 [01_sparse_attn_stage_fused.patch], DSV41_SA_IDLE_EXIT=1 [01_sa_idle_rows_exit.patch], DSV41_W13_SCALE_HALF=1 [02_w13_scale_half.patch], fresh r385): golden exact 354/md5 3b6bf73e..., acc 269; profile 967.11 tok/s, median host_wall 4.599ms, steady 4.526ms.
 - opt639 repeat (cached r385): golden exact same md5/acc; profile 965.89 tok/s, median 4.599ms, steady 4.529ms.
 - Two-run avg 966.50 tok/s, median 4.599, steady 4.5275 vs opt635/637 964.09 / 4.616 / 4.539 -> +2.4 tok/s repeatable; accepted. Remote HEAD includes all six patches; launch /home/zhiyuan.xu/h100run/launch_opt638.sh (cache r385). Best: 966.5 tok/s golden exact.
+
+### Round 87: extra old-patch stacks and env sweep on 966.5 best — all negative/neutral
+
+- opt640/641 (new best + route_record_publish [asm syntax fixed], head_topk_cache, IT_SKIP_NINF, IS_CAND_BAL, WOA_PRODUCER_QUANT; fresh r386/387): golden exact 354/md5 3b6bf73e..., acc 269, but 948.62 / median 4.678 / steady 4.605 -> slower; rejected/reverted.
+- opt645 (new best + head_topk_cache + IT_SKIP_NINF + IS_CAND_BAL only; fresh r388): golden exact, 962.70 / 4.625 / 4.547 -> slower; rejected/reverted.
+- opt642/643/644 env-only on new best (cache r385): TAIL_PREFETCH_WARPS=30 966.15/4.602/4.530; TAIL_PREFETCH_MB=24 966.39/4.601/4.528; TAIL_ENG_PACK=4 965.54/4.626/4.533; all golden exact, neutral vs 966.50/4.599/4.5275.
+- Remote tracked tree clean at 488586d; best remains six-neutral stack (opt638/639): 966.50 tok/s, median 4.599ms, steady 4.5275ms, golden exact 354/md5 3b6bf73e..., acc 269.
