@@ -4212,6 +4212,14 @@ class PreVerifyFused:
         # (DSV41_ADAPT_IN_PVF) adapt_t_graph's scorer+decision fused as +1 block of pv_tail_fused3's grid
         self.adapt = None
         self._adapt_keep = None
+        # (DSV41_ADAPT_OVERLAP) default off: the separate Triton adapt scorer+decision (set_adapt_overlap)
+        # runs on its own side stream right after the Markov chain, concurrent with pv_tail_prefetch and
+        # pv_tail_fused3, and is joined before launch() returns.
+        self.adapt_overlap = False
+        self.adapt_fn = None
+        self.adapt_stream = None
+        self.adapt_ev_s = None
+        self.adapt_ev_d = None
 
     def set_prefetch(self, entries, chunk=256):
         """DSV41_TAIL_PREFETCH: build the 256-B chunk address table pv_tail_prefetch walks while the
@@ -4302,6 +4310,46 @@ class PreVerifyFused:
             policy=int(sc._policy), force=int(sc._force), t_high=int(sc._t_high),
             thresh=float(sc._thr))
         return True
+
+    def set_adapt_overlap(self, fn):
+        """DSV41_ADAPT_OVERLAP=1 (default off): run fn() -- the separate Triton adapt scorer+decision
+        (_AdaptScorer.run(); DeviceDecision.launch()) -- on its own side stream right after the Markov
+        chain, so it runs concurrently with pv_tail_prefetch and pv_tail_fused3 instead of serially
+        after them; launch() waits its event before returning, so the tail graph still ends after the
+        decision is written (rows_dev/cap_dev/t_host are read by the next verify/post graph).
+        The Markov chain is the last producer of every scorer input: h_pre/so5 come from draft stage 2
+        (DRAFT_MOE[-1].w), anchor from the draft head graph, and dt[0..4] from the five Markov steps --
+        policy 6 (tmix5) reads dt[4] (dup5 feature), written by the last step (the rejected opt595
+        patch forked after step 3, racing mk4).  The scorer reads neither pv_tail_fused3's outputs nor
+        shares any writable buffer with it (pvf writes x/zeros_R/ax/aR/ids/out0/out1/pin_dt; the scorer
+        writes score_dev/score_host/rows/cap/t_host).  Same kernel, same operands, same decision
+        arithmetic -> bit-identical score and T.  Streams/events are created here (before the tail graph
+        is captured) so capture only records wait/record nodes."""
+        if not (getattr(self, "fast", False) and getattr(self, "rest_fused", False)
+                and getattr(self, "tail_fused", False) and getattr(self, "tail_fused_v3", False)
+                and self.markov_kernel == 3 and int(self.pre.n_draft) == 5
+                and not getattr(self, "tail_pipe", False)
+                and not getattr(self, "tail_singlestream", False)):
+            raise RuntimeError("adapt overlap needs fast rest_fused tail_fused_v3 markov_kernel 3 "
+                               "(n_draft 5, no tail_pipe/tail_singlestream)")
+        self.adapt_fn = fn
+        if self.adapt_stream is None:
+            self.adapt_stream = torch.cuda.Stream(device=self.pre.dt.device)
+            self.adapt_ev_s = torch.cuda.Event(enable_timing=False)
+            self.adapt_ev_d = torch.cuda.Event(enable_timing=False)
+        self.adapt_overlap = True
+
+    def _launch_adapt_async(self):
+        """DSV41_ADAPT_OVERLAP: fork the adapt scorer+decision onto its side stream after the Markov
+        chain (the last producer of its inputs on the calling stream) and record the done event that
+        launch() waits before the tail graph ends.  Eager warm-up and graph capture share the same
+        event pair; both record/wait nodes are captured in the tail graph."""
+        cur = torch.cuda.current_stream()
+        self.adapt_ev_s.record(cur)
+        self.adapt_stream.wait_event(self.adapt_ev_s)
+        with torch.cuda.stream(self.adapt_stream):
+            self.adapt_fn()
+            self.adapt_ev_d.record(self.adapt_stream)
 
     @staticmethod
     def _p(t):
@@ -4715,6 +4763,11 @@ class PreVerifyFused:
             self._markov_torch_mv()
         else:
             self._markov_torch()
+        if self.adapt_overlap and self.adapt_fn is not None:
+            # (DSV41_ADAPT_OVERLAP) h_pre/so5/anchor/dt[0..4] are complete once the Markov chain has
+            # been enqueued (policy 6 tmix5 reads dt[4]); fork the scorer+decision on its own stream
+            # now so it overlaps pv_tail_prefetch and pv_tail_fused3, and join it at the end of launch.
+            self._launch_adapt_async()
         if self.rest_fused:
             if self.fast:
                 self._rest_fused_fast()
@@ -4722,6 +4775,8 @@ class PreVerifyFused:
                 self._rest_fused()
         else:
             self._rest_torch()
+        if self.adapt_overlap and self.adapt_fn is not None:
+            torch.cuda.current_stream().wait_event(self.adapt_ev_d)
         self.launches += 1
 
 

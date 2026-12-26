@@ -7908,12 +7908,38 @@ if _GEN_N > 0:
                         if _ipvf and RANK == 0:
                             log("[adapt-t] scorer+decision fused into pv_tail_fused3 grid (+1 CTA, "
                                 "DSV41_ADAPT_IN_PVF=1): the separate _adapt_fused_kernel node is removed")
+                    _ov = False
+                    if (not _ipvf and _dec is not None
+                            and os.environ.get("DSV41_ADAPT_OVERLAP", "0") == "1"):
+                        try:
+                            _fobj = globals().get("__PV_FUSED")
+                            if _fobj is None:
+                                raise RuntimeError("preverify_fused tail not built")
+                            def _do_adapt(_sc=_sc, _dec=_dec):
+                                _sc.run()
+                                _dec.launch()
+                            _fobj.set_adapt_overlap(_do_adapt)
+                            _ov = True
+                        except Exception as _e:
+                            _ov = False
+                            if RANK == 0:
+                                log("[adapt-t] DSV41_ADAPT_OVERLAP=1 disabled (serial scorer node stays): %r"
+                                    % (_e,))
+                        if _ov and RANK == 0:
+                            log("[adapt-t] scorer+decision on a side stream after the Markov chain "
+                                "(overlaps pv_tail_prefetch + pv_tail_fused3, DSV41_ADAPT_OVERLAP=1)")
                     if _dec is not None:
                         if _ipvf:
                             def _tail_adapt(_base=_tail, _sc=_sc, _dec=_dec):
                                 _base()   # pv_tail_fused3_adapt: the +1 block scores and decides T
                                 if getattr(_sc, "score_host_ptr_t", None) is None:
                                     _sc.pin_score.copy_(_sc.score_dev, non_blocking=True)
+                        elif _ov:
+                            def _tail_adapt(_base=_tail):
+                                # launch() forks _do_adapt (scorer+decision) after the Markov chain on
+                                # its side stream, concurrent with pv_tail_prefetch/pv_tail_fused3, and
+                                # joins it before the tail graph ends.
+                                _base()
                         else:
                             def _tail_adapt(_base=_tail, _sc=_sc, _dec=_dec):
                                 _base()
