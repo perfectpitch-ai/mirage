@@ -1621,3 +1621,11 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt663 (launch_opt638 env minus DSV41_ADAPT_IN_PVF=1 [dead for policy6], DSV41_MARKOV_PDL=1, DSV41_SWA_WOA_FUSE=1; fresh cache r397): golden exact 354/md5 3b6bf73e..., acc 269; profile 968.08 tok/s, median 4.594ms, steady 4.519ms.
 - opt664 repeat (cached r397): golden exact; profile 966.16 tok/s, median 4.595ms, steady 4.527ms.
 - Two-run avg 967.12 tok/s, median 4.5945, steady 4.523 vs opt638/639 avg 966.50 / 4.599 / 4.5275 -> +0.62 tok/s small repeatable; accepted env change (no code change; launch /home/zhiyuan.xu/h100run/launch_opt663.sh, cache r397). Best: 967.1 tok/s golden exact.
+
+### Round 90: adapt scorer overlap with pv tail ACCEPTED — NEW BEST 968.4 tok/s avg (peak 969.4)
+
+- Root cause of old opt595 golden fail: its fork after Markov step j==3 for POLICY 6 raced tmix5's dup5 feature reading DT[4] (mk4 not yet written). New patch `01_adapt_overlap.patch` (agents/adapt-pvf-overlap, env DSV41_ADAPT_OVERLAP=1) forks a side stream only after mk4 end (all dt[0..4] enqueued), runs the unchanged `_adapt_fused_kernel` concurrently with `pv_tail_prefetch` + `pv_tail_fused3`, joins before tail returns; operands disjoint; golden-exact by construction. Log confirms `[adapt-t] scorer+decision on a side stream after the Markov chain (overlaps pv_tail_prefetch + pv_tail_fused3, DSV41_ADAPT_OVERLAP=1)`.
+- opt674 (fresh r402, opt663 env + DSV41_ADAPT_OVERLAP=1): golden exact 354/md5 3b6bf73e..., acc 269; profile 967.29 tok/s, median 4.601ms, steady 4.525ms.
+- opt675 cached repeat: golden exact; 968.41 / 4.594 / 4.518.
+- opt676 cached repeat: golden exact; **969.39** / 4.594 / 4.514.
+- Three-run avg 968.36 tok/s, median 4.596, steady 4.519 vs opt663/664 967.12 / 4.5945 / 4.523 -> +1.24 tok/s avg (peak 969.4); accepted and committed. Remote HEAD includes patch; launch /home/zhiyuan.xu/h100run/launch_opt674.sh (cache r402). Best: 968.4 tok/s avg golden exact.
