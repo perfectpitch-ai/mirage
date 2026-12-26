@@ -71,7 +71,24 @@ i.e. correct_drafts <= T-1; NaN/guard miss keeps T_HIGH):
                        T5  c2<=1.43 & logsig5>=-1.30                 (POLICY=4 only)
                      where logsig5 = sum_{k=0..4} log(sigmoid(c_k)).  POLICY=5 drops the two
                      lowest-margin pairs (T4 hd3/xn2 and T5 c2/logsig5); non-finite features -> T=6.
-FORCE in {1,2,3,4,5,6} (2 only with POLICY=2; any T with POLICY in {3,4,5}) overrides the policy for A/B.
+  * POLICY=6 (tmix5): tmix rules + tmix4s' 10 row4 pair rules (T4c/T5c omitted) + six extra
+                     lossless rules that may also lower a block tmix/tmix4s already placed at
+                     T in {3,4,5} (they take t = min(t, T_new)).  New features computed in the
+                     same launch: edot_mean4 = mean(ed0..ed3) (already present for tmix4), embed
+                     row norms en0v=||emb[anchor]||, en1v=||emb[d0]||, en4v=||emb[d3]||, and
+                     dup5 = at least two of the five drafts d0..d4 (DT[0..4]) are equal.
+                     Calibrated on the clean conf_opt320 trace plus the shifted b9/b10 labels;
+                     zero violations.  Thresholds are midpoints between the selected block(s) and
+                     the nearest violating block satisfying the other literals (SPEC.md):
+                       T5  xn0v>=27.065 & ed3<=0.1565
+                       T4  hd3<=1.8385 & en0v>=8.4724 & en1v>=10.0169
+                       T4  c2<=1.6198 & ed4>=0.5122 & (c3-c2)<=-0.8241
+                       T3  dup5 & ed2<=1.2152
+                       T3  ed4>=2.1844 & ed_mean4<=0.4790
+                       T2  en4v<=6.1508 & ls5<=-2.5654
+                     Non-finite new features -> no extra rule fires (T stays tmix4s).
+
+FORCE in {1,2,3,4,5,6} (2 only with POLICY=2; any T with POLICY in {3,4,5,6}) overrides the policy for A/B.
 With WRITE_SCORE_HOST=1 the score itself is stored to the mapped-pinned host float32 scalar through
 SCORE_HOST_PTR (an int64 tensor holding the device pointer), so the captured tail graph needs no D2H
 copy node either: one kernel launch per block, no host sync, no allocations at launch.
@@ -123,7 +140,7 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
     acc1 = tl.zeros([BLOCK], dtype=tl.float32)
     acc2 = tl.zeros([BLOCK], dtype=tl.float32)
     acc3 = tl.zeros([BLOCK], dtype=tl.float32)
-    if POLICY == 4 or POLICY == 5:
+    if POLICY == 4 or POLICY == 5 or POLICY == 6:
         # (tmix4) row 4 (input d3, predicts draft d4) + xnorm accumulators for rows 0..3
         h40 = tl.load(H_PRE + (4 * HC + 0))
         h41 = tl.load(H_PRE + (4 * HC + 1))
@@ -145,7 +162,7 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
         p3 = tl.load(SO5 + b + 3 * HID + idx).to(tl.float32)
         # left-assoc sum, same order as the reference torch.add chain
         s = ((h00 * p0 + h01 * p1) + h02 * p2) + h03 * p3
-        if POLICY == 4 or POLICY == 5:
+        if POLICY == 4 or POLICY == 5 or POLICY == 6:
             x0f = s.to(tl.bfloat16).to(tl.float32)
             acc0 += x0f * w
             xn0 += x0f * x0f
@@ -157,7 +174,7 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
         p2 = tl.load(SO5 + b + 2 * HID + idx).to(tl.float32)
         p3 = tl.load(SO5 + b + 3 * HID + idx).to(tl.float32)
         s = ((h10 * p0 + h11 * p1) + h12 * p2) + h13 * p3
-        if POLICY == 4 or POLICY == 5:
+        if POLICY == 4 or POLICY == 5 or POLICY == 6:
             x1f = s.to(tl.bfloat16).to(tl.float32)
             acc1 += x1f * w
             xn1 += x1f * x1f
@@ -169,7 +186,7 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
         p2 = tl.load(SO5 + b + 2 * HID + idx).to(tl.float32)
         p3 = tl.load(SO5 + b + 3 * HID + idx).to(tl.float32)
         s = ((h20 * p0 + h21 * p1) + h22 * p2) + h23 * p3
-        if POLICY == 4 or POLICY == 5:
+        if POLICY == 4 or POLICY == 5 or POLICY == 6:
             x2f = s.to(tl.bfloat16).to(tl.float32)
             acc2 += x2f * w
             xn2 += x2f * x2f
@@ -181,7 +198,7 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
         p2 = tl.load(SO5 + b + 2 * HID + idx).to(tl.float32)
         p3 = tl.load(SO5 + b + 3 * HID + idx).to(tl.float32)
         s = ((h30 * p0 + h31 * p1) + h32 * p2) + h33 * p3
-        if POLICY == 4 or POLICY == 5:
+        if POLICY == 4 or POLICY == 5 or POLICY == 6:
             x3f = s.to(tl.bfloat16).to(tl.float32)
             acc3 += x3f * w
             xn3 += x3f * x3f
@@ -205,10 +222,19 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
     e1 = tl.load(MW1 + id1 * EMB + eoffs)
     e2 = tl.load(MW1 + id2 * EMB + eoffs)
     e3 = tl.load(MW1 + id3 * EMB + eoffs)
-    if POLICY == 4 or POLICY == 5:
+    if POLICY == 4 or POLICY == 5 or POLICY == 6:
         # (tmix4) row 4 uses embed[dt[3]] = embed[d3]; keep hd/ed splits and xnorm features
         id4 = tl.load(DT + 3)
         e4 = tl.load(MW1 + id4 * EMB + eoffs)
+        if POLICY == 6:
+            # (tmix5) d4 id (DT[4]) for the duplicate-draft feature + embed row norms
+            id5 = tl.load(DT + 4)
+            dup5 = ((id2 == id1) | (id3 == id1) | (id3 == id2)
+                    | (id4 == id1) | (id4 == id2) | (id4 == id3)
+                    | (id5 == id1) | (id5 == id2) | (id5 == id3) | (id5 == id4))
+            en0v = tl.sqrt(tl.sum(e0 * e0, axis=0))
+            en1v = tl.sqrt(tl.sum(e1 * e1, axis=0))
+            en4v = tl.sqrt(tl.sum(e4 * e4, axis=0))
         hd0 = tl.sum(acc0, axis=0)
         hd1 = tl.sum(acc1, axis=0)
         hd2 = tl.sum(acc2, axis=0)
@@ -251,7 +277,7 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
         finite = (s == s) & (s > -3.0e38) & (s < 3.0e38)
         if POLICY == 0:
             t = tl.where(finite & (s <= THR), T_LOW, T_HIGH)
-        elif POLICY == 3 or POLICY == 4 or POLICY == 5:
+        elif POLICY == 3 or POLICY == 4 or POLICY == 5 or POLICY == 6:
             # (tmix) lossless precedence policy labelled by T (see the module docstring); apply the
             # rules in reverse precedence with tl.where so the earlier rule wins.  Thresholds were
             # calibrated on the clean 80-block T=6 confidence dump (conf_opt320); every lowered-T
@@ -279,7 +305,7 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
             t = tl.where(ok3, 3, t)
             t = tl.where(ok2, 2, t)
             t = tl.where(ok1, 1, t)
-            if POLICY == 4 or POLICY == 5:
+            if POLICY == 4 or POLICY == 5 or POLICY == 6:
                 # (tmix4/tmix4s) row4 / cheap-feature pair rules.  Fire only when tmix left T_HIGH,
                 # so every tmix-selected T is bit-exact.  Features (all from this kernel's rows):
                 # c0..c4, hd0..hd4/ed0..ed4 dot splits, xn0..xn3 hidden norms, logsig5.
@@ -314,6 +340,26 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
                 t = tl.where(fin4 & (t == T_HIGH) & (mean4 <= 3.69) & (max5 >= 8.43), 5, t)
                 if POLICY == 4:
                     t = tl.where(fin4 & (t == T_HIGH) & (c2 <= 1.43) & (ls5 >= -1.3), 5, t)
+            if POLICY == 6:
+                # (tmix5) extra lossless rules (calibrated on clean + shifted 80-block traces, see
+                # SPEC.md).  Unlike the tmix4 rules these may lower a block already below T_HIGH,
+                # so apply them as t = min(t, T_new) gated on t > T_new.
+                fin6 = (fin4 & (ed4 > -3.0e38) & (ed4 < 3.0e38) & (ls5 > -3.0e38) & (ls5 < 3.0e38)
+                        & (en0v > -3.0e38) & (en0v < 3.0e38) & (en1v > -3.0e38) & (en1v < 3.0e38)
+                        & (en4v > -3.0e38) & (en4v < 3.0e38))
+                c32 = c3 - c2
+                ok5x = fin6 & (xn0v >= 27.065) & (ed3 <= 0.1565)
+                ok4x1 = fin6 & (hd3 <= 1.8385) & (en0v >= 8.4724) & (en1v >= 10.0169)
+                ok4x2 = fin6 & (c2 <= 1.6198) & (ed4 >= 0.5122) & (c32 <= -0.8241)
+                ok3x1 = fin6 & dup5 & (ed2 <= 1.2152)
+                ok3x2 = fin6 & (ed4 >= 2.1844) & (ed_mean4 <= 0.4790)
+                ok2x = fin6 & (en4v <= 6.1508) & (ls5 <= -2.5654)
+                t = tl.where(ok5x & (t > 5), 5, t)
+                t = tl.where(ok4x1 & (t > 4), 4, t)
+                t = tl.where(ok4x2 & (t > 4), 4, t)
+                t = tl.where(ok3x1 & (t > 3), 3, t)
+                t = tl.where(ok3x2 & (t > 3), 3, t)
+                t = tl.where(ok2x & (t > 2), 2, t)
         else:
             # new calibrated multi-level policy: score is always conf_mean03 (lexicographic
             # left-associated sum, same arithmetic as MODE 2), guard is conf row 1 (c1).
@@ -346,8 +392,9 @@ def launch_fused_scorer(h_pre, so5, mw1, wconf, anchor, dt,
     selector, policy=2 is the T=2/T=4/T=6 selector (both use mean03 + conf[1] guards), policy=3
     is the lossless tmix precedence policy over T in {1..6}, policy=4 (tmix4) adds the row4 /
     cheap-feature pair rules on top of tmix, and policy=5 (tmix4s) is the high-margin subset
-    (see the module docstring).  policy>=4 reads dt[3] (row 4's markov embed id) and so5/h_pre
-    row 4, so `dt` must have at least 4 entries (n_draft == 5)."""
+    (see the module docstring).  policy=6 (tmix5) adds six extra lossless rules on top of tmix4s
+    and also reads dt[4] for the duplicate-draft feature.  policy>=4 reads dt[3] (row 4's markov
+    embed id) and so5/h_pre row 4, so `dt` must have at least 4 entries (n_draft == 5)."""
     if int(hid) % int(block) != 0:
         raise ValueError("fused scorer needs HID divisible by BLOCK, got %r / %r" % (hid, block))
     _adapt_fused_kernel[(1,)](

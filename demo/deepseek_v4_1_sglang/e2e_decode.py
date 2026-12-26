@@ -1094,6 +1094,9 @@ else:
 # row4/cheap-feature pair rules inside the SAME fused scorer kernel (row 4 = h_pre[4]/so5[4]/
 # embed[dt[3]], predicting draft d4; plus hd/ed dot splits and ||x[k]|| for rows 0..3).  New rules
 # fire only on blocks tmix leaves at T=6, so tmix-selected T choices are bit-exact when off or on.
+# tmix5 (policy id 6) keeps the tmix rules + tmix4s' 10 row4 pair rules (T4c/T5c omitted) and adds
+# six lossless extra rules inside the same kernel (embed row norms en0/en1/en4, duplicate-draft flag
+# over dt[0..4], row dot splits); these may also lower blocks tmix/tmix4s put at T=3/4/5.  Default off.
 _ADAPT_POLICY = (os.environ.get("DSV41_ADAPT_POLICY", "legacy") or "legacy").strip().lower()
 def _adapt_env_float(_name, _default):
     try:
@@ -1110,11 +1113,11 @@ _ADAPT = {
     "runtime": os.environ.get("DSV41_ADAPT_RUNTIME_ROWS", "0") == "1",   # patch 03: device runtime-rows dispatch
     "host_wait": False,                         # host-decided mode (patch 01) forces the draft-tail wait
     "t_low": 4,                                  # the variant verify row count (runtime rows / rows_variant(4))
-    "force": int(os.environ.get("DSV41_ADAPT_FORCE_T", "0") or 0),   # 0 auto, 4, 6 (2 with policy t2t4; 1..6 with tmix/tmix4/tmix4s; A/B + bring-up)
+    "force": int(os.environ.get("DSV41_ADAPT_FORCE_T", "0") or 0),   # 0 auto, 4, 6 (2 with policy t2t4; 1..6 with tmix/tmix4/tmix4s/tmix5; A/B + bring-up)
     "score_mode": _ADAPT_SCORE_MODE,
     "thresh": _ADAPT_THR, "thresh_auto": _ADAPT_THR_AUTO,
     "policy": _ADAPT_POLICY,
-    "policy_id": {"legacy": 0, "t4": 1, "t2t4": 2, "tmix": 3, "tmix4": 4, "tmix4s": 5}.get(_ADAPT_POLICY, 0),
+    "policy_id": {"legacy": 0, "t4": 1, "t2t4": 2, "tmix": 3, "tmix4": 4, "tmix4s": 5, "tmix5": 6}.get(_ADAPT_POLICY, 0),
     "t2_thr": _ADAPT_T2_THR, "t2_c1_max": _ADAPT_T2_C1_MAX,
     "t4_thr": _ADAPT_T4_THR, "t4_c1_max": _ADAPT_T4_C1_MAX,
     "debug": os.environ.get("DSV41_ADAPT_DEBUG", "0") == "1",
@@ -1169,8 +1172,8 @@ _ADAPT["pre_ok"] = bool(
     and float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0") or 0) == 0.0
     and (_ADAPT["force"] in (0, 4, 6)
          or (_ADAPT["force"] == 2 and _ADAPT["policy"] == "t2t4")
-         or (_ADAPT["force"] in (1, 2, 3, 4, 5, 6) and _ADAPT["policy"] in ("tmix", "tmix4", "tmix4s")))
-    and _ADAPT["policy"] in ("legacy", "t4", "t2t4", "tmix", "tmix4", "tmix4s")
+         or (_ADAPT["force"] in (1, 2, 3, 4, 5, 6) and _ADAPT["policy"] in ("tmix", "tmix4", "tmix4s", "tmix5")))
+    and _ADAPT["policy"] in ("legacy", "t4", "t2t4", "tmix", "tmix4", "tmix4s", "tmix5")
     and (_ADAPT["policy"] == "legacy" or _ADAPT["runtime"])
     and (_ADAPT["policy"] == "legacy" or _ADAPT["score_mode"] == "conf_mean03")
     and _ADAPT["score_mode"] in ("conf3", "conf_min03", "conf_mean03")
@@ -1242,8 +1245,9 @@ class _AdaptScorer:
         if self.so5.dtype != torch.bfloat16 or not self.so5.is_contiguous():
             raise ValueError("draft stage-2 streams_out view %s %s" % (tuple(self.so5.shape), self.so5.dtype))
         self.anchor = pre.anchor
-        # tmix4/tmix4s (policy id 4/5) also read dt[3] (d3, row 4's markov embed id) in the fused kernel
-        _dt_n = 5 if int(_ADAPT.get("policy_id", 0)) in (4, 5) else 4
+        # tmix4/tmix4s/tmix5 (policy id 4/5/6) also read dt[3] (d3, row 4's markov embed id) and
+        # tmix5 also dt[4] (d4, duplicate-draft feature) in the fused kernel
+        _dt_n = 5 if int(_ADAPT.get("policy_id", 0)) in (4, 5, 6) else 4
         self.dt = pre.dt[:_dt_n]
         if (self.anchor.dtype != torch.int64 or self.dt.dtype != torch.int64
                 or self.anchor.shape != (1,) or self.dt.shape != (_dt_n,) or not self.dt.is_contiguous()):
@@ -1584,8 +1588,8 @@ def _adapt_read_decision(_P=None):
     _allowed = {int(_ADAPT["t_low"]), int(T)}
     if _ADAPT.get("policy", "legacy") == "t2t4" or int(_ADAPT.get("force", 0) or 0) == 2:
         _allowed.add(2)
-    if _ADAPT.get("policy", "legacy") in ("tmix", "tmix4", "tmix4s"):
-        _allowed = set(range(1, int(T) + 1))   # tmix / tmix4 / tmix4s emit T in {1..T}
+    if _ADAPT.get("policy", "legacy") in ("tmix", "tmix4", "tmix4s", "tmix5"):
+        _allowed = set(range(1, int(T) + 1))   # tmix / tmix4 / tmix4s / tmix5 emit T in {1..T}
     if t not in _allowed:
         t = int(T)   # golden-safe fallback: unknown / corrupt / non-finite decision -> T=6
     _ADAPT["t_cur"] = t
@@ -1611,7 +1615,7 @@ def _adapt_read_decision(_P=None):
         except Exception:
             pass
         _pext = ""
-        if _ADAPT.get("policy", "legacy") in ("tmix", "tmix4", "tmix4s"):
+        if _ADAPT.get("policy", "legacy") in ("tmix", "tmix4", "tmix4s", "tmix5"):
             _pext = " policy=%s" % _ADAPT["policy"]
         elif _ADAPT.get("policy", "legacy") != "legacy":
             _pext = (" policy=%s t2(mean<=%.3f&c1<=%.3f) t4(mean<=%.3f&c1<=%.3f)"
@@ -1679,12 +1683,12 @@ def _adapt_activate():
                     "(score %s, thr=%+.4f%s, force=%s); single T=6 verify graph, topk_route runtime rows; no host draft-tail wait"
                     % (int(_ADAPT["t_low"]), int(T), _ADAPT["score_mode"], float(_ADAPT["thresh"]),
                        " auto" if _ADAPT.get("thresh_auto", False) else "", str(_ADAPT["force"] or "auto")))
-            elif _ADAPT["policy"] in ("tmix", "tmix4", "tmix4s"):
+            elif _ADAPT["policy"] in ("tmix", "tmix4", "tmix4s", "tmix5"):
                 log("[adapt-t] ENABLED (runtime rows, policy %s): verify T in {1,2,3,4,5,6} via fused scorer+decision kernel "
                     "in the draft tail (lossless precedence rules calibrated on conf_opt320 T=6 dump%s; force=%s); "
                     "single T=6 verify graph, topk_route runtime rows; no host draft-tail wait"
                     % (_ADAPT["policy"],
-                       "+row4 pair rules" if _ADAPT["policy"] in ("tmix4", "tmix4s") else "",
+                       "+row4 pair rules" if _ADAPT["policy"] in ("tmix4", "tmix4s") else ("+row4 pair rules +tmix5 extra rules" if _ADAPT["policy"] == "tmix5" else ""),
                        str(_ADAPT["force"] or "auto")))
             else:
                 _lv = "{2,4,6}" if _ADAPT["policy"] == "t2t4" else "{4,6}"
