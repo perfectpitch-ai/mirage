@@ -1450,3 +1450,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt570/570b (opt563c + fix + DSV41_POSTN_DEV=1, cleared stale static_cache_r358/postn): wrapper now works ([postn] wrapper ready: conditional SWITCH over 6 per-n post graphs), 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269), but profile 950.26 tok/s, launch 4.59 ms vs best 954.41 / 4.56 -> slower, rejected/reverted.
 - port-swa-fusion delivered 01_swa_woa_fused.patch (default-off DSV41_SWA_WOA_FUSE=1, target T6 swa L0/L1 use existing fused-wo_b path, removes 6-task oa_q node, guards draft/other variants). opt571 (opt563c + flag, fresh r364): 80 blocks golden-exact, profile 952.90 tok/s, launch 4.58 ms vs best 954.41 / 4.56 -> slightly slower, rejected/reverted.
 - Remote tracked tree clean at 614cc13; best remains opt563c (L39_HEAD_KERNEL=1 L39_HEAD_RING=4 + tmix4s): 954.41 tok/s, 4.56 ms, golden exact.
+
+### Round 67: HEAD_ARGMAX and verify-tail-overlap patches slower
+
+- port-qv-argmax-fuse delivered 01_head_refine_argmax.patch (DSV41_HEAD_ARGMAX=1: expose head_refine winner as head_ids, copy T int32 ids instead of _qv_argmax_part/_reduce, bit-exact) and 02_verify_tail_overlap.patch (rebased qd6/argmax side-stream fork/join).
+- opt572 (opt563c + both flags, r358): 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269), profile 949.26 tok/s, launch 4.58 ms vs best 954.41 / 4.56 -> slower.
+- opt572b (only DSV41_HEAD_ARGMAX=1): golden-exact, profile 948.59 tok/s, launch 4.58 ms -> also slower; both reverted.
+- Remote tracked tree clean at 16a3699; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
