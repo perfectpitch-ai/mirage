@@ -1489,3 +1489,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - port-sa-k64 delivered 01_sparse_attn_k64_default_off.patch rebased onto clean HEAD (-DSA_K64=1: 64-row K staging layout, sparse_attn dynamic smem 109,712 B vs 128-row ~225 KB).
 - opt577 (opt563c + -DSA_K64=1, fresh r366): ran 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269), but launch mean 5.30 ms vs best 4.56 ms (+0.74 ms slower): K64 pair loop/staging on 1-CTA costs far more than any smem/L1 carveout benefit. Rejected/reverted.
 - Remote tracked tree clean at 16ef8c2; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
+
+### Round 73: sparserows fixed + W13_SCALE_HALF combined golden-exact but no gain
+
+- port-micro-wins delivered 01_sa_idle_rows_exit.patch (fixed builder integration for DSV41_SA_IDLE_EXIT=1 idle-row exit) and 02_w13_scale_half.patch (DSV41_W13_SCALE_HALF=1 W13 scale chunks packed as 256-B halves).
+- opt578 (opt563c + both flags, fresh r367): compiled/loaded/ran 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269), profile 952.08 tok/s, launch 4.56 ms vs best 954.41 / 4.56 -> no confirmed gain; reverted.
+- Remote tracked tree clean at 7641827; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
