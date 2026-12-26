@@ -1457,3 +1457,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt572 (opt563c + both flags, r358): 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269), profile 949.26 tok/s, launch 4.58 ms vs best 954.41 / 4.56 -> slower.
 - opt572b (only DSV41_HEAD_ARGMAX=1): golden-exact, profile 948.59 tok/s, launch 4.58 ms -> also slower; both reverted.
 - Remote tracked tree clean at 16a3699; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
+
+### Round 68: draft stage5 -> Markov step0 PDL golden-exact but slightly slower
+
+- impl-draft-markov-pdl delivered 01_draft_stage5_markov_pdl.patch (DSV41_MARKOV_PDL=1: mk_tile_fused variant prefetches/does int8 product before griddepcontrol.wait, only logits add/argmax after; programmatic edge stage5->mk0 via tail graph hook; guards pdl/eager graphs/markov kernel3/int8/tcache).
+- opt573 (opt563c + flag, r358): logs confirm markov step0 PDL on; 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269), profile 951.41 tok/s, launch 4.58 ms vs best 954.41 / 4.56 -> slightly slower, rejected/reverted.
+- Remote tracked tree clean at e21033a; best remains opt563c (L39_HEAD_KERNEL=1 L39_HEAD_RING=4 + tmix4s): 954.41 tok/s, 4.56 ms, golden exact.
