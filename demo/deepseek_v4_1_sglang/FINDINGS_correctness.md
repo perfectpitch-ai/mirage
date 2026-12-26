@@ -30755,3 +30755,21 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 - Schedule batch combined (`DSV41_INDEX_PREFIX_HOIST=2 + DSV41_HAND_PLAN_ATTN_INDEX=1 + DSV41_PDL_INDEXER_DEMOTE=1`): 1174.15 tok/s, block 3.60989, verify 3.15436, p90 3.64020: strongly negative (-28.69 tok/s, block +87.7 us). Mode1 alone (`HOIST=1`) 1187.66 tok/s, block 3.57023, verify 3.11200, p90 3.59657: negative (-15.18 tok/s, block +48.0 us). PDL demote alone neutral (1202.86 tok/s, block 3.51964, verify 3.07191); stored in neutral batch4.
 - Device-dispatched post graph attempt (`DSV41_DEVICE_DISPATCHED_POST=1`): initial build failed and fell back (`DevicePostDispatch: build failed rc=-100`); timing 1201.40 is fallback noise, not a valid candidate. Root cause fixed (CUDA conditional node `phGraph_out` output pointer) and refreshed `device_post_ar713.patch` queued for retest.
 - P2 compact W13 negative from ar713 baseline; F3/L39-Engram/PDL-demote neutral items tracked in local neutral batch4 (2/5).
+
+### 13.ar.715 Device-dispatched post-verify graph (CUDA conditional switch), B-only 1208.59 tok/s; correctness 560/424/130
+
+**What was measured.** `demo/deepseek_v4_1_sglang/e2e_decode.py` + `device_chain_graph.py` + new `device_post_dispatch.cu/.py`; `DSV41_DEVICE_DISPATCHED_POST` default flipped 0 -> 1. On the plain steady VWH/eager3 device-chain side-reset path:
+- Host builds a CUDA conditional graph: `dpost_dispatch_kernel` computes accepted `k` from device verify argmax ids + device draft ids and calls `cudaGraphSetConditional`; a `SWITCH` conditional node selects among six device-input per-n post graphs (captured `keep_graph=True`), embedding the exact ar714 post bodies (direct-KV epilogue, early writer reset, fused tables, writers).
+- After the verify replay, the parent switch graph is queued during the verify GPU wait after the argmax-copy event; a pinned 4-B `pos_dev` H2D copy is hidden under the side-reset window; host wakes on the argmax-copy event instead of `stream.synchronize()`. Stream order verify -> argmax copy -> draft-reset wait -> post -> full-side-reset wait -> head/tail -> reset -> next verify is preserved; `_eager3_post_verify` skips only the duplicate host wait/pin-write/replay. Build/launch failures fall back to the host-dispatched path; audits/strict modes keep original path.
+
+**Correctness.** Full gate `e2e40_fmlalink_gkx8yeqn.eMUFsN` (`device_post_ar714`) rc=0: 560 IDs, serial prefix equal, 130 blocks, 424/650 accepted; log confirms `[device-dispatched-post] on` and `ready: 6 device-input post graphs under a switch conditional node` (not fallback).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar714 default | 1207.6938 | 3.509461 ms | 3.063510 ms | 3.545932 ms |
+| device-dispatched post | 1208.5906 | 3.507127 ms | 3.065636 ms | 3.535665 ms |
+
++0.90 tok/s (+0.07%), block -2.3 us, p90 -10.3 us, verify +2.1 us (mixed small; single B-only). Strict80 countdown 3 -> 2 (not due). Patch saved `/home/saboxu/runs/patches/device_post_ar714.patch`.
+
+**Note.** The earlier ar713 attempt fell back (`DevicePostDispatch: build failed rc=-100`) because `cudaGraphAddNode` conditional `phGraph_out` is an output pointer; fixed by passing NULL and reading the CUDA-owned body array, and removing per-block graph exec node param updates.

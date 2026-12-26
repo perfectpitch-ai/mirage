@@ -3613,6 +3613,19 @@ _HOST_TRIM = os.environ.get("DSV41_HOST_TRIM", "1") == "1"
 # modules' internal reset buffers); (3) barrier(2), the generation bump, the Engram 0xFF fills and barrier(3) are
 # one captured reset-graph replay (removes the eager/graph transition gaps).
 _BAR_STRUCT = os.environ.get("DSV41_BARRIER_STRUCT", "0") == "1"
+# DSV41_DEVICE_DISPATCHED_POST=1 (default off): queue the post-verify graph inside the verify wait window on a
+# device-dispatched conditional graph.  A tiny dispatch kernel reads the verify graph's argmax ids and the draft
+# ids on the device, computes the accepted count k (the same leading-match loop as the host), writes pos_dev/k_dev
+# and sets a switch conditional handle over six pre-captured device-input post graphs (one per n = 1..6, each the
+# exact existing per-n post graph minus its pinned pos/k H2D copies).  The host wakes on the 24-B argmax-copy
+# event instead of synchronizing the whole stream; the post graph's GPU start no longer waits for the host wake,
+# k scan, pinned writes and graph launch.  Same kernels, same per-n shape/order, same pos/k values, same side-reset
+# wait order (draft-reset event before post, full side event after post); only the host k-dependent dispatch moves
+# to the device.  Eligible only on the plain steady VWH/eager3 device-chain side-reset path (off in every
+# audit/temp/dump/head-in-post/barrier-struct mode); any capture/build failure logs and falls back to the host path.
+_DEVICE_DISPATCHED_POST = os.environ.get("DSV41_DEVICE_DISPATCHED_POST", "1") == "1"
+_DEV_DISPATCH = {"requested": _DEVICE_DISPATCHED_POST, "on": False, "built": False, "disabled": None,
+                 "state": None, "event": None, "queued": False}
 
 # DSV41_SPEC_MARKOV_KERNEL (default "3" in this driver since 15 December 2026: B-only 796.09 against 783.09 tok/s,
 # the gain in the draft span; outputs bit-identical). "3": each Markov step's product over the head is the kernel
@@ -5705,6 +5718,8 @@ if _GEN_N > 0:
             _k = 0
             while _k < len(_draft) and _out[_k] == _draft[_k]:
                 _k += 1
+            _dd_q = bool(_DEV_DISPATCH.get("queued"))
+            _DEV_DISPATCH["queued"] = False
             if _POST_SIDE_LATE:
                 _c = globals().get("_POST_SIDE_CHAIN")
                 if _c is None:
@@ -5731,24 +5746,34 @@ if _GEN_N > 0:
                     if _ms is not None:
                         _cs = _ms
                 if _side_rst:
-                    if not _BAR_STRUCT:
+                    if not _dd_q and not _BAR_STRUCT:
                         _cs.wait_event(globals()["_RESET_SIDE_DRAFT_EVENT"])
                     globals()["_RESET_SIDE_PENDING"] = False
-                _g = _post.graphs.get(_k + 1)
-                if _pn is not None and _g is not None:
-                    _pn[0] = _P
-                    _pn[1] = _k
-                    if not getattr(_post, "_ts_done", False):
-                        for _d in _post.drafts:
-                            _d.tables_shared = True
-                        _post._ts_done = True
-                    _g.replay()
+                if _dd_q:
+                    # DSV41_DEVICE_DISPATCHED_POST: the switch conditional graph (dispatch kernel -> the exact
+                    # per-n post graph) was already queued in _block_launch, including its draft-reset wait in
+                    # front and the full side-reset wait behind; nothing to replay or wait here.
+                    pass
                 else:
-                    _post.run(_k + 1, _P, _k)
-                    if _pn is not None:
-                        _post._ts_done = True
-                if _side_rst:
-                    _cs.wait_event(globals()["_RESET_SIDE_EVENT"])
+                    _g = _post.graphs.get(_k + 1)
+                    if _pn is not None and _g is not None:
+                        _pn[0] = _P
+                        _pn[1] = _k
+                        if not getattr(_post, "_ts_done", False):
+                            for _d in _post.drafts:
+                                _d.tables_shared = True
+                            _post._ts_done = True
+                        _g.replay()
+                    else:
+                        _post.run(_k + 1, _P, _k)
+                        if _pn is not None:
+                            _post._ts_done = True
+                    if _side_rst:
+                        _cs.wait_event(globals()["_RESET_SIDE_EVENT"])
+                    if _DEV_DISPATCH["on"] and not _DEV_DISPATCH["built"] and _post.graphs:
+                        # block 0 (outside the steady timing window): build the device-dispatched parent graph
+                        # once the per-n post graphs are captured; subsequent blocks use it from _block_launch.
+                        _device_post_setup(_c)
             else:
                 if _side_rst:
                     torch.cuda.current_stream(dev).wait_event(globals()["_RESET_SIDE_EVENT"])
@@ -5853,13 +5878,23 @@ if _GEN_N > 0:
                     # 24-byte argmax D2H copy, queued on the main stream after the side reset's completion
                     # event so the side chain starts at the verify kernels' end, not after this copy.
                     _EAGER_ARGMAX[2].copy_(_EAGER_ARGMAX[1], non_blocking=True)
+                if _DEV_DISPATCH["requested"] or _DEV_DISPATCH["on"]:
+                    _DEV_DISPATCH["queued"] = False
+                _dd_queued = False
+                if _DEV_DISPATCH["on"] and _side_reset and _POST_SIDE_LATE and not _BAR_STRUCT:
+                    # DSV41_DEVICE_DISPATCHED_POST: queue the device-dispatched post graph during the verify wait.
+                    _dd_queued = _device_post_queue(_P)
                 if _VWH_ACTIVE:
                     # DSV41_VERIFY_WAIT_HIDE: the previous block's host-only bookkeeping runs here, after the
                     # verify replay/side-reset/argmax-copy launches and before the synchronize, hidden under
                     # the verify GPU work (pure CPU state; no GPU tensor read).
                     _vwh_flush_pending()
                 if _side_reset:
-                    if _HOST_TRIM:
+                    if _dd_queued:
+                        # DSV41_DEVICE_DISPATCHED_POST: the post graph is queued behind the pending stream work;
+                        # wake on the argmax-copy event, not on the whole main stream.
+                        _DEV_DISPATCH["event"].synchronize()
+                    elif _HOST_TRIM:
                         _ms = globals().get("_HOST_TRIM_MAIN_STREAM")
                         if _ms is None:
                             _ms = torch.cuda.current_stream(dev)
@@ -6642,6 +6677,37 @@ if _GEN_N > 0:
                 if RANK == 0:
                     log("[verify-wait-hide] on: previous-block device-chain bookkeeping runs inside the verify "
                         "GPU wait window (after replay launch, before synchronize); trace/topk deferred")
+        if _DEVICE_DISPATCHED_POST:
+            _dd_ok = bool(
+                _VWH_ACTIVE and _POST_SIDE_LATE and not _BAR_STRUCT
+                and _EAGER3["on"] and not _EAGER3["audit"]
+                and _DEV_CHAIN and _DEV_CHAIN_ON and _EAGER_GRAPHS_DRAFT
+                and _SPEC_EARLY_DRAFT and not _HEAD_IN_POST["on"]
+                and _VERIFY_TAIL_SPLIT and _EARLY_DRAFT_TRIM
+                and _HOST_TRIM
+                and _EAGER_GRAPHS == "3"
+                and os.environ.get("DSV41_PRECAPTURE_POST", "1") == "1")
+            if _dd_ok:
+                _DEV_DISPATCH["on"] = True
+                try:
+                    # Build the small nvcc helper now (before the loop), not inside block 0's setup.
+                    from device_post_dispatch import load as _dpd_load
+                    _dpd_load()
+                except Exception as _e:
+                    _DEV_DISPATCH["on"] = False
+                    _DEV_DISPATCH["disabled"] = repr(_e)
+                    if RANK == 0:
+                        log("[device-dispatched-post] helper build failed, staying on the host post path: %r" % (_e,))
+                if _DEV_DISPATCH["on"] and RANK == 0:
+                    log("[device-dispatched-post] on: post-verify graph queued during the verify wait on a device-"
+                        "dispatched switch conditional graph (six device-input per-n post graphs); host wakes on the "
+                        "argmax-copy event")
+            else:
+                _DEV_DISPATCH["disabled"] = "requires the plain steady VWH/eager3 device-chain side-reset path"
+                if RANK == 0:
+                    log("[device-dispatched-post] requested (DSV41_DEVICE_DISPATCHED_POST=1) but ignored: requires the "
+                        "plain steady VWH/eager3 device-chain side-reset path (no audit/temp/dump/head-in-post/"
+                        "barrier-struct modes)")
 
         def _vwh_flush_pending():
             """DSV41_VERIFY_WAIT_HIDE: execute the pending block's deferred device-chain bookkeeping.
@@ -6709,6 +6775,107 @@ if _GEN_N > 0:
                 f"reference spec mismatch after block {_s} at generated offset {_bad}; "
                 f"verify_row={_bad_row}, actual={_actual_prefix[_bad:_bad+1]}, "
                 f"expected={_expected_prefix[_bad:_bad+1]}, topk={_bad_topk}")
+
+        def _device_post_setup(_c):
+            """DSV41_DEVICE_DISPATCHED_POST: one-time build (block 0, after _post.run captured the per-n post
+            graphs): capture the device-input per-n post graphs and build/instantiate the parent switch graph.
+            Any failure disables the feature (logs) and leaves the original host-dispatched post path."""
+            if not _DEV_DISPATCH.get("on") or _DEV_DISPATCH.get("built"):
+                return False
+            _DEV_DISPATCH["built"] = True
+            try:
+                _pre = _c.pre
+                _post = _c.post
+                _ids = globals().get("_EAGER_ARGMAX")
+                if _ids is None:
+                    raise RuntimeError("no _EAGER_ARGMAX")
+                _out_dev = _ids[1]
+                _draft_dev = _pre.dt
+                if not (torch.is_tensor(_out_dev) and torch.is_tensor(_draft_dev)):
+                    raise RuntimeError("device dispatch inputs are not tensors")
+                if _out_dev.dtype not in (torch.int32, torch.int64):
+                    raise RuntimeError("unexpected argmax dtype %s" % (_out_dev.dtype,))
+                if _draft_dev.dtype != torch.int64 or not _draft_dev.is_contiguous():
+                    raise RuntimeError("unexpected draft ids tensor %s" % (_draft_dev.dtype,))
+                if not _out_dev.is_contiguous() or _out_dev.numel() != int(_post.mx.shape[0]):
+                    raise RuntimeError("unexpected argmax tensor shape")
+                if _draft_dev.numel() != _pre.n_draft:
+                    raise RuntimeError("draft ids length %d != n_draft %d"
+                                       % (_draft_dev.numel(), _pre.n_draft))
+                _graphs = _post.capture_dev_graphs()
+                _raw = [int(_graphs[_n].raw_cuda_graph()) for _n in range(1, int(_post.mx.shape[0]) + 1)]
+                from device_post_dispatch import DevicePostDispatch
+                _dev_index = _post.pos.device.index or 0
+                _state = DevicePostDispatch(_raw, _out_dev, _draft_dev, _post.k_dev, _dev_index)
+                _DEV_DISPATCH["state"] = _state
+                _DEV_DISPATCH["event"] = torch.cuda.Event()
+                _DEV_DISPATCH["pos_pin"] = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+                _DEV_DISPATCH["pos_pin_np"] = _DEV_DISPATCH["pos_pin"].numpy()
+                _DEV_DISPATCH["queued"] = False
+                if RANK == 0:
+                    log("[device-dispatched-post] ready: %d device-input post graphs under a switch conditional node"
+                        % len(_raw))
+                return True
+            except Exception as _e:
+                _DEV_DISPATCH["on"] = False
+                _DEV_DISPATCH["disabled"] = repr(_e)
+                _DEV_DISPATCH["state"] = None
+                if RANK == 0:
+                    log("[device-dispatched-post] build failed, keeping the host-dispatched post path: %r" % (_e,))
+                return False
+
+        def _device_post_queue(_P):
+            """DSV41_DEVICE_DISPATCHED_POST: called inside _block_launch after the verify replay, the side-reset
+            fork and the 24-B argmax copy are queued on the main stream.  Records the argmax-copy completion event,
+            queues the 4-B pinned pos_dev H2D copy, waits the draft-reset event, launches the parent switch graph
+            (dispatch kernel -> exact per-n post graph), waits the full side-reset event behind it, and lets the
+            host synchronize on the copy event instead of the whole main stream.  Returns False when the feature
+            is inactive/unbuilt."""
+            _st = _DEV_DISPATCH.get("state")
+            if _st is None or not _DEV_DISPATCH.get("on"):
+                return False
+            _ms = globals().get("_HOST_TRIM_MAIN_STREAM")
+            if _ms is None:
+                _ms = torch.cuda.current_stream(dev)
+                if _HOST_TRIM:
+                    globals()["_HOST_TRIM_MAIN_STREAM"] = _ms
+            _chain = globals().get("_POST_SIDE_CHAIN")
+            if _chain is None:
+                _chain = _get_device_chain(globals().get("_VERIFY_PREP_GRAPH"))
+                globals()["_POST_SIDE_CHAIN"] = _chain
+            _ev = _DEV_DISPATCH["event"]
+            _ev.record(_ms)
+            # pos_dev for the selected per-n post graph: a 4-B pinned H2D copy on the main stream, behind the
+            # argmax-copy event record (so the host wake is unaffected) and ahead of the draft-reset wait, so it
+            # is hidden under the side-reset window and visible before the conditional graph's body runs.
+            _pnp = _DEV_DISPATCH.get("pos_pin_np")
+            if _pnp is None:
+                _pnp = _DEV_DISPATCH["pos_pin"].numpy()
+                _DEV_DISPATCH["pos_pin_np"] = _pnp
+            _pnp[0] = int(_P)
+            with torch.cuda.stream(_ms):
+                _chain.post.pos_dev.copy_(_DEV_DISPATCH["pos_pin"], non_blocking=True)
+            if _POST_SIDE_LATE and not _BAR_STRUCT:
+                _ms.wait_event(globals()["_RESET_SIDE_DRAFT_EVENT"])
+            try:
+                _st.launch(_ms.cuda_stream)
+            except Exception as _e:
+                _DEV_DISPATCH["on"] = False
+                _DEV_DISPATCH["state"] = None
+                _DEV_DISPATCH["disabled"] = repr(_e)
+                if RANK == 0:
+                    log("[device-dispatched-post] launch failed at P%d, falling back to the host post path: %r"
+                        % (_P, _e))
+                return False
+            _ms.wait_event(globals()["_RESET_SIDE_EVENT"])
+            _post = _chain.post
+            if not getattr(_post, "_ts_done", False):
+                for _d in _post.drafts:
+                    _d.tables_shared = True
+                _post._ts_done = True
+            _DEV_DISPATCH["queued"] = True
+            return True
+
         # (13.ar.684) rank-0-only stop-the-world cyclic GC was observed as a ~385 ms host pause
         # inside target_verify while the GPU and every other rank completed the block normally.
         # Freeze the permanent generation and disable cyclic GC before the spec loop by default;

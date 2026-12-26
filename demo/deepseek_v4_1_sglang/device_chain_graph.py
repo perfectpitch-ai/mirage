@@ -221,6 +221,11 @@ class PostVerify:
         self.hist = torch.empty(256, w_proj.shape[0], dtype=torch.bfloat16, device=dev)
         self.hcnt = torch.zeros(1, dtype=torch.int64, device=dev)
         self.graphs = {}
+        # DSV41_DEVICE_DISPATCHED_POST (e2e_decode.py; default off): per-n graphs captured with device inputs only
+        # (no pinned pos/k H2D copies; pos_dev/k_dev written before the selected graph runs) and keep_graph=True so
+        # their raw cudaGraph_t can be embedded under the parent switch conditional node.
+        self.graphs_dev = {}
+        self._dev_inputs = False
         # DSV41_SPEC_EAGER_GRAPHS (pinned=True): position and k reach the graph through one pinned pair that
         # the graph copies to the device, instead of two host launches before every replay.
         self.pin = torch.zeros(2, dtype=torch.int32, pin_memory=True) if pinned else None
@@ -329,7 +334,7 @@ class PostVerify:
     def _launch(self, n):
         dev = self.pos.device
         if not self.side_on:
-            if self.pin is not None:
+            if self.pin is not None and not self._dev_inputs:
                 self.pos_dev.copy_(self.pin[0:1], non_blocking=True)
                 self.k_dev.copy_(self.pin[1:2], non_blocking=True)
             if not self.precomputed:
@@ -343,7 +348,7 @@ class PostVerify:
         side = self.side_stream
         side.wait_stream(cur)
         with torch.cuda.stream(side):
-            if self.pin is not None:
+            if self.pin is not None and not self._dev_inputs:
                 self.pos_dev.copy_(self.pin[0:1], non_blocking=True)
                 self.k_dev.copy_(self.pin[1:2], non_blocking=True)
             if self.writer_reset_early:
@@ -358,6 +363,36 @@ class PostVerify:
         self._project_rows(n)
         cur.wait_stream(side)
         self._run_writers()
+
+    def capture_dev_graphs(self):
+        """DSV41_DEVICE_DISPATCHED_POST: capture one device-inputs graph per accepted count n = 1..T.
+
+        The body is the exact `_launch(n)` of the normal per-n graph minus the two pinned pos/k H2D copies (the
+        host-queued 4-B pinned pos_dev copy and the dispatch kernel's k_dev store provide them before the graph
+        runs).  All ar714 post-verify work (direct-KV epilogue stores, early writer reset on the side stream,
+        fused tables/commit, writers) stays in the captured body unconditionally.  Called once at block 0 after
+        the normal per-n graphs exist (their kernels/shapes are already compiled and captured).  The capture
+        records launches only (nothing executes).  keep_graph=True keeps each cudaGraph_t live for the parent
+        conditional graph; the returned graphs are never replayed directly."""
+        if self.graphs_dev:
+            return self.graphs_dev
+        dev = self.pos.device
+        n_rows = int(self.mx.shape[0])
+        missing = [n for n in range(1, n_rows + 1) if n not in self.graphs]
+        if missing:
+            raise RuntimeError("capture_dev_graphs: per-n post graphs missing: %s" % (missing,))
+        for n in range(1, n_rows + 1):
+            torch.cuda.synchronize(dev)
+            _g = torch.cuda.CUDAGraph(keep_graph=True)
+            self._dev_inputs = True
+            try:
+                with torch.cuda.graph(_g):
+                    self._launch(n)
+            finally:
+                self._dev_inputs = False
+            self.graphs_dev[n] = _g
+        torch.cuda.synchronize(dev)
+        return self.graphs_dev
 
     def run(self, n, position, k):
         """n accepted rows (k+1) at `position`. Returns True when the work was
