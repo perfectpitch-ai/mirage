@@ -1581,3 +1581,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt632 (repeat, cached r382): golden exact same md5/acc; profile **959.73 tok/s**, median **4.658 ms**, steady **4.558 ms**.
 - Two-run average: **961.0 tok/s** (+6.6 over 954.41), median 4.648 (-27us), steady 4.554 (-33.5us) -> repeatable improvement; accepted and committed. launch_mean_log shows 5.01ms in both runs due rare host stalls outside profile window (steady/profile windows have no >10ms outliers); profile/median/steady confirm the gain.
 - Remote HEAD now includes the accepted stack; launch script /home/zhiyuan.xu/h100run/launch_opt631.sh (cache r382). Best new baseline: opt631/632 961 tok/s, golden exact.
+
+### Round 84: tmix5 on new best stack ACCEPTED — 963.3 tok/s
+
+- opt633 (accepted opt631/632 stack + `01_adapt_tmix5_head.patch` env DSV41_ADAPT_POLICY=tmix5, rebuilt cache r382): golden exact 354/md5 3b6bf73e..., acc 269; profile 962.79 tok/s, median host_wall 4.625ms, steady 4.545ms.
+- opt634 repeat (cached): golden exact same md5/acc; profile 963.70 tok/s, median 4.620ms, steady 4.541ms.
+- Two-run avg 963.25 tok/s, median 4.623, steady 4.543 vs opt631/632 avg 961.0 / 4.648 / 4.554 -> +2.25 tok/s repeatable; accepted. Remote HEAD now includes tmix5 patch; launch /home/zhiyuan.xu/h100run/launch_opt633.sh (cache r382). Best: 963.3 tok/s golden exact.
