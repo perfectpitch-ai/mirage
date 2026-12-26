@@ -1587,3 +1587,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt633 (accepted opt631/632 stack + `01_adapt_tmix5_head.patch` env DSV41_ADAPT_POLICY=tmix5, rebuilt cache r382): golden exact 354/md5 3b6bf73e..., acc 269; profile 962.79 tok/s, median host_wall 4.625ms, steady 4.545ms.
 - opt634 repeat (cached): golden exact same md5/acc; profile 963.70 tok/s, median 4.620ms, steady 4.541ms.
 - Two-run avg 963.25 tok/s, median 4.623, steady 4.543 vs opt631/632 avg 961.0 / 4.648 / 4.554 -> +2.25 tok/s repeatable; accepted. Remote HEAD now includes tmix5 patch; launch /home/zhiyuan.xu/h100run/launch_opt633.sh (cache r382). Best: 963.3 tok/s golden exact.
+
+### Round 85: tail patches on new best ACCEPTED — 964.1 tok/s
+
+- opt635 (opt633/634 best + 01_post_fused_tables_commit.patch [DSV41_FUSED_TABLES_COMMIT=1 DSV41_POST_POS_FROM_VERIFY=1] + 02_verify_tail_overlap.patch [DSV41_VERIFY_TAIL_OVERLAP=1], fresh r383): golden exact 354/md5 3b6bf73e..., acc 269; profile 963.76 tok/s, median 4.615ms, steady 4.540ms.
+- opt637 repeat (cached r383): golden exact; profile 964.41 tok/s, median 4.616ms, steady 4.538ms.
+- Two-run avg 964.09 tok/s, median 4.616, steady 4.539 vs opt633/634 avg 963.25 / 4.623 / 4.543 -> +0.85 tok/s repeatable (both runs above prior best max 963.70); accepted. Remote HEAD includes both patches; launch /home/zhiyuan.xu/h100run/launch_opt635.sh (cache r383). Best: 964.1 tok/s golden exact.
+- opt636 (merged draft_head_in_post on 30dd887, feature active) was neutral/slower (962.65/4.613/4.546) and reverted; note old opt607 had a gate bug so feature had never actually run before opt636.
