@@ -1403,3 +1403,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt558d (same + MoE-side -DFP8_ISSUER_FREE=0 -DGT_ISSUER_FREE=0): ran 80 blocks golden-exact (354 emitted tokens md5 3b6bf73e..., acc sum 269) but profile 940.16 tok/s, launch 4.62 ms vs best 949.35-949.84 / 4.58-4.59 -> slower/neutral, rejected.
 - opt558e (MoE SMAX=5 ACC=3 + engram_gate `__shared__ uint4 eg_y[V]` -> per-thread local `uint4 eg_y[NJ]` (j-indexed), dropping 10KB static smem so 224,256 dyn + 5,120 static fits 232,448): ran golden-exact but profile 935.57 tok/s, launch 4.63 ms -> slower, rejected; reverted config.cuh and engram_gate.cuh. SMAX=5 ACC=4 does not fit smem even with the eg_y fix (launch 234,496 + static > 232,448).
 - Conclusion: MoE ring depth 4/ACC 4 is already optimal; ring 5 with 2/3 accumulator slots loses more from accumulator stalls than it gains from pipeline depth. Best remains opt544b/545 tmix4s/tmix4 949.6-949.8 tok/s, 355 IDs/accept_len=349 exact.
+
+### Round 60: writer SMS=44 and sparse idle-row exit rejected
+
+- opt559 (clean opt544b stack + env DSV41_DRAFT_KV_WRITER_SMS=44, writer 3x26=78 -> 3x44=132 CTAs, fresh r355 build because writer env changed cache key): ran 80 blocks golden-exact (354 emitted tokens md5 3b6bf73e..., acc sum 269) but profile 944.83 tok/s, launch 4.62 ms vs 949.35-949.84 / 4.58-4.59 -> slower, rejected; keep WRITER_SMS=26.
+- opt560 (impl16-sparserows 01_sa_idle_rows_exit.patch + DSV41_SA_IDLE_EXIT=1, fresh r355): builder failed at load: gemm_fp8_tile_layer(o_q) says input comes from graph inputs (sparse_attn output not recognised with rows tensor path), no run; patch reverted. Expected gain ~5us anyway.
+- Remote tracked tree clean at 042f53a; best remains opt544b/545 tmix4s/tmix4 949.6-949.8 tok/s, 355 IDs/accept_len=349 exact.
