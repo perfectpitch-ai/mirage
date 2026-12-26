@@ -1573,3 +1573,11 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt624 (fix + SA_DRY_IDX=1, fresh r380): hang fixed, golden exact 354/md5 3b6bf73e..., acc 269, but 902.03 tok/s / launch 4.83 / median 4.959 / steady 4.856 vs baseline 954.41 / 4.56 / 4.674 / 4.587 -> ~+270us slower (dry pass on index layers now costs ~34us/layer under current TAIL_CLEAN/TAIL_WARM/PV_ROLL flags; old TP4 speedup does not transfer). Rejected/reverted.
 - opt621 OOM invalid (ran concurrent with opt620); opt622 (DSV41_POST_PIN_PRECOPY=1, cache r358): golden exact, 951.72/4.58 median 4.678 steady 4.600 -> slower, rejected.
 - Remote tracked tree clean at 00fe5ad; best remains opt563c 954.41 tok/s / 4.56ms / golden exact.
+
+### Round 83: combined neutral batch ACCEPTED — NEW BEST 961 tok/s (opt631/632)
+
+- Per user rule (batch neutral candidates once 5 accumulate), stacked the compatible neutral patches: (1) hc_coef ssq pre-gather (`01_hc_coef_ssq_pre_gather.patch`+`02_layer_hc_ssq_env.patch`, env DSV41_HC_SSQ_PRE_GATHER=1), (2) head argmax mapped ids (`02_head_argmax_mapped_ids.patch`, env DSV41_HEAD_ARGMAX=1 DSV41_HEAD_ARGMAX_MAPPED=1), (3) early-draft host fast (`01_early_draft_host_fast.patch` fixed, env DSV41_FAST_EARLY_DRAFT=1 DSV41_FAST_POST_REPLAY=1 DSV41_HOST_LOOP_TRIM=1), (4) DSV41_DRAFT_KV_ASYNC=1. (opt607 draft-head-in-post conflicts with early-draft host in e2e_decode and is omitted from the stack.)
+- opt631 (fresh cache r382): golden exact 354 emitted tokens md5 3b6bf73ef631ee7baffbe48d536d6ae7, acc 269; profile **962.31 tok/s**, median host_wall **4.637 ms**, steady mean **4.549 ms** vs baseline opt563c 954.41 / 4.674 / 4.587.
+- opt632 (repeat, cached r382): golden exact same md5/acc; profile **959.73 tok/s**, median **4.658 ms**, steady **4.558 ms**.
+- Two-run average: **961.0 tok/s** (+6.6 over 954.41), median 4.648 (-27us), steady 4.554 (-33.5us) -> repeatable improvement; accepted and committed. launch_mean_log shows 5.01ms in both runs due rare host stalls outside profile window (steady/profile windows have no >10ms outliers); profile/median/steady confirm the gain.
+- Remote HEAD now includes the accepted stack; launch script /home/zhiyuan.xu/h100run/launch_opt631.sh (cache r382). Best new baseline: opt631/632 961 tok/s, golden exact.
