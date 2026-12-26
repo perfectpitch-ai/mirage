@@ -1470,3 +1470,8 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt574: 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269; policy tmix5 active), profile 953.82 tok/s, launch 4.56 ms.
 - opt574b repeat: golden-exact, profile 953.31 tok/s, launch 4.57 ms. vs opt563c tmix4s 954.41 / 4.56 (and repeat 953.86 / 4.57) -> no confirmed gain; extra in-kernel features/rule overhead appears to offset the saved rows in the 24-block profile. Rejected/reverted; keep tmix4s.
 - Remote tracked tree clean at a936d84; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
+
+### Round 70: proj CB_NS=6 env tweak neutral/slower
+
+- opt575 (opt563c + DSV41_PROJ_FP8_CB_NS=6 so n=4/5 take default proj path instead of CB=2): 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269), profile 949.54 tok/s, launch 4.58 ms vs best 954.41 / 4.56 -> slower/no gain.
+- Remote tracked tree clean at 2a0df04; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
