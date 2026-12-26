@@ -1613,3 +1613,11 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt646 (01_adapt_in_pvf_tmix5 + 02_adapt_read_fast_tmix5, fresh r389): golden exact 354/md5 3b6bf73e..., acc 269; log: new C++ pv_tail_fused3_adapt rejected by own reg check (126 regs >112, concurrent pv_tail_prefetch CTA would not co-reside) -> fell back to separate Triton node; profile 964.04 / 4.606 / 4.539 -> effectively baseline/no gain; rejected/reverted.
 - opt647 (reorder-next: DSV41_EG_PIPE_LOADS=1 DSV41_EG_NX_PIPE=1 DSV41_SA_ROPE_FS=1, fresh r390): golden exact, 961.13 / median 4.621 / steady 4.553 vs best 966.50 / 4.599 / 4.5275 -> slower; rejected/reverted.
 - Remote tracked tree clean at f9a257b; best remains opt638/639 six-neutral stack: 966.50 tok/s avg, median 4.599ms, steady 4.5275ms, golden exact 354 tokens md5 3b6bf73ef631ee7baffbe48d536d6ae7, acc 269.
+
+### Round 89: drop slower env-only features from six-neutral stack — NEW BEST 967.1 tok/s
+
+- opt661 attempt to drop compile flags SA_STAGE_FUSED/SA_IDLE_EXIT failed nvcc static_assert core.cuh(335) "node has fewer slots" (patched builders/schedules coupled); abandoned.
+- opt662 hit disk-full OSError; cleaned 191 old run dirs (241GB runs -> freed 230GB, / now 71%).
+- opt663 (launch_opt638 env minus DSV41_ADAPT_IN_PVF=1 [dead for policy6], DSV41_MARKOV_PDL=1, DSV41_SWA_WOA_FUSE=1; fresh cache r397): golden exact 354/md5 3b6bf73e..., acc 269; profile 968.08 tok/s, median 4.594ms, steady 4.519ms.
+- opt664 repeat (cached r397): golden exact; profile 966.16 tok/s, median 4.595ms, steady 4.527ms.
+- Two-run avg 967.12 tok/s, median 4.5945, steady 4.523 vs opt638/639 avg 966.50 / 4.599 / 4.5275 -> +0.62 tok/s small repeatable; accepted env change (no code change; launch /home/zhiyuan.xu/h100run/launch_opt663.sh, cache r397). Best: 967.1 tok/s golden exact.
