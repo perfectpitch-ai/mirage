@@ -237,6 +237,18 @@
 #define SWIGLU_W2_PAIR_ON 0
 #endif
 
+#ifndef SWIGLU_W13_EPI4W
+// (w13_epi4w, default ON): use all four epilogue warps for the W13 SwiGLU + quant8
+// epilogue. With the standard W13 row mapping, physical row r (< 64) and r + 64 hold the
+// gate and up halves of the same 32-feature group (feature mt * 64 + r; the two warps
+// share their lane), so the two warps split the live tokens by parity: tt = half,
+// half + 2, ... Every (feature, token) runs the same FP sequence and the same 5-step
+// __shfl_xor_sync amax reduction over the same 32 feature lanes; only which warp runs
+// it, and the (padded) acc_s addresses, change: bit-identical. 0 (or the packed W13
+// row layout) keeps the gate-warps-only epilogue.
+#define SWIGLU_W13_EPI4W 1
+#endif
+
 #ifndef MOE_SLEEP_NS
 // (13.ar.175) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every expert task, before its SM counts
 // its rows. 13.ar.173 measured that sum_store ends every MoE launch after waiting on this node's counter, and the task
@@ -456,7 +468,12 @@ struct Smem {
                                                     // once at the phase switch
       OFF_HSF = RING_BYTES,                        // SMAX x 2 h_q scale chunks
       OFF_ACC = OFF_HSF + SMAX * 2 * SF_CHUNK;     // a W13 item's accumulator
-  static constexpr int BYTES = OFF_ACC + 128 * TW * 4;
+  // (w13_epi4w) TW + 1 floats per row: an odd stride spreads a warp's 32 lane
+  // rows over all 32 banks (an 8-float stride was an 8-way conflict on both the
+  // drain_acc stores and the epilogue reads). Same values, only SMEM addresses.
+  static constexpr int ACC_STRIDE = TW + 1;
+  static constexpr int BYTES = OFF_ACC + 128 * ACC_STRIDE * 4;
+  static_assert(ACC_STRIDE >= TW, "the accumulator keeps all TW columns");
   static_assert(RES::KT_LAT * SF_CHUNK <= OFF_WSF,
                 "the x_q scale chunks in the ring area");
   static_assert(TW == 8 ? 72 + 4 * RES::KT_LAT <= TM_W13_SF && TM_HQ + 4 * 2 * SMAX <= 512
@@ -1494,6 +1511,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
   }
 #endif
   float *acc_s = reinterpret_cast<float *>(rt_sm() + Smem<RES>::OFF_ACC);
+  constexpr int ACC_STRIDE = Smem<RES>::ACC_STRIDE;
   auto entry_of = [&](int idx, QueueEntry &e) {
     if (idx < n13) {
       e.kind = QE_W13;
@@ -2058,75 +2076,148 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                                                  : physical_row;
         // (batch20) only the T live token columns are read by quant8; the rest is MMA pad
         if constexpr (T == 1) {
-          acc_s[store_row * TW] = v[0];
+          acc_s[store_row * ACC_STRIDE] = v[0];
         } else {
 #pragma unroll
           for (int t = 0; t < T; t++) {
-            acc_s[store_row * TW + t] = v[t];
+            acc_s[store_row * ACC_STRIDE + t] = v[t];
           }
         }
         asm volatile("bar.sync 1, 128;" ::: "memory");
         // Quantization keeps contiguous feature groups across warp lanes.
-        int const row = physical_row;
-        if (row < 64) { // a warp's 32 lanes: one 32-feature group of h
+        auto swiglu_h = [&](int row, int tt) -> float {
+#if defined(DSV41_MOE_MEGA_SWIGLU) && DSV41_MOE_MEGA_SWIGLU
+          return mega_swiglu(acc_s[row * ACC_STRIDE + tt],
+                             acc_s[(64 + row) * ACC_STRIDE + tt], lim);
+#else
+          float const gt = fminf(bf16r(acc_s[row * ACC_STRIDE + tt]), lim);
+          float const up =
+              fminf(fmaxf(bf16r(acc_s[(64 + row) * ACC_STRIDE + tt]), -lim), lim);
+          return bf16r(gt / (1.0f + expf(-gt)) * up);
+#endif
+        };
+        auto quant_store = [&](int f, int kt2, int kb, int tt, float h, float am) {
+#if defined(DSV41_MOE_MEGA_SWIGLU) && DSV41_MOE_MEGA_SWIGLU
+          uint32_t const sf = mega_swiglu_scale(am);
+          float const inv =
+              __uint_as_float(sf == 254u ? 0x00400000u : (254u - sf) << 23);
+          float const scaled = __fmul_rn(h, inv);
+#else
+          int const ex = xq_exponent(am);
+          uint32_t const sf = (uint32_t)(ex + 127);
+          float const scaled = h * __uint_as_float((uint32_t)(127 - ex) << 23);
+#endif
+          buf_at<uint8_t>(g, RES::HQ)[((size_t)slot * TW + tt) * IRP + f] =
+              cvt_e4m3_nv(scaled);
+          if (lane == 0) { // row tt of the chunk: byte 16 (tt % 32) + 4 (tt
+                           // / 32) + kb
+            buf_at<uint8_t>(
+                g, RES::HSF)[((size_t)slot * KT2 + kt2) * SF_CHUNK +
+                             (tt % 32) * 16 + 4 * (tt / 32) + kb] = (uint8_t)sf;
+          }
+        };
+        if constexpr (!(SWIGLU_W13_EPI4W && !RES::MEGA_W13_PACK)) {
+          // gate rows only (packed W13 row layout, or SWIGLU_W13_EPI4W = 0)
+          int const row = physical_row;
+          if (row < 64) { // a warp's 32 lanes: one 32-feature group of h
+            int const f = mt * 64 + row, kt2 = f >> 7, kb = (f >> 5) & 3;
+            // 8 tokens at a time (the registers of 8; T = 8: once, t0 = 0)
+            auto quant8 = [&](int t0) {
+              // (batch20) skip the T..7 padding token columns entirely
+              constexpr int QN = (TW == 8 && T < 8) ? T : 8;
+              float h[QN], am[QN];
+#pragma unroll
+              for (int t = 0; t < QN; t++) {
+                h[t] = swiglu_h(row, t0 + t);
+                am[t] = fabsf(h[t]);
+              }
+#pragma unroll
+              for (int d = 16; d > 0; d >>= 1)
+#pragma unroll
+                for (int t = 0; t < QN; t++) {
+                  am[t] = fmaxf(am[t], __shfl_xor_sync(0xffffffffu, am[t], d));
+                }
+#pragma unroll
+              for (int t = 0; t < QN; t++) {
+                int const tt = t0 + t;
+                if (tt >= T) { // T < 8: the group's pad rows (nothing to write)
+                  continue;
+                }
+                quant_store(f, kt2, kb, tt, h[t], am[t]);
+              }
+            };
+            if constexpr (TW == 8) {
+              quant8(0);
+            } else {
+#pragma unroll 1
+              for (int t0 = 0; t0 < T; t0 += 8) {
+                quant8(t0);
+              }
+            }
+          }
+        } else {
+          // (w13_epi4w) all four epilogue warps: row r (< 64) and r + 64 are the
+          // gate and up halves of feature mt * 64 + r; the warp with row >= 64
+          // shares its lanes' features with its partner and takes the odd tokens
+          // (token parity). Every (feature, token) still runs the single-token
+          // swiglu_h, the same five shuffle steps and quant_store.
+          int const row = physical_row & 63, half = physical_row >> 6;
           int const f = mt * 64 + row, kt2 = f >> 7, kb = (f >> 5) & 3;
-          // 8 tokens at a time (the registers of 8; T = 8: once, t0 = 0)
-          auto quant8 = [&](int t0) {
-            // (batch20) skip the T..7 padding token columns entirely
-            constexpr int QN = (TW == 8 && T < 8) ? T : 8;
+          if constexpr (TW == 8) {
+            constexpr int QN = (T + 1) / 2; // T <= 8: at most 4 tokens per warp
             float h[QN], am[QN];
 #pragma unroll
-            for (int t = 0; t < QN; t++) {
-#if defined(DSV41_MOE_MEGA_SWIGLU) && DSV41_MOE_MEGA_SWIGLU
-              h[t] = mega_swiglu(acc_s[row * TW + t0 + t],
-                                  acc_s[(64 + row) * TW + t0 + t], lim);
-#else
-              float const gt = fminf(bf16r(acc_s[row * TW + t0 + t]), lim);
-              float const up = fminf(
-                  fmaxf(bf16r(acc_s[(64 + row) * TW + t0 + t]), -lim), lim);
-              h[t] = bf16r(gt / (1.0f + expf(-gt)) * up);
-#endif
-              am[t] = fabsf(h[t]);
+            for (int i = 0; i < QN; i++) {
+              int const tt = half + 2 * i;
+              if (tt < T) {
+                h[i] = swiglu_h(row, tt);
+                am[i] = fabsf(h[i]);
+              } else { // T odd, half 1: past the last token (nothing to write)
+                h[i] = 0.f;
+                am[i] = 0.f;
+              }
             }
 #pragma unroll
             for (int d = 16; d > 0; d >>= 1)
 #pragma unroll
-              for (int t = 0; t < QN; t++) {
-                am[t] = fmaxf(am[t], __shfl_xor_sync(0xffffffffu, am[t], d));
+              for (int i = 0; i < QN; i++) {
+                am[i] = fmaxf(am[i], __shfl_xor_sync(0xffffffffu, am[i], d));
               }
 #pragma unroll
-            for (int t = 0; t < QN; t++) {
-              int const tt = t0 + t;
-              if (tt >= T) { // T < 8: the group's pad rows (nothing to write)
-                continue;
-              }
-#if defined(DSV41_MOE_MEGA_SWIGLU) && DSV41_MOE_MEGA_SWIGLU
-              uint32_t const sf = mega_swiglu_scale(am[t]);
-              float const inv = __uint_as_float(sf == 254u ? 0x00400000u
-                                                          : (254u - sf) << 23);
-              float const scaled = __fmul_rn(h[t], inv);
-#else
-              int const ex = xq_exponent(am[t]);
-              uint32_t const sf = (uint32_t)(ex + 127);
-              float const scaled = h[t] * __uint_as_float((uint32_t)(127 - ex) << 23);
-#endif
-              buf_at<uint8_t>(g, RES::HQ)[((size_t)slot * TW + tt) * IRP + f] =
-                  cvt_e4m3_nv(scaled);
-              if (lane == 0) { // row tt of the chunk: byte 16 (tt % 32) + 4 (tt
-                               // / 32) + kb
-                buf_at<uint8_t>(
-                    g, RES::HSF)[((size_t)slot * KT2 + kt2) * SF_CHUNK +
-                                 (tt % 32) * 16 + 4 * (tt / 32) + kb] =
-                    (uint8_t)sf;
-              }
+            for (int i = 0; i < QN; i++) {
+              int const tt = half + 2 * i;
+              if (tt >= T) continue;
+              quant_store(f, kt2, kb, tt, h[i], am[i]);
             }
-          };
-          if constexpr (TW == 8) {
-            quant8(0);
           } else {
+            // T = 16, 32, 64: T / 2 even tokens per warp, 8 per chunk
+            constexpr int QN = 8;
 #pragma unroll 1
-            for (int t0 = 0; t0 < T; t0 += 8) {
-              quant8(t0);
+            for (int i0 = 0; i0 < T / 2; i0 += QN) {
+              float h[QN], am[QN];
+#pragma unroll
+              for (int i = 0; i < QN; i++) {
+                int const tt = half + 2 * (i0 + i);
+                if (tt < T) {
+                  h[i] = swiglu_h(row, tt);
+                  am[i] = fabsf(h[i]);
+                } else {
+                  h[i] = 0.f;
+                  am[i] = 0.f;
+                }
+              }
+#pragma unroll
+              for (int d = 16; d > 0; d >>= 1)
+#pragma unroll
+                for (int i = 0; i < QN; i++) {
+                  am[i] = fmaxf(am[i], __shfl_xor_sync(0xffffffffu, am[i], d));
+                }
+#pragma unroll
+              for (int i = 0; i < QN; i++) {
+                int const tt = half + 2 * (i0 + i);
+                if (tt >= T) continue;
+                quant_store(f, kt2, kb, tt, h[i], am[i]);
+              }
             }
           }
         }

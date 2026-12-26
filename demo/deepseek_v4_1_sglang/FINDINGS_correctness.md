@@ -30614,3 +30614,20 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 
 **Pending negatives/neutral since 13.ar.707 (reverted):**
 - Combined old neutral four reimplemented on ar707 (`DSV41_VERIFY_TAIL_OVERLAP=1` qd6 side stream, `proj_fp8` unroll-8 weight prefetch, Markov slog store skip `DSV41_SPEC_MARKOV_SLOG=0`, `sparse_attn` PV active loop `#pragma unroll 1`): full gate 560/424/130 passed; B-only 1167.35 tok/s, block median 3.62346 ms, verify 3.17816 ms, p90 3.66779 ms vs ar707 default 1168.84/1168.36 tok/s, block 3.62028/3.62028 ms, verify 3.16697/3.17035 ms, p90 3.65461/3.66808 ms: neutral/negative (-1.1..-1.5 tok/s, block +3.2 us, verify +7..11 us); all four reverted to clean 9633a53. Patch saved `/home/saboxu/runs/patches/old_neutral_4_ar707.patch`.
+
+### 13.ar.709 W13 epilogue all four warps + padded acc_s stride, B-only 1179.42 tok/s; correctness 560/424/130
+
+**What was measured.** `tasks/swiglu_moe_experts.cuh` (`SWIGLU_W13_EPI4W`, default 1): the W13 SwiGLU + quant8 epilogue now uses all four epilogue warps instead of only the two gate-row warps. Physical row `r` and `r+64` are the gate/up halves of the same 32-feature group, so the two warps of each feature group split live tokens by parity (`tt = half + 2*i`, 3 tokens/warp for T=6); every `(feature, token)` runs the identical FP operation sequence and 5-step `__shfl_xor_sync` amax reduction over the same 32 lanes, and each HSF byte is written by lane 0 of exactly one warp to distinct token-byte addresses. `Smem::ACC_STRIDE` is padded from `TW=8` to `9` floats (acc_s stores/reads updated) to remove the 8-way bank conflict; SMEM grows 225,280 -> 225,792 B (launch 227,328 B; total 231,424 B <= 233,472 B). Legacy packed W13 row mapping and `SWIGLU_W13_EPI4W=0` keep the original gate-only path; existing SWIGLU_W2_PAIR path untouched. CPU `nvcc` compile of generated `moe0_t6/build/layer.cu` and T edge harness (T=1,2,4,5,6,8,16,32,64, legacy/MEGA variants) passed with identical ptxas: 255 regs, 152 B stack, 188 B spill stores / 292 B spill loads (pre-existing, no increase).
+
+**Correctness.** Full gate `e2e40_fmlalink_laizbrdz.c9f1mi` (`swiglu_w13_epi4w_corr`) rc=0: 560 IDs, serial prefix equal, 130 blocks, 424/650 accepted. Timing run `e2e40_fmlalink_xj90vssk.XxnrGi` passed the same gate.
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar708 default (swiglu W2 pair) | 1170.3656 | 3.618509 ms | 3.163746 ms | 3.663402 ms |
+| W13 epilogue 4-warp | 1179.4208 | 3.590449 ms | 3.139718 ms | 3.624286 ms |
+
++9.06 tok/s (+0.77%), block -28.1 us, verify -24.0 us, p90 -39.1 us. Strict80 countdown 2 -> 1 (not due). Patch saved `/home/saboxu/runs/patches/swiglu_w13_epi4w_ar708.patch`.
+
+**Pending negatives/neutral since 13.ar.708 (reverted):**
+- `SWIGLU_W2_TAIL_TILES=2` with paired bulk W2: full gate 560/424/130 passed; B-only 1169.22 tok/s, block 3.62587 ms, verify 3.17133 ms, p90 3.66189 ms vs ar708 default 1170.37 / 3.61851 / 3.16375 / 3.66340: negative (-1.15 tok/s, block +7.4 us, verify +7.6 us, p90 -1.5 us); default remains TAIL_TILES=1.
