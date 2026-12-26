@@ -1483,3 +1483,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt576c (opt563c + DSV41_HEAD_FP4=1 DSV41_HEAD_REFINE_K=16, fresh r365): compiled/ran 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269), profile 948.65 tok/s, launch 4.59 ms -> slower.
 - opt576d (same with DSV41_HEAD_REFINE_K=4, same as baseline refine): also golden-exact, profile 951.41 tok/s, launch 4.56 ms vs best 954.41 / 4.56 -> no gain (FP4 e2m1->e4m3 LUT/issue overhead + full 512-B row scales offset the 39 MB weight reduction; head GEMM is not purely HBM-limited). Rejected/reverted.
 - Remote tracked tree clean at f48331f; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
+
+### Round 72: SA_K64 on clean 1-CTA stack golden-exact but much slower
+
+- port-sa-k64 delivered 01_sparse_attn_k64_default_off.patch rebased onto clean HEAD (-DSA_K64=1: 64-row K staging layout, sparse_attn dynamic smem 109,712 B vs 128-row ~225 KB).
+- opt577 (opt563c + -DSA_K64=1, fresh r366): ran 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269), but launch mean 5.30 ms vs best 4.56 ms (+0.74 ms slower): K64 pair loop/staging on 1-CTA costs far more than any smem/L1 carveout benefit. Rejected/reverted.
+- Remote tracked tree clean at 16ef8c2; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
