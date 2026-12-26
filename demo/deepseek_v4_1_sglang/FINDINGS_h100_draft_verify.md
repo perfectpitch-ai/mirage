@@ -1607,3 +1607,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt645 (new best + head_topk_cache + IT_SKIP_NINF + IS_CAND_BAL only; fresh r388): golden exact, 962.70 / 4.625 / 4.547 -> slower; rejected/reverted.
 - opt642/643/644 env-only on new best (cache r385): TAIL_PREFETCH_WARPS=30 966.15/4.602/4.530; TAIL_PREFETCH_MB=24 966.39/4.601/4.528; TAIL_ENG_PACK=4 965.54/4.626/4.533; all golden exact, neutral vs 966.50/4.599/4.5275.
 - Remote tracked tree clean at 488586d; best remains six-neutral stack (opt638/639): 966.50 tok/s, median 4.599ms, steady 4.5275ms, golden exact 354/md5 3b6bf73e..., acc 269.
+
+### Round 88: tail-next adapt-in-pvf tmix5 (inactive fallback) and reorder-next engram pipe/rope patches negative
+
+- opt646 (01_adapt_in_pvf_tmix5 + 02_adapt_read_fast_tmix5, fresh r389): golden exact 354/md5 3b6bf73e..., acc 269; log: new C++ pv_tail_fused3_adapt rejected by own reg check (126 regs >112, concurrent pv_tail_prefetch CTA would not co-reside) -> fell back to separate Triton node; profile 964.04 / 4.606 / 4.539 -> effectively baseline/no gain; rejected/reverted.
+- opt647 (reorder-next: DSV41_EG_PIPE_LOADS=1 DSV41_EG_NX_PIPE=1 DSV41_SA_ROPE_FS=1, fresh r390): golden exact, 961.13 / median 4.621 / steady 4.553 vs best 966.50 / 4.599 / 4.5275 -> slower; rejected/reverted.
+- Remote tracked tree clean at f9a257b; best remains opt638/639 six-neutral stack: 966.50 tok/s avg, median 4.599ms, steady 4.5275ms, golden exact 354 tokens md5 3b6bf73ef631ee7baffbe48d536d6ae7, acc 269.
