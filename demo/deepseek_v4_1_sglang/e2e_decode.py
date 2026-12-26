@@ -28,6 +28,14 @@ import ctypes
 import sys
 import time
 
+# DSV41_FAST_EARLY_DRAFT / DSV41_FAST_POST_REPLAY / DSV41_HOST_LOOP_TRIM: optional raw
+# cuGraphLaunch / stream-event helpers (host_fast_launch.py); default off, every call
+# falls back to the exact PyTorch statement it replaces.
+try:
+    import host_fast_launch as _HFL
+except Exception:
+    _HFL = None
+
 # Private W2 publication prototype: only the audited normal step entry owns
 # reset/replay ordering. Reject bypass modes before any CUDA import/init.
 _MOE_READY_SEND = os.environ.get("DSV41_STATIC_MOE_READY_SEND", "0") == "1"
@@ -226,9 +234,17 @@ dist.init_process_group("nccl", device_id=torch.device("cuda", LOCAL))
 GROUP = dist.group.WORLD
 
 
+_LOG_STATE = {"buf": None}
+
+
 def log(*msg):
     if RANK == 0:
-        print("[e2e] " + " ".join(str(m) for m in msg), flush=True)
+        _s = "[e2e] " + " ".join(str(m) for m in msg)
+        _b = _LOG_STATE["buf"]
+        if _b is not None:
+            _b.append(_s + "\n")
+        else:
+            print(_s, flush=True)
 
 
 rows = []
@@ -1530,6 +1546,32 @@ def _adapt_read_decision(_P=None):
     """(patch 03) after the verify synchronize: read the device-written T (mapped pinned, no copy/sync)."""
     if not (_ADAPT.get("enabled", False) and _ADAPT.get("runtime", False)):
         return int(_ADAPT["t_cur"])
+    if ((_FAST_POST_REPLAY or _HOST_LOOP_TRIM) and not _ADAPT.get("check_decision", False)
+            and not _ADAPT.get("debug", False)
+            and _ADAPT.get("policy", "legacy") in ("tmix", "tmix4", "tmix4s")
+            and int(_ADAPT.get("force", 0) or 0) == 0):
+        # same value / allowed set (tmix policies: 1..T) / stats / t_cur as the full path below
+        _tcap = int(T)
+        _t = _tcap
+        try:
+            _tnp = _ADAPT.get("t_host_np")
+            if _tnp is not None:
+                _t = int(_tnp[0])
+            else:
+                _t = int(_ADAPT["rows_dev"].item())
+        except Exception:
+            _t = _tcap
+        if _t < 1 or _t > _tcap:
+            _t = _tcap
+        _ADAPT["t_cur"] = _t
+        _st = _ADAPT["stats"]
+        _st["n"] = int(_st["n"]) + 1
+        if _t != _tcap:
+            _st["t4"] = int(_st["t4"]) + 1
+        if _t <= 5:
+            _kk = _TT_KEYS[_t]
+            _st[_kk] = int(_st.get(_kk, 0)) + 1
+        return _t
     t = int(T)
     try:
         _tnp = _ADAPT.get("t_host_np")
@@ -4550,6 +4592,7 @@ _EAGER_GRAPHS = os.environ.get("DSV41_SPEC_EAGER_GRAPHS", "3")   # default 3 (13
 _EAGER_GRAPHS_ON = _EAGER_GRAPHS != "0"
 _EAGER_ARGMAX = None      # (device int64 [rows], pinned int64 [rows]): the verify graph's tail fills both
 _EAGER_ARGMAX_PLAN = None  # DSV41_VERIFY_TAIL_FAST: Triton argmax plan (target_commit_gpu.ArgmaxPlan)
+_EAGER_HEAD_IDS = None     # DSV41_HEAD_ARGMAX: (ids [T] int32, host [T] int32, mapped) from the target head
 _DIRECT_ARGMAX = False    # DSV41_DIRECT_ARGMAX=1: verify argmax ids also written straight to mapped pinned host memory
 _DIRECT_ARGMAX_DEV = 0    # device pointer of that mapped host buffer
 # "2" adds the two step resets with their rank rendezvous: the draft graph opens with its reset fill and
@@ -4624,6 +4667,67 @@ def _pt_summary():
         _v = sorted(r.get(k, 0.0) for _b, r in _POST_TIMING["rows"])
         log("[post-timing] summary %-13s n=%d median %.1f us mean %.1f us min %.1f max %.1f" % (
             k, len(_v), 1e6 * statistics.median(_v), 1e6 * sum(_v) / len(_v), 1e6 * _v[0], 1e6 * _v[-1]))
+# ---------------------------------------------------------------------------
+# Host-path fast options (all default off; stream/event/graph order, pinned and device bytes
+# and arithmetic are identical to the default path):
+#   DSV41_FAST_EARLY_DRAFT=1 : raw cuGraphLaunch / cudaEventRecord / cudaStreamWaitEvent in
+#       _early_draft_launch / DraftStageGraph.run (no PyTorch StreamContext/replay wrappers),
+#       cached stream pointer, fast _hash_prefix_next, cached reset-queue flag; skips the
+#       dead draft-tail event record when DSV41_SPEC_SKIP_DRAFT_WAIT=1.
+#   DSV41_FAST_POST_REPLAY=1 : minimal Python between the verify synchronize and the post
+#       graph launch in _block_launch (cached views/graphs/flags, raw cuGraphLaunch), raw
+#       RESET_SIDE_EVENT wait in _eager3_post_verify, raw verify graph launch, fast runtime
+#       adapt decision read.
+#   DSV41_HOST_LOOP_TRIM=1   : cached per-block env flags, _STEP_LOGITS tensor views skipped
+#       when no diagnostic needs them, fast hash-prefix / bt helpers, rank-0 per-block log
+#       buffering (one write at loop end), trace IO deferred to loop end, Python GC off
+#       during the loop.
+#   DSV41_HOST_TIMING_DETAIL=1 (with DSV41_POST_TIMING=1): sub-span perf_counter timers for
+#       early_draft / post-replay / loop bookkeeping, summarised at the end.
+_FAST_EARLY_DRAFT = os.environ.get("DSV41_FAST_EARLY_DRAFT", "0") == "1"
+_FAST_POST_REPLAY = os.environ.get("DSV41_FAST_POST_REPLAY", "0") == "1"
+_HOST_LOOP_TRIM = os.environ.get("DSV41_HOST_LOOP_TRIM", "0") == "1"
+_HOST_TIMING_DETAIL = os.environ.get("DSV41_HOST_TIMING_DETAIL", "0") == "1"
+_EAGER3_DRAFT_RESET_ONCE = os.environ.get("DSV41_EAGER3_DRAFT_RESET_ONCE", "1") == "1"
+_HFL_FAST = _HFL if (_HFL is not None and _HFL.ON) else None
+_HFR = {"env_ok": None, "st": None, "main_ptr": None, "side_cs_ptr": None}
+_TT_KEYS = (None, "t1", "t2", "t3", "t4", "t5")
+_HD_ON = bool(_HOST_TIMING_DETAIL and _POST_TIMING["on"])
+_HD = {"cur": {}, "rows": [], "block": -1, "summarized": False}
+_HD_KEYS = ("ed_pre", "ed_run", "ed_head", "ed_tail", "ed_after", "p1_replay",
+            "post_wait", "loop_pre", "loop_accept", "loop_dev", "loop_log", "loop_trace",
+            "verify_replay")
+
+
+def _hd_add(name, t0):
+    if t0 is not None:
+        _HD["cur"][name] = _HD["cur"].get(name, 0.0) + (time.perf_counter() - t0)
+
+
+def _hd_add_val(name, val):
+    if _HD_ON:
+        _HD["cur"][name] = _HD["cur"].get(name, 0.0) + float(val)
+
+
+def _hd_flush():
+    if not _HD_ON or RANK != 0 or not _HD["cur"]:
+        return
+    _HD["rows"].append((_HD["block"], dict(_HD["cur"])))
+    _HD["cur"] = {}
+
+
+def _hd_summary():
+    if not _HD_ON or RANK != 0 or _HD["summarized"] or not _HD["rows"]:
+        return
+    _HD["summarized"] = True
+    import statistics
+    for k in _HD_KEYS:
+        _v = [r.get(k, 0.0) for _b, r in _HD["rows"]]
+        if not any(_v):
+            continue
+        _s = sorted(_v)
+        log("[post-detail] summary %-12s n=%d median %.1f us mean %.1f us max %.1f" % (
+            k, len(_s), 1e6 * statistics.median(_s), 1e6 * sum(_s) / len(_s), 1e6 * _s[-1]))
 # DSV41_POST_SIDE_LATE (default on since 13.ar.640; 0 disables): the post-verify graph waits only the draft
 # reset fill + its rendezvous (RESET_SIDE_DRAFT_EVENT) and the 38 us / 274.8 MB target reset fill overlaps the
 # 136 us post graph (the next draft graph waits the full RESET_SIDE_EVENT); plus the same-order host trims in
@@ -4841,6 +4945,15 @@ def _eager_argmax_tail():
     DSV41_VERIFY_TAIL_FAST (default on since 13.ar.616; 0 restores the torch path): a two-kernel Triton argmax with torch.argmax's exact order
     (first maximum; first NaN), same int32 ids copied to pinned memory."""
     _logits, _gpu, _host = _EAGER_ARGMAX
+    if _EAGER_HEAD_IDS is not None:
+        # DSV41_HEAD_ARGMAX: the target head's gather_f32/refine already wrote each row's greedy id; copy T int32 ids
+        # to the pinned host buffer only (no logits reread, no _qv_argmax_part/_reduce kernels). Same ids as
+        # torch.argmax of the logits (the refine winner is the argmax of the patched logits; see SPEC).
+        # _EAGER_HEAD_IDS[2] = mapped: the head kernel wrote the mapped-pinned host buffer itself (rebound
+        # head_refine_ids); nothing to copy or run, so no memcpy node enters the verify graph.
+        if not _EAGER_HEAD_IDS[2]:
+            _EAGER_HEAD_IDS[1].copy_(_EAGER_HEAD_IDS[0], non_blocking=True)
+        return
     if os.environ.get("DSV41_VERIFY_TAIL_FAST", "1") == "1":
         global _EAGER_ARGMAX_PLAN
         _p = _EAGER_ARGMAX_PLAN
@@ -4901,11 +5014,26 @@ def capture_graph() -> None:
         _QD6_BUF = torch.empty(T, 3 * HID, dtype=torch.float32, device=dev)
     if _EAGER_GRAPHS_ON:
         # DSV41_SPEC_EAGER_GRAPHS: the verify rows' argmax + host copy as the graph's last nodes
-        global _EAGER_ARGMAX, _EAGER_BARRIER, _DIRECT_ARGMAX, _DIRECT_ARGMAX_DEV
+        global _EAGER_ARGMAX, _EAGER_BARRIER, _DIRECT_ARGMAX, _DIRECT_ARGMAX_DEV, _EAGER_HEAD_IDS
         _EAGER_ARGMAX_PLAN = None
         _DIRECT_ARGMAX = False
         _DIRECT_ARGMAX_DEV = 0
-        if os.environ.get("DSV41_VERIFY_TAIL_FAST", "1") == "1":
+        _EAGER_HEAD_IDS = None
+        _hid = moe[-1].w.get("head_ids") if (moe and getattr(moe[-1], "head", False)) else None
+        if (os.environ.get("DSV41_HEAD_ARGMAX", "0") not in ("", "0") and _hid is not None
+                and tuple(_hid.shape) == (T,) and _hid.dtype == torch.int32 and _hid.is_contiguous()
+                and os.environ.get("DSV41_VERIFY_TAIL_FAST", "1") == "1"):
+            # DSV41_HEAD_ARGMAX: the target head's gather/refine computed each row's greedy id.  When the head's
+            # head_refine_ids out buffer was rebound to mapped-pinned memory (head_ids_mapped: a CPU tensor), the
+            # head kernel wrote host memory directly and the verify tail has no argmax or copy node at all.
+            if bool(getattr(moe[-1], "head_ids_mapped", False)) and _hid.device.type == "cpu":
+                _EAGER_HEAD_IDS = (_hid, _hid, True)
+                _EAGER_ARGMAX = (moe[-1].w["logits"], _hid, _hid)
+            else:
+                _hp = torch.zeros(T, dtype=torch.int32, pin_memory=True)
+                _EAGER_HEAD_IDS = (_hid, _hp, False)
+                _EAGER_ARGMAX = (moe[-1].w["logits"], _hid, _hp)
+        elif os.environ.get("DSV41_VERIFY_TAIL_FAST", "1") == "1":
             _host32 = None
             if os.environ.get("DSV41_DIRECT_ARGMAX", "0") == "1":
                 try:
@@ -6796,12 +6924,35 @@ if _GEN_N > 0:
             else:
                 _hist = [p for p, _ in _DHIST if p < _P] + list(range(_P, _Pn + 1))
                 _hlen = len(_hist[-_W_TAB:])
-            _hk.set_host(_Pn, int(_out[_k]), _hash_prefix_next(_out, _k), _hlen)
-            _hk.last_host = (_Pn, int(_out[_k]), _hlen)
-            _tail = _device_chain_prepare(_Pn + 1)
+            _t_hd = time.perf_counter() if _HD_ON else None
+            _anc = int(_out[_k])
+            _hk.set_host(_Pn, _anc, _hash_prefix_next(_out, _k), _hlen)
+            _hk.last_host = (_Pn, _anc, _hlen)
+            if _FAST_EARLY_DRAFT:
+                _fn = globals().get("__PV_FUSED_LAUNCH")
+                _tail = _fn if _fn is not None else _device_chain_prepare(_Pn + 1)
+                if (_EAGER3["on"] and _EAGER3_DRAFT_RESET_ONCE
+                        and globals().get("_EAGER3_DRAFT_RESET_DONE")):
+                    globals()["_EAGER3_DRAFT_RESET_DONE"] = False
+                    _rq = True
+                else:
+                    _rq = _eager3_draft_reset_queued()
+            else:
+                _tail = _device_chain_prepare(_Pn + 1)
+                _rq = _eager3_draft_reset_queued()
             _EARLY_DRAFT["unwaited"] = False
+            if _HD_ON:
+                _hd_add("ed_pre", _t_hd)
+                _t_hd = time.perf_counter()
             _dg.run(None, None, prepared=True, tail=_tail, head=_hk.launch,
-                    after_tail=_eager3_target_reset, reset_queued=_eager3_draft_reset_queued(), wait=False)
+                    after_tail=_eager3_target_reset, reset_queued=_rq, wait=False)
+            if _HD_ON:
+                _hd_add("ed_run", _t_hd)
+                _pt = getattr(_dg, "_hpt", None)
+                if _pt:
+                    for _kk, _vv in _pt.items():
+                        _hd_add_val(_kk, _vv)
+                    _dg._hpt = None
             _EARLY_DRAFT["armed"] = True
             _EARLY_DRAFT["unwaited"] = True      # wait=False above: drained by wait_draft() or DSV41_SPEC_SKIP_DRAFT_WAIT
             return True
@@ -6825,6 +6976,42 @@ if _GEN_N > 0:
             else:
                 _k = int(_pre_k)
             _preq = bool(globals().pop("_POSTN_PREQUEUED", False))
+            if ((_FAST_EARLY_DRAFT or _FAST_POST_REPLAY) and _pre_k is not None and not _preq
+                    and _POST_SIDE_LATE and not _HEAD_IN_POST["on"]
+                    and (_POST_SIDE_WAIT_MERGE or _RESET_WAIT_LATE_ON)):
+                _c = globals().get("_POST_SIDE_CHAIN")
+                _side_rst = bool(globals().get("_RESET_SIDE_PENDING"))
+                if (_c is not None and _side_rst and globals().get("_SIDE_MERGED_THIS")):
+                    _post = _c.post
+                    _post.precomputed = _precomputed
+                    globals()["_RESET_SIDE_PENDING"] = False
+                    _cs = globals().get("_POST_SIDE_CS")
+                    if _cs is None:
+                        _cs = torch.cuda.current_stream(dev)
+                        globals()["_POST_SIDE_CS"] = _cs
+                    _wev = globals()["_RESET_SIDE_EVENT"]
+                    _t_pw = time.perf_counter() if _HD_ON else None
+                    _wp = _HFR["side_cs_ptr"]
+                    if _wp is None:
+                        _wp = int(_cs.cuda_stream)
+                        _HFR["side_cs_ptr"] = _wp
+                    if not (_HFL_FAST is not None and _HFL_FAST.event_wait(_wev, _wp)):
+                        _cs.wait_event(_wev)
+                    if _HD_ON:
+                        _hd_add("post_wait", _t_pw)
+                    globals()["_SIDE_EVENT_WAITED_EARLY"] = True
+                    globals()["_RESET_SIDE_ACTIVE"] = _side_rst
+                    globals()["_EAGER3_DRAFT_RESET_DONE"] = True
+                    _pt_add("post_launch", _t_post)
+                    if _SPEC_EARLY_DRAFT and _EAGER3["on"] and not _EAGER3["audit"]:
+                        _t_ed = _pt_t0()
+                        _early_ok = _early_draft_launch(_P, _out, _k)
+                        _pt_add("early_draft", _t_ed)
+                        if not _early_ok:
+                            globals()["_RESET_SIDE_PENDING"] = False
+                            if _side_rst:
+                                raise RuntimeError("DSV41_RESET_SIDE_EARLY: side reset queued without early draft launch")
+                    return _k
             if _preq and _POSTN_AUDIT:
                 _pno = globals().get("_POSTN_OBJ")
                 if _pno is not None:
@@ -6955,21 +7142,52 @@ if _GEN_N > 0:
             rendezvous and the barrier are on the stream ahead: the statements of step() that remain there --
             the step counter, the launch stream, the two timing events of the extra-replay diagnosis -- and the
             replay. Used only when nothing else in step() could act (see the level's conditions)."""
-            _eager3_take("_EAGER3_GEN_DONE")            # what step() would skip, cleared as step() clears it
-            _eager3_take("_EAGER3_DRAFT_RDV_DONE")
-            _eager3_take("_EAGER3_RESET_DONE")
+            _fv = _FAST_POST_REPLAY or _HOST_LOOP_TRIM
+            if _fv:
+                if globals().get("_EAGER3_GEN_DONE"):
+                    globals()["_EAGER3_GEN_DONE"] = False
+                if globals().get("_EAGER3_DRAFT_RDV_DONE"):
+                    globals()["_EAGER3_DRAFT_RDV_DONE"] = False
+                if globals().get("_EAGER3_RESET_DONE"):
+                    globals()["_EAGER3_RESET_DONE"] = False
+            else:
+                _eager3_take("_EAGER3_GEN_DONE")            # what step() would skip, cleared as step() clears it
+                _eager3_take("_EAGER3_DRAFT_RDV_DONE")
+                _eager3_take("_EAGER3_RESET_DONE")
             _STEP_NO[0] += 1
             Lm.set_launch_stream()
             _reset_active_begin_verify()
-            _adapt_host = bool(_ADAPT.get("enabled", False) and not _ADAPT.get("runtime", False))
-            _adapt_t = int(_ADAPT["t_cur"]) if _adapt_host else int(T)
-            _adapt_low = int(_ADAPT["t_low"])
-            if _adapt_host and _adapt_t == _adapt_low:
-                _adapt_reset_variants()
-            _gs = ([_ADAPT["G4"]] if (_adapt_host and _adapt_t == _adapt_low) else _G)
-            for _g in _gs:
-                _g.replay()
-            _reset_active_advance()
+            if _fv and _ADAPT.get("runtime", False):
+                _gs = _G
+                _adapt_host = False
+            else:
+                _adapt_host = bool(_ADAPT.get("enabled", False) and not _ADAPT.get("runtime", False))
+                _adapt_t = int(_ADAPT["t_cur"]) if _adapt_host else int(T)
+                _adapt_low = int(_ADAPT["t_low"])
+                if _adapt_host and _adapt_t == _adapt_low:
+                    _adapt_reset_variants()
+                _gs = ([_ADAPT["G4"]] if (_adapt_host and _adapt_t == _adapt_low) else _G)
+            _t_vr = time.perf_counter() if _HD_ON else None
+            if _fv:
+                _mp = _HFR["main_ptr"]
+                if _mp is None:
+                    _mp = int(torch.cuda.current_stream(dev).cuda_stream)
+                    _HFR["main_ptr"] = _mp
+                for _g in _gs:
+                    if not (_HFL_FAST is not None and _HFL_FAST.graph_launch(_g, _mp)):
+                        _g.replay()
+                        if _HFL_FAST is not None:
+                            _HFL_FAST.mark_warm(_g)
+            else:
+                for _g in _gs:
+                    _g.replay()
+            if _HD_ON:
+                _hd_add("verify_replay", _t_vr)
+            if _fv:
+                if _RESET_ACTIVE["enabled"]:
+                    _RESET_ACTIVE["next_set"] = (_RESET_ACTIVE["next_set"] + 1) % 3
+            else:
+                _reset_active_advance()
             if _adapt_host:
                 if _adapt_t == _adapt_low:
                     _ADAPT["v_gen"] = int(_ADAPT["v_gen"]) + 1
@@ -7032,19 +7250,59 @@ if _GEN_N > 0:
                     torch.cuda.synchronize(dev)
                 _pt_add("sync_wait", _t_sy)
                 _adapt_read_decision(_P)   # patch 03: device-written T (mapped pinned; no copy/sync)
-                _reset_active_check()
+                if not _FAST_POST_REPLAY or _RESET_ACTIVE_CHECK:
+                    _reset_active_check()
                 if _POST_SIDE_LATE:
                     _a = globals().get("_EAGER_ARGMAX_NP")
                     if _a is None:
                         _a = _EAGER_ARGMAX[2].numpy()
                         globals()["_EAGER_ARGMAX_NP"] = _a
-                    if (_POST_HOT_LAUNCH and _EAGER3["on"] and not _EAGER3["audit"]
+                    _fp = _FAST_POST_REPLAY and _side_ok
+                    if _fp and _HFR["env_ok"] is None and globals().get("_DEV_CHAIN_OBJ") is not None:
+                        _HFR["env_ok"] = bool(
+                            _POST_HOT_LAUNCH and _EAGER3["on"] and not _EAGER3["audit"]
                             and _SPEC_EARLY_DRAFT and not _HEAD_IN_POST["on"] and not _POSTN_DEV
-                            and _DEV_CHAIN and _DEV_CHAIN_ON and _EAGER_GRAPHS_DRAFT and _side_ok
-                            and globals().get("_DEV_CHAIN_OBJ") is not None
+                            and _DEV_CHAIN and _DEV_CHAIN_ON and _EAGER_GRAPHS_DRAFT
                             and os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1") == "-1"
                             and os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") != "1"
-                            and not os.environ.get("DSV41_E2E_DUMPS")):
+                            and not os.environ.get("DSV41_E2E_DUMPS"))
+                    _fst = _HFR["st"] if (_fp and _HFR["env_ok"]) else None
+                    if _fst is not None:
+                        # DSV41_FAST_POST_REPLAY steady path: cached views/graphs/flags, minimal
+                        # Python between the verify synchronize and the post graph launch.
+                        _a_f, _hpost, _hvd, _hgraphs, _hpn, _hvd_len, _hpinpre, _hmain, _hhfl = _fst
+                        _t_p1 = time.perf_counter() if _HD_ON else None
+                        _hkn = int(_ADAPT["t_cur"]) - 1
+                        _hnd = _hvd_len if _hvd_len < _hkn else _hkn
+                        _hk = 0
+                        while _hk < _hnd and _a_f[_hk] == _hvd[_hk]:
+                            _hk += 1
+                        _hg = _hgraphs.get(_hk + 1)
+                        if _hg is not None:
+                            _hpost.precomputed = _DEV_CHAIN_ON
+                            _hpn[0] = _P
+                            _hpn[1] = _hk
+                            if _hpinpre:
+                                _hpost._pin_copy_host()
+                            if not (_hhfl is not None and _hhfl.graph_launch(_hg, _hmain)):
+                                _hg.replay()
+                                if _hhfl is not None:
+                                    _hhfl.mark_warm(_hg)
+                            if _HD_ON:
+                                _hd_add("p1_replay", _t_p1)
+                            _hout = _a_f.tolist()
+                            globals()["_EAGER3_PRE_VD"] = _hvd.tolist()
+                            globals()["_EAGER3_POST_K"] = _hk
+                            return _hout
+                    if ((_HFR["env_ok"] if _fp else
+                         (_POST_HOT_LAUNCH and _EAGER3["on"] and not _EAGER3["audit"]
+                          and _SPEC_EARLY_DRAFT and not _HEAD_IN_POST["on"] and not _POSTN_DEV
+                          and _DEV_CHAIN and _DEV_CHAIN_ON and _EAGER_GRAPHS_DRAFT and _side_ok
+                          and globals().get("_DEV_CHAIN_OBJ") is not None
+                          and os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1") == "-1"
+                          and os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") != "1"
+                          and not os.environ.get("DSV41_E2E_DUMPS")))):
+                        _t_p1 = time.perf_counter() if _HD_ON else None
                         _hc = globals().get("_POST_SIDE_CHAIN")
                         if _hc is None:
                             _hc = _get_device_chain(globals().get("_VERIFY_PREP_GRAPH"))
@@ -7073,7 +7331,22 @@ if _GEN_N > 0:
                                 _hpost._ts_done = True
                             if getattr(_hpost, "_pin_precopy", False):
                                 _hpost._pin_copy_host()
-                            _hg.replay()
+                            _t_p1r = time.perf_counter() if _HD_ON else None
+                            if _fp:
+                                if _HFR["main_ptr"] is None:
+                                    _HFR["main_ptr"] = int(torch.cuda.current_stream(dev).cuda_stream)
+                                if not (_HFL_FAST is not None and _HFL_FAST.graph_launch(_hg, _HFR["main_ptr"])):
+                                    _hg.replay()
+                                    if _HFL_FAST is not None:
+                                        _HFL_FAST.mark_warm(_hg)
+                            else:
+                                _hg.replay()
+                            if _HD_ON:
+                                _hd_add("p1_replay", _t_p1r)
+                            if _fp:
+                                _HFR["st"] = (_a, _hpost, _hvd, _hpost.graphs, _hpn,
+                                              int(_hvd.shape[0]), bool(_hpost._pin_precopy),
+                                              _HFR["main_ptr"], _HFL_FAST)
                             # Snapshot the host views now that the post graph is queued: the early
                             # draft launch later overwrites pin_dt and the argmax buffer.
                             _hout = _a.tolist()
@@ -7450,6 +7723,9 @@ if _GEN_N > 0:
                 _HP_CACHE["n"] = _spec_eg.layout.max_ngram_size - 1
             assert _HP_CACHE["on"]
             _tail_n = _HP_CACHE["n"]
+            if (_HOST_LOOP_TRIM and _emitted_of is None and _tail_n and _tail_n > 0
+                    and len(_emitted) - 1 >= _tail_n):
+                return _emitted[-_tail_n - 1:-1]
             _k, _prefix = _tail_n, []
             _em = _emitted if _emitted_of is None else _emitted_of
             if _k and len(_em) > 1:
@@ -7470,6 +7746,14 @@ if _GEN_N > 0:
             if _tn is None:
                 _hash_prefix_list()
                 _tn = _HP_CACHE["n"]
+            if ((_FAST_EARLY_DRAFT or _HOST_LOOP_TRIM) and _tn is not None and _tn > 0
+                    and type(_out) is list):
+                _k = int(_k)
+                _ne = len(_emitted)
+                if _ne + _k >= _tn:
+                    if _k >= _tn:
+                        return _out[_k - _tn:_k]
+                    return _emitted[_ne - (_tn - _k):] + _out[:_k]
             _suf = list(_emitted[-(_tn + 1):]) + [int(v) for v in _out[:_k + 1]]
             return _hash_prefix_list(_suf)
 
@@ -7710,6 +7994,14 @@ if _GEN_N > 0:
 
         def _dev_hist_mirror(_P, _n):
             """Host list of processed positions; the rows live in the graph's ring."""
+            if _HOST_LOOP_TRIM:
+                while _DHIST and _DHIST[-1][0] >= _P:
+                    _DHIST.pop()
+                if _n > 0:
+                    _DHIST.extend([(_P + _i, None) for _i in range(_n)])
+                if len(_DHIST) > 256:
+                    del _DHIST[:len(_DHIST) - 256]
+                return
             while _DHIST and _DHIST[-1][0] >= _P:
                 _DHIST.pop()
             for _i in range(_n):
@@ -8120,20 +8412,54 @@ if _GEN_N > 0:
             def _stall_end(_s):
                 pass
 
+        _hl_on = _HOST_LOOP_TRIM
+        _hl_gc_on = False
+        _hl_branch_mode = 0
+        _hl_temp = 0.0
+        _hl_draft_on = False
+        _hl_draft_rank = False
+        _hl_dumps = False
+        _hl_sent = False
+        _hl_audit = False
+        _hl_topk = False
+        if _hl_on:
+            import gc as _gc_mod
+            _hl_gc_on = _gc_mod.isenabled()
+            if _hl_gc_on:
+                _gc_mod.disable()
+            _LOG_STATE["buf"] = []
+            if not _defer_trace_io:
+                _defer_trace_io = True
+            _hl_branch_mode = int(os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1"))
+            _hl_temp = float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0"))
+            _hl_draft_on = (os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals())
+            _hl_draft_rank = bool(os.environ.get("DSV41_SPEC_DRAFT_RANK"))
+            _hl_dumps = bool(os.environ.get("DSV41_E2E_DUMPS"))
+            _hl_sent = bool(os.environ.get("DSV41_E2E_SENT"))
+            _hl_audit = os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") == "1"
+            _hl_topk = bool(os.environ.get("DSV41_SPEC_LOGIT_AUDIT")
+                            or (_spec_ref_ids is not None and os.environ.get("DSV41_SPEC_DEFER_TOPK", "0") != "1"))
         try:
             for _s in range(_SPEC_N):
                 if _POST_TIMING["on"]:
                     _POST_TIMING["block"] = _s
                     _POST_TIMING["cur"] = {}
+                if _HD_ON:
+                    _HD["block"] = _s
+                    _HD["cur"] = {}
                 if _decode_prof is not None:
                     _decode_prof.begin_block(_s)
                 _stall_begin(_s)
+                _t_hl = time.perf_counter() if _HD_ON else None
                 _P = _p0 + 1                                      # the block's first row position
                 if _DEV_CHAIN:
                     _DEV_INPUT.update(anchor=int(_emitted[-1]), prefix=_hash_prefix_list())
+                if _HD_ON:
+                    _hd_add("loop_pre", _t_hl)
                 _off = _P - 27991                                 # _GOLD[_off] = the token at _P + 1
                 _draft = [_GOLD[_off + j] if 0 <= _off + j < len(_GOLD) else _tok0 for j in range(_BLK)]
-                if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
+                if (_hl_draft_on if _hl_on else
+                        (os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals())):
                     # (13.ar.295) THE DSPARK DRAFT: the draft forward over the anchor repeated (the MTP-style query), then
                     # the Markov walk -- logits_j = base_j + markov_w2(markov_w1[prev]) -- greedily, the reference's
                     # VanillaMarkov step (13.ar.294/295 findings). The prefix KV rings are still empty, so the drafts are
@@ -8207,7 +8533,14 @@ if _GEN_N > 0:
                 _slog_dbg = globals().pop("_STEP_LOGITS", None)
                 _t0 = time.perf_counter()
                 # Six semantic verify rows: outstanding bonus at P plus gamma=5 proposals.
-                _bt = ([_emitted[-1]] + list(_draft) + [list(_draft)[-1]] * _NB)[:_NB]
+                if _HOST_LOOP_TRIM:
+                    _dl = len(_draft)
+                    if _dl >= _NB - 1:
+                        _bt = [_emitted[-1]] + _draft[:_NB - 1]
+                    else:
+                        _bt = [_emitted[-1]] + list(_draft) + [_draft[-1]] * (_NB - 1 - _dl)
+                else:
+                    _bt = ([_emitted[-1]] + list(_draft) + [list(_draft)[-1]] * _NB)[:_NB]
                 if _stock_teacher_blocks is not None:
                     _sb = _stock_teacher_blocks[_s]
                     assert _P == int(_sb["anchor_pos"])
@@ -8253,7 +8586,8 @@ if _GEN_N > 0:
                         with open(os.path.join(a.out,"stock_teacher_blocks.json"),"w") as _tf:json.dump(_stock_teacher_trace,_tf,indent=2)
                         log("[stock-teacher] stockblock=%d P=%d drafts_equal=%s local_k=%d stock_k=%d target_matches=%d/%d" % (_sb["block"],_P,_teacher_rec["candidates_equal"],_teacher_k,_sb["correct_drafts"],sum(x["equal"] for x in _teacher_rec["teacher_target_steps"]),len(_teacher_rec["teacher_target_steps"])))
                     continue
-                _branch_mode = int(os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1"))
+                _branch_mode = (_hl_branch_mode if _hl_on
+                                else int(os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1")))
                 _snapshot_branch = _branch_mode == _s or _branch_mode in (-2, -3)
                 _audit_branch = _snapshot_branch
                 if _snapshot_branch:
@@ -8313,8 +8647,18 @@ if _GEN_N > 0:
                     # the device; rebuild the host copy with the same rule so the
                     # same-state serial audit, the trace and the emitted list see
                     # the tokens that were actually verified.
-                    _bt = ([_emitted[-1]] + list(_draft) + [list(_draft)[-1]] * _NB)[:_NB]
-                    globals()["_STEP_LOGITS"] = [_DEV_CHAIN_OBJ.pre.slog[_j] for _j in range(_NB - 1)]
+                    if _HOST_LOOP_TRIM:
+                        _dl = len(_draft)
+                        if _dl >= _NB - 1:
+                            _bt = [_emitted[-1]] + _draft[:_NB - 1]
+                        else:
+                            _bt = [_emitted[-1]] + list(_draft) + [_draft[-1]] * (_NB - 1 - _dl)
+                    else:
+                        _bt = ([_emitted[-1]] + list(_draft) + [list(_draft)[-1]] * _NB)[:_NB]
+                    if (not _HOST_LOOP_TRIM) or _hl_topk or _hl_temp > 0 or _hl_draft_rank:
+                        globals()["_STEP_LOGITS"] = [_DEV_CHAIN_OBJ.pre.slog[_j] for _j in range(_NB - 1)]
+                    else:
+                        globals().pop("_STEP_LOGITS", None)
                     if RANK == 0:
                         log("[draft] block %d markov drafts at %d: %s (device chain)" % (_s, _P, _draft))
                 if _branch_mode == -2:
@@ -8506,7 +8850,7 @@ if _GEN_N > 0:
                     torch.cuda.synchronize(dev)
                     dist.barrier(GROUP)
 
-                if os.environ.get("DSV41_SPEC_DRAFT_RANK") and globals().get("_DRAFT_SLOG"):
+                if (_hl_draft_rank if _hl_on else os.environ.get("DSV41_SPEC_DRAFT_RANK")) and globals().get("_DRAFT_SLOG"):
                     # (13.ar.558) diagnostic: where the target's token stands in the draft's own logits, per position
                     _sl_all = globals()["_DRAFT_SLOG"]
                     _rk = [int((_sl.float() > _sl[int(_out[j])]).sum().item()) for j, _sl in enumerate(_sl_all)]
@@ -8518,13 +8862,15 @@ if _GEN_N > 0:
                     _eager3_launched = True
                     _eager3_post_verify(_P, _out, _draft, _DEV_CHAIN_ON and _branch_mode == -1)
                 _row_topk = []
-                if (os.environ.get("DSV41_SPEC_LOGIT_AUDIT") or _spec_ref_ids is not None and
-                        os.environ.get("DSV41_SPEC_DEFER_TOPK", "0") != "1"):
+                if (_hl_topk if _hl_on else
+                        (os.environ.get("DSV41_SPEC_LOGIT_AUDIT") or _spec_ref_ids is not None and
+                         os.environ.get("DSV41_SPEC_DEFER_TOPK", "0") != "1")):
                     for _r in range(_NB):
                         _values, _indices = torch.topk(_GEN_LOGITS[_r].float(), 8)
                         _row_topk.append(list(zip(_indices.cpu().tolist(), _values.cpu().tolist())))
                 _k = 0
-                _TEMP = float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0"))
+                _t_hl = time.perf_counter() if _HD_ON else None
+                _TEMP = _hl_temp if _hl_on else float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0"))
                 if _TEMP > 0 and _slog_dbg is not None:
                     # (13.ar.297) THE CHAIN REJECTION SAMPLING (the reference s AcceptSampling): accept draft j with
                     # probability min(1, p_target(t_j)/p_draft(t_j)); on the first rejection, the replacement comes from
@@ -8548,8 +8894,10 @@ if _GEN_N > 0:
                     while _k < _kn and _out[_k] == _draft[_k]:
                         _k += 1
                     _bonus = _out[_k]
+                if _HD_ON:
+                    _hd_add("loop_accept", _t_hl)
                 _t1 = time.perf_counter()
-                if os.environ.get("DSV41_E2E_DUMPS"):
+                if (_hl_dumps if _hl_on else os.environ.get("DSV41_E2E_DUMPS")):
                     _db = os.path.join(a.out, "spec")
                     os.makedirs(_db, exist_ok=True)
                     for _t in range(_NB):
@@ -8562,11 +8910,13 @@ if _GEN_N > 0:
                             if _t2 is not None:
                                 np.save(os.path.join(_db, "b%d_L%d_%s.npy" % (_s, _L2, _nm)),
                                         _t2.view(torch.uint8).cpu().numpy())
+                _t_hl = time.perf_counter() if _HD_ON else None
                 if _DEV_CHAIN:
                     _chain = _get_device_chain(globals()["_VERIFY_PREP_GRAPH"])
                     # After a same-state serial audit the verify graph's tail is stale.
                     _chain.post.precomputed = _DEV_CHAIN_ON and _branch_mode == -1
-                    _audit = os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") == "1" and _s < 12
+                    _audit = ((_hl_audit and _s < 12) if _hl_on
+                              else (os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") == "1" and _s < 12))
                     if _audit:
                         _commit(_P, _k)
                         _draft_prefix_kv(_P, list(range(_k + 1)))
@@ -8593,21 +8943,32 @@ if _GEN_N > 0:
                             log("[device-chain] block %d rows %d post-verify audit bit-equal" % (_s, _k + 1))
                 else:
                     _commit(_P, _k)
-                    if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
+                    if (_hl_draft_on if _hl_on else
+                        (os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals())):
                         _draft_prefix_kv(_P, list(range(_k + 1)))
+                if _HD_ON:
+                    _hd_add("loop_dev", _t_hl)
                 _t2 = time.perf_counter()
                 _PERF.append((_t1 - _t0, _t2 - _t1))
-                if RANK == 0 and os.environ.get("DSV41_E2E_SENT"):
+                if RANK == 0 and (_hl_sent if _hl_on else os.environ.get("DSV41_E2E_SENT")):
                     _mq = attn[2].w["cmp_state"]
                     print("[sent] post-block copy means:", [round(float(_mq[c].abs().mean()), 4) for c in range(8)])
+                _t_hl = time.perf_counter() if _HD_ON else None
                 if RANK == 0:
                     log("[spec] block %d at pos %d: accepted %d/%d, emitted %s, next %d (launch %.1f ms, commit %.1f ms)"
                         % (_s, _P, _k, len(_draft), _draft[:_k], _bonus, 1e3 * (_t1 - _t0), 1e3 * (_t2 - _t1)))
                 _emitted.extend(_draft[:_k])
                 _emitted.append(_bonus)
-                _block_trace.append(dict(block=_s, anchor_pos=_P, anchor_token=int(_bt[0]), draft_tokens=list(_draft),
-                                         target_predict=list(_out), target_topk=_row_topk,
-                                         correct_drafts=_k, bonus_token=_bonus, accept_len=_k+1))
+                if _HOST_LOOP_TRIM:
+                    _block_trace.append(dict(block=_s, anchor_pos=_P, anchor_token=int(_bt[0]), draft_tokens=_draft,
+                                             target_predict=_out, target_topk=_row_topk,
+                                             correct_drafts=_k, bonus_token=_bonus, accept_len=_k+1))
+                else:
+                    _block_trace.append(dict(block=_s, anchor_pos=_P, anchor_token=int(_bt[0]), draft_tokens=list(_draft),
+                                             target_predict=list(_out), target_topk=_row_topk,
+                                             correct_drafts=_k, bonus_token=_bonus, accept_len=_k+1))
+                if _HD_ON:
+                    _hd_add("loop_log", _t_hl)
                 if RANK == 0 and not _defer_trace_io:
                     _flush_spec_trace()
                 if _spec_ref_ids is not None:
@@ -8636,13 +8997,32 @@ if _GEN_N > 0:
                             f"expected={_expected_prefix[_mismatch:_mismatch+1]}, topk={_bad_topk}")
                 _p0 = _P + _k                                     # the last consumed position
                 _pt_flush()
+                if _HD_ON:
+                    _hd_flush()
                 _stall_end(_s)
                 if _decode_prof is not None:
                     _decode_prof.end_block(_k + 1)
         finally:
+            if _hl_on:
+                _b = _LOG_STATE["buf"]
+                _LOG_STATE["buf"] = None
+                if _b:
+                    sys.stdout.write("".join(_b))
+                    try:
+                        sys.stdout.flush()
+                    except Exception:
+                        pass
+                if _hl_gc_on:
+                    try:
+                        _gc_mod.enable()
+                    except Exception:
+                        pass
             if _POST_TIMING["on"] and _POST_TIMING["cur"]:
                 _pt_flush()
+            if _HD_ON and _HD["cur"]:
+                _hd_flush()
             _pt_summary()
+            _hd_summary()
             if _decode_prof is not None:
                 _decode_prof.finish(completed=False)
             if _stall_on:

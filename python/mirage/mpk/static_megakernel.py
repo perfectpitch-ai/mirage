@@ -2962,7 +2962,10 @@ class StaticMegakernel(PersistentKernel):
         self._add_node("gather_f32", (parts, T, 1), block_dim, [input, am, output, ids],
                        [(-1, -1, -1), (1, 0, -1), (1, 0, -1), (-1, 0, -1)], [N, 1],
                        buf_slots=[self._tensor_slot(output), self._tensor_slot(ids)], counters=T,
-                       out_buffer=lambda n: (T * parts * 8, -1, False))
+                       # (head-refine/argmax) reset >= 0 + by_reader 0 makes this parts buffer kernel-owned
+                       # under STATIC_NO_START_BARRIER (host.cuh build_bufs), so it is not a dumped graph
+                       # tensor ("logits_am"): the 8425-file dump gate is unchanged.
+                       out_buffer=lambda n: (T * parts * 8, 0, False))
 
     def head_fp8_refine_nodes(self, x: DTensor, sent: DTensor, logits: DTensor, head_w: DTensor, k: int = 4):
         """(head-refine26, default off, DSV41_HEAD_FP8_REFINE=1) the exact bf16 top-K refine of an FP8 LM head.

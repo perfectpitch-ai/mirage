@@ -908,6 +908,11 @@ class StaticAttn(MhcMixin):
             # GPU's sum before its wait for the sums (tasks/hc_post_combine.cuh HCP_EPI_EARLY; the same
             # multiply and add operations in the same order, only earlier)
             flags.append("-DHCP_EPI_EARLY=1")
+        if os.environ.get("DSV41_HC_SSQ_PRE_GATHER", "0") not in ("", "0"):
+            # (DSV41_HC_SSQ_PRE_GATHER) hc_coef: the residual sum of squares runs before the
+            # TP-sharded hc_mix exchange gather (tasks/hc_coef.cuh HC_SSQ_PRE_GATHER: the same
+            # operations in the same order, only earlier, hidden in the gather's peer wait)
+            flags.append("-DHC_SSQ_PRE_GATHER=1")
         if self.draft_full_context:
             flags.append("-DDSV41_DRAFT_FULL_CONTEXT=1")
             # DSV41_DRAFT_KV_PLANE=1: draft-only 512+16 plane window-cache layout (config.cuh KVP_PLANE_*;
@@ -1410,6 +1415,7 @@ class StaticMoE(MhcMixin):
         # (impl13-headsplit) target head only: the draft stages' mtp.2 head (name_prefix) stays in its MoE kernel
         head_split = bool(head and _L39_HEAD_KERNEL and name_prefix is None)
         head_hw = None
+        _refine_ids_hd = False
         if head_split:
             _why = None
             if int(T) != 6 or int(tp) != 8:
@@ -1418,8 +1424,6 @@ class StaticMoE(MhcMixin):
                 _why = "needs mHC + norm_next"
             elif XFLAG:
                 _why = "not with DSV41_X_FLAG"
-            elif os.environ.get("DSV41_HEAD_ARGMAX", "0") not in ("", "0"):
-                _why = "not with DSV41_HEAD_ARGMAX (untested head-gather ids path)"
             elif (os.environ.get("DSV41_ADAPT_VERIFY", "0") not in ("", "0")
                   and os.environ.get("DSV41_ADAPT_RUNTIME_ROWS", "0") != "1"):
                 _why = "needs DSV41_ADAPT_RUNTIME_ROWS=1 with DSV41_ADAPT_VERIFY (single T=6 verify graph)"
@@ -1456,7 +1460,17 @@ class StaticMoE(MhcMixin):
             # (head-refine26) DSV41_HEAD_FP8_REFINE=1: the TARGET head's exact top-K bf16 refine (not the draft stages)
             _fref = (os.environ.get("DSV41_HEAD_FP8_REFINE", "0") not in ("", "0")
                      if not (name_prefix or "").startswith("mtp.") else False)
-            hw = head_demo.head_tensors(read, tp, rank, dev, sw, fp8=_dfp8, refine=_fref)
+            # (head-refine argmax) DSV41_HEAD_ARGMAX=1 on the target head: with HEAD_FP8_REFINE=1 the refine reduce
+            # node already writes each token's exact winner id (head_refine_ids); e2e_decode's verify tail only copies
+            # those T ids instead of running _qv_argmax_part/_reduce.  Without refine the gather_f32 fused argmax
+            # (head_ids in w) remains the path.  Draft heads (name_prefix mtp.*) never allocate head_ids.
+            _target_hd = name_prefix is None
+            _harg_env = os.environ.get("DSV41_HEAD_ARGMAX", "0") not in ("", "0")
+            _refine_hd = bool(_target_hd and _harg_env and _fref and os.environ.get("DSV41_HEAD_FP8", "0") not in ("", "0"))
+            hw = head_demo.head_tensors(read, tp, rank, dev, sw, fp8=_dfp8, refine=_fref,
+                                        argmax=bool(_target_hd and _harg_env and not _refine_hd))
+            _refine_ids_hd = _refine_hd
+            self._refine_ids_hd = bool(_refine_hd)
             if head_split:
                 if "head_w_q" not in hw or "head_w_scales" not in hw:
                     raise ValueError("DSV41_L39_HEAD_KERNEL requires the mxfp8 head (DSV41_HEAD_FP8=1)")
@@ -1611,6 +1625,11 @@ class StaticMoE(MhcMixin):
             # GPU's sum before its wait for the sums (tasks/hc_post_combine.cuh HCP_EPI_EARLY; the same
             # multiply and add operations in the same order, only earlier)
             flags.append("-DHCP_EPI_EARLY=1")
+        if os.environ.get("DSV41_HC_SSQ_PRE_GATHER", "0") not in ("", "0"):
+            # (DSV41_HC_SSQ_PRE_GATHER) hc_coef: the residual sum of squares runs before the
+            # TP-sharded hc_mix exchange gather (tasks/hc_coef.cuh HC_SSQ_PRE_GATHER: the same
+            # operations in the same order, only earlier, hidden in the gather's peer wait)
+            flags.append("-DHC_SSQ_PRE_GATHER=1")
         if PROF_SHARE:
             flags.append("-DSTATIC_STAMP_REBIND")
         if XFLAG:
@@ -1636,6 +1655,14 @@ class StaticMoE(MhcMixin):
                                                                    x_flag=XFLAG, x_flag_prefill=XFLAG_PREFILL,
                                                                    runtime_rows=(rows_tensor is not None),
                                                                    **rk)   # (bufs: as StaticAttn)
+        if _refine_ids_hd and not head_split:
+            if os.environ.get("DSV41_ADAPT_RUNTIME_ROWS", "0") not in ("", "0"):
+                raise ValueError("DSV41_HEAD_ARGMAX refine ids: needs DSV41_L39_HEAD_KERNEL=1 with "
+                                 "DSV41_ADAPT_RUNTIME_ROWS=1 (shared head kernel)")
+            _rb = (self.bufs[0] or {}).get("head_refine_ids") if self.bufs else None
+            if _rb is None or _rb.numel() != int(T) * 4:
+                raise ValueError("DSV41_HEAD_ARGMAX refine ids: no head_refine_ids buffer")
+            w["head_ids"] = _rb.view(torch.int32).reshape(-1)
         _xq_link(self, "moe", _xq_from, w)
         if _moe_mb_old is None:
             os.environ.pop("DSV41_STATIC_MIN_BLOCKS", None)
@@ -1700,6 +1727,34 @@ class StaticMoE(MhcMixin):
                     os.environ.pop("STATIC_RING_STAGES_T16", None)
                 else:
                     os.environ["STATIC_RING_STAGES_T16"] = old_ring
+            self.head_ids_mapped = False
+            if _refine_ids_hd:
+                _rb = (hbufs[0] or {}).get("head_refine_ids") if hbufs else None
+                if _rb is None or _rb.numel() != int(T) * 4:
+                    raise ValueError("DSV41_HEAD_ARGMAX refine ids: no head_refine_ids buffer")
+                _hid_t = _rb.view(torch.int32).reshape(-1)   # the refine reduce's exact greedy ids (device)
+                # DSV41_HEAD_ARGMAX_MAPPED (default 1, needs DSV41_DIRECT_ARGMAX=1 and not DSV41_POSTN_DEV):
+                # rebind the head kernel's head_refine_ids out buffer (reset -1, single allocation, par_bytes 0)
+                # to a mapped-pinned host allocation, so the refine reduce's store lands straight in host memory
+                # and the verify tail needs neither _qv_argmax_part/_reduce nor a D2H copy memcpy node.  Same
+                # store, same value, same ordering (the host reads it after the verify stream synchronize).
+                if (os.environ.get("DSV41_HEAD_ARGMAX_MAPPED", "1") == "1"
+                        and os.environ.get("DSV41_DIRECT_ARGMAX", "0") == "1"
+                        and os.environ.get("DSV41_POSTN_DEV", "0") != "1"):
+                    try:
+                        from target_commit_gpu import alloc_mapped_pinned
+                        _hh, _hh_dev = alloc_mapped_pinned(T, torch.int32)
+                        if _hh is not None and _hh_dev:
+                            _hh.zero_()
+                            hsk.rebind("head_refine_ids", int(_hh_dev))
+                            _hid_t = _hh
+                            self.head_ids_mapped = True
+                    except Exception as _e:
+                        if rank == 0:
+                            print("[head-argmax] mapped-pinned ids unavailable (%r); using the D2H copy" % (_e,),
+                                  flush=True)
+                head_hw = dict(head_hw)
+                head_hw["head_ids"] = _hid_t
             self.head_kernel = _ExtraKernel(hsk, hr_w, hinfo, pdl, hbufs, hflags)
             if rank == 0:
                 print(f"[l39-head] L{layer}: standalone head kernel {out_h}/build/layer.cu "
@@ -1738,6 +1793,8 @@ class StaticMoE(MhcMixin):
         v.__dict__.update({k: val for k, val in self.__dict__.items() if k not in ("sk", "bufs", "info", "shared", "binds",
                                                                                   "variants", "steps")})
         v.steps, v.binds, v.live_rows = 0, {}, rows
+        if getattr(self, "_refine_ids_hd", False) and getattr(self, "head_kernel", None) is None:
+            raise ValueError("DSV41_HEAD_ARGMAX refine ids: rows variants need DSV41_L39_HEAD_KERNEL=1 (shared head kernel)")
         rk = dict(num_gpus=self.build_kw["num_gpus"], rank=self.build_kw["rank"], exchange_pool=exchange_pool) \
             if exchange_pool is not None else {}
         vw = {k: val for k, val in self.w.items()

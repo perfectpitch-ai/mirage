@@ -150,7 +150,6 @@ class DraftStageGraph:
             self.reset()
         _ev = self._ev_on
         if _ev and not hasattr(self, "_ev"):
-            import time
             self._ev = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True),
                         open("/tmp/draft_events_rank%s.jsonl" % os.environ.get("LOCAL_RANK", "0"), "a"))
         if _ev:

@@ -27,6 +27,15 @@ namespace static_mk {
 #ifndef HC_SSQ_BATCH
 #define HC_SSQ_BATCH 0
 #endif
+// (DSV41_HC_SSQ_PRE_GATHER, default off) with a TP-sharded hc_mix (SHARD != 0), run the
+// residual's sum of squares BEFORE the cross-rank exchange gather instead of after it:
+// the residual is a graph input (ready at the kernel's wait), while the gather spins on
+// the other ranks' hc_mix tasks. The same operations in the same order -> bit-identical;
+// only the sum of squares' latency moves into the gather wait. Not for an in-kernel
+// residual (RES_CNT >= 0): that path keeps the gather first (the residual is not ready).
+#ifndef HC_SSQ_PRE_GATHER
+#define HC_SSQ_PRE_GATHER 0
+#endif
 
 #ifndef HC_STAMP0
 #define HC_STAMP0 0
@@ -54,9 +63,42 @@ namespace static_mk {
 #endif
 #endif
 
+// (struct-tpshard) TP shard of the hc_mix gemm_tile: its grid y (KS K parts) is split over the GPUs (rank r owns
+// parts [KS*r/GPUS, KS*(r+1)/GPUS)); every task still computes the unchanged partial of its part into the local
+// buffer [KS][T][MIXN] fp32 AND multicasts its [T][MIXN] tile into the exchange buffer [KS][T][MIXN] fp32
+// (EXOFF, 0xFF-filled per generation set; gemm_tile.cuh's exchange epilogue). hc_coef task t polls all KS parts
+// of token t from this GPU's exchange copy and mirrors them into the local buffer; every GPU's local copy then
+// holds the baseline full buffer bit for bit (the dump artifact stays at the same name/size), and hc_coef_task
+// runs unchanged. The producer's local buffer stores are scalar 4-B writes, but the exchange is written by whole
+// 16-B multicast stores; valid16w checks every 4-B word for safety.
+template <int KS, int MIXN, size_t EXOFF>
+__device__ __forceinline__ void hc_mix_tp_gather(G const &g, float *mix, int t) {
+  static_assert(GPUS > 1 && MIXN % 4 == 0 && MIXN > 0, "hc_mix_tp_gather: GPUS > 1, whole 16-B vectors");
+  constexpr int VECS = MIXN / 4;             // 16-B vectors per (part, token) row
+  constexpr size_t ROW_BYTES = (size_t)MIXN * 4;
+  unsigned char *const ex = g.rv + EXOFF + rg_set();
+  int const nall = KS * VECS;
+  for (int i = threadIdx.x; i < nall; i += 256) {
+    int const pp = i / VECS, v = i % VECS;
+    size_t const off = ((size_t)pp * T + t) * ROW_BYTES + (size_t)v * 16;
+    uint4 u = ld16_poll(ex + off);
+    int poll_spin = 0;
+    (void)poll_spin;
+    while (!valid16w(u)) {
+      u = ld16_poll(ex + off);
+      poll_pause_adaptive(poll_spin);
+    }
+    *reinterpret_cast<uint4 *>(reinterpret_cast<unsigned char *>(mix) + off) = u;
+  }
+  asm volatile("fence.acq_rel.gpu;" ::: "memory");
+  __syncthreads();
+}
+
+
 template <int KS, int HC, int H, int NMIX, int ITERS, int MIXN,
-          bool RES_LATE = false>
-__device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
+          bool RES_LATE = false, bool SHARD_PRE = false, size_t EXOFF = 0>
+__device__ HC_TASK_INLINE void hc_coef_task(G const &g,
+                                             float const *mix,
                                              __nv_bfloat16 const *res,
                                              float const *hc_small,
                                              float *coef,
@@ -70,6 +112,7 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
                                              float post_mult,
                                              char *scratch
                                              STAGE_STAMP_PARAM) {
+  (void)g; // used when HC_SSQ_PRE_GATHER moves the gather here
   HC_MARK(0)
   constexpr int CB = HC * HC; // comb lanes; pre: CB .. CB + HC - 1, post next
   static_assert(NMIX == CB + 2 * HC && NMIX + 1 <= HC_MIX_STRIDE &&
@@ -138,6 +181,14 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
   if constexpr (!RES_LATE) {
     ssq_early = res_ssq();
   }
+#if HC_SSQ_PRE_GATHER
+  // (DSV41_HC_SSQ_PRE_GATHER) the residual's sum of squares above overlaps the gather's
+  // wait for the peers' hc_mix parts: the residual is a graph input, so only the mixes
+  // need that exchange poll. Same gather, same local buffer, then the mix poll below.
+  if constexpr (SHARD_PRE) {
+    hc_mix_tp_gather<KS, MIXN, EXOFF>(g, const_cast<float *>(mix), t);
+  }
+#endif
   HC_MARK(1)
   // thread p = K part p / Q, float4 p % Q of the mixes: the row's bf16 part
   // of fn (rows 4 q ..) + the rest (rows NMIX + 4 q ..); the rows above NMIX
@@ -254,37 +305,6 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
 }
 
 
-// (struct-tpshard) TP shard of the hc_mix gemm_tile: its grid y (KS K parts) is split over the GPUs (rank r owns
-// parts [KS*r/GPUS, KS*(r+1)/GPUS)); every task still computes the unchanged partial of its part into the local
-// buffer [KS][T][MIXN] fp32 AND multicasts its [T][MIXN] tile into the exchange buffer [KS][T][MIXN] fp32
-// (EXOFF, 0xFF-filled per generation set; gemm_tile.cuh's exchange epilogue). hc_coef task t polls all KS parts
-// of token t from this GPU's exchange copy and mirrors them into the local buffer; every GPU's local copy then
-// holds the baseline full buffer bit for bit (the dump artifact stays at the same name/size), and hc_coef_task
-// runs unchanged. The producer's local buffer stores are scalar 4-B writes, but the exchange is written by whole
-// 16-B multicast stores; valid16w checks every 4-B word for safety.
-template <int KS, int MIXN, size_t EXOFF>
-__device__ __forceinline__ void hc_mix_tp_gather(G const &g, float *mix, int t) {
-  static_assert(GPUS > 1 && MIXN % 4 == 0 && MIXN > 0, "hc_mix_tp_gather: GPUS > 1, whole 16-B vectors");
-  constexpr int VECS = MIXN / 4;             // 16-B vectors per (part, token) row
-  constexpr size_t ROW_BYTES = (size_t)MIXN * 4;
-  unsigned char *const ex = g.rv + EXOFF + rg_set();
-  int const nall = KS * VECS;
-  for (int i = threadIdx.x; i < nall; i += 256) {
-    int const pp = i / VECS, v = i % VECS;
-    size_t const off = ((size_t)pp * T + t) * ROW_BYTES + (size_t)v * 16;
-    uint4 u = ld16_poll(ex + off);
-    int poll_spin = 0;
-    (void)poll_spin;
-    while (!valid16w(u)) {
-      u = ld16_poll(ex + off);
-      poll_pause_adaptive(poll_spin);
-    }
-    *reinterpret_cast<uint4 *>(reinterpret_cast<unsigned char *>(mix) + off) = u;
-  }
-  asm volatile("fence.acq_rel.gpu;" ::: "memory");
-  __syncthreads();
-}
-
 // hc_coef task (token x). MIX: the hc_mix node (its K parts MIX::x, params {HC,
 // H, NMIX}); PARAMS {rms eps, hc eps, post multiplier (fp32 bits), Sinkhorn
 // iterations}; BUF_SLOTS {hc_small (base [NMIX], scale [3] fp32), pre [T][HC]
@@ -328,13 +348,28 @@ __device__ __forceinline__ void run_hc_coef(
     h_post = buf_at<float>(g, slot_at<BUF_SLOTS, 3>());
     h_comb = buf_at<float>(g, slot_at<BUF_SLOTS, 4>());
   }
+  // (slot_or: a non-sharded hc_coef node has only slots 0..4; slot_at<..., 5> would fire the
+  // core.cuh "the node has fewer slots" static_assert for those builds)
+  constexpr int EXSLOT = slot_or<BUF_SLOTS, 5, -1>();
+  constexpr int EXSLOT_ = EXSLOT >= 0 ? EXSLOT : 0;
   if constexpr (SHARD != 0) {
-    constexpr int EXSLOT = slot_at<BUF_SLOTS, 5>();
     static_assert(SHARD == 1 && EXSLOT >= 0 && GPUS > 1 && MIX::y > 0 &&
                       exchange_bytes[EXSLOT] == (size_t)MIX::y * T * MIX::v[2] * 4 && MIX::v[2] % 4 == 0,
                   "hc_coef: a sharded hc_mix needs its exchange buffer [MIX::y][T][MIX::v[2]] fp32 in buf_slots[5]");
-    hc_mix_tp_gather<MIX::y, MIX::v[2], exchange_offset[EXSLOT]>(g, buf_at<float>(g, MIX::buf), tk.x);
   }
+#if HC_SSQ_PRE_GATHER
+  // (DSV41_HC_SSQ_PRE_GATHER) a graph-input residual (RES_CNT < 0) gathers inside
+  // hc_coef_task after its sum of squares; an in-kernel residual gathers here.
+  constexpr bool SHARD_PRE = SHARD != 0 && RES_CNT < 0;
+  if constexpr (SHARD != 0 && RES_CNT >= 0) {
+    hc_mix_tp_gather<MIX::y, MIX::v[2], exchange_offset[EXSLOT_]>(g, buf_at<float>(g, MIX::buf), tk.x);
+  }
+#else
+  constexpr bool SHARD_PRE = false;
+  if constexpr (SHARD != 0) {
+    hc_mix_tp_gather<MIX::y, MIX::v[2], exchange_offset[EXSLOT_]>(g, buf_at<float>(g, MIX::buf), tk.x);
+  }
+#endif
   if constexpr (RES_CNT >= 0) {
     if (threadIdx.x == 0) cnt_wait(cnt_now(g) + RES_CNT, param_or<PARAMS, 5, 1>());
     __syncthreads();
@@ -348,8 +383,8 @@ __device__ __forceinline__ void run_hc_coef(
   constexpr bool RES_LATE = false;
 #endif
   hc_coef_task<MIX::y, HC, K / HC, HC * HC + 2 * HC, PARAMS::v[3], MIX::v[2],
-               RES_LATE>(
-      buf_at<float const>(g, MIX::buf),
+               RES_LATE, SHARD_PRE, exchange_offset[EXSLOT_]>(
+      g, buf_at<float const>(g, MIX::buf),
       buf_at<__nv_bfloat16 const>(g, slot_at<BUF_SLOTS, 2>()),
       buf_at<float const>(g, slot_at<BUF_SLOTS, 0>()),
       buf_at<float>(g, SELF::buf),

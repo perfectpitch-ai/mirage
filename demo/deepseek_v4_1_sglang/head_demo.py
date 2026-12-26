@@ -51,17 +51,20 @@ def _mxfp8(w: torch.Tensor):
     return codes.contiguous(), w8_scale_chunks(s8.contiguous())
 
 
-def head_tensors(read, tp: int, rank: int, dev, shared: dict = None, fp8: bool = None, refine: bool = None) -> dict:
+def head_tensors(read, tp: int, rank: int, dev, shared: dict = None, fp8: bool = None, refine: bool = None,
+                 argmax: bool = None) -> dict:
     """GPU rank's tensors: its vocab rows of head.weight (bf16, zero rows to whole 128-row blocks), x and the logits. shared
     (11-21: a layer of another T): its head_w and logits' width instead of reading head.weight. fp8 (DSV41_DRAFT_HEAD_FP8):
     None = the module's HEAD_FP8 (DSV41_HEAD_FP8, target head); True/False = this call only (draft mtp.2 head). refine
     (DSV41_HEAD_FP8_REFINE): None = the module's HEAD_FP8_REFINE; True = keep the bf16 head_w logical row-major and set
     head_refine_k so moe_demo.head_nodes adds the exact top-K refine nodes (requires use_fp8, one GPU's vocab < 16384, no
-    HEAD_ARGMAX)."""
+    gather HEAD_ARGMAX). argmax: None = the module's ARGMAX; True = also allocate head_ids for gather_f32's fused argmax
+    (target head only); False = no head_ids (draft heads and the refine-id path)."""
     use_fp8 = HEAD_FP8 if fp8 is None else bool(fp8)
     refine = (HEAD_FP8_REFINE if refine is None else bool(refine)) and use_fp8 and shared is None
+    use_am = ARGMAX if argmax is None else bool(argmax)
     if refine:
-        assert not ARGMAX, "DSV41_HEAD_FP8_REFINE requires DSV41_HEAD_ARGMAX=0"
+        assert not use_am, "DSV41_HEAD_FP8_REFINE requires the gather argmax off"
         assert 1 <= HEAD_REFINE_K <= 63, "DSV41_HEAD_REFINE_K must be in 1 .. 63"
     if shared is not None:
         hw, n = shared["head_w"], shared["logits"].shape[1]
@@ -99,7 +102,7 @@ def head_tensors(read, tp: int, rank: int, dev, shared: dict = None, fp8: bool =
             hw.shape[0] % 128 == 0 and hw.shape[1] % 128 == 0:
         from mirage.mpk.static_megakernel import tm_bf16_pack
         w["head_w"] = tm_bf16_pack(hw)
-    if ARGMAX:
+    if use_am:
         w["head_ids"] = torch.zeros(T, dtype=torch.int32, device=dev)
     return w
 
