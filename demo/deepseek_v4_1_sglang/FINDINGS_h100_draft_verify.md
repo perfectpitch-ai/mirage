@@ -1542,3 +1542,7 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - impl-persistent-pair delivered Python-only L3 attn+MoE persistent pair patches (DSV41_PERSISTENT_PAIR_LAYER=3, default off) but not GPU-tested: H100 smem forces SA_V4_STAGE=0; spill risk (original FUSE opt293 +2.1ms); single-pair upper bound 0-2.5us; only 40-pair expansion ~60-100us (still short of 1000).
 - Draft skew analysis (draft-skew agent): stage0 rank skew 28.6us median; stage MoE near roofline; no easy draft lever. Adaptive oracle max +5.6 tok/s; attention/MoE per-layer roofline unchanged.
 - Remote tracked tree clean at e4bafac; best remains opt563c: 954.41 tok/s, 4.56 ms, 354 emitted tokens md5 3b6bf73ef631ee7baffbe48d536d6ae7, acc 269.
+
+### Round 78 addendum: opt609 early-draft host fast without POST_TIMING
+
+- opt609 (same fixed early-draft host patch: DSV41_FAST_EARLY_DRAFT=1 DSV41_FAST_POST_REPLAY=1 DSV41_HOST_LOOP_TRIM=1, no POST_TIMING, cache r358): golden exact 354/md5 3b6bf73e..., acc 269; profile 954.53, median host_wall 4.673ms, steady mean 4.584ms vs baseline 4.674/4.587 -> tie within noise; rare host stalls inflate launch mean to 5.07ms. Rejected/reverted; early_draft host reduction is hidden under GPU tail. Remote tracked tree clean at b862197; best remains opt563c 954.41 tok/s.
