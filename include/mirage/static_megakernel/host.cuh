@@ -403,6 +403,26 @@ static void map_sf128(CUtensorMap *m, void *base, uint64_t nchunks, uint32_t bc 
                                 l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_NONE),
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
+// (DSV41_W13_SCALE_HALF) compact half scale chunks of 256 B: [nchunks][2 rows
+// x 128 B]; box = bc chunks (each chunk 128 B x 2 = 256 B, stride 256 B).
+static void
+    map_sf_half(CUtensorMap *m, void *base, uint64_t nchunks, uint32_t bc = 1) {
+  cuuint64_t gd[3] = {128, 2, nchunks};
+  cuuint64_t gs[2] = {128, 256};
+  cuuint32_t bd[3] = {128, 2, bc}, es[3] = {1, 1, 1};
+  MKS_CU(cuTensorMapEncodeTiled(m,
+                                CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                3,
+                                base,
+                                gd,
+                                gs,
+                                bd,
+                                es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_NONE,
+                                l2_promo_sel(CU_TENSOR_MAP_L2_PROMOTION_NONE),
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
 // scale chunks of 512 B; box = bc chunks
 static void
     map_sf(CUtensorMap *m, void *base, uint64_t nchunks, uint32_t bc = 1) {
@@ -825,6 +845,8 @@ static void build_map(Maps &maps,
     map_sf(&maps.m[i], p, u(2), (uint32_t)u(3));
   } else if (kind == "sf16" && m.size() == 4) {
     map_sf16(&maps.m[i], p, u(2), (uint32_t)u(3));
+  } else if (kind == "sfh" && m.size() == 4) {
+    map_sf_half(&maps.m[i], p, u(2), (uint32_t)u(3));
   } else if (kind == "sf128" && m.size() == 4) {
     map_sf128(&maps.m[i], p, u(2), (uint32_t)u(3));
   } else if (kind == "act8" && m.size() == 4) {

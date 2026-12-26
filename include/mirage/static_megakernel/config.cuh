@@ -244,3 +244,12 @@ static_assert(PDL_TRIGGER >= 0 && PDL_TRIGGER <= 2,
 #endif
 
 } // namespace static_mk
+
+// (DSV41_W13_SCALE_HALF) W13 split32 half-scale chunks: weights.py stores each
+// 64-feature physical W13 item's 512-B scale chunk as its two 256-B 32-feature
+// halves ([E][MT][2][KT][256]: 32 rows x {gate,up} 4-B words = 8 B a row), and
+// runtime.cuh's loader/issuer read only the half a split item needs (TMA box
+// 256 B instead of 512 B per atom). Default 0: the original 512-B chunks.
+#ifndef W13_SCALE_HALF
+#define W13_SCALE_HALF 0
+#endif

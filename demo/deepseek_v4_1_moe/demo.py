@@ -485,6 +485,11 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
             raise ValueError("DSV41_HOP_MOE_TRIM requires -DDSV41_SWIGLU_I_TRUE=<true I>")
         mpk.hop_trim, mpk.hop_i_true = True, _itr
         mpk.max_maps = max(getattr(mpk, "max_maps", 32), 40)   # +3 trim maps; head/draft layers were at 31-32
+    # (DSV41_W13_SCALE_HALF=1) weights.py packed the W13 scale chunks as 256-B half chunks
+    if "-DW13_SCALE_HALF=1" in (extra_flags or []) or "-DW13_SCALE_HALF" in (extra_flags or []):
+        if not getattr(mpk, "hop_trim", False):
+            raise ValueError("W13_SCALE_HALF requires HOP_MOE_TRIM=1")
+        mpk.w13_scale_half = True
     split = os.environ.get("DSV41_MEGA_HOP_B_SPLIT", "0") == "1"
     projection_slots = os.environ.get("DSV41_MEGA_PROJECTION_SLOTS", "0") == "1"
     if split and (not projection_slots or gpus != 8 or T != 1 or profile

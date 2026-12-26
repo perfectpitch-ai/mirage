@@ -1323,7 +1323,12 @@ __device__ __forceinline__ void hop_mx_gemm_trim(float (&acc)[MT][4],
 // LAYOUT 1 (W2): piece bytes [kk=4][m=8][half_row=2][lane=32][half_pair=2][byte=2];
 //   waddr includes mh * 1024; kk stride 2048, m stride 256.
 // Same MMA / fmaf order and same scale addresses as hop_mx_gemm_trim.
-template <int MT, int KK_END, uint32_t M_MASK, int LAYOUT>
+// SA_HALF (DSV41_W13_SCALE_HALF): the compact 256-B half scale chunk of a
+// split32 W13 item: 32 rows x 8 B (gate word at +0, up word at +4), 8 B a row;
+// the caller passes sfa_chunk + 4 * mh. Only the 0..31 rows (MT tiles 0,1)
+// are live for a split item; the m = 2,3 reads are masked and wrap inside the
+// 256-B chunk (r & 31, no r >> 5 term), so their values are never used.
+template <int MT, int KK_END, uint32_t M_MASK, int LAYOUT, bool SA_HALF = false>
 __device__ __forceinline__ void hop_mx_gemm_v2(float (&acc)[MT][4], uint32_t waddr,
                                                uint32_t sfa_chunk, uint32_t baddr,
                                                uint32_t sfb_chunk) {
@@ -1334,9 +1339,14 @@ __device__ __forceinline__ void hop_mx_gemm_v2(float (&acc)[MT][4], uint32_t wad
 #pragma unroll
   for (int m = 0; m < MT; m++) {
     int const r0 = m * 16 + gid, r1 = r0 + 8;
-    sa_word[2 * m] = hop_ld_u32(sfa_chunk + 16u * (r0 & 31) + 4u * (r0 >> 5));
-    sa_word[2 * m + 1] =
-        hop_ld_u32(sfa_chunk + 16u * (r1 & 31) + 4u * (r1 >> 5));
+    if constexpr (SA_HALF) {
+      sa_word[2 * m] = hop_ld_u32(sfa_chunk + 8u * (r0 & 31));
+      sa_word[2 * m + 1] = hop_ld_u32(sfa_chunk + 8u * (r1 & 31));
+    } else {
+      sa_word[2 * m] = hop_ld_u32(sfa_chunk + 16u * (r0 & 31) + 4u * (r0 >> 5));
+      sa_word[2 * m + 1] =
+          hop_ld_u32(sfa_chunk + 16u * (r1 & 31) + 4u * (r1 >> 5));
+    }
   }
   uint32_t const sb0w = hop_ld_u32(sfb_chunk + 16u * (2 * tig));
   uint32_t const sb1w = hop_ld_u32(sfb_chunk + 16u * (2 * tig + 1));
@@ -1392,7 +1402,7 @@ __device__ __forceinline__ void hop_mx_gemm_v2(float (&acc)[MT][4], uint32_t wad
 // W13 piece byte layout [m=4][mh=2][kk=4][lane=32][word=4][byte=4] (mh 0 gate,
 // 1 up; p = 2*m + mh, waddr includes mh*2048). W2 byte layout
 // [kk=4][mh=2][m=4][lane=32][word=4][byte=4] (waddr includes mh*2048).
-template <int MT, int KK_END, uint32_t M_MASK, bool W2>
+template <int MT, int KK_END, uint32_t M_MASK, bool W2, bool SA_HALF = false>
 __device__ __forceinline__ void hop_mx_gemm_e4m3_impl(float (&acc)[MT][4],
                                                       uint32_t waddr,
                                                       uint32_t sfa_chunk,
@@ -1403,9 +1413,14 @@ __device__ __forceinline__ void hop_mx_gemm_e4m3_impl(float (&acc)[MT][4],
 #pragma unroll
   for (int m = 0; m < MT; m++) {
     int const r0 = m * 16 + gid, r1 = r0 + 8;
-    sa_word[2 * m] = hop_ld_u32(sfa_chunk + 16u * (r0 & 31) + 4u * (r0 >> 5));
-    sa_word[2 * m + 1] =
-        hop_ld_u32(sfa_chunk + 16u * (r1 & 31) + 4u * (r1 >> 5));
+    if constexpr (SA_HALF) {
+      sa_word[2 * m] = hop_ld_u32(sfa_chunk + 8u * (r0 & 31));
+      sa_word[2 * m + 1] = hop_ld_u32(sfa_chunk + 8u * (r1 & 31));
+    } else {
+      sa_word[2 * m] = hop_ld_u32(sfa_chunk + 16u * (r0 & 31) + 4u * (r0 >> 5));
+      sa_word[2 * m + 1] =
+          hop_ld_u32(sfa_chunk + 16u * (r1 & 31) + 4u * (r1 >> 5));
+    }
   }
   uint32_t const sb0w = hop_ld_u32(sfb_chunk + 16u * (2 * tig));
   uint32_t const sb1w = hop_ld_u32(sfb_chunk + 16u * (2 * tig + 1));
@@ -1441,13 +1456,13 @@ __device__ __forceinline__ void hop_mx_gemm_e4m3_impl(float (&acc)[MT][4],
     }
   }
 }
-template <int MT, int KK_END = 4, uint32_t M_MASK = 0xFFFFFFFFu>
+template <int MT, int KK_END = 4, uint32_t M_MASK = 0xFFFFFFFFu, bool SA_HALF = false>
 __device__ __forceinline__ void hop_mx_gemm_e4m3_w13(float (&acc)[MT][4],
                                                      uint32_t waddr,
                                                      uint32_t sfa_chunk,
                                                      uint32_t baddr,
                                                      uint32_t sfb_chunk) {
-  hop_mx_gemm_e4m3_impl<MT, KK_END, M_MASK, false>(acc, waddr, sfa_chunk, baddr, sfb_chunk);
+  hop_mx_gemm_e4m3_impl<MT, KK_END, M_MASK, false, SA_HALF>(acc, waddr, sfa_chunk, baddr, sfb_chunk);
 }
 template <int MT, int KK_END = 4, uint32_t M_MASK = 0xFFFFFFFFu>
 __device__ __forceinline__ void hop_mx_gemm_e4m3_w2(float (&acc)[MT][4],
@@ -1694,7 +1709,14 @@ __device__ __forceinline__ void load_job(TileJob const &j,
       int const wrow = 0;
       CUtensorMap const *const wmI = na == 2 ? j.wmap2 : j.wmap;
 #endif
-      mbar_expect(full, na * (pbytes + (WSF ? SF_CHUNK : 0) + TW * 128));
+#if W13_SCALE_HALF
+      // (DSV41_W13_SCALE_HALF) a W13 scale atom is a 256-B half chunk (the sfh map box, both MXFP4
+      // and e4m3 W13 jobs: the only WSF=true load_job callers are swiglu_moe_experts' W13 loaders).
+      constexpr uint32_t SFB = WSF ? 256u : (uint32_t)SF_CHUNK;
+#else
+      constexpr uint32_t SFB = (uint32_t)SF_CHUNK;
+#endif
+      mbar_expect(full, na * (pbytes + (WSF ? SFB : 0) + TW * 128));
       uint32_t const sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK;
       if (na == 2) {
 #if HOP_MOE_TRIM
@@ -1997,8 +2019,16 @@ __device__ __forceinline__ int
       int const atom = 2 * s + at;
       uint32_t const baddr =
           base + st * FSTAGE + W_STAGE + (uint32_t)at * (TW * 128);
+#if W13_SCALE_HALF
+      // (DSV41_W13_SCALE_HALF) half chunks: one 256-B chunk an atom packed in the stage's scale
+      // slot (at*256); mh picks the gate (+0) or up (+4) 4-B word of each 8-B row; the sub-piece
+      // is the TMA source chunk (no wsub offset).
+      uint32_t const sfa =
+          base + OFF_WSF + st * 2 * SF_CHUNK + (uint32_t)(at * 256 + mh * 4);
+#else
       uint32_t const sfa =
           base + OFF_WSF + (st * 2 + at) * SF_CHUNK + (uint32_t)(mh * 8);
+#endif
       uint32_t const sfb = base + HOP_ZQ_OFF + (j.k0 + atom) * HOP_MOE_SF_B;
 #if HOP_MOE_TRIM
       // compact layout: W13 m-order [gate0,up0,gate1,up1,...]; the M half is
@@ -2010,19 +2040,24 @@ __device__ __forceinline__ int
 #if SWIGLU_W13_SPLIT32
       bool const split = j.wsub >= 0;
       bool const use32 = split || j.trim_last;
+      constexpr bool SA_HALF = W13_SCALE_HALF != 0;
+#if W13_SCALE_HALF
+      uint32_t const sfa_j = sfa;   // the sub-piece is the TMA source chunk (no +4*wsub)
+#else
       uint32_t const sfa_j = sfa + (uint32_t)(split ? j.wsub * 4 : 0);
+#endif
       if constexpr (W_E4M3) {
         uint32_t const waddr = base + st * FSTAGE +
                                (uint32_t)(at * (use32 ? 8192u : 16384u)) +
                                (uint32_t)(mh * 2048);
         if constexpr (TRIM) {
           if (use32) {
-            hop_mx_gemm_e4m3_w13<4, 4, (uint32_t)TRIM_M_MASK>(acc, waddr, sfa_j, baddr, sfb);
+            hop_mx_gemm_e4m3_w13<4, 4, (uint32_t)TRIM_M_MASK, SA_HALF>(acc, waddr, sfa_j, baddr, sfb);
           } else {
-            hop_mx_gemm_e4m3_w13<4, 4, 0xFu>(acc, waddr, sfa_j, baddr, sfb);
+            hop_mx_gemm_e4m3_w13<4, 4, 0xFu, SA_HALF>(acc, waddr, sfa_j, baddr, sfb);
           }
         } else {
-          hop_mx_gemm_e4m3_w13<4, 4, 0xFu>(acc, waddr, sfa_j, baddr, sfb);
+          hop_mx_gemm_e4m3_w13<4, 4, 0xFu, SA_HALF>(acc, waddr, sfa_j, baddr, sfb);
         }
       } else {
         uint32_t const waddr = base + st * FSTAGE +
@@ -2030,12 +2065,12 @@ __device__ __forceinline__ int
                                (uint32_t)(mh * 1024);
         if constexpr (TRIM) {
           if (use32) {
-            hop_mx_gemm_v2<4, 4, (uint32_t)TRIM_M_MASK, 0>(acc, waddr, sfa_j, baddr, sfb);
+            hop_mx_gemm_v2<4, 4, (uint32_t)TRIM_M_MASK, 0, SA_HALF>(acc, waddr, sfa_j, baddr, sfb);
           } else {
-            hop_mx_gemm_v2<4, 4, 0xFu, 0>(acc, waddr, sfa_j, baddr, sfb);
+            hop_mx_gemm_v2<4, 4, 0xFu, 0, SA_HALF>(acc, waddr, sfa_j, baddr, sfb);
           }
         } else {
-          hop_mx_gemm_v2<4, 4, 0xFu, 0>(acc, waddr, sfa_j, baddr, sfb);
+          hop_mx_gemm_v2<4, 4, 0xFu, 0, SA_HALF>(acc, waddr, sfa_j, baddr, sfb);
         }
       }
 #else

@@ -259,6 +259,15 @@
 #ifndef HOP_MOE_TRIM
 #define HOP_MOE_TRIM 0
 #endif
+#if W13_SCALE_HALF
+#if !STATIC_HOPPER || !HOP_MOE_TRIM || !SWIGLU_STAGE1_SPREAD || !SWIGLU_STAGE2_TICKET || \
+    !SWIGLU_W13_SPLIT32 || (SWIGLU_W13_SPLIT32 < 2) || SWIGLU_W_L2_PREFETCH
+#error "W13_SCALE_HALF requires STATIC_HOPPER=1, HOP_MOE_TRIM=1, SWIGLU_STAGE1_SPREAD=1, SWIGLU_STAGE2_TICKET=1, SWIGLU_W13_SPLIT32=2 and SWIGLU_W_L2_PREFETCH=0"
+#endif
+#if defined(DSV41_MEGA_PARITY_WIP) && DSV41_MEGA_PARITY_WIP
+#error "W13_SCALE_HALF: the Mega route record does not take the split32 layout"
+#endif
+#endif
 
 namespace static_mk {
 namespace swiglu_moe {
@@ -1170,6 +1179,12 @@ __device__ __forceinline__ void prefetch_w13_weights(Maps const &maps, int ex, i
   (void)split;
 #endif
   int const tile0 = ex * (RES::MT13 * KT_LAT) + phys * KT_LAT;
+#if W13_SCALE_HALF
+  // (DSV41_W13_SCALE_HALF) half chunks: [E][MT][2][KT][256]; split is forced on by the header guard
+  int const chunk0 = ((ex * RES::MT13 + phys) * 2 + sub) * KT_LAT;
+#else
+  int const chunk0 = tile0;
+#endif
 #if STATIC_HOPPER
   // Hopper's epilogue is warps 2 and 5 (64 threads): compact index 0..63
   int const pe = ((threadIdx.x >> 5) == 2 ? (int)(threadIdx.x & 31)
@@ -1191,7 +1206,7 @@ __device__ __forceinline__ void prefetch_w13_weights(Maps const &maps, int ex, i
 #else
     tma_prefetch3(&maps.m[na == 2 ? RES::W13X2 : RES::W13], 0, 0, tile0 + 2 * s);
 #endif
-    tma_prefetch3(&maps.m[na == 2 ? RES::W13SFX2 : RES::W13SF], 0, 0, tile0 + 2 * s);
+    tma_prefetch3(&maps.m[na == 2 ? RES::W13SFX2 : RES::W13SF], 0, 0, chunk0 + 2 * s);
   }
 }
 
@@ -1460,14 +1475,25 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #if HOP_MOE_TRIM && SWIGLU_W13_SPLIT32
     if (split) {
       int const phys = e.b >> 1, sub = e.b & 1;
-      j.tile0 = j.chunk0 = ex * (MT13 * KT_LAT) + phys * KT_LAT;
+      j.tile0 = ex * (MT13 * KT_LAT) + phys * KT_LAT;
+#if W13_SCALE_HALF
+      // half-chunk layout [E][MT][2][KT][256]: the sub-piece's chunk at ((ex MT + phys) 2 + sub) KT
+      j.chunk0 = ((ex * MT13 + phys) * 2 + sub) * KT_LAT;
+#else
+      j.chunk0 = j.tile0;
+#endif
       j.wsub = sub;
       j.wtrim = &maps.m[RES::W13T];
       j.wtrim2 = &maps.m[RES::W13TX2];
     } else
 #endif
     {
-      j.tile0 = j.chunk0 = ex * (MT13 * KT_LAT) + e.b * KT_LAT;
+      j.tile0 = ex * (MT13 * KT_LAT) + e.b * KT_LAT;
+#if W13_SCALE_HALF
+      j.chunk0 = ((ex * MT13 + e.b) * 2) * KT_LAT;
+#else
+      j.chunk0 = j.tile0;
+#endif
       j.trim_last = (RES::PAD_SKIP && e.b == MT13 - 1) ? 1 : 0;
 #if HOP_MOE_TRIM
       j.wtrim = &maps.m[RES::W13T];

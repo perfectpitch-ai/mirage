@@ -76,6 +76,160 @@ import torch
 
 _LIB = None
 
+# ---- DSV41_MARKOV_PDL: draft stage 5 -> markov step 0 programmatic (PDL) dependency ----
+# The draft tail graph holds the six static draft stage launches (layer_kernel, built with
+# STATIC_PDL_TRIGGER=1 and launched with cudaLaunchAttributeProgrammaticStreamSerialization: every
+# stage -> stage edge is programmatic) followed by the pre-verify work.  mk_tile_fused_bf16_i8 is not a
+# static_megakernel module, so without this flag the graph edge draft stage 5 -> step 0 is a
+# full-completion edge: step 0's CTAs cannot be dispatched until stage 5's whole grid has drained
+# (trace: 0.3 us gap, zero PDL overlap), although stage 5 (the draft MoE kernel) has an ~8-10 us
+# SM-free tail.  With DSV41_MARKOV_PDL=1 (default off; opt-in A/B flag):
+#   * step 0 is launched with cudaLaunchAttributeProgrammaticStreamSerialization (so graph capture makes
+#     the edge programmatic; the capture-end hook below also verifies / repairs the edge from stage 5's
+#     programmatic port), and
+#   * mk_tile_fused_bf16_i8<true> runs its pre-wait work (token-cache lookup and, on a miss, the whole
+#     int8 product + token-cache-slot store; reads only static weights, the head graph's anchor and the
+#     previous block's cache tags) before `griddepcontrol.wait`, and reads the draft logits (add, argmax,
+#     NaN key, slog) only after it.  The wait returns once draft stage 5's grid has completed, so the
+#     step 0 output is bit-identical to the non-PDL launch.
+#   * producer release is draft stage 5's own STATIC_PDL_TRIGGER=1 `griddepcontrol.launch_dependents`
+#     (compiled only with --pdl != 0); without it a programmatic edge simply waits for completion (safe,
+#     no overlap).  Guarded to the int8 + tcache markov path in the merged draft tail graph.
+#   * steps 1..4 stay on the unmodified <false> kernel and full-completion edges.
+_MARKOV_PDL_ACTIVE = False
+_PDL_EDGE_PROG, _PDL_FROM_PROG, _PDL_TO_DEF = 1, 1, 0
+
+
+def markov_pdl_active():
+    """Whether the constructed PreVerifyFused uses the step 0 PDL launcher (read by the capture hook)."""
+    return _MARKOV_PDL_ACTIVE
+
+
+class _PdlEdgeData(ctypes.Structure):
+    _fields_ = [("from_port", ctypes.c_ubyte), ("to_port", ctypes.c_ubyte),
+                ("type", ctypes.c_ubyte), ("reserved", ctypes.c_ubyte * 5)]
+
+
+def _pdl_graph_kernel_name(lib, node):
+    """Kernel symbol of a graph node (same as e2e_decode._graph_kernel_name)."""
+    buf = (ctypes.c_ubyte * 64)()
+    if lib.cuGraphKernelNodeGetParams(ctypes.c_void_p(node), ctypes.byref(buf)) != 0:
+        return ""
+    func = ctypes.c_void_p.from_buffer(buf).value
+    if not func:
+        return ""
+    name = ctypes.c_char_p()
+    if lib.cuFuncGetName(ctypes.byref(name), ctypes.c_void_p(func)) != 0 or not name.value:
+        return ""
+    return name.value.decode("utf-8", "replace")
+
+
+def tail_pdl_capture_hook(graph):
+    """DSV41_MARKOV_PDL capture-end hook for the draft tail graph (DraftStageGraph.tail_graph): verify the
+    programmatic dependency draft stage 5 -> markov step 0, creating it explicitly with
+    cuGraphRemoveDependencies_v2 / cuGraphAddDependencies_v2 (from_port=1 programmatic, to_port=0,
+    type=1: the same conversion e2e_decode._pdl_edges uses) if the launch attribute was not carried into
+    the graph edge.  Raises on an unexpected graph topology so the flag can never silently leave a full
+    edge or a wrong producer (the step 0 kernel would read the logits before stage 5 ends)."""
+    if not _MARKOV_PDL_ACTIVE:
+        return
+    try:
+        lib = ctypes.CDLL("libcuda.so.1")
+    except OSError as e:
+        raise RuntimeError("DSV41_MARKOV_PDL: cannot load libcuda: %r" % (e,))
+    for fn in ("cuGraphGetNodes", "cuGraphNodeGetType", "cuGraphKernelNodeGetParams",
+               "cuFuncGetName", "cuGraphGetEdges_v2", "cuGraphRemoveDependencies_v2",
+               "cuGraphAddDependencies_v2"):
+        if not hasattr(lib, fn):
+            raise RuntimeError("DSV41_MARKOV_PDL: libcuda has no %s" % fn)
+    h = ctypes.c_void_p(graph.raw_cuda_graph())
+    n = ctypes.c_size_t(0)
+    if lib.cuGraphGetNodes(h, None, ctypes.byref(n)) != 0 or n.value == 0:
+        raise RuntimeError("DSV41_MARKOV_PDL: cuGraphGetNodes failed")
+    nodes = (ctypes.c_void_p * n.value)()
+    if lib.cuGraphGetNodes(h, nodes, ctypes.byref(n)) != 0:
+        raise RuntimeError("DSV41_MARKOV_PDL: cuGraphGetNodes failed")
+    t = ctypes.c_int(0)
+    kind, name = {}, {}
+    for i in range(n.value):
+        lib.cuGraphNodeGetType(ctypes.c_void_p(nodes[i]), ctypes.byref(t))
+        kind[i] = t.value
+        name[i] = _pdl_graph_kernel_name(lib, nodes[i]) if t.value == 0 else ""
+    lk = [i for i in range(n.value) if kind[i] == 0 and "layer_kernel" in name[i]]
+    mk = [i for i in range(n.value) if kind[i] == 0 and "mk_tile_fused_bf16_i8" in name[i]]
+    if not mk:
+        raise RuntimeError("DSV41_MARKOV_PDL: tail graph has no mk_tile_fused_bf16_i8 kernel node")
+    if not lk:
+        raise RuntimeError("DSV41_MARKOV_PDL: tail graph has no draft stage (layer_kernel) node")
+    ne = ctypes.c_size_t(0)
+    if lib.cuGraphGetEdges_v2(h, None, None, None, ctypes.byref(ne)) != 0:
+        raise RuntimeError("DSV41_MARKOV_PDL: cuGraphGetEdges_v2 count failed")
+    fr = (ctypes.c_void_p * ne.value)()
+    to = (ctypes.c_void_p * ne.value)()
+    ed = (_PdlEdgeData * ne.value)()
+    if lib.cuGraphGetEdges_v2(h, fr, to, ed, ctypes.byref(ne)) != 0:
+        raise RuntimeError("DSV41_MARKOV_PDL: cuGraphGetEdges_v2 failed")
+    def _ptr(x):
+        if x is None:
+            return 0
+        if isinstance(x, int):
+            return x
+        v = getattr(x, "value", x)
+        return int(v or 0)
+    idx = {_ptr(nodes[i]): i for i in range(n.value)}
+    edges = []
+    for e in range(ne.value):
+        a, b = idx.get(_ptr(fr[e])), idx.get(_ptr(to[e]))
+        if a is not None and b is not None:
+            edges.append((a, b, int(ed[e].from_port), int(ed[e].to_port), int(ed[e].type)))
+    succ, incoming = {}, {}
+    for a, b, fp, tp, dep in edges:
+        succ.setdefault(a, set()).add(b)
+        incoming.setdefault(b, []).append((a, fp, tp, dep))
+    lk_set, mk_set = set(lk), set(mk)
+    last_lk = [i for i in lk if not (succ.get(i, set()) & lk_set)]
+    if len(last_lk) != 1:
+        raise RuntimeError("DSV41_MARKOV_PDL: cannot identify draft stage 5 among %d layer_kernel nodes: %s"
+                           % (len(lk), last_lk))
+    stage5 = last_lk[0]
+    mk0s = [i for i in mk if not any(a in mk_set for a, _, _, _ in incoming.get(i, ()))]
+    if len(mk0s) != 1:
+        raise RuntimeError("DSV41_MARKOV_PDL: cannot identify markov step 0 among %d mk nodes: %s"
+                           % (len(mk), mk0s))
+    mk0 = mk0s[0]
+    ins = list(incoming.get(mk0, ()))
+    want = (stage5, _PDL_FROM_PROG, _PDL_TO_DEF, _PDL_EDGE_PROG)
+    if len(ins) == 1 and ins[0] == want:
+        if os.environ.get("LOCAL_RANK", "0") == "0":
+            print("[preverify-fused] markov PDL: tail graph edge stage5 -> step0 already programmatic "
+                  "(%d layer_kernel, %d mk nodes)" % (len(lk), len(mk)), flush=True)
+        return
+    for a, fp, tp, dep in ins:
+        # only the draft-stage-5 edge (any ports/type) or a bookkeeping node (host/empty/wait-event/
+        # event-record) may be rewired; a dependency on any other kernel would be lost by the rewrite
+        if a == stage5 or kind.get(a) in (3, 5, 6, 7):
+            continue
+        raise RuntimeError("DSV41_MARKOV_PDL: unexpected incoming edge into markov step0: node %d kind=%s name=%s"
+                           % (a, kind.get(a), name.get(a, "")[:60]))
+    one = ctypes.c_size_t(1)
+    for a, fp, tp, dep in ins:
+        f1 = (ctypes.c_void_p * 1)(_ptr(nodes[a]))
+        t1 = (ctypes.c_void_p * 1)(_ptr(nodes[mk0]))
+        d1 = (_PdlEdgeData * 1)(_PdlEdgeData(fp, tp, dep, (ctypes.c_ubyte * 5)(0, 0, 0, 0, 0)))
+        r = lib.cuGraphRemoveDependencies_v2(h, f1, t1, d1, one)
+        if r != 0:
+            raise RuntimeError("DSV41_MARKOV_PDL: cuGraphRemoveDependencies_v2 rc=%d" % r)
+    f1 = (ctypes.c_void_p * 1)(_ptr(nodes[stage5]))
+    t1 = (ctypes.c_void_p * 1)(_ptr(nodes[mk0]))
+    prog = (_PdlEdgeData * 1)(_PdlEdgeData(_PDL_FROM_PROG, _PDL_TO_DEF, _PDL_EDGE_PROG,
+                                           (ctypes.c_ubyte * 5)(0, 0, 0, 0, 0)))
+    r = lib.cuGraphAddDependencies_v2(h, f1, t1, prog, one)
+    if r != 0:
+        raise RuntimeError("DSV41_MARKOV_PDL: cuGraphAddDependencies_v2 rc=%d (stage5->step0)" % r)
+    if os.environ.get("LOCAL_RANK", "0") == "0":
+        print("[preverify-fused] markov PDL: tail graph edge stage5 (node %d) -> step0 (node %d) converted "
+              "to programmatic (removed %d incoming)" % (stage5, mk0, len(ins)), flush=True)
+
 HID_DEFAULT, THREADS = 5120, 512
 
 _SRC = r"""
@@ -943,6 +1097,17 @@ __global__ __launch_bounds__(MKB_T) void mk_tile_fused_bf16(
 constexpr int MKI_T = 128, MKI_SLAB = 128, MKI_NBUF = 2, MKI_SB = 272;
 constexpr int MKI_SMEM = MKI_NBUF * MKI_SLAB * MKI_SB;   // 69632 B
 
+// (DSV41_MARKOV_PDL) PreWait=true: this launch is a programmatic dependent launch (PDL) of draft stage 5
+// (dsv41_static_layer's static megakernel, built with STATIC_PDL_TRIGGER=1: its CTAs call
+// griddepcontrol.launch_dependents at entry).  Its CTAs may therefore be dispatched onto SMs that draft
+// stage 5 frees in its tail, before stage 5 has completed.  Nothing before griddepcontrol.wait below reads
+// the draft logits (stage 5's output): the token-cache lookup (idx = the head graph's anchor, tags/slot of
+// the previous block) and, on a miss, the whole int8 product -- weight slabs, W1[anchor] quantize, dp4a,
+// stored into the token-cache slot -- read only static weights, the anchor and this kernel's own buffers.
+// griddepcontrol.wait then blocks every thread until the primary grid (draft stage 5) has completed; only
+// after it are the logits read (slog, argmax, NaN key).  Same arithmetic, same row partition and the same
+// accumulation order as PreWait=false: bit-identical outputs.  Steps 1..4 keep the <false> kernel.
+template <bool PreWait>
 __global__ __launch_bounds__(MKI_T) void mk_tile_fused_bf16_i8(
     const signed char* __restrict__ Aq, const float* __restrict__ As,
     const __nv_bfloat16* __restrict__ MW1, const int64_t* __restrict__ idx_ptr,
@@ -973,9 +1138,17 @@ __global__ __launch_bounds__(MKI_T) void mk_tile_fused_bf16_i8(
     hit = (tags[cslot] == tok);
     if (!hit) vout = ycache + (size_t)cslot * (size_t)V;
   }
+  // PDL split path: only with a token cache (a miss stages v in its slot; a hit needs no pre-wait work).
+  // Without a token cache the wait is done before the loop instead (never used: the host enables step 0 PDL
+  // only on the int8 + tcache path).
+  const bool split = PreWait && (hit || vout != nullptr);
+  if constexpr (PreWait) {
+    if (!split) asm volatile("griddepcontrol.wait;" ::: "memory");
+  }
   float bv = NEG_INF;
   int bi = 0, nn = V;
   if (hit) {
+    if constexpr (PreWait) asm volatile("griddepcontrol.wait;" ::: "memory");
     const float* ys = ycache + (size_t)cslot * (size_t)V;
     const int stride = (int)gridDim.x * MKI_T;
     for (int r = (int)blockIdx.x * MKI_T + tid; r < V; r += stride) {
@@ -1066,14 +1239,38 @@ __global__ __launch_bounds__(MKI_T) void mk_tile_fused_bf16_i8(
       const float sw = sscale[buf][row0];
       const float v = (float)acc * (sw * s_sx);
       if (vout != nullptr) vout[r] = v;
-      const float lgv = pv_lg(lg, r, lg_f32);
-      const float s = __fadd_rn(v, lgv);
-      if (slog != nullptr) slog[r] = s;
-      if (isnan(s)) nn = min(nn, r);
-      if (pv_better(s, r, bv, bi)) { bv = s; bi = r; }
+      if (!PreWait || !split) {
+        const float lgv = pv_lg(lg, r, lg_f32);
+        const float s = __fadd_rn(v, lgv);
+        if (slog != nullptr) slog[r] = s;
+        if (isnan(s)) nn = min(nn, r);
+        if (pv_better(s, r, bv, bi)) { bv = s; bi = r; }
+      }
     }
     __syncthreads();
     if (issued < nslab) { issue(issued); ++issued; }
+  }
+  if constexpr (PreWait) {
+    if (split) {
+      // all pre-wait work is done: wait for draft stage 5 before reading its logits (lg)
+      asm volatile("griddepcontrol.wait;" ::: "memory");
+      // the add/argmax pass over the rows this CTA wrote in the product pass (same slab/row order -> the
+      // same accumulation order of bv/bi/nn; v is the exact fp32 word stored above)
+      for (int done = 0; done < nslab; ++done) {
+        const int sl = slab(done);
+        const int r0 = r_lo + sl * MKI_SLAB, rows = min(MKI_SLAB, r_hi - r0);
+        const int row0 = tid;
+        if (row0 < rows) {
+          const int r = r0 + row0;
+          const float v = vout[r];
+          const float lgv = pv_lg(lg, r, lg_f32);
+          const float s = __fadd_rn(v, lgv);
+          if (slog != nullptr) slog[r] = s;
+          if (isnan(s)) nn = min(nn, r);
+          if (pv_better(s, r, bv, bi)) { bv = s; bi = r; }
+        }
+      }
+    }
   }
   }
 #pragma unroll
@@ -1506,6 +1703,523 @@ __global__ __launch_bounds__(512, 3) void pv_tail_fused3(
     for (int j = 0; j < n_draft; ++j)
       *reinterpret_cast<volatile long long*>(pin_dt_out + j) = (long long)dt[j];
     __threadfence_system();
+  }
+  if (bid < n_eng_blocks) {
+    if (warp >= eng_pack || warp >= 4) return;
+    const int total_rows = rows0 + rows1;
+    const int row = bid * eng_pack + warp;
+    if (row >= total_rows) return;
+    int l, r, P;
+    __nv_bfloat16* out;
+    const int64_t* wb; const int64_t* sb; const int64_t* st;
+    if (row < rows0) {
+      l = i0; r = tok_lo * cols + row; out = out0; wb = wb0; sb = sb0; st = st0; P = P0;
+    } else {
+      l = i1; r = tok_lo * cols + (row - rows0); out = out1; wb = wb1; sb = sb1; st = st1; P = P1;
+    }
+    const int c = r % cols;
+    const int r_tok = r / cols;
+    const int i = c / heads + 1;
+    const int ntok = n - 1 + count + 1;   // tokens[0..n-1+count]: prefix, anchor, dt (t clamped as pv_row_token)
+    int64_t v_tok = 0, v_st = 0, v_wb = 0, v_sb = 0, v_mult = 0, v_plen = 0, v_prime = 0, v_off = 0;
+    // Only entries 0 .. n-1+r_tok can be read by this row (all gg <= n-1+r_tok): the guard keeps a
+    // token-slice launch (DSV41_TAIL_PIPE group t) from reading dt[t..] while later Markov steps write it.
+    if (lane < ntok && lane <= n - 1 + r_tok) {
+      const int tpos = lane - (n - 1);
+      const int64_t* tp = (lane < n - 1) ? (prefix + lane)
+                         : (tpos == 0 ? anchor
+                                      : dt + ((tpos < n_draft ? tpos : n_draft) - 1));
+      v_tok = *tp;
+    }
+    // (DSV41_TAIL_TABLES_L2_FULL=0) only the ~ntok distinct token_map entries are needed by this block; issue
+    // the line prefetch from the actual token ids now so it overlaps the independent table loads below.
+    if (lane < ntok && lane <= n - 1 + r_tok && v_tok >= 0) {
+      asm volatile("prefetch.global.L2 [%0];" :: "l"(token_map + v_tok));
+    }
+    if (lane < P) { v_st = st[lane]; v_wb = wb[lane]; v_sb = sb[lane]; }
+    if (lane <= i) v_mult = mult[l * n + lane];
+    if (lane == 0) {
+      v_plen = *plen_ptr;
+      v_prime = primes[(l * (n - 1) + (i - 1)) * heads + (c % heads)];
+      v_off = offsets[l * cols + c];
+    }
+    const int wpp = warp;
+    sh_tok[wpp][lane] = v_tok; sh_st[wpp][lane] = v_st; sh_wb[wpp][lane] = v_wb;
+    sh_sb[wpp][lane] = v_sb; sh_mult[wpp][lane] = v_mult;
+    if (lane == 0) { sh_sc[wpp][0] = v_plen; sh_sc[wpp][1] = v_prime; sh_sc[wpp][2] = v_off; }
+    __syncwarp();
+    int64_t term = 0;
+    if (lane <= i) {
+      const int64_t plen = sh_sc[wpp][0];
+      const int64_t idx = plen + r_tok - lane;
+      const bool valid = idx >= 0;
+      int64_t gg = (valid && idx < plen) ? idx : idx - plen + (n - 1);
+      gg = gg < 0 ? 0 : (gg > n - 1 + count ? n - 1 + count : gg);
+      const int64_t token = valid ? sh_tok[wpp][(int)gg] : 0;
+      const int64_t compressed = valid ? token_map[token] : pad_id;
+      term = compressed * sh_mult[wpp][lane];
+    }
+    int64_t roll = term;
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 1);
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 2);
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 4);
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 8);
+    roll ^= __shfl_xor_sync(0xffffffffu, roll, 16);
+    int64_t id = 0;
+    if (lane == 0) id = roll % sh_sc[wpp][1] + sh_sc[wpp][2];
+    id = __shfl_sync(0xffffffffu, id, 0);
+    unsigned bit = 0u;
+    if (lane < P && sh_st[wpp][lane] <= id) bit = 1u;
+    const unsigned mask = __ballot_sync(0xffffffffu, bit);
+    const int owner = mask ? (31 - __clz((int)mask)) : 0;
+    const uint64_t waddr = (uint64_t)sh_wb[wpp][owner] + (uint64_t)id * 256ULL;
+    const uint64_t saddr = (uint64_t)sh_sb[wpp][owner] + (uint64_t)id * 8ULL;
+    const uint8_t* wp = (const uint8_t*)(uintptr_t)waddr + (size_t)lane * 8;
+    const uint8_t* sp = (const uint8_t*)(uintptr_t)saddr + (size_t)(lane >> 2);
+    const uint2 w8 = *reinterpret_cast<const uint2*>(wp);
+    const float sc = pv_eg_scale(*sp);
+    const uint32_t wx = w8.x, wy = w8.y;
+    __nv_bfloat16 o8[8];
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+      const uint32_t word = q < 4 ? wx : wy;
+      const uint8_t b = (uint8_t)((word >> (8 * (q & 3))) & 0xFFu);
+      float v = __fmul_rn(pv_eg_fp8(b), sc);
+      if (v == 0.0f) v = 0.0f;
+      o8[q] = __float2bfloat16(v);
+    }
+    uint4* dst = reinterpret_cast<uint4*>(out + (int64_t)r * 256 + (size_t)lane * 8);
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(o8);
+    *dst = make_uint4(src[0], src[1], src[2], src[3]);
+    return;
+  }
+  if (bid < n_eng_blocks + n_embed_blocks) {
+    const int eb = bid - n_eng_blocks;
+    const int h = eb % HC;
+    const int t = tok_lo + eb / HC;
+    if (t >= tok_hi) return;
+    const int64_t id = pv_row_token(anchor, dt, t, n_draft);
+    const __nv_bfloat16* row = emb + id * (int64_t)N;
+    const int64_t off0 = ((int64_t)t * HC + h) * N;
+    const int n8 = N >> 3;
+    for (int cc = tid; cc < n8; cc += 512) {
+      const uint4 raw = *reinterpret_cast<const uint4*>(row + cc * 8);
+      *reinterpret_cast<uint4*>(zeros_R + off0 + cc * 8) = raw;
+      if (aR != nullptr) *reinterpret_cast<uint4*>(aR + off0 + cc * 8) = raw;
+    }
+    for (int i = (N & ~7) + tid; i < N; i += 512) {
+      const __nv_bfloat16 v = row[i];
+      zeros_R[off0 + i] = v;
+      if (aR != nullptr) aR[off0 + i] = v;
+    }
+    return;
+  }
+  const int t = tok_lo + (bid - n_eng_blocks - n_embed_blocks);
+  if (t >= tok_hi) return;
+  const int64_t id = pv_row_token(anchor, dt, t, n_draft);
+  if (tid == 0) ids_out[t] = id;
+  const __nv_bfloat16* row = emb + id * (int64_t)N;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  const int nv = N / 4;
+  for (int v = tid; v < nv; v += 512) {
+    const __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(row + 4 * v);
+    const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(row + 4 * v + 2);
+    const float2 fa = __bfloat1622float2(a), fb = __bfloat1622float2(b);
+    acc[0] = __fadd_rn(acc[0], __fmul_rn(fa.x, fa.x));
+    acc[1] = __fadd_rn(acc[1], __fmul_rn(fa.y, fa.y));
+    acc[2] = __fadd_rn(acc[2], __fmul_rn(fb.x, fb.x));
+    acc[3] = __fadd_rn(acc[3], __fmul_rn(fb.y, fb.y));
+  }
+  for (int e = (N / 4) * 4 + tid; e < N; e += 512) {
+    const float f = __bfloat162float(row[e]);
+    acc[0] = __fadd_rn(acc[0], __fmul_rn(f, f));
+  }
+  float value = __fadd_rn(__fadd_rn(__fadd_rn(acc[0], acc[1]), acc[2]), acc[3]);
+  shared[tid] = value;
+  for (int off = 256; off >= 32; off >>= 1) {
+    __syncthreads();
+    if (tid < off) {
+      value = __fadd_rn(value, shared[tid + off]);
+      shared[tid] = value;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) value = __fadd_rn(value, __shfl_down_sync(0xffffffffu, value, off));
+  if (tid == 0) smean = __fmul_rn(value, factor);
+  __syncthreads();
+  const float r = rsqrtf(__fadd_rn(smean, eps));
+  const int64_t xb = (int64_t)t * N;
+  const int nch = N >> 3;
+  for (int c = tid; c < nch; c += 512) {
+    const int i = c * 8;
+    union { uint4 u; __nv_bfloat16 b[8]; } raw;
+    raw.u = *reinterpret_cast<const uint4*>(row + i);
+    const float4 g0 = *reinterpret_cast<const float4*>(g + i);
+    const float4 g1 = *reinterpret_cast<const float4*>(g + i + 4);
+    union { uint4 u; __nv_bfloat16 b[8]; } out;
+    out.b[0] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[0]), r), g0.x));
+    out.b[1] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[1]), r), g0.y));
+    out.b[2] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[2]), r), g0.z));
+    out.b[3] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[3]), r), g0.w));
+    out.b[4] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[4]), r), g1.x));
+    out.b[5] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[5]), r), g1.y));
+    out.b[6] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[6]), r), g1.z));
+    out.b[7] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[7]), r), g1.w));
+    *reinterpret_cast<uint4*>(x + xb + i) = out.u;
+    if (ax != nullptr) *reinterpret_cast<uint4*>(ax + xb + i) = out.u;
+  }
+  for (int i = (N & ~7) + tid; i < N; i += 512) {
+    const float e = __bfloat162float(row[i]);
+    const __nv_bfloat16 xn = __float2bfloat16(__fmul_rn(__fmul_rn(e, r), g[i]));
+    x[xb + i] = xn;
+    if (ax != nullptr) ax[xb + i] = xn;
+  }
+}
+
+
+// ---- DSV41_ADAPT_IN_PVF=1: the adaptive verify T scorer + decision (adapt_t_graph._adapt_fused_kernel,
+// POLICY 4/5 tmix4/tmix4s, MODE 2 conf_mean03) transcribed as ONE extra block of pv_tail_fused3's grid.
+// The block runs while the 174 tail blocks do their Engram rows / embedding copies / norm, so the work
+// that used to be a separate 1-CTA node (_adapt_fused_kernel, 10.9 us) and the 2.6 us gap after the tail
+// disappear from the critical path: the tail grid ends at max(17.5 us, adapt block ~11 us).
+// Thread mapping matches the Triton launch exactly: 1024-element BLOCK over 256 threads (8 warps,
+// 4 consecutive elements a thread, #blocked sizePerThread=4, threadsPerWarp=32, warpsPerCTA=8),
+// 256-element embedding dot over the same 256 threads (sizePerThread=1).  Arithmetic order is the one
+// emitted in the Triton PTX for this specialization (the tmix4s cubin in ~/.triton/cache, policy 5,
+// mode 2): bf16 rounding is cvt.rn.bf16.f32; the hidden dot is the contracted chain rows 0/4 always
+// mul(h1,p1)+fma(h0,p0)+fma(h2,p2)+fma(h3,p3) and rows 1..3 mul(h0,p0) when (chunk+element) is even,
+// else mul(h1,p1); acc is fma(w, x, acc) from fma(w, x, 0) in chunk order 0..4; xn squares use the
+// PTX chain mul(chunk1)+fma(chunk0) for row 0 and odd elements and mul(chunk0)+fma(chunk1) otherwise,
+// then fma chunks 2,3,4; the 1024 sums use the intra-thread (v0+v1)+(v2+v3) tree, the warp butterfly
+// 16,8,4,2,1 and the cross-warp butterfly 4,2,1 over the 8 warp sums in shared memory; ||x|| is
+// sqrt.approx.ftz; the 256-element embedding dot keeps Triton's first-butterfly fma
+// (fma(we, e, shfl(mul(we, e), 16))) and the same 8-warp shared-memory step (all-lane st.shared to
+// smem[warp], ld.shared smem[lane & 7] as in the PTX, so the same hardware lane choice applies);
+// 1+exp(-c) is 1 + ex2.approx.f32(c * -log2e); log is the inlined __nv_logf sequence; the
+// tmix/tmix4 thresholds and tl.where chains are transcribed in source order with the same f32 literals.
+#define ADAPT_HID 5120
+#define ADAPT_HC 4
+#define ADAPT_EMB 256
+#define ADAPT_CHUNKS (ADAPT_HID / 1024)
+
+__device__ __forceinline__ void pv_adapt_bar() {
+  // named barrier 1 for the 8 active warps: threads 256..511 of the block have already returned.
+  asm volatile("bar.sync 1, 256;" ::: "memory");
+}
+
+__device__ __forceinline__ float pv_adapt_fma_ftz(float a, float b, float c) {
+  float r;
+  asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(r) : "f"(a), "f"(b), "f"(c));
+  return r;
+}
+
+__device__ __forceinline__ float pv_adapt_sqrt(float x) {
+  float r;
+  asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
+__device__ __forceinline__ float pv_adapt_ex2(float x) {
+  float r;
+  asm("ex2.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
+// ((h0*p0 + h1*p1) + h2*p2) + h3*p3, contracted exactly as the Triton PTX specialization: rows 0 and 4
+// always round h1*p1 separately then fma h0*p0, h2*p2, h3*p3; rows 1..3 round h0*p0 separately when
+// (chunk + element) is even and h1*p1 when odd (both rules read off the emitted PTX fma/mul chains).
+__device__ __forceinline__ float pv_adapt_s(float h0, float h1, float h2, float h3,
+                                            float p0, float p1, float p2, float p3,
+                                            bool mul_h0_first) {
+  float s;
+  if (mul_h0_first) {
+    s = __fmul_rn(h0, p0);
+    s = __fmaf_rn(h1, p1, s);
+  } else {
+    s = __fmul_rn(h1, p1);
+    s = __fmaf_rn(h0, p0, s);
+  }
+  s = __fmaf_rn(h2, p2, s);
+  return __fmaf_rn(h3, p3, s);
+}
+
+// Triton tl.log (libdevice __nv_logf inlined in the specialization's PTX), instruction for instruction.
+__device__ __forceinline__ float pv_adapt_log(float x) {
+  const bool sub = (x < __uint_as_float(0x00800000u));
+  const float m = sub ? __fmul_rn(x, __uint_as_float(0x4B000000u)) : x;
+  const float eoff = sub ? __uint_as_float(0xC1B80000u) : 0.0f;
+  const unsigned int mb = __float_as_uint(m);
+  const int b = (int)(mb + (unsigned int)(-1059760811));
+  const int eb = b & (-8388608);
+  const float mant = __uint_as_float(mb - (unsigned int)eb);
+  const float e = pv_adapt_fma_ftz((float)eb, __uint_as_float(0x34000000u), eoff);
+  const float t = __fadd_rn(mant, __uint_as_float(0xBF800000u));
+  float p = pv_adapt_fma_ftz(__uint_as_float(0xBE055027u), t, __uint_as_float(0x3E1039F6u));
+  p = pv_adapt_fma_ftz(p, t, __uint_as_float(0xBDF8CDCCu));
+  p = pv_adapt_fma_ftz(p, t, __uint_as_float(0x3E0F2955u));
+  p = pv_adapt_fma_ftz(p, t, __uint_as_float(0xBE2AD8B9u));
+  p = pv_adapt_fma_ftz(p, t, __uint_as_float(0x3E4CED0Bu));
+  p = pv_adapt_fma_ftz(p, t, __uint_as_float(0xBE7FFF22u));
+  p = pv_adapt_fma_ftz(p, t, __uint_as_float(0x3EAAAA78u));
+  p = pv_adapt_fma_ftz(p, t, __uint_as_float(0xBF000000u));
+  float q = __fmul_rn(t, p);
+  q = pv_adapt_fma_ftz(q, t, t);
+  float res = pv_adapt_fma_ftz(e, __uint_as_float(0x3F317218u), q);
+  if (!(mb < 0x7F800000u))
+    res = pv_adapt_fma_ftz(m, __uint_as_float(0x7F800000u), __uint_as_float(0x7F800000u));
+  return res;
+}
+
+// -tl.log(1 + tl.exp(-c)) as the PTX emits it: ex2.approx.f32(c * -log2e), +1, log (log(0) = -inf).
+__device__ __forceinline__ float pv_adapt_neglog(float c) {
+  const float x = __fadd_rn(pv_adapt_ex2(__fmul_rn(c, __uint_as_float(0xBFB8AA3Bu))), 1.0f);
+  const float l = (x == 0.0f) ? __uint_as_float(0xFF800000u) : pv_adapt_log(x);
+  return -l;
+}
+
+// tl.sum over a 1024-element [BLOCK] tensor: intra-thread (v0+v1)+(v2+v3), warp bfly 16..1, then the
+// 8 warp sums stored in shared memory and combined with bfly 4,2,1 (Triton's st.shared/ld.shared
+// layout: all 32 lanes write smem[warp], every lane reads smem[lane & 7]).
+__device__ __forceinline__ float pv_adapt_red1024(float v0, float v1, float v2, float v3,
+                                                  float* smem, int warp, int lane) {
+  float s = __fadd_rn(__fadd_rn(v0, v1), __fadd_rn(v2, v3));
+  s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, 16));
+  s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, 8));
+  s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, 4));
+  s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, 2));
+  s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, 1));
+  smem[warp] = s;
+  pv_adapt_bar();
+  float y = smem[lane & 7];
+  y = __fadd_rn(y, __shfl_xor_sync(0xffffffffu, y, 4));
+  y = __fadd_rn(y, __shfl_xor_sync(0xffffffffu, y, 2));
+  y = __fadd_rn(y, __shfl_xor_sync(0xffffffffu, y, 1));
+  pv_adapt_bar();
+  return y;
+}
+
+// tl.sum(e * we) over the 256-element EMB vector: per-thread product, Triton's first warp step fused
+// into fma(e, we, shfl(product, 16)), warp bfly 8..1, then the same 8-warp shared-memory step.
+__device__ __forceinline__ float pv_adapt_red256_ed(float we, float e,
+                                                    float* smem, int warp, int lane) {
+  const float p = __fmul_rn(we, e);
+  const float q = __shfl_xor_sync(0xffffffffu, p, 16);
+  float s = __fmaf_rn(we, e, q);
+  s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, 8));
+  s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, 4));
+  s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, 2));
+  s = __fadd_rn(s, __shfl_xor_sync(0xffffffffu, s, 1));
+  smem[warp] = s;
+  pv_adapt_bar();
+  float y = smem[lane & 7];
+  y = __fadd_rn(y, __shfl_xor_sync(0xffffffffu, y, 4));
+  y = __fadd_rn(y, __shfl_xor_sync(0xffffffffu, y, 2));
+  y = __fadd_rn(y, __shfl_xor_sync(0xffffffffu, y, 1));
+  pv_adapt_bar();
+  return y;
+}
+
+__device__ __forceinline__ void pv_tail_adapt_block(
+    int tid, float* smem,
+    const float* __restrict__ h_pre, const __nv_bfloat16* __restrict__ so5,
+    const float* __restrict__ mw1, const float* __restrict__ wconf,
+    const int64_t* __restrict__ anchor, const int64_t* __restrict__ dt,
+    float* __restrict__ score_dev, const unsigned long long* __restrict__ score_host_ptr,
+    int* __restrict__ rows_ptr, int* __restrict__ cap_ptr,
+    const unsigned long long* __restrict__ thost_ptr,
+    int policy, int write_score_host, int force, int t_high, float thresh) {
+  (void)thresh;   // policy 4/5 does not use the legacy threshold
+  const int lane = tid & 31, warp = tid >> 5;
+  // Markov embedding ids and their EMB-wide rows: issued first so the five random row loads overlap
+  // the hidden-state dots (emb rows are [anchor, dt[0], dt[1], dt[2], dt[3]]).
+  const int64_t id0 = anchor[0];
+  const int64_t id1 = dt[0], id2 = dt[1], id3 = dt[2], id4 = dt[3];
+  const float we = wconf[ADAPT_HID + tid];
+  const float e0 = mw1[id0 * ADAPT_EMB + tid];
+  const float e1 = mw1[id1 * ADAPT_EMB + tid];
+  const float e2 = mw1[id2 * ADAPT_EMB + tid];
+  const float e3 = mw1[id3 * ADAPT_EMB + tid];
+  const float e4 = mw1[id4 * ADAPT_EMB + tid];
+  float hd[5], xn[4];
+#pragma unroll
+  for (int k = 0; k < 5; ++k) {
+    const float h0 = h_pre[k * ADAPT_HC + 0];
+    const float h1 = h_pre[k * ADAPT_HC + 1];
+    const float h2 = h_pre[k * ADAPT_HC + 2];
+    const float h3 = h_pre[k * ADAPT_HC + 3];
+    float a[4] = {0.f, 0.f, 0.f, 0.f};
+    float q[4] = {0.f, 0.f, 0.f, 0.f};
+    float xs[4] = {0.f, 0.f, 0.f, 0.f};   // chunk-0 x of the rows/lanes whose xn chain starts with chunk 1
+    const __nv_bfloat16* rowp = so5 + (size_t)k * ADAPT_HC * ADAPT_HID;
+#pragma unroll
+    for (int c = 0; c < ADAPT_CHUNKS; ++c) {
+      const int idx = c * 1024 + tid * 4;
+      const float4 w4 = *reinterpret_cast<const float4*>(wconf + idx);
+      const float w[4] = {w4.x, w4.y, w4.z, w4.w};
+      union { uint2 u; __nv_bfloat16 b[4]; } pr[4];
+#pragma unroll
+      for (int ch = 0; ch < 4; ++ch)
+        pr[ch].u = *reinterpret_cast<const uint2*>(rowp + ch * ADAPT_HID + idx);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const bool mul_h0_first = (k >= 1 && k <= 3 && (((c + e) & 1) == 0));
+        const float s = pv_adapt_s(h0, h1, h2, h3, __bfloat162float(pr[0].b[e]),
+                                   __bfloat162float(pr[1].b[e]), __bfloat162float(pr[2].b[e]),
+                                   __bfloat162float(pr[3].b[e]), mul_h0_first);
+        const float xf = __bfloat162float(__float2bfloat16_rn(s));
+        a[e] = __fmaf_rn(w[e], xf, a[e]);
+        if (k < 4) {
+          // xn chain order read off the PTX: rows 0 and odd element lanes start at chunk 1 with
+          // fma(x0*x0, mul(x1*x1)); rows 1..3 with even lanes start at chunk 0 with mul(x0*x0),
+          // then fma chunks 1..4; chunks 2,3,4 always append with fma.
+          const bool start10 = (k == 0) || ((e & 1) != 0);
+          if (start10) {
+            if (c == 0) xs[e] = xf;
+            else if (c == 1) q[e] = __fmaf_rn(xs[e], xs[e], __fmul_rn(xf, xf));
+            else q[e] = __fmaf_rn(xf, xf, q[e]);
+          } else {
+            if (c == 0) q[e] = __fmul_rn(xf, xf);
+            else q[e] = __fmaf_rn(xf, xf, q[e]);
+          }
+        }
+      }
+    }
+    const float hdv = pv_adapt_red1024(a[0], a[1], a[2], a[3], smem, warp, lane);
+    if (k < 4) {
+      hd[k] = hdv;
+      xn[k] = pv_adapt_sqrt(pv_adapt_red1024(q[0], q[1], q[2], q[3], smem, warp, lane));
+    } else {
+      hd[4] = hdv;
+    }
+  }
+  float ed[5];
+  ed[0] = pv_adapt_red256_ed(we, e0, smem, warp, lane);
+  ed[1] = pv_adapt_red256_ed(we, e1, smem, warp, lane);
+  ed[2] = pv_adapt_red256_ed(we, e2, smem, warp, lane);
+  ed[3] = pv_adapt_red256_ed(we, e3, smem, warp, lane);
+  ed[4] = pv_adapt_red256_ed(we, e4, smem, warp, lane);
+  if (tid == 0) {
+    const float c0 = __fadd_rn(hd[0], ed[0]);
+    const float c1 = __fadd_rn(hd[1], ed[1]);
+    const float c2 = __fadd_rn(hd[2], ed[2]);
+    const float c3 = __fadd_rn(hd[3], ed[3]);
+    const float c4 = __fadd_rn(hd[4], ed[4]);
+    const float s_mean = __fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(c0, c1), c2), c3), 0.25f);
+    *score_dev = s_mean;
+    if (write_score_host && score_host_ptr != nullptr) {
+      const unsigned long long shp = *score_host_ptr;
+      *reinterpret_cast<float*>(static_cast<uintptr_t>(shp)) = s_mean;
+    }
+    int t = t_high;
+    const bool fin_m = fabsf(s_mean) < 3.0e38f;
+    if (fin_m) {
+      const bool ok10 = __fmaf_rn(c0, 2.0f, __fmul_rn(c1, -0.5f)) <= 0.797f && c1 >= 1.30f;
+      const bool ok9 = __fmaf_rn(c2, 2.0f, c3) <= -0.953f;
+      const bool ok8 = __fmaf_rn(c1, 1.5f, c3) <= 0.477f;
+      const bool ok7 = c3 <= -0.373f;
+      const bool ok6 = c3 <= -0.642f;
+      const bool ok5 = s_mean <= 0.90f && c1 <= 1.50f;
+      const bool ok4x = c0 <= 0.20f && s_mean <= 0.85f && c1 <= 1.50f;
+      const bool ok3 = s_mean <= 0.85f && c1 <= 1.30f && c2 <= -0.60f && c0 <= 0.0f;
+      const bool ok2 = ((s_mean <= 0.85f && c1 <= 0.85f && c3 >= -1.0f) || c1 <= -0.50f);
+      const bool ok1 = c0 <= -0.25f;
+      if (ok10) t = 1;
+      if (ok9) t = 5;
+      if (ok8) t = 2;
+      if (ok7) t = 5;
+      if (ok6) t = 2;
+      if (ok5) t = 5;
+      if (ok4x) t = 4;
+      if (ok3) t = 3;
+      if (ok2) t = 2;
+      if (ok1) t = 1;
+    }
+    if (policy == 4 || policy == 5) {
+      const float c43 = __fsub_rn(c4, c3);
+      const float mean4 = s_mean;
+      const float min4 = fminf(fminf(c0, c1), fminf(c2, c3));
+      const float max5 = fmaxf(fmaxf(fmaxf(c0, c1), fmaxf(c2, c3)), c4);
+      const float ed_mean4 = __fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(ed[0], ed[1]), ed[2]), ed[3]), 0.25f);
+      const float ls5 = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(pv_adapt_neglog(c0), pv_adapt_neglog(c1)),
+                                         pv_adapt_neglog(c2)), pv_adapt_neglog(c3)), pv_adapt_neglog(c4));
+      const bool fin4 =
+          fabsf(c0) < 3.0e38f && fabsf(c1) < 3.0e38f && fabsf(c2) < 3.0e38f &&
+          fabsf(c3) < 3.0e38f && fabsf(c4) < 3.0e38f &&
+          fabsf(hd[0]) < 3.0e38f && fabsf(hd[3]) < 3.0e38f && fabsf(hd[4]) < 3.0e38f &&
+          fabsf(ed[0]) < 3.0e38f && fabsf(ed[1]) < 3.0e38f && fabsf(ed[2]) < 3.0e38f &&
+          fabsf(ed[3]) < 3.0e38f &&
+          fabsf(xn[0]) < 3.0e38f && fabsf(xn[1]) < 3.0e38f && fabsf(xn[2]) < 3.0e38f &&
+          fabsf(xn[3]) < 3.0e38f;
+      if (fin4) {
+        if (t == t_high && hd[3] <= -0.401f && xn[1] <= 10.3f) t = 1;
+        if (t == t_high && c0 <= 2.47f && c43 <= -1.63f) t = 2;
+        if (t == t_high && ls5 <= -0.907f && hd[4] >= 0.44f) t = 2;
+        if (t == t_high && xn[3] <= 8.26f && ed_mean4 >= 1.37f) t = 3;
+        if (t == t_high && c0 >= 2.47f && xn[0] <= 13.7f) t = 3;
+        if (t == t_high && c2 >= 5.65f && c4 <= 0.603f) t = 4;
+        if (t == t_high && c2 <= 2.65f && c43 >= 0.767f) t = 4;
+        if (policy == 4 && t == t_high && hd[3] <= 1.26f && xn[2] >= 15.4f) t = 4;
+        if (t == t_high && min4 <= 0.0556f && hd[0] >= 7.97f) t = 4;
+        if (t == t_high && c2 >= 4.09f && hd[4] <= 0.44f) t = 5;
+        if (t == t_high && mean4 <= 3.69f && max5 >= 8.43f) t = 5;
+        if (policy == 4 && t == t_high && c2 <= 1.43f && ls5 >= -1.3f) t = 5;
+      }
+    }
+    if (force > 0) t = force;
+    *rows_ptr = t;
+    *cap_ptr = t - 1;
+    const unsigned long long thp = *thost_ptr;
+    *reinterpret_cast<int*>(static_cast<uintptr_t>(thp)) = t;
+  }
+}
+
+__global__ __launch_bounds__(512, 3) void pv_tail_fused3_adapt(
+    const __nv_bfloat16* __restrict__ emb, const float* __restrict__ g, float eps,
+    __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ zeros_R,
+    __nv_bfloat16* __restrict__ ax, __nv_bfloat16* __restrict__ aR,
+    int N, int HC, int count, int64_t* __restrict__ ids_out,
+    const int64_t* __restrict__ anchor, const int64_t* __restrict__ dt, int n_draft,
+    const int64_t* __restrict__ prefix, const int64_t* __restrict__ plen_ptr,
+    const int64_t* __restrict__ token_map, const int64_t* __restrict__ mult,
+    const int64_t* __restrict__ primes, const int64_t* __restrict__ offsets, int64_t pad_id,
+    int n, int layers, int heads, int cols,
+    int i0, __nv_bfloat16* __restrict__ out0, const int64_t* __restrict__ wb0,
+    const int64_t* __restrict__ sb0, const int64_t* __restrict__ st0, int rows0, int P0,
+    int i1, __nv_bfloat16* __restrict__ out1, const int64_t* __restrict__ wb1,
+    const int64_t* __restrict__ sb1, const int64_t* __restrict__ st1, int rows1, int P1,
+    int n_eng_blocks, int n_embed_blocks, float factor, int tok_lo, int tok_hi, int eng_pack,
+    long long* __restrict__ pin_dt_out,
+    const float* __restrict__ ad_h_pre, const __nv_bfloat16* __restrict__ ad_so5,
+    const float* __restrict__ ad_mw1, const float* __restrict__ ad_wconf,
+    float* __restrict__ ad_score_dev, const unsigned long long* __restrict__ ad_score_host_ptr,
+    int* __restrict__ ad_rows_ptr, int* __restrict__ ad_cap_ptr,
+    const unsigned long long* __restrict__ ad_thost_ptr,
+    int ad_policy, int ad_write_score_host, int ad_force, int ad_t_high, float ad_thresh) {
+  __shared__ float shared[512];
+  __shared__ float smean;
+  // (DSV41_TAIL_ENG_PACK) one Engram row per warp for warps 0..eng_pack-1 (eng_pack <= 4): a block can
+  // pack several independent rows, cutting the block count from total_rows to ceil(total_rows/eng_pack);
+  // each warp keeps its own preload tables in shared memory. Rows and per-row arithmetic are unchanged.
+  __shared__ int64_t sh_tok[4][32], sh_st[4][32], sh_wb[4][32], sh_sb[4][32], sh_mult[4][32];
+  __shared__ int64_t sh_sc[4][4];   // per-warp: plen, prime, offset
+  const int tid = threadIdx.x, bid = blockIdx.x, lane = tid & 31, warp = tid >> 5;
+  if (pin_dt_out != nullptr && bid == 0 && tid == 0) {
+    // (DSV41_TAIL_SINGLESTREAM) host log copy of dt: n_draft int64 stores to mapped pinned memory
+    // instead of a 40 B D2H copy node on a side stream; read by the host only after graph sync.
+    for (int j = 0; j < n_draft; ++j)
+      *reinterpret_cast<volatile long long*>(pin_dt_out + j) = (long long)dt[j];
+    __threadfence_system();
+  }
+  if (bid == n_eng_blocks + n_embed_blocks + (tok_hi - tok_lo)) {
+    // (DSV41_ADAPT_IN_PVF) the +1 extra block of this grid: adaptive scorer + decision, 256 threads
+    // (warps 0..7; warps 8..15 return and the block uses named barrier 1 with 256 threads).
+    if (tid < 256)
+      pv_tail_adapt_block(tid, shared, ad_h_pre, ad_so5, ad_mw1, ad_wconf,
+                          anchor, dt, ad_score_dev, ad_score_host_ptr,
+                          ad_rows_ptr, ad_cap_ptr, ad_thost_ptr,
+                          ad_policy, ad_write_score_host, ad_force, ad_t_high, ad_thresh);
+    return;
   }
   if (bid < n_eng_blocks) {
     if (warp >= eng_pack || warp >= 4) return;
@@ -2406,13 +3120,17 @@ int mk_tile_fused_bf16_tc_launch(const void* A, const void* MW1, const void* idx
 }
 
 int mk_tile_fused_bf16_i8_init(void) {
-  return (int)cudaFuncSetAttribute(mk_tile_fused_bf16_i8, cudaFuncAttributeMaxDynamicSharedMemorySize, MKI_SMEM);
+  int rc = (int)cudaFuncSetAttribute(mk_tile_fused_bf16_i8<false>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, MKI_SMEM);
+  if (rc != 0) return rc;
+  return (int)cudaFuncSetAttribute(mk_tile_fused_bf16_i8<true>,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize, MKI_SMEM);
 }
 
 int mk_tile_fused_bf16_i8_launch(const void* Aq, const void* As, const void* MW1, const void* idx,
                                  const void* lg, void* slog, void* dt, void* mv, void* key, void* ticket,
                                  int V, int K, int blocks, int lg_f32, int rev, int pin, const void* stream) {
-  mk_tile_fused_bf16_i8<<<blocks, MKI_T, (size_t)MKI_SMEM, (cudaStream_t)stream>>>(
+  mk_tile_fused_bf16_i8<false><<<blocks, MKI_T, (size_t)MKI_SMEM, (cudaStream_t)stream>>>(
       (const signed char*)Aq, (const float*)As, (const __nv_bfloat16*)MW1, (const int64_t*)idx, lg,
       (float*)slog, (int64_t*)dt, (float*)mv, nullptr, nullptr, (unsigned long long*)key, (int*)ticket,
       V, K, lg_f32, rev, pin, 0);
@@ -2423,11 +3141,38 @@ int mk_tile_fused_bf16_i8_tc_launch(const void* Aq, const void* As, const void* 
                                     const void* lg, void* slog, void* dt, void* ycache, void* tags,
                                     void* key, void* ticket, int V, int K, int blocks, int lg_f32,
                                     int rev, int pin, int cache_slots, const void* stream) {
-  mk_tile_fused_bf16_i8<<<blocks, MKI_T, (size_t)MKI_SMEM, (cudaStream_t)stream>>>(
+  mk_tile_fused_bf16_i8<false><<<blocks, MKI_T, (size_t)MKI_SMEM, (cudaStream_t)stream>>>(
       (const signed char*)Aq, (const float*)As, (const __nv_bfloat16*)MW1, (const int64_t*)idx, lg,
       (float*)slog, (int64_t*)dt, (float*)nullptr, (float*)ycache, (int64_t*)tags,
       (unsigned long long*)key, (int*)ticket, V, K, lg_f32, rev, pin, cache_slots);
   return (int)cudaGetLastError();
+}
+
+// (DSV41_MARKOV_PDL) markov step 0 of the draft tail graph: the same int8 + tcache kernel as
+// mk_tile_fused_bf16_i8_tc_launch, but launched with cudaLaunchAttributeProgrammaticStreamSerialization
+// (PDL, the same attribute dsv41_static_layer's launch_stream sets when --pdl != 0) and the PreWait kernel
+// (pre-wait int8 product, griddepcontrol.wait, then the logits add/argmax).  Inside the tail graph capture
+// the attribute makes the edge from draft stage 5 a programmatic graph edge; in the eager warm-up run it
+// is an ordinary programmatic dependent launch of draft stage 5.  Only step 0 uses this launcher.
+int mk_tile_fused_bf16_i8_tc_pdl_launch(const void* Aq, const void* As, const void* MW1, const void* idx,
+                                        const void* lg, void* slog, void* dt, void* ycache, void* tags,
+                                        void* key, void* ticket, int V, int K, int blocks, int lg_f32,
+                                        int rev, int pin, int cache_slots, const void* stream) {
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3((unsigned int)(blocks > 0 ? blocks : 1));
+  cfg.blockDim = dim3(MKI_T);
+  cfg.dynamicSmemBytes = (size_t)MKI_SMEM;
+  cfg.stream = (cudaStream_t)stream;
+  cudaLaunchAttribute at[1] = {};
+  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = at;
+  cfg.numAttrs = 1;
+  cudaError_t err = cudaLaunchKernelEx(&cfg, mk_tile_fused_bf16_i8<true>,
+      (const signed char*)Aq, (const float*)As, (const __nv_bfloat16*)MW1, (const int64_t*)idx, lg,
+      (float*)slog, (int64_t*)dt, (float*)nullptr, (float*)ycache, (int64_t*)tags,
+      (unsigned long long*)key, (int*)ticket, V, K, lg_f32, rev, pin, cache_slots);
+  return (int)err;
 }
 
 int pv_tail_prefetch_launch(const void* ent, int n, void* sink, const void* stream) {
@@ -2601,6 +3346,98 @@ int pv_tail_fused3_pack_dt_launch(const void* emb, const void* g, float eps,
       i0, out0, wb0, sb0, st0, rows0, P0, i1, out1, wb1, sb1, st1, rows1, P1, 0, count, eng_pack, stream,
       pin_dt_out);
 }
+
+// (DSV41_ADAPT_IN_PVF) pv_tail_fused3 with the adapt scorer+decision as one extra grid block.
+int pv_tail_fused3_g_adapt_launch(const void* emb, const void* g, float eps,
+                          const void* x, const void* zeros_R, const void* ax, const void* aR,
+                          int N, int HC, int count, void* ids_out,
+                          const void* anchor, const void* dt, int n_draft,
+                          const void* prefix, const void* plen,
+                          const void* token_map, const void* mult, const void* primes, const void* offsets,
+                          int64_t pad_id, int n, int layers, int heads, int cols,
+                          int i0, void* out0, const void* wb0, const void* sb0, const void* st0,
+                          int rows0, int P0,
+                          int i1, void* out1, const void* wb1, const void* sb1, const void* st1,
+                          int rows1, int P1, int tok_lo, int tok_hi, int eng_pack, const void* stream,
+                          void* pin_dt_out,
+                          const void* ad_h_pre, const void* ad_so5, const void* ad_mw1, const void* ad_wconf,
+                          const void* ad_score_dev, const void* ad_score_host_ptr,
+                          void* ad_rows_ptr, void* ad_cap_ptr, const void* ad_thost_ptr,
+                          int ad_policy, int ad_write_score_host, int ad_force, int ad_t_high,
+                          float ad_thresh) {
+  const int ng = tok_hi - tok_lo;
+  const int n_eng0 = (count > 0) ? (rows0 / count) * ng : 0;
+  const int n_eng1 = (count > 0) ? (rows1 / count) * ng : 0;
+  const int n_eng_rows = n_eng0 + n_eng1;
+  const int ep = (eng_pack >= 2 && eng_pack <= 4) ? eng_pack : 1;
+  const int n_eng = (n_eng_rows + ep - 1) / ep;
+  const int n_emb = ng * HC;
+  const int blocks = n_eng + n_emb + ng + 1;
+  const float factor = (float)1 / (float)N;
+  pv_tail_fused3_adapt<<<blocks, 512, 0, (cudaStream_t)stream>>>(
+      (const __nv_bfloat16*)emb, (const float*)g, eps,
+      (__nv_bfloat16*)x, (__nv_bfloat16*)zeros_R, (__nv_bfloat16*)ax, (__nv_bfloat16*)aR,
+      N, HC, count, (int64_t*)ids_out,
+      (const int64_t*)anchor, (const int64_t*)dt, n_draft,
+      (const int64_t*)prefix, (const int64_t*)plen,
+      (const int64_t*)token_map, (const int64_t*)mult, (const int64_t*)primes, (const int64_t*)offsets,
+      pad_id, n, layers, heads, cols,
+      i0, (__nv_bfloat16*)out0, (const int64_t*)wb0, (const int64_t*)sb0, (const int64_t*)st0, n_eng0, P0,
+      i1, (__nv_bfloat16*)out1, (const int64_t*)wb1, (const int64_t*)sb1, (const int64_t*)st1, n_eng1, P1,
+      n_eng, n_emb, factor, tok_lo, tok_hi, ep, (long long*)pin_dt_out,
+      (const float*)ad_h_pre, (const __nv_bfloat16*)ad_so5, (const float*)ad_mw1, (const float*)ad_wconf,
+      (float*)ad_score_dev, (const unsigned long long*)ad_score_host_ptr,
+      (int*)ad_rows_ptr, (int*)ad_cap_ptr, (const unsigned long long*)ad_thost_ptr,
+      ad_policy, ad_write_score_host, ad_force, ad_t_high, ad_thresh);
+  return (int)cudaGetLastError();
+}
+
+int pv_tail_fused3_pack_adapt_launch(const void* emb, const void* g, float eps,
+                          const void* x, const void* zeros_R, const void* ax, const void* aR,
+                          int N, int HC, int count, void* ids_out,
+                          const void* anchor, const void* dt, int n_draft,
+                          const void* prefix, const void* plen,
+                          const void* token_map, const void* mult, const void* primes, const void* offsets,
+                          int64_t pad_id, int n, int layers, int heads, int cols,
+                          int i0, void* out0, const void* wb0, const void* sb0, const void* st0,
+                          int rows0, int P0,
+                          int i1, void* out1, const void* wb1, const void* sb1, const void* st1,
+                          int rows1, int P1, int eng_pack, const void* stream,
+                          const void* ad_h_pre, const void* ad_so5, const void* ad_mw1, const void* ad_wconf,
+                          const void* ad_score_dev, const void* ad_score_host_ptr,
+                          void* ad_rows_ptr, void* ad_cap_ptr, const void* ad_thost_ptr,
+                          int ad_policy, int ad_write_score_host, int ad_force, int ad_t_high,
+                          float ad_thresh) {
+  return pv_tail_fused3_g_adapt_launch(emb, g, eps, x, zeros_R, ax, aR, N, HC, count, ids_out,
+      anchor, dt, n_draft, prefix, plen, token_map, mult, primes, offsets, pad_id, n, layers, heads, cols,
+      i0, out0, wb0, sb0, st0, rows0, P0, i1, out1, wb1, sb1, st1, rows1, P1, 0, count, eng_pack, stream,
+      nullptr, ad_h_pre, ad_so5, ad_mw1, ad_wconf, ad_score_dev, ad_score_host_ptr,
+      ad_rows_ptr, ad_cap_ptr, ad_thost_ptr, ad_policy, ad_write_score_host, ad_force, ad_t_high, ad_thresh);
+}
+
+int pv_tail_fused3_pack_dt_adapt_launch(const void* emb, const void* g, float eps,
+                          const void* x, const void* zeros_R, const void* ax, const void* aR,
+                          int N, int HC, int count, void* ids_out,
+                          const void* anchor, const void* dt, int n_draft,
+                          const void* prefix, const void* plen,
+                          const void* token_map, const void* mult, const void* primes, const void* offsets,
+                          int64_t pad_id, int n, int layers, int heads, int cols,
+                          int i0, void* out0, const void* wb0, const void* sb0, const void* st0,
+                          int rows0, int P0,
+                          int i1, void* out1, const void* wb1, const void* sb1, const void* st1,
+                          int rows1, int P1, int eng_pack, const void* stream, void* pin_dt_out,
+                          const void* ad_h_pre, const void* ad_so5, const void* ad_mw1, const void* ad_wconf,
+                          const void* ad_score_dev, const void* ad_score_host_ptr,
+                          void* ad_rows_ptr, void* ad_cap_ptr, const void* ad_thost_ptr,
+                          int ad_policy, int ad_write_score_host, int ad_force, int ad_t_high,
+                          float ad_thresh) {
+  return pv_tail_fused3_g_adapt_launch(emb, g, eps, x, zeros_R, ax, aR, N, HC, count, ids_out,
+      anchor, dt, n_draft, prefix, plen, token_map, mult, primes, offsets, pad_id, n, layers, heads, cols,
+      i0, out0, wb0, sb0, st0, rows0, P0, i1, out1, wb1, sb1, st1, rows1, P1, 0, count, eng_pack, stream,
+      pin_dt_out, ad_h_pre, ad_so5, ad_mw1, ad_wconf, ad_score_dev, ad_score_host_ptr,
+      ad_rows_ptr, ad_cap_ptr, ad_thost_ptr, ad_policy, ad_write_score_host, ad_force, ad_t_high, ad_thresh);
+}
+
 int pv_after_tail_fill_launch(const void* step_gen, int add_step,
                               const void* f0, unsigned long long n0,
                               const void* f1, unsigned long long n1,
@@ -2865,6 +3702,11 @@ def build(verbose=False):
     lib.pv_tail_fused3_pack_launch.restype = i
     lib.pv_tail_fused3_pack_dt_launch.argtypes = list(lib.pv_tail_fused_launch.argtypes[:-1]) + [i, v, v]
     lib.pv_tail_fused3_pack_dt_launch.restype = i
+    _pv3_ad_extra = [v] * 9 + [i] * 4 + [f]
+    lib.pv_tail_fused3_pack_adapt_launch.argtypes = list(lib.pv_tail_fused_launch.argtypes[:-1]) + [i, v] + _pv3_ad_extra
+    lib.pv_tail_fused3_pack_adapt_launch.restype = i
+    lib.pv_tail_fused3_pack_dt_adapt_launch.argtypes = list(lib.pv_tail_fused_launch.argtypes[:-1]) + [i, v, v] + _pv3_ad_extra
+    lib.pv_tail_fused3_pack_dt_adapt_launch.restype = i
     lib.pv_after_tail_fill_launch.argtypes = ([v, i] + [v, ctypes.c_uint64] * 4 + [v])
     lib.pv_after_tail_fill_launch.restype = i
     lib.mk_tile_fused_bf16_ilp_launch.argtypes = [v] * 9 + [i] * 5 + [v]
@@ -2911,6 +3753,8 @@ def build(verbose=False):
     lib.mk_tile_fused_bf16_i8_launch.restype = i
     lib.mk_tile_fused_bf16_i8_tc_launch.argtypes = [v] * 11 + [i] * 7 + [v]
     lib.mk_tile_fused_bf16_i8_tc_launch.restype = i
+    lib.mk_tile_fused_bf16_i8_tc_pdl_launch.argtypes = [v] * 11 + [i] * 7 + [v]
+    lib.mk_tile_fused_bf16_i8_tc_pdl_launch.restype = i
     if lib.mk_tile_init() != 0:
         raise RuntimeError("preverify_fused: mk_tile_init failed")
     if lib.mk_tile_fused_init() != 0:
@@ -2939,8 +3783,11 @@ class PreVerifyFused:
     rows from four kernels plus the sglang lookups. Otherwise that part is the default path's own statements
     (PreVerify._launch after its Markov loop, copied statement for statement)."""
 
-    def __init__(self, pre, rest_fused=True, markov_kernel=False):
+    def __init__(self, pre, rest_fused=True, markov_kernel=False, step0_pdl=False):
+        global _MARKOV_PDL_ACTIVE
         self.pre = pre
+        self.step0_pdl = bool(step0_pdl)
+        self.markov_pdl = False
         self.markov_kernel = int(markov_kernel)
         assert self.markov_kernel in (0, 1, 2, 3), "DSV41_SPEC_MARKOV_KERNEL: 0, 1 or 3 (exact), 2 (fast order)"
         self.rest_fused = bool(rest_fused)
@@ -3147,6 +3994,21 @@ class PreVerifyFused:
                 else:
                     print("[preverify-fused] DSV41_SPEC_MARKOV_BF16=1 but the bf16 markov weights are absent; "
                           "keeping the fp32 kernel", flush=True)
+        # (DSV41_MARKOV_PDL) only the int8 + token-cache markov step path can overlap draft stage 5: the
+        # step 0 product (reads weights/anchor/tags, writes the token-cache slot) precedes the wait; the
+        # logits add/argmax follows it.  Set the process-wide flag the tail-graph capture hook reads.
+        self.markov_pdl = bool(self.step0_pdl and self.markov_kernel == 3
+                               and getattr(self, "markov_int8", False)
+                               and getattr(self, "markov_tcache", False)
+                               and not getattr(self, "markov_jacobi", False))
+        _MARKOV_PDL_ACTIVE = self.markov_pdl
+        if self.step0_pdl:
+            print("[preverify-fused] markov step0 PDL %s" % (
+                ("on (DSV41_MARKOV_PDL=1): draft stage 5 -> step 0 programmatic edge; step 0 runs its int8 "
+                 "product before griddepcontrol.wait and the logits add/argmax after it") if self.markov_pdl
+                else "requested (DSV41_MARKOV_PDL=1) but needs markov_kernel=3 + DSV41_MARKOV_INT8=1 + "
+                     "DSV41_MARKOV_TCACHE=1 (plain bf16 fused tile, no jacobi) and --pdl != 0 in the draft "
+                     "tail graph; off"), flush=True)
         if not self.rest_fused:
             return
         # the Engram hash
@@ -3347,6 +4209,9 @@ class PreVerifyFused:
         self.pf_tail = False
         self.pf_tail_stream = None
         self.launches = 0
+        # (DSV41_ADAPT_IN_PVF) adapt_t_graph's scorer+decision fused as +1 block of pv_tail_fused3's grid
+        self.adapt = None
+        self._adapt_keep = None
 
     def set_prefetch(self, entries, chunk=256):
         """DSV41_TAIL_PREFETCH: build the 256-B chunk address table pv_tail_prefetch walks while the
@@ -3378,6 +4243,65 @@ class PreVerifyFused:
         if self.pf_tail and self.pf_tail_stream is None:
             self.pf_tail_stream = torch.cuda.Stream(device=dev)
         return total
+
+    def configure_adapt(self, sc):
+        """DSV41_ADAPT_IN_PVF=1: arm the CUDA transcription of adapt_t_graph._adapt_fused_kernel as ONE
+        extra block of pv_tail_fused3's grid (pv_tail_fused3_adapt).  The default-off path is untouched
+        while the flag is off; any incompatibility raises so the caller keeps the separate Triton node."""
+        if os.environ.get("DSV41_ADAPT_IN_PVF", "0") != "1":
+            return False
+        if int(HID_DEFAULT) != 5120:
+            raise RuntimeError("fused adapt block is specialized for HID=5120")
+        if not (getattr(self, "fast", False) and getattr(self, "rest_fused", False)
+                and getattr(self, "tail_fused", False) and getattr(self, "tail_fused_v3", False)
+                and self.markov_kernel == 3 and getattr(self, "markov_bf16", False)
+                and getattr(self, "markov_fused", False)):
+            raise RuntimeError("needs tail_fused_v3 + markov_kernel 3 (bf16, fused)")
+        if getattr(self, "tail_pipe", False):
+            raise RuntimeError("incompatible with DSV41_TAIL_PIPE=1")
+        if os.environ.get("DSV41_ADAPT_RUNTIME_ROWS", "0") != "1":
+            raise RuntimeError("needs DSV41_ADAPT_RUNTIME_ROWS=1")
+        if not getattr(sc, "_decide", False):
+            raise RuntimeError("scorer decision not folded")
+        if int(getattr(sc, "_policy", 0)) not in (4, 5):
+            raise RuntimeError("policy %r unsupported by the fused block (needs tmix4/tmix4s)"
+                               % (getattr(sc, "_policy", None),))
+        if int(getattr(sc, "_mode_id", -1)) != 2:
+            raise RuntimeError("score mode %r unsupported by the fused block (needs conf_mean03)"
+                               % (getattr(sc, "_mode_id", None),))
+        if (getattr(sc, "_dec_rows", None) is None or getattr(sc, "_dec_cap", None) is None
+                or getattr(sc, "_dec_thost", None) is None):
+            raise RuntimeError("decision tensors missing")
+        _hp, _so, _mw, _wc = sc.h_pre, sc.so5, sc.mw1, sc.wconf
+        if (tuple(_hp.shape) != (5, 4) or _hp.dtype != torch.float32 or not _hp.is_contiguous()
+                or tuple(_so.shape) != (5, 4, 5120) or _so.dtype != torch.bfloat16 or not _so.is_contiguous()
+                or _mw.dtype != torch.float32 or not _mw.is_contiguous() or int(_mw.shape[1]) != 256
+                or tuple(_wc.shape) != (5120 + 256,) or _wc.dtype != torch.float32 or not _wc.is_contiguous()
+                or sc.score_dev.dtype != torch.float32 or sc.score_dev.numel() != 1
+                or sc._dec_rows.dtype != torch.int32 or sc._dec_rows.numel() != 1
+                or sc._dec_cap.dtype != torch.int32 or sc._dec_cap.numel() != 1
+                or sc._dec_thost.dtype != torch.int64 or sc._dec_thost.numel() != 1
+                or sc.anchor.dtype != torch.int64 or sc.dt.dtype != torch.int64 or sc.dt.numel() < 5):
+            raise RuntimeError("unexpected adapt operand shapes/dtypes")
+        if (int(sc.anchor.data_ptr()) != int(self.pre.anchor.data_ptr())
+                or int(sc.dt.data_ptr()) != int(self.pre.dt.data_ptr())):
+            raise RuntimeError("scorer anchor/dt pointers differ from the tail kernel's")
+        _shp = sc.score_host_ptr_t
+        _wsh = 1 if _shp is not None else 0
+        if _wsh and (_shp.dtype != torch.int64 or _shp.numel() != 1):
+            raise RuntimeError("bad score_host_ptr tensor")
+        self._adapt_keep = [_hp, _so, _mw, _wc, sc.score_dev, _shp,
+                            sc._dec_rows, sc._dec_cap, sc._dec_thost]
+        self.adapt = dict(
+            h_pre=self._p(_hp), so5=self._p(_so), mw1=self._p(_mw), wconf=self._p(_wc),
+            score_dev=self._p(sc.score_dev),
+            score_host_ptr=(self._p(_shp) if _wsh else ctypes.c_void_p(0)),
+            write_score_host=_wsh,
+            rows_ptr=self._p(sc._dec_rows), cap_ptr=self._p(sc._dec_cap),
+            thost_ptr=self._p(sc._dec_thost),
+            policy=int(sc._policy), force=int(sc._force), t_high=int(sc._t_high),
+            thresh=float(sc._thr))
+        return True
 
     @staticmethod
     def _p(t):
@@ -3419,13 +4343,17 @@ class PreVerifyFused:
             for j in range(n_draft):
                 rev = (j & 1) if self.pingpong else 0
                 if getattr(self, "markov_tcache", False):
-                    _check(lib.mk_tile_fused_bf16_i8_tc_launch(
+                    _pdl0 = j == 0 and getattr(self, "markov_pdl", False)
+                    _tc = (lib.mk_tile_fused_bf16_i8_tc_pdl_launch if _pdl0
+                           else lib.mk_tile_fused_bf16_i8_tc_launch)
+                    _check(_tc(
                         self._p(self.Aq_i8), self._p(self.As_i8), self._p(self.X_bf), self._p(idx),
                         self._p(logits[j]), self._p(pre.slog[j]) if self.write_slog else ctypes.c_void_p(0),
                         self._p(pre.dt[j:j + 1]), self._p(self.tcache), self._p(self.ttags),
                         self._p(self.mkey[j:j + 1]), self._p(self.mticket[j:j + 1]),
                         V, K, self.mk_blocks, self.lg_f32, rev, self.i8_pin,
-                        int(self.tcache_slots), stream), "markov int8 tcache")
+                        int(self.tcache_slots), stream),
+                        "markov int8 tcache pdl step0" if _pdl0 else "markov int8 tcache")
                 else:
                     _check(lib.mk_tile_fused_bf16_i8_launch(
                         self._p(self.Aq_i8), self._p(self.As_i8), self._p(self.X_bf), self._p(idx),
@@ -3672,7 +4600,22 @@ class PreVerifyFused:
                 tf["i0"], tf["out0"], tf["wb0"], tf["sb0"], tf["st0"], tf["rows0"], tf["P0"],
                 tf["i1"], tf["out1"], tf["wb1"], tf["sb1"], tf["st1"], tf["rows1"], tf["P1"])
             if getattr(self, "tail_fused_v3", False):
-                if getattr(self, "direct_pin", False) and getattr(self, "pin_dt_dev", 0):
+                _ad = getattr(self, "adapt", None)
+                if _ad is not None:
+                    # (DSV41_ADAPT_IN_PVF) pvf grid +1 block: adapt scorer+decision fused in
+                    _aa = (_ad["h_pre"], _ad["so5"], _ad["mw1"], _ad["wconf"], _ad["score_dev"],
+                           _ad["score_host_ptr"], _ad["rows_ptr"], _ad["cap_ptr"], _ad["thost_ptr"],
+                           int(_ad["policy"]), int(_ad["write_score_host"]), int(_ad["force"]),
+                           int(_ad["t_high"]), float(_ad["thresh"]))
+                    if getattr(self, "direct_pin", False) and getattr(self, "pin_dt_dev", 0):
+                        _check(self.lib.pv_tail_fused3_pack_dt_adapt_launch(
+                            *_tail_args, int(getattr(self, "tail_eng_pack", 1)), stream,
+                            ctypes.c_void_p(int(self.pin_dt_dev)), *_aa), "tail fused v3 dt adapt")
+                    else:
+                        _check(self.lib.pv_tail_fused3_pack_adapt_launch(
+                            *_tail_args, int(getattr(self, "tail_eng_pack", 1)), stream, *_aa),
+                            "tail fused v3 adapt")
+                elif getattr(self, "direct_pin", False) and getattr(self, "pin_dt_dev", 0):
                     _check(self.lib.pv_tail_fused3_pack_dt_launch(
                         *_tail_args, int(getattr(self, "tail_eng_pack", 1)), stream,
                         ctypes.c_void_p(int(self.pin_dt_dev))), "tail fused v3 dt")

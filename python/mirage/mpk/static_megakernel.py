@@ -1200,6 +1200,7 @@ class StaticMegakernel(PersistentKernel):
         compress_lengths: DTensor = None, # mode 6 sparse: [T] int32, prefix bound for compress_idx
         draft_rows: DTensor = None,       # draft-only [T,5] int32: window-cache row IDs, attention order, -1 padded
         draft_history_len: DTensor = None, # draft-only [T] int32: valid newest-first history prefix in window_rows
+        rows: DTensor = None,             # (SA idle-row exit) [1] int32 graph tensor: the launch's live rows (1..T), params[11] = 1
     ):
         """Task (t, g): token t, heads [16 g, 16 g + 16): DeepSeek-V4.1's attention in a decode step: sparse_attn over the
         window, then (compress_cache and compress_idx, the compressed layers) the NC = 512 compressed rows of compress_idx (the
@@ -1264,7 +1265,8 @@ class StaticMegakernel(PersistentKernel):
         bfo = 1 if output_bf16 else 0
         extra, slots, ctensors = [0, 0, bfo], [], []
         counters, concurrent, splits = 1, None, 1
-        if compress_cache is not None or compress_idx is not None:
+        has_comp = compress_cache is not None or compress_idx is not None
+        if has_comp:
             assert compress_cache is not None and compress_idx is not None, "the compressed cache and its ids together"
             self._dtypes("sparse_attn_layer", compress_cache=(compress_cache, uint8), compress_idx=(compress_idx, int32))
             NC, CAP = compress_idx.dim(1), compress_cache.dim(1)
@@ -1361,6 +1363,30 @@ class StaticMegakernel(PersistentKernel):
             assert splits == 1 and not ctensors and params[5:] == [0, 0, 1]
             params += [0, 0, 5]  # indices 8/9 unchanged (zero); draft-only tail count at 10
             slots = [self._tensor_slot(draft_rows), self._tensor_slot(draft_history_len)]
+        # (SA idle-row exit, DSV41_SA_IDLE_EXIT) rows: [1] int32 graph tensor, live row count (1..T). The node's
+        # tasks read it by pointer (buffer slot 10 for a split grid, 5 for a window-only one) and a task of an idle
+        # token t >= rows zeroes its output share and exits early (tasks/sparse_attn.cuh RT_ROWS).
+        runtime_rows = rows is not None
+        if runtime_rows:
+            assert not draft_mode and not mega_dsm and not flashmla and not output_bf16 and not raw_bf16, \
+                "sparse_attn_layer: runtime rows is the target e4m3 attention only"
+            assert not has_comp or splits > 1, \
+                "sparse_attn_layer: runtime rows needs the split grid for a compressed layer"
+            assert len(extra) == 3 and not raw_share_ready and not stage_ready, \
+                "sparse_attn_layer: runtime rows excludes the extra split-mode params"
+            assert rows.num_dims == 1 and rows.dim(0) == 1, "sparse_attn_layer: rows must be [1]"
+            self._dtypes("sparse_attn_layer", rows=(rows, int32))
+            # The kernel reads rows by pointer through buf_slots (params[11] = 1: RT_ROWS), as it reads window_rows:
+            # it is NOT a node tensor. sparse_attn's C++ task_config is (ntensors - 1, 1) -- the output must be the
+            # last tensor -- so appending rows after output made the graph treat output as an input and broke
+            # producer_of(o_q) in gemm_fp8_tile_layer ("x_q ... comes from the graph inputs"); putting rows before
+            # output would also fail register_sparse_attn_sm100_task's ntensors assert. The row buffer slot position
+            # is fixed by the kernel: 10 (after the 5 fixed slots + compressed cache/ids/pages + part/mlb) when
+            # splits > 1, 5 (after the 5 fixed slots) for a window-only grid.
+            assert 5 + len(slots) == (10 if splits > 1 else 5), \
+                "sparse_attn_layer: runtime rows buffer slot layout unexpected"
+            slots = slots + [self._tensor_slot(rows)]
+            params = params + [0] * (11 - len(params)) + [1]   # params[11] = 1: RT_ROWS
         window_cluster_params = params[:8] + [1] + params[9:]
         self._add_node("sparse_attn", (T, H // HL, splits), block_dim,
                        [q, window_cache, positions, freqs, attn_sink] + ctensors + length_inputs + [output],
@@ -2035,7 +2061,12 @@ class StaticMegakernel(PersistentKernel):
                 maps += [self._map("mega_w2", ("t", weight), (E, L, IRP, n)) for n in (1, 2)]
             else:
                 maps += [self._map("wblk8p" if w_e4m3 else "wblk", ("t", weight), (pieces, n)) for n in (1, 2)]
-            maps += [self._map("sf", ("t", scales), (pieces, n)) for n in (1, 2)]
+            if down == 0 and getattr(self, "w13_scale_half", False):
+                # (DSV41_W13_SCALE_HALF) the W13 scales packed as 256-B half chunks: <E><MT><2><KT><256>
+                assert getattr(self, "hop_trim", False), "w13_scale_half needs hop_trim"
+                maps += [self._map("sfh", ("t", scales), (pieces * 2, n)) for n in (1, 2)]
+            else:
+                maps += [self._map("sf", ("t", scales), (pieces, n)) for n in (1, 2)]
         # (DSV41_MOE_XSF128) Hopper T <= 8: the x_q and h_q scale maps read only the first 128 B of each
         # 512-B scale chunk (host.cuh map_sf128), the bytes the Hopper issuer reads (kernel flag -DSWIGLU_MOE_XSF128=1,
         # set by dsv41_static_layer for this env). Same scale bytes and arithmetic: bit-exact.

@@ -163,6 +163,10 @@ class DraftStageGraph:
                 set_launch_stream();self._launch();tail();torch.cuda.synchronize(self.device)
                 self.reset()
                 self.tail_graph=torch.cuda.CUDAGraph()
+                if os.environ.get("DSV41_MARKOV_PDL","0")=="1":
+                    # (DSV41_MARKOV_PDL) verify/repair the programmatic (PDL) edge draft stage 5 -> markov step 0
+                    from preverify_fused import tail_pdl_capture_hook
+                    self.tail_graph.register_capture_end_hook(tail_pdl_capture_hook)
                 with torch.cuda.graph(self.tail_graph):
                     set_launch_stream()
                     if self.graph_reset:self.reset()

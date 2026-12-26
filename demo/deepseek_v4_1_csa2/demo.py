@@ -349,8 +349,14 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         if draft_full_context:
             cx.update(draft_rows=a("draft_rows"), draft_history_len=a("draft_history_len"))
         o_q = nt((T, NQ), bfloat16 if wo_a_bf16 else uint8, "o_q")
+        # (SA idle-row exit, default off) DSV41_SA_IDLE_EXIT=1 + a valid_rows tensor in w: the sparse_attn node reads
+        # the launch's live-row count on the device and its idle-token tasks exit early (tasks/sparse_attn.cuh RT_ROWS)
+        sa_rows = None
+        if (os.environ.get("DSV41_SA_IDLE_EXIT", "0") == "1" and w.get("valid_rows") is not None
+                and not draft_full_context and not mega_dsm):
+            sa_rows = a("valid_rows")
         mpk.sparse_attn_layer(q=wq_b_part, window_cache=a("window_cache"), positions=pos, freqs=freqs, attn_sink=a("attn_sink"),
-                              output=o_q, window_rows=a("window_rows"), output_bf16=wo_a_bf16, **cx)   # q from wq_b's K parts (its RoPE done there)
+                              output=o_q, window_rows=a("window_rows"), output_bf16=wo_a_bf16, rows=sa_rows, **cx)   # q from wq_b's K parts (its RoPE done there)
         wo_a_mx = mega_dsm or os.environ.get("DSV41_WO_A_MX_EPILOGUE", "0") == "1"
         if wo_a_mx:
             assert (T == 1 or (os.environ.get("DSV41_MXA_TANY", "0") == "1" and T <= 16)) and heads == 8 and wo_a_bf16 and not WO_B_LL
@@ -392,8 +398,18 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         if warp_mxfp8:
             # Separate quant output plus two pointer-backed weight tensors.
             mpk.max_bufs = getattr(mpk, "max_bufs", MAX_BUFS) + 3
+        # (port-swa-fusion P4) DSV41_SWA_WOA_FUSE=1 (default off): target T=6 swa layers use the same
+        # fused wo_b activation path as reuse/reindex/full (wo_b quantizes wo_a's fp32 K parts itself;
+        # no 6-task act_quant oa_q node). Target swa only: draft stages (self.draft sets
+        # DSV41_ATTN_DRAFT_BUILD=1 around their build in dsv41_static_layer; draft_full_context is
+        # also already fused) and every other variant/T are unchanged. Same arithmetic as reuse
+        # (fp8_fused_act adds the same K parts in the same order, quantizes with act_quant's e4m3
+        # formula), so bit-exact. Grids: hand_grids wo_a (16,2) rows64 / wo_b (40,2) unchanged.
+        swa_fuse = (variant == "swa" and T == 6 and not draft_full_context
+                    and os.environ.get("DSV41_ATTN_DRAFT_BUILD", "0") != "1"
+                    and os.environ.get("DSV41_SWA_WOA_FUSE", "0") == "1")
         fused = (not producer_quant and not wo_a_mx and not warp_mxfp8
-                 and (variant in OA_Q_FUSED_IN or draft_full_context)
+                 and (variant in OA_Q_FUSED_IN or draft_full_context or swa_fuse)
                  and G * OL // 4 // 256 <= ring_stages(T) // 2)
         if wo_a_mx or producer_quant:
             oa_q = wo_a_part

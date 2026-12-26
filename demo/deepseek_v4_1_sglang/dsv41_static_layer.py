@@ -384,6 +384,7 @@ def _routed_weights(read, layer, tp, rank, dev, name_prefix=None, experts=384, b
         hop_trim=_htrim,
         hop_wpack64=_w64,
         e4m3=_e4m3,
+        hop_scale_half=_htrim and os.environ.get("DSV41_W13_SCALE_HALF", "0") == "1",
     )[0]
 
 
@@ -822,7 +823,7 @@ class StaticAttn(MhcMixin):
     def __init__(self, layer: int, ckpt: str, rank: int, tp: int, dev, out_root: str, max_pos: int, sources: Sources, pdl: bool,
                  exchange_pool: ExchangePool = None, tables: StepTables = None, mhc: bool = False, stats: bool = False,
                  engram_kv: tuple = None, weights_from=None, step_gen: torch.Tensor = None,
-                 name_prefix: str = None, cfg_override: dict = None):
+                 name_prefix: str = None, cfg_override: dict = None, rows_tensor: torch.Tensor = None):
         """(13.ar.290) name_prefix/cfg_override: the DSpark draft layers ("mtp.0".."mtp.2") -- the same swa layer with
         the checkpoint's mtp.N tensor names and a draft cfg whose compress_ratios are all 0."""
         """engram_kv (11-20, DSV41_ENGRAM=2): (kv view, multicast address[, Engram layer, default the next[, rows]]) of
@@ -883,6 +884,8 @@ class StaticAttn(MhcMixin):
             os.environ["HC_DRY"] = os.environ.get("HC_DRY_ATTN", "0")
         if step_gen is not None:   # (FINDINGS 12.59.6) the Engram kv's generation: this kernel writes it (allreduce_send
             w["step_gen"] = step_gen   # TO_T) into generation step_gen % 3, the one the gate's reader polls
+        if rows_tensor is not None:   # (SA idle-row exit) [1] int32 live-row scalar read by sparse_attn (RT_ROWS)
+            w["valid_rows"] = rows_tensor
         out = os.path.join(out_root, f"rank{rank}", f"attn{layer}" + (f"_t{T}" if T != 8 else ""))   # (each T its own: its .so)
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
         flags += _struct_fusion_flags()
@@ -997,6 +1000,11 @@ class StaticAttn(MhcMixin):
         # (DSV41_STATIC_QUANT_IN_COMBINE) this attention's post writes the MoE's x (mHC): it offers x_q; its own act_quant of
         # x goes when the MoE before offered x_q
         _xq_from = _xq_prepare(w, "attn", xq_next=bool(mhc), name_prefix=name_prefix, dev=dev)
+        # (port-swa-fusion P4) mark draft (mtp.*) attention builds so demo.build_graph's
+        # DSV41_SWA_WOA_FUSE gate can never touch a draft swa stage, whatever its T.
+        _draft_build_old = os.environ.get("DSV41_ATTN_DRAFT_BUILD")
+        if self.draft:
+            os.environ["DSV41_ATTN_DRAFT_BUILD"] = "1"
         try:
             xk = dict(x_flag=True, x_flag_prefill=XFLAG_PREFILL) if XFLAG_ATTN else {}   # (stage B: the attention reads)
             self.sk, self.bufs, self.info, self.shared = _build_shared(attn_demo.build, [w], self.variant, ratio, csrc, 64 // tp,
@@ -1004,6 +1012,10 @@ class StaticAttn(MhcMixin):
                                                                        profile=_timing_profile(name_prefix),
                                                                        **rk, **xk)
         finally:
+            if _draft_build_old is None:
+                os.environ.pop("DSV41_ATTN_DRAFT_BUILD", None)
+            else:
+                os.environ["DSV41_ATTN_DRAFT_BUILD"] = _draft_build_old
             if _sf_old is not None or (_dsa_ht and self.draft_full_context):
                 if _sf_old is None:
                     os.environ.pop("DSV41_STATIC_FLAGS", None)
@@ -1600,6 +1612,36 @@ class StaticMoE(MhcMixin):
         _w13st = os.environ.get("DSV41_SWIGLU_W13_SPLIT32_STATIC", "0")
         if _w13st not in ("", "0"):
             flags.append(f"-DSWIGLU_W13_SPLIT32_STATIC={int(_w13st)}")
+        # (DSV41_W13_SCALE_HALF=1) the W13 scale chunks are packed as two 256-B halves per 64-feature item
+        # (weights.py hop_scale_half) and the Hopper W13 loader/issuer read only the half a split32 item needs:
+        # scale TMA bytes halve (1024 -> 512 B a stage; 92,160 B a live expert a layer, ~129 MB a block at u=35).
+        # Bit-exact byte permutation (same scale values, same scale addresses in the MMA).
+        if os.environ.get("DSV41_W13_SCALE_HALF", "0") == "1":
+            _w13sp = next((f.split("=", 1)[1] for f in reversed(flags)
+                           if f.startswith("-DSWIGLU_W13_SPLIT32=")),
+                          os.environ.get("DSV41_SWIGLU_W13_SPLIT32", "0"))
+            # compile_command() appends -DSTATIC_HOPPER=1 only for a major-9 GPU, after this `flags` list
+            # is built: test the device's capability as compile_command does (or honor an explicit flag in
+            # DSV41_STATIC_FLAGS / DSV41_MOE_STATIC_FLAGS). Also require the two scheduling flags the
+            # kernel's `split32 = 2` predicate needs (swiglu_moe_experts.cuh SWIGLU_STAGE1_SPREAD and
+            # SWIGLU_STAGE2_TICKET), without which run_dynamic keeps split=false and the half-scale layout
+            # would not match the issuer's scale reads (the kernel #error checks them as well).
+            def _on(flag, env=None):
+                for f in flags:
+                    if f == "-D" + flag:
+                        return True
+                    if f.startswith("-D" + flag + "="):
+                        v = f.split("=", 1)[1]
+                        return v not in ("0", "") and v.lower() not in ("false", "off")
+                return bool(env and os.environ.get(env, "0") not in ("", "0"))
+            _hopper = _on("STATIC_HOPPER") or torch.cuda.get_device_capability(0)[0] == 9
+            _spread = _on("SWIGLU_STAGE1_SPREAD", "DSV41_STATIC_EXPERT_STAGE1_SPREAD")
+            _ticket = _on("SWIGLU_STAGE2_TICKET", "DSV41_STATIC_EXPERT_STAGE2_TICKET")
+            if _w13sp not in ("2",) or not _htrim or not _hopper or not _spread or not _ticket:
+                raise ValueError("DSV41_W13_SCALE_HALF requires a Hopper GPU (STATIC_HOPPER=1), DSV41_HOP_MOE_TRIM=1, "
+                                 "DSV41_SWIGLU_W13_SPLIT32=2 (the forced split32 trimmed layout), "
+                                 "DSV41_STATIC_EXPERT_STAGE1_SPREAD=1 and DSV41_STATIC_EXPERT_STAGE2_TICKET=1")
+            flags.append("-DW13_SCALE_HALF=1")
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the
         # kernel always runs its TP start barrier). The serving build resets only 3 buffers per launch and leaves the
         # 7 by_reader ones to their readers, so whatever the harness wrote into them is consumed once.
@@ -2337,6 +2379,8 @@ class StaticFusedLayer:
         _li = moe_weights.local_inter(tp)
         if os.environ.get("DSV41_HOP_MOE_TRIM", "0") == "1" and _li[0] < _li[1]:
             mpk.hop_trim, mpk.hop_i_true = True, _li[0]
+            if os.environ.get("DSV41_W13_SCALE_HALF", "0") == "1":
+                mpk.w13_scale_half = True
         mpk._floor("bufs", 96)            # the two sublayers' slots together (config.cuh's 24 is one sublayer's)
         mpk._floor("maps", 96)            # (config.cuh's 32 is one sublayer's)
         mpk._floor("counter_lines", 48)   # (config.cuh's 16 is one sublayer's)
@@ -2722,6 +2766,13 @@ class StaticFusedPostMoE:
         mpk._floor("maps", 96)
         mpk._floor("counter_lines", 48)
         mpk.moe_rows_poll = "-DMOE_ROWS_POLL" in sm.flags
+        # (DSV41_HOP_MOE_TRIM / DSV41_W13_SCALE_HALF) the MoE weights were packed in the compact trim / half-scale
+        # layout; the fused graph's swiglu node needs the same flags (as StaticFusedLayer sets them).
+        _li = moe_weights.local_inter(tp)
+        if os.environ.get("DSV41_HOP_MOE_TRIM", "0") == "1" and _li[0] < _li[1]:
+            mpk.hop_trim, mpk.hop_i_true = True, _li[0]
+            if os.environ.get("DSV41_W13_SCALE_HALF", "0") == "1":
+                mpk.w13_scale_half = True
         w2_pack = moe_weights.mega_w2_pack_enabled(sm.flags)
         captured = {}
         os.environ["HC_DRY"] = os.environ.get("HC_DRY_ATTN", "0")

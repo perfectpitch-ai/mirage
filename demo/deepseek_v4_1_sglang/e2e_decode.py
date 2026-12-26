@@ -1829,7 +1829,11 @@ for L in range(a.layers):
     # device (% 3). Only the Engram layers: a layer with no kv has nothing to index.
     sa = Lm.StaticAttn(L, a.checkpoint, RANK, WORLD, dev, a.out, _RUN_MAX_POS, sources, _pdl_l, pool, None,
                        mhc=MHC, stats=False, engram_kv=_egattn, weights_from=None,
-                       step_gen=(STEP_GEN if (_egattn is not None or L in EG_HOST) else None))
+                       step_gen=(STEP_GEN if (_egattn is not None or L in EG_HOST) else None),
+                       # (SA idle-row exit, default off) runtime live-row scalar for sparse_attn (RT_ROWS)
+                       rows_tensor=(_ADAPT["rows_dev"] if (_ADAPT.get("pre_ok") and _ADAPT.get("runtime")
+                                                           and os.environ.get("DSV41_SA_IDLE_EXIT", "0") == "1")
+                                    else None))
     _ph("StaticAttn", _t_ph)
     if RANK == 0 and L in (0, 2) and os.environ.get("DSV41_E2E_PTR_TL"):
         _wc = sa.w.get("window_cache")
@@ -7889,11 +7893,32 @@ if _GEN_N > 0:
                         if RANK == 0:
                             log("[adapt-t] disabled at scorer init: %r" % (_e,))
                         return _tail
+                    _ipvf = False
+                    if _dec is not None and os.environ.get("DSV41_ADAPT_IN_PVF", "0") == "1":
+                        try:
+                            _fobj = globals().get("__PV_FUSED")
+                            if _fobj is None or not _fobj.configure_adapt(_sc):
+                                raise RuntimeError("preverify_fused tail not built")
+                            _ipvf = True
+                        except Exception as _e:
+                            _ipvf = False
+                            if RANK == 0:
+                                log("[adapt-t] DSV41_ADAPT_IN_PVF=1 disabled (Triton scorer node stays): %r"
+                                    % (_e,))
+                        if _ipvf and RANK == 0:
+                            log("[adapt-t] scorer+decision fused into pv_tail_fused3 grid (+1 CTA, "
+                                "DSV41_ADAPT_IN_PVF=1): the separate _adapt_fused_kernel node is removed")
                     if _dec is not None:
-                        def _tail_adapt(_base=_tail, _sc=_sc, _dec=_dec):
-                            _base()
-                            _sc.run()
-                            _dec.launch()   # patch 03: rows_dev/cap_dev/t_host = decided T
+                        if _ipvf:
+                            def _tail_adapt(_base=_tail, _sc=_sc, _dec=_dec):
+                                _base()   # pv_tail_fused3_adapt: the +1 block scores and decides T
+                                if getattr(_sc, "score_host_ptr_t", None) is None:
+                                    _sc.pin_score.copy_(_sc.score_dev, non_blocking=True)
+                        else:
+                            def _tail_adapt(_base=_tail, _sc=_sc, _dec=_dec):
+                                _base()
+                                _sc.run()
+                                _dec.launch()   # patch 03: rows_dev/cap_dev/t_host = decided T
                     else:
                         def _tail_adapt(_base=_tail, _sc=_sc):
                             _base()
@@ -7911,7 +7936,9 @@ if _GEN_N > 0:
             _f = globals().get("__PV_FUSED")
             if _f is None:
                 from preverify_fused import PreVerifyFused
-                _f = PreVerifyFused(_c.pre, rest_fused=_SPEC_PREVERIFY_FUSED, markov_kernel=_SPEC_MARKOV_KERNEL)
+                _f = PreVerifyFused(_c.pre, rest_fused=_SPEC_PREVERIFY_FUSED, markov_kernel=_SPEC_MARKOV_KERNEL,
+                                    step0_pdl=(os.environ.get("DSV41_MARKOV_PDL", "0") == "1" and bool(a.pdl)
+                                               and _EAGER_GRAPHS_DRAFT))
                 if os.environ.get("DSV41_TAIL_PREFETCH", "0") == "1":
                     _pf_sets = [s.strip() for s in os.environ.get("DSV41_TAIL_PREFETCH_SET", "l0").split(",")
                                 if s.strip()]

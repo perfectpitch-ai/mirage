@@ -206,7 +206,7 @@ def hop_wpack_piece(p: torch.Tensor) -> torch.Tensor:
 def routed_tensors(read, layer: int, tp: int, ranks, device="cuda", experts: int = 384, dim: int = 5120,
                    *, mega_w13_pack: bool = False, mega_w2_pack: bool = False, name_prefix: str = None,
                    hop_wpack: bool = False, hop_trim: bool = False, hop_wpack64: bool = False,
-                   e4m3: bool = False) -> list:
+                   e4m3: bool = False, hop_scale_half: bool = False) -> list:
     """The routed experts of layer `layer` for each rank in `ranks` of MoE TP `tp` (the module comment): a dict per rank, on
     `device` (or on device[i] for rank i: a list). With `mega_w13_pack`, apply Mega's up/gate interleave and 32-row shuffle
     to W13 values and scales inside each Mirage piece. `mega_w2_pack` uses the FlashInfer W2 layout described above.
@@ -297,8 +297,19 @@ def routed_tensors(read, layer: int, tp: int, ranks, device="cuda", experts: int
                     p2p = (hop_wtrim64_piece2(p2) if hop_wpack64 else hop_wtrim_piece2(p2)) if hop_trim \
                         else (hop_wpack64_piece(p2) if hop_wpack64 else (hop_wpack_piece(p2) if hop_wpack else p2))
                     o["w2"][e].view(KT, IRP // 128, 128, 64).copy_(p2p)
-            o["w13_scales"][e].view(MT, KT, 512).copy_(
-                piece_chunks(item(s1, s3, dim // 32, 127).view(MT, 128, KT, 4).transpose(1, 2)))
+            sc13 = piece_chunks(item(s1, s3, dim // 32, 127).view(MT, 128, KT, 4).transpose(1, 2))
+            if hop_scale_half:
+                # (DSV41_W13_SCALE_HALF) [MT,KT,512] (r%32, r//32, j) byte order -> [MT,2,KT,256]:
+                # half sub holds rows r//32 in {0,2} (sub 0) or {1,3} (sub 1) as 8 B a row
+                # (gate word then up word), the exact bytes the split item's two mh warps read.
+                if not (hop_trim and hop_wpack and I < IP):
+                    raise ValueError("hop_scale_half requires hop_trim/hop_wpack and I < IP")
+                v = sc13.view(MT, KT, 32, 4, 4)
+                h0 = v[..., [0, 2], :].reshape(MT, KT, 256)
+                h1 = v[..., [1, 3], :].reshape(MT, KT, 256)
+                o["w13_scales"][e].view(MT, 2, KT, 256).copy_(torch.stack([h0, h1], dim=1))
+            else:
+                o["w13_scales"][e].view(MT, KT, 512).copy_(sc13)
             o["w2_scales"][e].view(KT, IRP // 128, 512).copy_(
                 piece_chunks(s2p.reshape(KT, 128, IRP // 128, 4).transpose(1, 2)))
     return out

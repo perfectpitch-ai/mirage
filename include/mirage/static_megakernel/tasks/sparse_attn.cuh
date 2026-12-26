@@ -180,6 +180,16 @@ __device__ __forceinline__ constexpr void sa_tail_span(int s, int NB, int NS, in
 #ifndef SA_V4_USTAGE
 #define SA_V4_USTAGE 1
 #endif
+#ifndef SA_STAGE_FUSED
+// (nsys5-attn P2, default off) split compressed pairs' K staging after topk/reindex: fuse the
+// load_ids pass into the 288-byte raw row staging (each staging thread resolves its own row's id
+// from cidx -> cpages, writes ids[row] and issues its 9 cp.async chunks) and drop the two staging
+// CTA barriers with a warp-local __syncwarp (staging row = tid >> 1 and dequant row = 16 w are the
+// same warp; the existing CTA barriers before the pair loop still publish ids and K). Same ids,
+// chunks, sources, sizes and dequant bytes/order. Applies to !V4, V4_TILE off, CK == 128,
+// FP4_RAW_PIPE off; other shapes keep the old code. 0 = exact previous code.
+#define SA_STAGE_FUSED 0
+#endif
 #ifndef DSV41_SA_NEWROW_EARLY
 // (sparse_attn tail, 2026-12-14) default off: the window split loads its own row (list position W - 1, wr[0], the row
 // kv_post writes this launch) as soon as the kv wait behind the window rounds has passed -- before the task waits
@@ -1204,6 +1214,71 @@ __device__ __forceinline__ void sa_stage_rows(unsigned char const *ccache,
   }
 }
 
+#if SA_STAGE_FUSED
+// (nsys5-attn P2) load_ids + sa_stage_rows<128> for one split pair's 128 compressed rows fused:
+// each staging thread resolves its own row's id (cidx -> cpages -> ids[i0 + row], written by the
+// row's first thread), then immediately issues its 9 cp.async chunks. Same ids, chunks,
+// destinations, source bytes and cp.async sizes as load_ids + sa_stage_rows; only the issue
+// order changes: no CTA barrier between the ids and the staging, and none between
+// cp.async.wait_all and sa_dequant_rows (dequant warp w reads the rows 16 w .. 16 w + 15 that its
+// own lanes staged: row = tid >> 1, so __syncwarp publishes them; the existing CTA barriers
+// before the pair loop publish ids and K to the other warps). !V4 288-byte rows, KEYS = 128.
+__device__ __forceinline__ void sa_stage_rows_fused(
+    unsigned char const *ccache, int const *cidx, int const *cpages, int t,
+    int NC, int CAP, int i0, bool relaxed, bool real, int *ids, char *sm) {
+  constexpr int HALF = SA_CROW / 2; // 9 * 16 B
+  static_assert(SA_CROW == 18 * 16 && HALF == 9 * 16,
+                "sparse_attn: compressed row chunks");
+  int const row = threadIdx.x >> 1, half = threadIdx.x & 1;
+  int r;
+  if (real) {
+    int const i = i0 + row;
+    int const *const a = cidx + (size_t)t * NC + i;
+    int id;
+    if (relaxed) {
+      asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
+                   : "=r"(id)
+                   : "l"(a)
+                   : "memory");
+    } else {
+      id = *a;
+    }
+    // the cache row of compressed position id; ids holds rows from here on
+    r = id >= 0 ? cpages[(size_t)t * (CAP / SA_CPAGE) + id / SA_CPAGE] *
+                          SA_CPAGE +
+                      id % SA_CPAGE
+                : -1;
+    if (half == 0) {
+      ids[i] = r;
+    }
+  } else {
+#ifdef SA_DRY_NOLOAD // the dry pass stages zeros (src-size 0): the same instructions, no global loads
+    r = -1;
+#else
+    r = 0;
+#endif
+  }
+  unsigned char const *const src =
+      ccache + (size_t)(r >= 0 ? r : 0) * SA_CROW + half * HALF;
+  uint32_t const dst =
+      su32(sm + SA_OFF_X) + (uint32_t)(row * SA_CROW + half * HALF);
+  uint32_t const sz = r >= 0 ? 16u : 0u;
+  asm volatile(
+      "cp.async.cg.shared.global [%0], [%1], 16, %2;\n\t"
+      "cp.async.cg.shared.global [%0+16], [%1+16], 16, %2;\n\t"
+      "cp.async.cg.shared.global [%0+32], [%1+32], 16, %2;\n\t"
+      "cp.async.cg.shared.global [%0+48], [%1+48], 16, %2;\n\t"
+      "cp.async.cg.shared.global [%0+64], [%1+64], 16, %2;\n\t"
+      "cp.async.cg.shared.global [%0+80], [%1+80], 16, %2;\n\t"
+      "cp.async.cg.shared.global [%0+96], [%1+96], 16, %2;\n\t"
+      "cp.async.cg.shared.global [%0+112], [%1+112], 16, %2;\n\t"
+      "cp.async.cg.shared.global [%0+128], [%1+128], 16, %2;\n\t"
+      "cp.async.commit_group;"
+      ::"r"(dst), "l"(src), "r"(sz)
+      : "memory");
+}
+#endif
+
 // 4 bytes of e2m1 x2 (low nibble first) -> their 8 values x 2^-112 as 4 bf16
 // x2 (exact): f16 x2 (the bytes as .b8 operands: no shifts and masks to
 // pick them), then each half's bits >> 3 (f16's 5 exponent bits into bf16's
@@ -2048,7 +2123,8 @@ template <int H,
           bool STAGE_READY = false,
           bool V4 = false,
           bool RAW_SHARE_READY = false,
-          int DRAFT_TAIL = 0>
+          int DRAFT_TAIL = 0,
+          bool RT_ROWS = false>
 __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                                                  unsigned char const *cache,
                                                  int const *wrows,
@@ -2071,6 +2147,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                                                  int s,
                                                  char *sm,
                                                  uint32_t tb,
+                                                 int const *rows_ptr,
                                                  bool warm STAGE_STAMP_PARAM) {
   static_assert(
       NC % 128 == 0 && NC <= 512 && (NC == 0 || (CAP > 0 && CAP % SA_CPAGE == 0)),
@@ -2137,7 +2214,49 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                                       DRAFT_TAIL == 0 && !COMPACT_PARTIALS;
   constexpr int SA_TAIL_PR = SA_TAIL_COMPACT_ON ? HL : PART_ROWS;
   constexpr int SA_TAIL_NB = SA_TAIL_COMPACT_ON ? HL * D / 128 : NB;
+  static_assert(!RT_ROWS || (DRAFT_TAIL == 0 && !BF16O && !WINDOW_CLUSTER && !LOCAL_SOFTMAX &&
+                             !COMPRESSED64 && !COMPACT_PARTIALS && !STAGE_READY && !RAW_SHARE_READY &&
+                             !BF16K && !REARM && (!SPLIT || SA_TAIL_COMPACT_ON)),
+                "sparse_attn: runtime rows idle exit is the e4m3 non-split or compact-split path only");
 #endif
+#if !SA_TAIL_COMPACT
+  static_assert(!RT_ROWS || !SPLIT, "sparse_attn: runtime rows idle exit needs SA_TAIL_COMPACT for split");
+#endif
+  // (SA idle-row exit, default off: params[11] = 1, rows in the node buffer slot the loader passes as
+  // rows_ptr) a token t >= the launch's live rows (DSV41_ADAPT_RUNTIME_ROWS) has no consumer: its
+  // window/compressed attention result is dropped by the verify and its MoE rows are the COPY0 idle
+  // rows. The task writes the zero e4m3 payload for its own share of token t's output (the scale bytes
+  // stay finite: 0 before the first write, valid e8m0 after it), releases the node's done counter once
+  // (wo_a / the after-chain wait for all tasks), and returns without reading q/KV/topk or touching the
+  // split group counter (all NS tasks of a (t, g) group take this branch together, and the counters are
+  // reset to 0 before every launch). Live tokens run the unchanged code below.
+  if constexpr (RT_ROWS) {
+    int live = rows_ptr ? (int)rows_ptr[0] : T;
+    if (live < 1) live = 1;
+    if (live > T) live = T;
+    if (t >= live) {
+      int const itid = threadIdx.x;
+      if constexpr (SPLIT) {
+#if SA_TAIL_COMPACT
+        int b0, nb;
+        sa_tail_span(s, SA_TAIL_NB, NS, b0, nb);
+        for (int i = itid; i < nb * 8; i += 256) {
+          int const b = b0 + (i >> 3), r = b >> 2, c = (b & 3) * 128 + (i & 7) * 16;
+          if (r < HL)
+            *reinterpret_cast<uint4 *>(out + (size_t)t * N + (size_t)(g * HL + r) * D + c) =
+                make_uint4(0u, 0u, 0u, 0u);
+        }
+#endif
+      } else {
+        for (int i = itid; i < HL * D / 16; i += 256)
+          *reinterpret_cast<uint4 *>(out + (size_t)t * N + (size_t)g * HL * D + 16 * i) =
+              make_uint4(0u, 0u, 0u, 0u);
+      }
+      __syncthreads();
+      if (itid == 0) cnt_add(done_cnt, 1); // release: the zero stores before (the barrier)
+      return;
+    }
+  }
   // (DSV41_SA_SWAPAB_QK/_PV): the HL=4 window/reuse attention layouts above.
   constexpr bool SA_SWAPAB_OK = HL == 4 && !V4 && !V4_TILE && DRAFT_TAIL == 0 &&
                                 !COMPRESSED64 && !BF16K && !WINDOW_CLUSTER &&
@@ -2855,6 +2974,41 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     // are written
     if constexpr (SPLIT && (CNODE || CCNODE)) {
       if (!win) {
+#if SA_STAGE_FUSED
+        // (nsys5-attn P2) fused id resolution + raw row staging; the two staging CTA barriers
+        // become __syncwarp (see sa_stage_rows_fused). Target: !V4 288-byte rows, CK == 128.
+        constexpr bool SA_STAGE_FUSE_OK = !V4 && !V4_TILE && CK == 128
+#if SA_FP4_RAW_PIPE
+            && !FP4_RAW_PIPE
+#endif
+            ;
+        if constexpr (SA_STAGE_FUSE_OK) {
+          if (real) {
+            // (vopt-sched) the two counters on separate warps (warp 0 / warp 1) so full layers
+            // (CNODE && CCNODE) wait for the top-k and ckv_post counters concurrently instead of
+            // one after the other in one thread; same counters, targets, acquire loads and barrier.
+            if constexpr (CNODE) {
+              if (tid == 0) cnt_wait(ci_cnt + t, 1); // indexer_topk wrote token t's list
+            }
+            if constexpr (CCNODE) {
+              if (tid == (CNODE ? 32 : 0)) cnt_wait(cc_cnt + t, 1); // ckv_post wrote token t's new row
+            }
+            __syncthreads();
+            SA_MARK(19)
+          }
+          // load_ids fused into the row staging (same ids/chunks/sources/sizes; no CTA barrier
+          // between ids and staging, none between wait_all and dequant: warp-local rows, __syncwarp)
+          sa_stage_rows_fused(ccache, cidx, cpages, t, NC, CAP, i0, CNODE, real, ids, sm);
+          asm volatile("cp.async.wait_all;" ::: "memory");
+          __syncwarp(0xffffffffu);
+          if (real) {
+            SA_MARK(20)
+            SA_MARK(47)
+          }
+          sa_unpack_k<CK, V4>(ccache, ids, s - 1, real, sm);
+        } else
+#endif
+        {
         if (real) {
           // (vopt-sched) the two counters on separate warps (warp 0 / warp 1) so full layers
           // (CNODE && CCNODE) wait for the top-k and ckv_post counters concurrently instead of
@@ -2889,6 +3043,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         if constexpr (!FP4_RAW_PIPE)
 #endif
         if constexpr (!V4_TILE) sa_unpack_k<CK, V4>(ccache, ids, s - 1, real, sm);
+        }
       }
     }
     if (real) {
@@ -4577,6 +4732,17 @@ __device__ __forceinline__ void run_sparse_attn(Maps const &,
   constexpr bool COMPRESSED64 = SPLIT_MODE == 3 || SPLIT_MODE == 7;
   constexpr bool COMPACT_PARTIALS = SPLIT_MODE == 4;
   constexpr int DRAFT_TAIL = param_or0<PARAMS, 10>();
+  // (SA idle-row exit) params[11] = 1: the launch's live-row count is read at run time from the
+  // graph tensor in buffer slot 10 (split) or 5 (window-only) (see sparse_attn_task)
+  constexpr bool RT_ROWS = param_or0<PARAMS, 11>() == 1;
+  constexpr int ROWS_SLOT = NS > 1 ? 10 : 5;
+  static_assert(!RT_ROWS || slot_at<BUF_SLOTS, ROWS_SLOT>() >= 0,
+                "sparse_attn: RT_ROWS (params[11]) needs the runtime rows buffer slot");
+  static_assert(!RT_ROWS || (DRAFT_TAIL == 0 && SPLIT_MODE == 0 && param_or0<PARAMS, 9>() == 0 &&
+                             !BF16O && !REARM && (NS > 1 || NC == 0)),
+                "sparse_attn: RT_ROWS is the e4m3 non-draft target path only");
+  int const *rows_ptr = nullptr;
+  if constexpr (RT_ROWS) rows_ptr = buf_at<int const>(g, slot_at<BUF_SLOTS, ROWS_SLOT>());
   static_assert(DRAFT_TAIL == 0 ||
                     (DRAFT_TAIL == 5 && NS == 1 && NC == 0 && BF16O &&
                      SPLIT_MODE == 0 && param_or0<PARAMS, 9>() == 0 &&
@@ -4680,7 +4846,8 @@ __device__ __forceinline__ void run_sparse_attn(Maps const &,
                    (SPLIT_MODE == 5),
                    (param_or0<KV, 4>() != 0),
                    (param_or0<PARAMS, 9>() == 1),
-                   DRAFT_TAIL>(buf_at<float const>(g, Q::buf),
+                   DRAFT_TAIL,
+                   RT_ROWS>(buf_at<float const>(g, Q::buf),
                        buf_at<unsigned char const>(g, slot_at<BUF_SLOTS, 0>()),
                        buf_at<int const>(g, slot_at<BUF_SLOTS, 4>()),
                        buf_at<int const>(g, slot_at<BUF_SLOTS, 1>()),
@@ -4706,6 +4873,7 @@ __device__ __forceinline__ void run_sparse_attn(Maps const &,
                        tk.z,
                        L.sm,
                        L.tb,
+                       rows_ptr,
                        warm STAGE_STAMP_ARG(L.stage_stamps));
 }
 
