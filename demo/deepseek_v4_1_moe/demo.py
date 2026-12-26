@@ -213,6 +213,11 @@ EG_SEND = int(os.environ.get("DSV41_EG_SEND", 25))  # the gathering sends' tasks
 HEAD_KP = int(os.environ.get("DSV41_HEAD_KP", 1))        # (head_nodes) the GEMM's K parts (5120 = 40 pieces of 128)
 HEAD_SEND = int(os.environ.get("DSV41_HEAD_SEND", 148))  # the sends' tasks
 HEAD_GQ = int(os.environ.get("DSV41_HEAD_GQ", 20))       # the gather's tasks a token
+# (I3 1b, default off) DSV41_HEAD_EPI_EXCH=1: the head_part GEMM epilogue writes the bf16 rows directly into the head_sent
+# exchange buffer ([GPUS][T][Vp], the node buffer) and the allreduce_send node is not built; gather_f32 reads that buffer
+# unchanged. Needs the bf16 head, HEAD_KP = 1. Bit-identical logits/ids: same fp32 tile values, one pack_bf16x8 rounding,
+# same exchange layout and re-arm.
+HEAD_EPI_EXCH = os.environ.get("DSV41_HEAD_EPI_EXCH", "1") != "0"
 
 
 def head_nodes(mpk: StaticMegakernel, a, w: dict, x: str = "x") -> None:
@@ -225,6 +230,16 @@ def head_nodes(mpk: StaticMegakernel, a, w: dict, x: str = "x") -> None:
     Vp = w["head_w"].shape[0]
     if x == "x_out":   # the post writes x through a buffer slot: the GEMM waits for the post (its output streams_out)
         compiler.PRODUCER_ALIAS[a("x_out").guid] = a("streams_out").guid
+    if HEAD_EPI_EXCH:
+        if "head_w_q" in w:
+            raise ValueError("DSV41_HEAD_EPI_EXCH: the bf16 head GEMM (DSV41_HEAD_FP8=0), not the fp8 tile")
+        if HEAD_KP != 1:
+            raise ValueError(f"DSV41_HEAD_EPI_EXCH: one K part (DSV41_HEAD_KP=1), not {HEAD_KP}")
+        part = nt((T, Vp), bf16, "head_part")
+        mpk.gemm_tile_layer(input=a(x), weight=a("head_w"), output=part, exchange_bf16=True)
+        mpk.gather_f32_layer(input=part, output=a("logits"), parts=HEAD_GQ,
+                             ids=a("head_ids") if "head_ids" in w else None)
+        return
     part = nt((T, Vp), f32, "head_part")
     if "head_w_q" in w:   # (12.62.109) the shard at 8 bits + its scale chunks: half the bytes, one act_quant ahead
         hx = nt((T, HID), u8, "hx_q")
@@ -314,7 +329,13 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     # not the GPU) bounds -- min(E, T K) experts x (MT13 + OT2) entries.
     ex_grid = next(tuple(n.grid) for n in nodes if n.name == "swiglu_moe_experts")
     _E = next(int(n.inputs[0].dim(1)) for n in nodes if n.name == "topk_route")   # (13.ar.293) 384 main, 128 draft
-    grid = {"logit_part": (_E // 128, ROUTER_PARTS, 1), "pairs": (T, 1, 1), "x_q": (T, _xq_y, 1), "sgu_part": (blocks, kg, 1),
+    # (G4 / 02_router_front Idea 3) 64-row gate tiles: grid x = E / 64 (6 x 8 = 48 tasks on the main
+    # T=6 E=384 layer; the weight map's 64-row box and the MMA M=64 epilogue already exist). Bit-exact
+    # row split: the per-row K accumulation order and the p=0..7 partial order are unchanged. Off by
+    # default; DSV41_MOE_GATE64=1 enables it on the measured main shape only (other shapes keep 128).
+    _gate64 = os.environ.get("DSV41_MOE_GATE64", "1") == "1" and T == 6 and _E == 384
+    _gate_rows = 64 if _gate64 else 128
+    grid = {"logit_part": (_E // _gate_rows, ROUTER_PARTS, 1), "pairs": (T, 1, 1), "x_q": (T, _xq_y, 1), "sgu_part": (blocks, kg, 1),
             "hs_q": (T, 1, 1), "sd_part": (HID // 128, 1, 1), "routed_rows": ex_grid, "y": (HID // 128, 1, 1),
             "y_sent": (HID // 128, 1, 1)}
     grid.update({names[n.graph_idx]: n.grid for n in nodes if n.name in ("hc_coef", "hc_post_combine")})
@@ -396,8 +417,23 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
         # kv from the attention kernel (DSV41_ENGRAM=2) on free SMs behind their expert task: its dry pass (its code's first
         # fetch) runs while the post is still on its way
         gsms = posts if eg else free
-        for i, tk in enumerate(tasks("streams_eg")):
-            lists[gsms[i % len(gsms)]].append(tk)
+        gate_tasks = tasks("streams_eg")
+        # (M3, 14-3; DSV41_EG_GATE_DEDICATED=1, default off) L0/L13 (ENGRAM=2, gate 24 tasks, T=6): put the
+        # gate tasks on the last 24 SM lists (base SMs sms-24..sms-1) -- the routed-expert CTAs that serve no plan
+        # entry under -DSWIGLU_CTA_CAP=sms-24 -DSWIGLU_SKIP_UNSERVED_FRONT=1 (they only count the node and return).
+        # static_schedule._pdl_first_rank keeps the hs_q lists at their base blockIdx under the same env, so the
+        # non-serving blockIdx sms-24.. are exactly these lists (with or without DSV41_PDL_ORDER). Those lists are
+        # the expert-only SMs 124..141 and hc_coef+expert 142..147: gate starts at attention end or after hc_coef,
+        # never behind an expert task. Each token's 4 copies go to 4 distinct SMs (x=0..3 blocks of 6).
+        dedicated = (os.environ.get("DSV41_EG_GATE_DEDICATED", "1") not in ("", "0")
+                     and not eg and T == 6 and len(gate_tasks) == 24 and sms > 24)
+        if dedicated:
+            gate_sms = list(range(sms - len(gate_tasks), sms))
+            for i, tk in enumerate(gate_tasks):
+                lists[gate_sms[i]].append(tk)
+        else:
+            for i, tk in enumerate(gate_tasks):
+                lists[gsms[i % len(gsms)]].append(tk)
     if hd:   # the head behind everything else: its GEMM tasks first on the SMs free after their expert task (their weights
         # stream while the post computes x: build with -DGEMM_RELAID_PREFILL), then over all SMs in turn; the sends, the gathers
         busy = y_pos + len(tasks("streams_out"))

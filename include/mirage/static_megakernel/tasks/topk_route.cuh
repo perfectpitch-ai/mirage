@@ -53,6 +53,12 @@ namespace static_mk {
 #ifndef TR_STAGE1_REDUX
 #define TR_STAGE1_REDUX 1
 #endif
+#ifndef TR_STAGE1_PAIR
+// (G3) lane-pair pre-sort + lean exact round on the stage-1 redux selection: each lane pre-sorts its
+// QN keys once, then each round compares only the lane's best key (mine[0]) -- same lexicographic
+// 64-bit maxima and cand_s order (bit-exact). Default off: enable with -DTR_STAGE1_PAIR=1.
+#define TR_STAGE1_PAIR 0
+#endif
 #ifndef TR_STAGE2_PAR4
 // (13.ar.706) 4 lanes per candidate rank the NCAND candidates in 12 comparisons each;
 // integer rank sums via shfl_xor 1/2 reproduce the serial rank bit-exactly.
@@ -439,6 +445,38 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
         int const i = lane + 32 * q;
         mine[q] = i < PER_WARP ? key_s[warp * PER_WARP + i] : 0ull;
       }
+#if TR_STAGE1_PAIR
+      // (G3) Lane-pair pre-sort + lean exact round. Sorting each lane's QN keys descending once
+      // means only mine[0] can be the warp maximum in every round (keys are unique and sorted:
+      // a lane whose mine[0] is not the winner cannot hold it). The round then computes the same
+      // lexicographic 64-bit maximum with the same two redux (hi, then the lo of mines whose hi
+      // matched) and clears the winner by shifting the lane's keys up. Bit-exact: identical
+      // winner sequence and cand_s order to the QN-way loop below. See 01_topk_route_stage1.md.
+#pragma unroll
+      for (int i = 1; i < QN; i++)
+#pragma unroll
+        for (int j = i; j > 0; j--) {
+          if (mine[j - 1] < mine[j]) {
+            unsigned long long const t = mine[j - 1];
+            mine[j - 1] = mine[j];
+            mine[j] = t;
+          }
+        }
+#pragma unroll 1
+      for (int r = 0; r < K; r++) {
+        uint32_t const h0 = (uint32_t)(mine[0] >> 32);
+        uint32_t const hi = tr_warp_max_u32(h0);
+        uint32_t const l0 = h0 == hi ? (uint32_t)mine[0] : 0u;
+        uint32_t const lo = tr_warp_max_u32(l0);
+        unsigned long long const winner = ((unsigned long long)hi << 32) | lo;
+        if (mine[0] == winner) {
+#pragma unroll
+          for (int q = 0; q + 1 < QN; q++) mine[q] = mine[q + 1];
+          mine[QN - 1] = 0ull;
+        }
+        if (lane == 0) cand_s[warp * K + r] = winner;
+      }
+#else
 #pragma unroll 1
       for (int r = 0; r < K; r++) {
         uint32_t hi = 0;
@@ -462,6 +500,7 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
         for (int q = 0; q < QN; q++) if (mine[q] == winner) mine[q] = 0ull;
         if (lane == 0) cand_s[warp * K + r] = winner;
       }
+#endif
     } else
 #endif
     {

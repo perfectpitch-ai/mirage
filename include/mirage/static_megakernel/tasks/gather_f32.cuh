@@ -179,7 +179,9 @@ __device__ __forceinline__ void gather_f32_task(G const &g,
 }
 
 // gather_f32 task (part x, token y): SEND = the allreduce_send node (rows of
-// W = its params[0]); PARAMS {N: each GPU's columns of the output[, 1: AM]};
+// W = its params[0]), or a gemm_tile node whose epilogue wrote the exchange
+// buffer directly (params[9] = 2: W = its params[2], its own buffer);
+// PARAMS {N: each GPU's columns of the output[, 1: AM]};
 // BUF_SLOTS {the output [T][GPUS N] fp32[, AM: ids [T] int32]}; AM: the node's
 // buffer [T][Q] u64 (the parts) and T counters (one a token)
 template <class SELF,
@@ -192,8 +194,14 @@ __device__ __forceinline__ void run_gather_f32(Maps const &,
                                                G const &g,
                                                KernelLocals &,
                                                StaticTask const &tk) {
-  constexpr int W = SEND::v[0], N = PARAMS::v[0];
-  static_assert(SEND::buf >= 0 &&
+  constexpr bool DIRECT = param_or<SEND, 9, 0>() == 2;
+  constexpr int W = DIRECT ? param_or<SEND, 2, 0>() : param_at<SEND, 0>();
+  constexpr int N = PARAMS::v[0];
+  static_assert(DIRECT ? (param_at<SEND, 0>() == COMBINE_SLOTS && param_or<SEND, 3, 0>() == 0 && W > 0)
+                       : (param_at<SEND, 0>() > 0),
+                "gather_f32: rows sent by an allreduce_send or a gemm_tile "
+                "exchange epilogue");
+  static_assert(W % 8 == 0 && SEND::buf >= 0 &&
                     exchange_bytes[SEND::buf] == (size_t)GPUS * T * W * 2,
                 "gather_f32: rows as sent, [GPUS][T][W] bf16 in the exchange "
                 "region");

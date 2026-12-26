@@ -409,7 +409,7 @@ def pdl_prewait_safe(node: dict) -> bool:
     return False
 
 
-def _pdl_first_rank(node: dict) -> tuple:
+def _pdl_first_rank(node: dict, keep_hs_q: bool = False) -> tuple:
     """(moe-overlap, DSV41_PDL_ORDER) dispatch priority of a list whose first task is `node` when the kernel is
     launched through PDL: the hardware dispatches the downstream CTAs in blockIdx order as the previous grid's SMs
     free, so blockIdx 0 gets the longest prefill window. Keep the scheduler's order for every prefilling or critical
@@ -423,6 +423,12 @@ def _pdl_first_rank(node: dict) -> tuple:
     if name == "q_norm":
         return (1, 0)
     if name == "act_quant" and len(p) != 1:
+        # (M3) DSV41_EG_GATE_DEDICATED=1 on the Engram-gate MoE layers only (pdl_order_schedules sets keep_hs_q):
+        # keep the hs_q lists at their base blockIdx so the 24 routed-expert CTAs past SWIGLU_CTA_CAP=sms-24 (the
+        # Engram-gate CTAs, hand_plan's last 24 lists) are the base SMs 124..147 with no hs_q/sum_store task; every
+        # other layer keeps the dispatch order below.
+        if keep_hs_q:
+            return (0, 0)
         return (1, 0)   # hs_q (the len-1 act_quant is x_q, on the t=0 path)
     if name == "gemm_tile" and len(p) == 4 and p[0] == 0 and p[3] == 0 and grid[0] == 1 and p[1] == 20480:
         return (1, 0)   # hc_mix (hc_fn_w K=20480); gate has grid[0] > 1, weights_proj K=5120
@@ -440,8 +446,12 @@ def pdl_order_schedules(schedules: List[dict]) -> None:
     for schedule in schedules:
         nodes, tasks, queues = schedule["nodes"], schedule["all_tasks"], schedule["worker_task_queues"]
         nlist = len(queues)
+        # (M3) DSV41_EG_GATE_DEDICATED=1: only the Engram-gate MoE layers (they carry an engram_gate node) keep the
+        # hs_q lists at their base blockIdx so the 24 non-serving routed-expert CTAs are the gate SM lists.
+        keep_hs_q = (os.environ.get("DSV41_EG_GATE_DEDICATED", "1") not in ("", "0")
+                     and any(nd.get("name") == "engram_gate" for nd in nodes.values()))
         order = sorted(range(nlist), key=lambda sm: (
-            _pdl_first_rank(nodes[str(tasks[queues[sm][0]]["node"])]) if queues[sm] else (9, 0), sm))
+            _pdl_first_rank(nodes[str(tasks[queues[sm][0]]["node"])], keep_hs_q) if queues[sm] else (9, 0), sm))
         new_queues = [queues[sm] for sm in order]
         for new_sm, sm in enumerate(order):
             for ti in queues[sm]:

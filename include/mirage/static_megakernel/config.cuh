@@ -181,6 +181,16 @@ constexpr bool REARM = false;
 constexpr bool REARM = false;
 #endif
 
+// (F3, default OFF) Targeted non-exchange reader re-arm: sum_store's one reader re-arms the 0xFF-polled
+// producer slots of the T6 TP8 wo_b (P=2) and shared-down (P=1) GEMMs for the next launch, and the host
+// reset export / in-kernel reset skip those buffers (static_megakernel.py marks them when this flag is
+// set in DSV41_STATIC_FLAGS). hc_mix's local slots need no re-arm: hc_coef's TP8 gather overwrites the
+// whole buffer before reading. Keep off unless the producer buffers are single-reader (the C++ gate also
+// requires GPUS==8, T==6, SEND_ONLY, N==5120, RK 0/6, !EXTERNAL, !FP32_MAILBOX, !LAMPORT).
+#ifndef F3_READER_REARM
+#define F3_READER_REARM 1
+#endif
+
 #ifdef STATIC_RESET_IN_KERNEL
 // STATIC_PDL_TRIGGER: when the kernel lets the next kernel launch (PDL,
 // griddepcontrol.launch_dependents; a no-op without a programmatic launch): 0

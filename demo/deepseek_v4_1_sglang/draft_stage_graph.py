@@ -15,6 +15,9 @@ import torch.distributed as dist
 _EARLY_DRAFT_TRIM = os.environ.get("DSV41_EARLY_DRAFT_TRIM", "1") == "1"
 _DH_SIDE_COPY_ENV = os.environ.get("DSV41_DRAFT_HEAD_SIDE_COPY", "1") == "1"
 _DH_FUSED_ENV = os.environ.get("DSV41_DRAFT_HEAD_FUSED", "1") == "1"
+# DSV41_DRAFT_HEAD_PREP_FUSED (default off): the DraftHead graph's _dh_tables_kernel and _prep as one launch
+# (draft_prep_kernel._dh_prep_kernel, grid na+1+T). Same values, same inputs, one fewer graph node.
+_DH_PREP_FUSED_ENV = os.environ.get("DSV41_DRAFT_HEAD_PREP_FUSED", "1") == "1"
 _VERIFY_GPU_EVENTS_ENV = os.environ.get("DSV41_VERIFY_GPU_EVENTS", "0") == "1"
 
 
@@ -274,8 +277,17 @@ class DraftHead:
             _side_copy = _DH_SIDE_COPY_ENV if _EARLY_DRAFT_TRIM else os.environ.get("DSV41_DRAFT_HEAD_SIDE_COPY", "1") == "1"
             if not _side_copy:
                 self.stage.copy_(self.pin, non_blocking=True)
-            self._dh_plan.launch()
-            self.pk.launch()
+            if _DH_PREP_FUSED_ENV:
+                # DSV41_DRAFT_HEAD_PREP_FUSED: the table/ids/prep-input kernel and the draft input norm as
+                # one launch (grid na+1+T); the prep programs take the anchor from STAGE, not from the ids
+                # buffer program 0 writes, so the single grid has no cross-program dependency.
+                if getattr(self, "_dhp_plan", None) is None:
+                    from draft_prep_kernel import DraftHeadPrepFusedPlan
+                    self._dhp_plan = DraftHeadPrepFusedPlan(self._dh_plan, self.pk)
+                self._dhp_plan.launch()
+            else:
+                self._dh_plan.launch()
+                self.pk.launch()
             if not _side_copy:
                 self.pre.prefix.copy_(self.pre.pin_prefix, non_blocking=True)
             return

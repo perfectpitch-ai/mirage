@@ -398,6 +398,10 @@ class StaticMegakernel(PersistentKernel):
         inverse_rope: tuple = None,  # (positions, freqs), applied while staging the polled BF16 input
         staged_rotated: bool = False,  # mode-6 attention completed; use its BF16 node buffer via TMA
         parts_split_over_gpus: bool = False,  # grid y (K parts) split across the GPUs (hc_mix TP shard; compiler.gpu_tasks)
+        exchange_bf16: bool = False,  # (I3 1b, DSV41_HEAD_EPI_EXCH) the epilogue writes this GPU's [T, N] rows as bf16
+                                      # straight into the node's own exchange buffer ([GPUS][T][N] bf16, 0xFF, re-armed by
+                                      # gather_f32): no slots buffer and no allreduce_send node. Requires combine="slots",
+                                      # one K part and a bf16 output; bit-exact with allreduce_send's pack_bf16x8.
     ):
         """Task (x, y) = weight rows [R x, R x + R) times K part y. Default grid: R = 128 rows, K in 1 part (polled: the fewest K
         parts with at most RING_STAGES K tiles per task); the compiler may change grid x to R = 64 rows (the kernel template has a
@@ -405,8 +409,9 @@ class StaticMegakernel(PersistentKernel):
         no options; polled: 128 rows, at most RING_STAGES pieces per task, as the whole K part is written into the stages up front).
         The weight and the activation reach the task through tensor maps (map slots in Maps::m: the weight's 128- and 64-row boxes, the
         activation's; polled: the weight's 128-row box only), the output through the node's buffer slot. params = [mode, K, N,
-        polled (0 / 1)[, L of skip_seq]]; map_slots = [weight map slot, activation map slot (-1: polled)]; buf_slots = [seq_lens of
-        skip_seq] or none."""
+        polled (0 / 1)[, L of skip_seq]] [, 0 x 5, 1: exchange epilogue of parts_split_over_gpus, 2: the node's own exchange
+        buffer (exchange_bf16)]; map_slots = [weight map slot,
+        activation map slot (-1: polled)]; buf_slots = [seq_lens of skip_seq] or none."""
         assert input.num_dims == 2 and weight.num_dims == 2 and weight.dim(1) == input.dim(1)
         assert output.num_dims == 2 and output.dim(1) == weight.dim(0) and weight.dim(0) % 128 == 0 and weight.dim(1) % 128 == 0
         mode, N, K, T, GPUS = COMBINE[combine], weight.dim(0), weight.dim(1), self._tokens(input.dim(0)), self.num_gpus
@@ -414,6 +419,10 @@ class StaticMegakernel(PersistentKernel):
         assert not parts_split_over_gpus or (combine == "slots" and not input_polled and not output_mxfp8
                                               and skip_seq is None and not rows_split_over_gpus and not staged_rotated), \
             "parts_split_over_gpus needs a non-polled slots GEMM (hc_mix): per-task arithmetic and output layout unchanged"
+        assert not exchange_bf16 or (combine == "slots" and not input_polled and not output_mxfp8
+                                     and not parts_split_over_gpus and not rows_split_over_gpus
+                                     and skip_seq is None and inverse_rope is None and not staged_rotated), \
+            "exchange_bf16: a non-polled slots GEMM with one K part and the rows on one GPU"
         assert not output_mxfp8 or (((T == 1 or (os.environ.get("DSV41_MXA_TANY", "0") == "1" and T <= (32 if T <= 16 else 64)))
                                      and combine == "slots" and input_polled == (inverse_rope is not None)
                                      and not rows_split_over_gpus and skip_seq is None))
@@ -421,7 +430,8 @@ class StaticMegakernel(PersistentKernel):
                                    and (GPUS, K, N) == (8, 4096, 1024)):
             raise ValueError("staged rotated wo_a requires TP8 and clustered 1024 x 4096 BF16-to-MXFP8")
         self._dtypes("gemm_tile_layer", input=(input, bfloat16), weight=(weight, bfloat16),
-                     output=(output, uint8 if output_mxfp8 else {"add": int64, "store_bf16": bfloat16}.get(combine, float32)))
+                     output=(output, bfloat16 if exchange_bf16 else
+                             uint8 if output_mxfp8 else {"add": int64, "store_bf16": bfloat16}.get(combine, float32)))
         if input_polled:
             from .compiler import graph_nodes, producer_of
             p = producer_of(input, graph_nodes(self))
@@ -432,7 +442,9 @@ class StaticMegakernel(PersistentKernel):
                                  f"{p.name if p else 'the graph inputs'}")
             assert combine == "slots", "polled: the K parts in slots"
         assert skip_seq is None or (combine == "add" and not input_polled), "skip_seq: an \"add\" GEMM, not polled"
-        if combine == "slots" and input_polled and inverse_rope is None:   # this GPU's rows only: [K parts][T][N / GPUS] fp32 (gemm_tile.cuh, run_gemm_tile)
+        if exchange_bf16:   # [GPUS][T][N] bf16 in the exchange region, 0xFF (gather_f32 polls and re-arms it)
+            out_buffer = lambda n: (GPUS * T * N * 2, 0xFF, True)
+        elif combine == "slots" and input_polled and inverse_rope is None:   # this GPU's rows only: [K parts][T][N / GPUS] fp32 (gemm_tile.cuh, run_gemm_tile)
             assert rows_split_over_gpus and N % (128 * GPUS) == 0, "polled: the rows split over the GPUs, whole 128-row blocks"
             out_buffer = lambda n: (n.grid[1] * T * (N // GPUS) * 4, 0xFF, True)
         elif combine == "slots":   # [K parts][T][N] fp32, 0xFF (the reader polls the slots and re-arms them)
@@ -461,7 +473,8 @@ class StaticMegakernel(PersistentKernel):
             a_map = (self._map("bf16", ("b", p.info["buf"], 0), (T, K, max(T, 8))) if dsm_input
                      else self._gemm_map(input, (max(T, 8),)))
             params, map_slots = [mode, K, N, 0], [w_map, a_map]
-            changeable = {"store": {}, "store_bf16": {0: (64, 1, 2)}}.get(combine, {0: (64, 1, 2), 1: (128, 2, None)})
+            changeable = ({} if exchange_bf16 else
+                          {"store": {}, "store_bf16": {0: (64, 1, 2)}}.get(combine, {0: (64, 1, 2), 1: (128, 2, None)}))
         buf_slots = []
         mx_cluster = staged_rotated or (output_mxfp8 and os.environ.get("DSV41_WOA_CLUSTER", "0") == "1")
         cluster_params = None
@@ -498,11 +511,17 @@ class StaticMegakernel(PersistentKernel):
             # into the exchange buffer in BUF_SLOTS[0] (the local slots buffer keeps its baseline layout/bits).
             assert len(params) == 4, "parts_split_over_gpus: slots GEMM with the default 4 params"
             params = params + [0] * 5 + [1]
+        if exchange_bf16:
+            # PARAMS[9] = 2 -> run_gemm_tile's epilogue writes bf16 into the node's own exchange buffer (SELF::buf,
+            # [GPUS][T][N]) and writes no slots (the LM head's allreduce_send is not built; gather_f32 reads it).
+            assert len(params) == 4, "exchange_bf16: slots GEMM with the default 4 params"
+            params = params + [0] * 5 + [2]
         self._add_node("gemm_tile", (N // 128, parts, 1), block_dim, [input, weight, output],
                        [(-1, 1, -1), (0, 1, -1), (1, -1, -1)], params,
                        # K: at least 2 tiles of 128 per task (the two MMA issuers take the stages in turn, runtime.cuh issue_job;
                        # with one stage issuer 1 has no MMA and its stale accumulator would be added)
                        changeable_grid_dims=changeable, rows_split_over_gpus=rows_split_over_gpus, out_buffer=out_buffer,
+                       exchange=exchange_bf16,
                        concurrent_along_axis=1 if mx_cluster else None, cluster_pair_params=cluster_params,
                        counters=counters, map_slots=map_slots, buf_slots=buf_slots,
                        parts_split_over_gpus=parts_split_over_gpus)
@@ -1360,7 +1379,7 @@ class StaticMegakernel(PersistentKernel):
         # (F3) targeted non-exchange reader re-arm: when enabled, mark the producer's 0xFF slots buffer
         # so host reset plans/loops skip it; sum_store's in-kernel reader re-arms its 16-B slots after
         # the one real read (the C++ F3 gate requires exactly these shape/send-only conditions).
-        if (_flag_int("F3_READER_REARM", 0) == 1 and GPUS == 8 and T == 6 and N == 5120
+        if (_flag_int("F3_READER_REARM", 1) == 1 and GPUS == 8 and T == 6 and N == 5120
                 and output is None and sent is not None and rk in (0, 6)
                 and not fp32_mailbox and not lamport
                 and p is not None and p.name == "gemm_fp8_tile" and p.params[0] == COMBINE["slots"]):
@@ -1505,12 +1524,15 @@ class StaticMegakernel(PersistentKernel):
         candidates_out: DTensor = None,   # L20 (the candidate source): [T, CAP / 8] uint8 graph tensor, the candidate blocks
                                           # of 8 (1 = kept) for the Reindex layers, written by pointer
         top_blocks: int = 2048,           # candidate_topk_blocks
+        candidates: DTensor = None,       # (C3, Reindex layers) [T, CAP / 8] uint8 candidate mask graph input (the same tensor
+                                          # indexer_score read): candidate-pruned top-k over the masked-in blocks only
         block_dim: tuple = (256, 1, 1),
     ):
         """Task t = token t: DeepSeek-V4.1's indexer top-k (model.py Indexer.forward, select_candidate_blocks): the
         min(KTOP, (p + 1) / R) best positions of token t's scores in position order (ties at the last: the lowest positions),
-        -1 after; with candidates_out also L20's candidate blocks. The node's counter t counts token t's task. params = [CAP,
-        KTOP, R, CSRC, TOPB]."""
+        -1 after; with candidates_out also L20's candidate blocks; with candidates (a Reindex layer) the score's -inf
+        positions outside the mask are skipped (tasks/indexer_topk.cuh CAND). The node's counter t counts token t's task.
+        params = [CAP, KTOP, R, CSRC, TOPB, CAND]."""
         from .compiler import graph_nodes, producer_of
         ps = producer_of(scores, graph_nodes(self))
         if ps is None or ps.name != "indexer_score":
@@ -1524,6 +1546,16 @@ class StaticMegakernel(PersistentKernel):
             self._dtypes("indexer_topk_layer", candidates_out=(candidates_out, uint8))
             assert candidates_out.num_dims == 2 and (candidates_out.dim(0), candidates_out.dim(1)) == (T, CAP // 8)
             slots.append(self._tensor_slot(candidates_out))
+        if candidates is not None:
+            assert candidates_out is None, "indexer_topk_layer: candidates input and candidates_out are exclusive"
+            assert _flag_int("IT_CTAS", 1) == 1 and _flag_int("IT_CLUSTER", 0) == 0, \
+                "indexer_topk_layer: candidate-pruned top-k needs the single-CTA path (IT_CTAS=1, IT_CLUSTER=0)"
+            if _flag_int("IS_FUSED_TOPK", 0):
+                raise ValueError("indexer_topk_layer: candidate-pruned top-k is not compatible with IS_FUSED_TOPK")
+            self._dtypes("indexer_topk_layer", candidates=(candidates, uint8))
+            assert candidates.num_dims == 2 and (candidates.dim(0), candidates.dim(1)) == (T, CAP // 8)
+            # Reuse the slot indexer_score created for the same graph tensor (no new buffer slot).
+            slots.append(self._tensor_slot(candidates))
         # (13.ar.199) IT_CSRC_SPLIT: CSRC layers get grid (T, 2, 1) -- y=0 topk, y=1 mask -- without the
         # IT_CTAS position-split scratch/co-residency path. hand_plan topk_first places each on its own SM.
         SPLIT = _flag_int("IT_CSRC_SPLIT", 1) and candidates_out is not None
@@ -1538,9 +1570,13 @@ class StaticMegakernel(PersistentKernel):
                 nbytes,
                 reset=0x00,
             ))
+        # (C3) the candidate mask is read by pointer from BUF_SLOTS[2] (like
+        # candidates_out); the node's graph inputs stay scores, positions and
+        # its output (graph.c's indexer_topk io count is 2, 1).
         self._add_node("indexer_topk", (T, CTAS, 1), block_dim, [scores, positions, output],
                        [(0, -1, -1), (0, -1, -1), (0, -1, -1)],
-                       [CAP, KTOP, ratio, int(candidates_out is not None), top_blocks], counters=T, buf_slots=slots,
+                       [CAP, KTOP, ratio, int(candidates_out is not None), top_blocks, int(candidates is not None)],
+                       counters=T, buf_slots=slots,
                        concurrent_along_axis=(1 if CTAS > 1 and not SPLIT else None),
                        dry=True)   # IT_CTAS>1: hand_plan topk_first co-locates CTAs so dry barrier joins
         if _flag_int("IS_FUSED_TOPK", 0):
@@ -1582,6 +1618,9 @@ class StaticMegakernel(PersistentKernel):
         state: DTensor = None,   # R = 2: the pooling state [slots, R, 2, D] fp32 (per slot and ring row kv | score; a graph tensor kept
                                  # across launches, read and written by pointer)
         eps: float = 1e-20,   # norm_eps
+        ckv_freqs: DTensor = None,    # (C4 fusion, with ckv_output/ckv_pages) the layer's RoPE table, written by this node
+        ckv_output: DTensor = None,   # the compressed KV cache [T, CAP, D / 2 + D / 16 or 584] uint8: this node also writes ckv_post's row
+        ckv_pages: DTensor = None,    # [T, CAP / 128] int32: the compressed cache's page table
         block_dim: tuple = (256, 1, 1),
     ):
         """Task t = token t: DeepSeek-V4.1's compressor (model.py Compressor.forward, decode). R = 1: wkv's K parts added ->
@@ -1611,8 +1650,26 @@ class StaticMegakernel(PersistentKernel):
                 assert state_prev.num_dims == 1 and state_prev.dim(0) == T
             slots += [self._tensor_slot(state), self._tensor_slot(req_slots),
                       -1 if state_prev is None else self._tensor_slot(state_prev)]
+        # (C4) ckv_post fused into the compressor task: the same bf16 norm values
+        # are quantized to the compressed KV row before the task releases (8
+        # columns per thread, two threads per 16-column group); ckv_post keeps
+        # its node, wait and per-token counter release.
+        fused = ckv_freqs is not None or ckv_output is not None or ckv_pages is not None
+        params = [D, ratio, float_bits(eps)]
+        if fused:
+            assert ckv_freqs is not None and ckv_output is not None and ckv_pages is not None, \
+                "compressor_layer: ckv fusion needs ckv_freqs, ckv_output and ckv_pages"
+            self._dtypes("compressor_layer", ckv_freqs=(ckv_freqs, float32), ckv_output=(ckv_output, uint8),
+                         ckv_pages=(ckv_pages, int32))
+            RD, CAP = 2 * ckv_freqs.dim(1), ckv_output.dim(1)
+            mega = ckv_output.dim(2) == 584
+            assert D == 512 and RD == 64 and CAP % 128 == 0
+            assert ckv_output.num_dims == 3 and (ckv_output.dim(0), ckv_output.dim(2)) in ((T, D // 2 + D // 16), (T, 584))
+            assert ckv_pages.num_dims == 2 and (ckv_pages.dim(0), ckv_pages.dim(1)) == (T, CAP // 128)
+            slots += [self._tensor_slot(ckv_freqs), self._tensor_slot(ckv_output), self._tensor_slot(ckv_pages)]
+            params += [RD, CAP, int(mega)]   # param 3 RD != 0 marks the fused form
         self._add_node("compressor", (T, 1, 1), block_dim, [input, gamma, positions, output],
-                       [(0, -1, -1), (-1, -1, -1), (0, -1, -1), (0, -1, -1)], [D, ratio, float_bits(eps)],
+                       [(0, -1, -1), (-1, -1, -1), (0, -1, -1), (0, -1, -1)], params,
                        out_buffer=lambda n: (T * D * 2, -1, False), counters=1, buf_slots=slots, cost_inputs=[0])
 
     def ckv_post_layer(
@@ -1624,6 +1681,8 @@ class StaticMegakernel(PersistentKernel):
                               # nibble first), then D / 16 e4m3 scales
         ratio: int,           # the compress ratio R: a token writes position p / R when (p + 1) % R == 0
         pages: DTensor = None,   # [T, CAP / 128] int32: position j at row pages[t][j / 128] * 128 + j % 128 of the cache
+        fused: bool = False,  # (C4) the compressor task already wrote the row (compressor_layer ckv_output): this task only waits for
+                              # the compressor's counter and releases token t's ckv counter
         block_dim: tuple = (256, 1, 1),
     ):
         """Task t = token t: DeepSeek-V4.1's compressed KV write (model.py Attention._compress_kv): when token t's group
@@ -1645,8 +1704,16 @@ class StaticMegakernel(PersistentKernel):
         # the latent whole: a task waits for all of the compressor's tasks (its counter)
         assert CAP % 128 == 0 and pages is not None and pages.num_dims == 2 and (pages.dim(0), pages.dim(1)) == (T, CAP // 128)
         self._dtypes("ckv_post_layer", pages=(pages, int32))
+        if fused:
+            assert len(p.params) >= 5 and p.params[3] == RD and p.params[4] == CAP, \
+                "ckv_post_layer(fused=True): the compressor must carry the same fused ckv parameters"
+        params = [D, RD, ratio, CAP]
+        if mega or fused:
+            params.append(1 if mega else 0)
+        if fused:
+            params.append(1)
         self._add_node("ckv_post", (T, 1, 1), block_dim, [input, positions, freqs, output],
-                       [(-1, -1, -1), (0, -1, -1), (-1, -1, -1), (0, -1, -1)], [D, RD, ratio, CAP] + ([1] if mega else []), counters=T,
+                       [(-1, -1, -1), (0, -1, -1), (-1, -1, -1), (0, -1, -1)], params, counters=T,
                        buf_slots=[self._tensor_slot(positions), self._tensor_slot(freqs), self._tensor_slot(output),
                                   self._tensor_slot(pages)])
 
@@ -2821,22 +2888,28 @@ class StaticMegakernel(PersistentKernel):
 
     def gather_f32_layer(
         self,
-        input: DTensor,         # [T, W] bf16: an allreduce_send node's output (its buffer [num_gpus][T][W]: GPU r's row)
+        input: DTensor,         # [T, W] bf16: an allreduce_send node's output (its buffer [num_gpus][T][W]: GPU r's row), or
+                                # a gemm_tile node's exchange_bf16 output (its own exchange buffer, same layout)
         output: DTensor,        # [T, num_gpus N] fp32 (a graph tensor): GPU r's first N columns at [r N, r N + N)
         parts: int = 16,        # tasks per token
         block_dim: tuple = (256, 1, 1),
         ids: DTensor = None,    # [T] int32 (a graph tensor): also each token's torch.argmax of its row (DSV41_HEAD_ARGMAX)
     ):
-        """(11-20, the DeepSeek-V4.1 LM head) task (x, y): part x of token y's gathered row: the GPUs' rows as sent (polled per
+        """(11-20, the DeepSeek-V4.1 LM head) task (x, y): part x of token y's gathered row: the GPUs' rows as sent by an
+        allreduce_send node or a gemm_tile node's exchange_bf16 epilogue (polled per
         16 B, re-armed), as fp32 into the output. params = [N] (+ [1] with ids: the parts' (value, index) in the node's buffer
         [T][parts] u64, a counter a token, the last part's task reduces them)."""
         from .compiler import graph_nodes, producer_of
         s = producer_of(input, graph_nodes(self))
-        if s is None or s.name != "allreduce_send":
-            raise ValueError("gather_f32_layer: rows sent by an allreduce_send node")
+        direct = (s is not None and s.name == "gemm_tile" and len(s.params) >= 10 and s.params[9] == 2)
+        if s is None or (s.name != "allreduce_send" and not direct):
+            raise ValueError("gather_f32_layer: rows sent by an allreduce_send node or a gemm_tile exchange epilogue")
         T, W, GPUS = self._tokens(input.dim(0)), input.dim(1), self.num_gpus
         N = output.dim(1) // GPUS
         assert output.dim(1) == GPUS * N and N <= W and N % 8 == 0 and output.dim(0) == T
+        assert not direct or (s.params[0] == COMBINE["slots"] and s.params[2] == W and s.grid[1] == 1
+                              and s.info["exchange"] and s.info["out_buffer"](s)[0] == GPUS * T * W * 2), \
+            "gather_f32_layer: a gemm_tile exchange epilogue (slots mode, one K part, [GPUS][T][W] bf16 exchange buffer)"
         assert (GPUS * N // 8 + parts - 1) // parts <= 4 * 256, "tasks/gather_f32.cuh: at most 4 vectors a thread"
         self._dtypes("gather_f32_layer", input=(input, bfloat16), output=(output, float32))
         if ids is None:
@@ -2865,7 +2938,7 @@ class StaticMegakernel(PersistentKernel):
                              parts_split_over_gpus=shard_mix)     # the mixes, fn as bf16 rows hi | lo
         # (F3) the sharded hc_mix local slots are fully overwritten by hc_coef's TP8 gather
         # before any read, so its 0xFF host reset is unneeded: mark the buffer to skip the reset.
-        if (_flag_int("F3_READER_REARM", 0) == 1 and shard_mix and T == 6 and self.num_gpus == 8):
+        if (_flag_int("F3_READER_REARM", 1) == 1 and shard_mix and T == 6 and self.num_gpus == 8):
             from .compiler import graph_nodes, producer_of
             _p = producer_of(mix, graph_nodes(self))
             if (_p is not None and _p.name == "gemm_tile" and _p.info.get("parts_split_over_gpus")

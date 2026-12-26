@@ -21,6 +21,7 @@
 #pragma once
 #include "../core.cuh"
 #include "act_quant.cuh"
+#include "ckv_post.cuh"
 
 namespace static_mk {
 
@@ -69,7 +70,8 @@ __device__ __forceinline__ void
   }
 }
 
-template <int D, int R, int NW, int P, int EPS_BITS>
+template <int D, int R, int NW, int P, int EPS_BITS,
+          bool FUSED = false, int RD = 64, int CAP = 0, bool MEGA = false>
 __device__ __forceinline__ void compressor_task(float const *part,
                                                 __nv_bfloat16 const *gamma,
                                                 int const *pos,
@@ -78,7 +80,10 @@ __device__ __forceinline__ void compressor_task(float const *part,
                                                 long long const *prev,
                                                 __nv_bfloat16 *out,
                                                 uint32_t *done_cnt,
-                                                int t) {
+                                                int t,
+                                                float const *freqs = nullptr,
+                                                unsigned char *cache = nullptr,
+                                                int const *pages = nullptr) {
   static_assert(D == 512 && (R == 1 || R == 2) && NW == (R == 1 ? D : 2 * D),
                 "compressor: 512 columns, 8 per thread (threads 0..63); ratio "
                 "1 (wkv) or 2 ([wkv; wgate])");
@@ -200,6 +205,43 @@ __device__ __forceinline__ void compressor_task(float const *part,
           pack_bf16x8(make_float4(y[0], y[1], y[2], y[3]),
                       make_float4(y[4], y[5], y[6], y[7]));
     }
+    if constexpr (FUSED) {
+      // (C4 ckv_post fusion) the compressed KV row from the same bf16 norm
+      // values y[8] held by threads 0..63 (8 columns a thread): two adjacent
+      // threads form one 16-column fp4 group (amax by one xor-1 shuffle), the
+      // same RoPE, e4m3 scale, e2m1 bytes and row layout as tasks/ckv_post.cuh.
+      // The latent store above stays for wk/index_k_post and the dumps.
+      if (on && p / R < CAP) {
+        int const j = p / R;
+        int const physical =
+            pages[(size_t)t * (CAP / 128) + j / 128] * 128 + j % 128;
+        float xv[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+          xv[k] = y[k];
+        }
+        if (c >= D - RD) {
+          float4 fq[2];
+          float4 const *f =
+              reinterpret_cast<float4 const *>(
+                  freqs + ((size_t)(p + 1 - R) * (RD / 2) +
+                           (c - (D - RD)) / 2) * 2);
+#pragma unroll
+          for (int k = 0; k < 2; k++) {
+            fq[k] = f[k];
+          }
+#pragma unroll
+          for (int k = 0; k < 4; k++) {
+            float const a = xv[2 * k], b = xv[2 * k + 1];
+            float const cr = (k & 1) ? fq[k / 2].z : fq[k / 2].x,
+                        ci = (k & 1) ? fq[k / 2].w : fq[k / 2].y;
+            xv[2 * k] = bf16r(__fmaf_rn(a, cr, -__fmul_rn(b, ci)));
+            xv[2 * k + 1] = bf16r(__fmaf_rn(b, cr, __fmul_rn(a, ci)));
+          }
+        }
+        ckv_post_store<D, CAP, 8, MEGA>(cache, physical, c, xv);
+      }
+    }
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -212,7 +254,11 @@ __device__ __forceinline__ void compressor_task(float const *part,
 
 // compressor task t = token t, grid (T, 1, 1); CW: the compressor's GEMM (a
 // gemm_tile in slots: CW::y K parts, CW::v[2] = NW rows). PARAMS {D, R, eps
-// (fp32 bits)}; BUF_SLOTS {gamma (the compressor's norm, [D] bf16), positions
+// (fp32 bits)}; C4 ckv_post fusion appends {RD (64, also the marker), CAP,
+// MEGA (0/1)} and BUF_SLOTS {freqs, compressed KV cache, its page table} after
+// the slots below (the compressor task writes the compressed KV row from its
+// own bf16 norm values; ckv_post then only waits and releases). BUF_SLOTS
+// {gamma (the compressor's norm, [D] bf16), positions
 // ([T] int32), with R = 2 the state ([slots][R][2][D] fp32) and the request
 // slots ([T] int64)}, graph tensors; the
 // node's buffer: the latent [T][D] bf16; one counter of its tasks
@@ -227,6 +273,10 @@ __device__ __forceinline__ void run_compressor(Maps const &,
                                                KernelLocals &,
                                                StaticTask const &tk) {
   constexpr int D = PARAMS::v[0], R = PARAMS::v[1];
+  constexpr int RD = param_or<PARAMS, 3, 0>();
+  constexpr bool FUSED = RD != 0;
+  constexpr int CAP = param_or<PARAMS, 4, 0>();
+  constexpr bool MEGA = param_or<PARAMS, 5, 0>() != 0;
   static_assert(SELF::x == T && SELF::y == 1 && SELF::z == 1,
                 "compressor: one task per token");
   static_assert(SELF::buf >= 0 && SELF::counter >= 0,
@@ -245,7 +295,16 @@ __device__ __forceinline__ void run_compressor(Maps const &,
       prev = buf_at<long long const>(g, slot_at<BUF_SLOTS, 4>());
     }
   }
-  compressor_task<D, R, CW::v[2], CW::y, PARAMS::v[2]>(
+  float const *freqs = nullptr;
+  unsigned char *cache = nullptr;
+  int const *pages = nullptr;
+  if constexpr (FUSED) {
+    constexpr int BASE = R > 1 ? 5 : 2;
+    freqs = buf_at<float const>(g, slot_at<BUF_SLOTS, BASE>());
+    cache = buf_at<unsigned char>(g, slot_at<BUF_SLOTS, BASE + 1>());
+    pages = buf_at<int const>(g, slot_at<BUF_SLOTS, BASE + 2>());
+  }
+  compressor_task<D, R, CW::v[2], CW::y, PARAMS::v[2], FUSED, RD, CAP, MEGA>(
       buf_at<float const>(g, CW::buf),
       buf_at<__nv_bfloat16 const>(g, slot_at<BUF_SLOTS, 0>()),
       buf_at<int const>(g, slot_at<BUF_SLOTS, 1>()),
@@ -254,7 +313,10 @@ __device__ __forceinline__ void run_compressor(Maps const &,
       prev,
       buf_at<__nv_bfloat16>(g, SELF::buf),
       g.cnt + SELF::counter,
-      tk.x);
+      tk.x,
+      freqs,
+      cache,
+      pages);
 }
 
 template <class SELF,

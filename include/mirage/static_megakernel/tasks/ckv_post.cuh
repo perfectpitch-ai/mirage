@@ -41,7 +41,56 @@
 
 namespace static_mk {
 
-template <int D, int RD, int R, int CAP, bool MEGA = false>
+// (C4 ckv_post fusion) the post-RoPE store of one fp4 group: N = 16
+// columns per lane (ckv_post_task) or N = 8 columns per thread (the
+// compressor task, whose 64 threads already hold the latent columns; two
+// adjacent threads form one 16-column group and share amax with one xor-1
+// shuffle). The same arithmetic, e4m3 scale and e2m1 byte layout.
+template <int D, int CAP, int N, bool MEGA>
+__device__ __forceinline__ void ckv_post_store(unsigned char *cache,
+                                               int physical, int c,
+                                               float const (&x)[N]) {
+  if constexpr (MEGA) {
+    mega_kv_store(cache, physical, c, x);
+  } else {
+    float amax = 0.f;
+#pragma unroll
+    for (int k = 0; k < N; k++) {
+      amax = fmaxf(amax, fabsf(x[k]));
+    }
+    if constexpr (N == 8) {
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    }
+    amax = fmaxf(amax, 6.0f * 0x1p-9f);
+    uint16_t sb2;
+    float const sv = __fdiv_rn(amax, 6.0f);
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(sb2) : "f"(sv));
+    uint32_t sh;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(sh) : "h"(sb2));
+    float const s = __half2float(__ushort_as_half((uint16_t)sh)); // e4m3, exact
+    uint32_t q[2] = {0u, 0u};
+#pragma unroll
+    for (int k = 0; k < N / 2; k++) { // byte k: columns 2 k (low nibble), 2 k + 1
+      uint16_t b;
+      asm("{\n.reg .b8 b;\ncvt.rn.satfinite.e2m1x2.f32 b, %1, %2;\n"
+          "cvt.u16.u8 %0, b;\n}"
+          : "=h"(b)
+          : "f"(__fdiv_rn(x[2 * k + 1], s)), "f"(__fdiv_rn(x[2 * k], s)));
+      q[k / 4] |= (uint32_t)(b & 0xFFu) << (8 * (k & 3));
+    }
+    unsigned char *row = cache + (size_t)physical * (D / 2 + D / 16);
+    if constexpr (N == 16) {
+      *reinterpret_cast<uint2 *>(row + c / 2) = make_uint2(q[0], q[1]);
+    } else {
+      *reinterpret_cast<uint32_t *>(row + c / 2) = q[0];
+    }
+    if ((c & 15) == 0) {
+      row[D / 2 + (c >> 4)] = (unsigned char)(sb2 & 0xFFu);
+    }
+  }
+}
+
+template <int D, int RD, int R, int CAP, bool MEGA = false, bool FUSED = false>
 __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
                                               int const *pos,
                                               float const *freqs,
@@ -58,6 +107,10 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
   // warp 0, a group completed (its row in the cache: none past the cache)
   if (threadIdx.x < 32 && (p + 1) % R == 0 && p / R < CAP) {
     bool const rope = c >= D - RD;
+#if !I1B_FQ
+    float4 fq[4];
+#endif
+    if constexpr (!FUSED) {
 #if I1B_FQ
     // I1b (11-19): only prefetches into L1 here (no registers across the
     // wait: these 16 floats spilled), the loads where the pairs are used
@@ -70,7 +123,6 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
       }
     }
 #else
-    float4 fq[4];
     if (rope) { // the lane's 8 RoPE pairs at the group's first position
       float4 const *f = reinterpret_cast<float4 const *>(
           freqs + ((size_t)(p + 1 - R) * (RD / 2) + (c - (D - RD)) / 2) * 2);
@@ -80,11 +132,13 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
       }
     }
 #endif
+    }
     if (l == 0) {
       cnt_wait(l_cnt, l_target); // the compressor's tasks (all tokens)
     }
     __syncwarp();
     IWS_AT(0, threadIdx.x == 0);
+    if constexpr (!FUSED) {
     unsigned char const *src =
         reinterpret_cast<unsigned char const *>(latent + (size_t)t * D + c);
     uint4 const v0 = ld16_relaxed(src), v1 = ld16_relaxed(src + 16);
@@ -123,34 +177,7 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
     }
     int const j = p / R;
     int const physical = pages[(size_t)t * (CAP / 128) + j / 128] * 128 + j % 128;
-    if constexpr (MEGA) {
-      mega_kv_store(cache, physical, c, x);
-    } else {
-    float amax = 0.f;
-#pragma unroll
-    for (int k = 0; k < 16; k++) {
-      amax = fmaxf(amax, fabsf(x[k]));
-    }
-    amax = fmaxf(amax, 6.0f * 0x1p-9f);
-    uint16_t sb2;
-    float const sv = __fdiv_rn(amax, 6.0f);
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(sb2) : "f"(sv));
-    uint32_t sh;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(sh) : "h"(sb2));
-    float const s = __half2float(__ushort_as_half((uint16_t)sh)); // e4m3, exact
-    uint32_t q[2] = {0u, 0u};
-#pragma unroll
-    for (int k = 0; k < 8; k++) { // byte k: columns 2 k (low nibble), 2 k + 1
-      uint16_t b;
-      asm("{\n.reg .b8 b;\ncvt.rn.satfinite.e2m1x2.f32 b, %1, %2;\n"
-          "cvt.u16.u8 %0, b;\n}"
-          : "=h"(b)
-          : "f"(__fdiv_rn(x[2 * k + 1], s)), "f"(__fdiv_rn(x[2 * k], s)));
-      q[k / 4] |= (uint32_t)(b & 0xFFu) << (8 * (k & 3));
-    }
-    unsigned char *row = cache + (size_t)physical * (D / 2 + D / 16);
-    *reinterpret_cast<uint2 *>(row + 8 * l) = make_uint2(q[0], q[1]);
-    row[D / 2 + l] = (unsigned char)(sb2 & 0xFFu);
+    ckv_post_store<D, CAP, 16, MEGA>(cache, physical, c, x);
     }
     IWS_AT(1, threadIdx.x == 0);
   }
@@ -164,7 +191,10 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
 
 // ckv_post task t = token t, grid (T, 1, 1); LT: the compressor's node (its
 // buffer: the latent [T][D] bf16; one counter of its LT::x tasks). PARAMS {D,
-// RD, R, CAP}; BUF_SLOTS {positions ([T] int32), freqs ([rows][RD / 2][2]
+// RD, R, CAP}; (+ [MEGA (0/1), FUSED (0/1)] when the MEGA flag or the
+// compressor-fused form needs them; FUSED: the compressor task already wrote
+// the row, this task only waits for the compressor's counter and releases the
+// per-token counter.) BUF_SLOTS {positions ([T] int32), freqs ([rows][RD / 2][2]
 // fp32), the compressed KV cache (rows of D / 2 + D / 16 uint8), its page table
 // ([T][CAP / 128] int32)}, graph
 // tensors; the node's counters: one per token
@@ -189,7 +219,8 @@ __device__ __forceinline__ void run_ckv_post(Maps const &,
                     LT::v[0] == D && LT::v[1] == R,
                 "ckv_post: the latent is the compressor's (one counter of its "
                 "tasks)");
-  ckv_post_task<D, RD, R, CAP, (param_or0<PARAMS, 4>() != 0)>(
+  ckv_post_task<D, RD, R, CAP, (param_or0<PARAMS, 4>() != 0),
+                (param_or0<PARAMS, 5>() != 0)>(
       buf_at<__nv_bfloat16 const>(g, LT::buf),
       buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
       buf_at<float const>(g, slot_at<BUF_SLOTS, 1>()),

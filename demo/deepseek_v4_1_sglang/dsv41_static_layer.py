@@ -1212,6 +1212,24 @@ class StaticMoE(MhcMixin):
         # only. Same record, entries, tiles and arithmetic: bit-identical.
         if os.environ.get("DSV41_STATIC_EXPERT_FRONT_WARP", "0") != "0":
             flags.append("-DSWIGLU_FRONT_WARP=1")
+        # (E3) DSV41_STATIC_EXPERT_FRONT_NAMED=1 (default off): with SWIGLU_FRONT_WARP=1, replace the front's
+        # closing CTA __syncthreads() with a 128-thread named barrier (warps 0, 1, 2, 7; warp 1 already waited on
+        # misc0+16 for the x_q scale copy), letting qfull/qfull7 publish the front state
+        # (tasks/swiglu_moe_experts.cuh SWIGLU_FRONT_NAMED).
+        if os.environ.get("DSV41_STATIC_EXPERT_FRONT_NAMED", "1") not in ("", "0"):
+            flags.append("-DSWIGLU_FRONT_NAMED=1")
+        # (M3) DSV41_EG_GATE_DEDICATED=1 (default off): L0/L13 Engram gate runs on the 24 CTAs that serve no
+        # routed-expert plan entry; the expert node serves the same entries over sms-24 CTAs (SWIGLU_CTA_CAP) and
+        # those CTAs return from the task after counting it (SWIGLU_SKIP_UNSERVED_FRONT). Needs the matching
+        # moe_demo.hand_plan placement (same env); T=6, gate 24 tasks, ENGRAM=2.
+        if (os.environ.get("DSV41_EG_GATE_DEDICATED", "1") not in ("", "0")
+                and engram and engram_kv is not None and T == 6
+                and int(w["eg_qk"].shape[0]) * T == 24):
+            _nsm = torch.cuda.get_device_properties(
+                dev.index if hasattr(dev, "index") else dev).multi_processor_count \
+                - int(os.environ.get("STATIC_FREE_SMS_MOE", 0))
+            if _nsm > 24:
+                flags += [f"-DSWIGLU_CTA_CAP={_nsm - 24}", "-DSWIGLU_SKIP_UNSERVED_FRONT=1"]
         # (expert L2 prefetch) DSV41_STATIC_EXPERT_L2_PREFETCH=1: the expert node's epilogue warps prefetch into L2 the
         # weight boxes of each queue entry's later stages (tasks/swiglu_moe_experts.cuh SWIGLU_W_L2_PREFETCH, default
         # off), so a ring stage's load does not wait for HBM inside the ring's round trip. MoE build only. The loads,

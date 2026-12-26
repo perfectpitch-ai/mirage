@@ -265,14 +265,22 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
     cx = {}
     mega_dsm = mega_dsm_enabled()
     kv_pages = "dsm_compress_pages" if mega_dsm else "compress_pages"
+    # (C4) DSV41_CKV_FUSED=1: the compressor task writes the compressed KV row
+    # from its own bf16 norm values (RoPE + fp4 quant, same arithmetic and bytes
+    # as ckv_post), and ckv_post only waits for the compressor's counter and
+    # releases its per-token counter. Flags default off; graph nodes, counters and
+    # the schedule are unchanged.
+    ckv_fused = full and os.environ.get("DSV41_CKV_FUSED", "1") == "1"
     if full:   # the compressor -> latent -> the compressed KV row and the index K row
         cmp_part, latent = nt((T, w["cmp_weight"].shape[0]), float32, "cmp_part"), nt((T, D), bfloat16, "latent")
         mpk.gemm_tile_layer(input=a("x"), weight=a("cmp_weight"), output=cmp_part)
         mpk.compressor_layer(input=cmp_part, gamma=a("cmp_norm_weight"), positions=pos, output=latent, ratio=ratio,
                              state=a("cmp_state") if ratio == 2 else None, req_slots=a("req_slots") if ratio == 2 else None,
-                             state_prev=a("state_prev") if ratio == 2 else None)
+                             state_prev=a("state_prev") if ratio == 2 else None,
+                             **({"ckv_freqs": freqs, "ckv_output": a("compress_cache"), "ckv_pages": a(kv_pages)}
+                                if ckv_fused else {}))
         mpk.ckv_post_layer(input=latent, positions=pos, freqs=freqs, output=a("compress_cache"), ratio=ratio,
-                           pages=a(kv_pages))
+                           pages=a(kv_pages), fused=ckv_fused)
         wk_part = nt((T, 128), float32, "wk_part")
         mpk.gemm_tile_layer(input=latent, weight=a("wk"), output=wk_part)
         mpk.index_k_post_layer(input=wk_part, gamma=a("k_norm_weight"), positions=pos, freqs=freqs, output=a("index_k"),
@@ -288,8 +296,12 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         mpk.indexer_score_layer(q=q_idx, weights=wp_part, index_k=a("index_k"), positions=pos, output=scores, ratio=ratio,
                                 candidates=a("candidates") if reindex else None, pages=a("compress_pages"),
                                 chunks=score_chunks(heads, w["index_k"].shape[1], sms))
+        # (C3) DSV41_IT_CAND=1: Reindex layers pass the same candidate mask
+        # indexer_score read to the top-k, which prunes the -inf positions
+        # (candidate-pruned bit-exact top-k; flags default off).
         mpk.indexer_topk_layer(scores=scores, positions=pos, output=a("compress_idx"), ratio=ratio,
-                               candidates_out=a("candidates") if csrc else None)
+                               candidates_out=a("candidates") if csrc else None,
+                               candidates=a("candidates") if (reindex and os.environ.get("DSV41_IT_CAND", "1") == "1") else None)
     if compressed:
         cx = {"compress_cache": a("compress_cache"), "compress_idx": a("compress_idx"), "compress_pages": a(kv_pages)}
     # DSV41_SA_FLASHMLA=1: stop before sparse_attn. Host runs FlashMLA + mega fused_rope_wo_a
@@ -824,9 +836,12 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     # (DSV41_ENGRAM=2) Engram's kv tasks behind the nodes before sparse_attn, round robin over the SMs without a sparse_attn
     # task, ahead of the nodes after it: they run while sparse_attn's inputs and o_q are computed (wo_a / wo_b wait for o_q).
     # DSV41_EG_PLACE=wob: instead just ahead of each SM's first wo_b task (wo_a's weights load first; wo_b waits for oa_q)
-    eg_mode = os.environ.get("DSV41_EG_PLACE", "hybrid")
+    eg_mode = os.environ.get("DSV41_EG_PLACE", "window")
     eg_wob = eg_mode == "wob"
     egq = [tk for tk in egt if names[tk[0]] == "eg_q"]   # (act_quant of the n-gram rows: always early)
+    # (H1, 13-2) DSV41_EG_PLACE=window: L13 reuse (n == m == 60, 148 SMs, T == 6) windowed Engram-kv
+    # placement, done after the after-chain is placed (see below); other shapes keep the existing modes.
+    eg_window = (eg_mode == "window" and egt and m == n and n == 60 and sms == 148 and T == 6)
     if eg_mode in ("sparse", "hybrid") and egt and m == n and n >= 32:
         # H100 EG placement: Engram's kv chain reads only graph tensors; run it at
         # the head of the sparse_attn SMs (which poll wq_b), instead of behind the
@@ -846,7 +861,7 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
         if eg_mode == "sparse":
             for i, tk in enumerate(egk):
                 lists[i % n].append(tk)
-    else:
+    elif not eg_window:
         for i, tk in enumerate(egq if eg_wob else egt):
             lists[m + i % (sms - m)].append(tk)
     for i, tk in enumerate(rows):   # (DSV41_EG_ROWS=1) the lookup first on its SMs: it waits for nothing, the act_quant polls
@@ -937,6 +952,39 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
             # behind it waits for that hold. TOPK_SM_EXCL keeps the nodes after sparse_attn off its SMs: measured,
             # L20s last gemm_tile was queued behind it and set the layer span at topk_end + 5 us.
             lists[a_off + (i % a_mod)].append(tk)
+    if egt and eg_window:
+        # (H1, 13-2) L13 Engram-kv placement in the front->wo_b idle windows (only the SM lists change: the same
+        # tasks, grids, deps and arithmetic). eg_q (6) goes on SMs 80..85 between wq_a and wo_b; eg_part (75)
+        # one each on SMs 72..146, inserted after that SM's front tasks (after hc_mix on 76..79, after hc_coef on
+        # 108..113, after eg_q on 80..85) and before its first after-chain task (wo_a/wo_b); eg_kv (25) on the
+        # sparse-only SMs 48..59 after sparse_attn (12) and on SMs 60..72 after wo_a (13). Falls back to the
+        # old round-robin if this is not the expected reuse layout.
+        egk = [tk for tk in egt if names[tk[0]] == "eg_kv"]
+        egp = [tk for tk in egt if names[tk[0]] == "eg_part"]
+        after_nodes = {idx for idx, _ in after}
+        wob = next((idx for idx, name in names.items() if idx in publishers or name == "wo_b_part"), None)
+        ok = (_hp_ok and len(egq) == 6 and len(egp) == 75 and len(egk) == 25 and wob is not None)
+        # validate the whole layout before mutating any list, then place all tasks
+        if ok:
+            ok = all(any(t[0] == wob for t in lists[80 + i]) for i in range(6))
+        if ok:
+            ok = all(any(t[0] in after_nodes for t in lists[72 + i]) for i in range(75))
+        if ok:
+            for i, tk in enumerate(egq):
+                sm = 80 + i
+                j = next(k for k, t in enumerate(lists[sm]) if t[0] == wob)
+                lists[sm].insert(j, tk)
+            for i, tk in enumerate(egp):
+                sm = 72 + i   # 72..146 (75 SMs)
+                j = next(k for k, t in enumerate(lists[sm]) if t[0] in after_nodes)
+                lists[sm].insert(j, tk)
+            for i, tk in enumerate(egk):
+                sm = (48 + i) if i < 12 else (60 + (i - 12))   # 48..59 (12), 60..72 (13)
+                lists[sm].append(tk)
+        else:
+            # unexpected list shape: leave every task on the old non-sparse round-robin
+            for i, tk in enumerate(egt):
+                lists[m + i % (sms - m)].append(tk)
     if egt and eg_mode == "hybrid" and m == n and n >= 32:
         egk = [tk for tk in egt if names[tk[0]] == "eg_kv"]
         egb = [tk for tk in egt if names[tk[0]] != "eg_kv"]

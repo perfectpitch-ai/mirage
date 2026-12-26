@@ -187,6 +187,20 @@ for _name, _flag in (("DSV41_STATIC_ACT_PARTS_LD32", "-DACT_PARTS_LD32=1"),):
     if os.environ.get(_name, "1") not in ("", "0") and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
         os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
 
+#   DSV41_STATIC_EXPERT_FRONT_NAMED=1 (E3, default off)  StaticMoE adds -DSWIGLU_FRONT_NAMED=1 (with the default-on
+#                               SWIGLU_FRONT_WARP=1): the expert front replaces its closing CTA __syncthreads() with a
+#                               128-thread named barrier (warps 0, 1, 2, 7) and lets qfull/qfull7 publish the record, ring
+#                               re-init and x_q scales to the issuers/epilogue warps. Bit-identical; ptxas 255 regs/152 B
+#                               stack unchanged (+4 B spill loads in moe0).
+#   DSV41_EG_PLACE=window (H1, default hybrid)           csa2 hand_plan: L13 reuse (n == m == 60, T=6) windowed Engram-kv
+#                               placement: eg_q 6 on SMs 80..85 ahead of wo_b, eg_part 75 one each on SMs 72..146 after the SM
+#                               front before wo_a/wo_b, eg_kv 25 on sparse-only SMs 48..59 and SMs 60..72. Plan-only.
+#   DSV41_EG_GATE_DEDICATED=1 (M3, default off)           L0/L13 (ENGRAM=2, T=6): moe_demo.hand_plan puts the 24
+#                               engram_gate tasks on the last 24 SM lists (base SMs 124..147, no expert task); StaticMoE adds
+#                               -DSWIGLU_CTA_CAP=124 -DSWIGLU_SKIP_UNSERVED_FRONT=1 so those 24 routed-expert CTAs only count
+#                               the node and return; static_schedule keeps the hs_q lists at their base blockIdx so the
+#                               non-serving blockIdx 124..147 are exactly the gate SMs. Bit-identical (same 630 entries).
+
 import torch
 import numpy as _np
 

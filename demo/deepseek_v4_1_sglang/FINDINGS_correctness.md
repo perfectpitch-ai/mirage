@@ -30722,3 +30722,36 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 | S1/E4 on ar712 | 1202.8374 | 3.52222 ms | 3.06845 ms | 3.55657 ms |
 
 +2.11 tok/s (+0.18%), block -1.0 us, verify -6.1 us, p90 -5.5 us. Strict80 countdown 5 -> 4 (not due; ar712 strict80 80/80 covers base). Patches saved `/home/saboxu/runs/patches/s1_e4_ar712.patch` and `/home/saboxu/runs/patches/f3_rearm_ar712.patch`.
+
+### 13.ar.714 Neutral batch3 combined promotion (E3/H1/M3 + C3/C4 + F3 re-arm + G4 gate64 + I3 fallback + draft writer), B-only 1207.69 tok/s; correctness 560/424/130
+
+**What was measured.** Five candidates that were individually neutral/mixed on ar713 were combined and re-measured; the combined arm was super-additive and all switches were flipped to default-on (explicit `0` still disables):
+- **E3/H1/M3** (`swiglu_moe_experts.cuh`, `csa2/demo.py`, `moe/demo.py`, `dsv41_static_layer.py`, `static_schedule.py`): E3 `SWIGLU_FRONT_NAMED` front named barrier (default env 1), H1 `DSV41_EG_PLACE=window` (L13 Engram kv window placement) and M3 `DSV41_EG_GATE_DEDICATED=1` (L0/L13 Engram gate on 24 no-expert SMs).
+- **C3/C4** (`indexer_topk.cuh`, `ckv_post.cuh`, `compressor.cuh`, `static_megakernel.py`, `csa2/demo.py`): C3 `DSV41_IT_CAND=1` candidate-pruned reindex top-k (C3 alone had measured +0.94 tok/s, block -6.5 us, verify -2.5 us on ar713); C4 `DSV41_CKV_FUSED=1` ckv_post-in-compressor.
+- **F3** (`config.cuh`, `host.cuh`, `sum_store.cuh`, `static_megakernel.py`): targeted reader re-arm `F3_READER_REARM=1` (default macro/Python 1).
+- **G4 + I3 fallback** (`moe/demo.py`, `gemm_tile.cuh`, `gather_f32.cuh`, `topk_route.cuh`, `static_megakernel.py`, `task_register.cc`): `DSV41_MOE_GATE64=1` 64-row router gate [6,8] and `DSV41_HEAD_EPI_EXCH=1` head_part epilogue writes bf16 directly into exchange (I3 fallback 1b; 536 vs 684 head tasks). G4 alone +0.56 tok/s, I3 fallback alone +0.63 tok/s; combined alone neutral.
+- **Draft writer** (`device_chain_graph.py`, `draft_prep_kernel.py`, `draft_stage_graph.py`): `DSV41_POST_KV_DIRECT=1` direct KV writes from projection epilogue, `DSV41_POST_WRITER_RESET_EARLY=1` hoisted writer reset under projection, `DSV41_DRAFT_HEAD_PREP_FUSED=1` fused DraftHead tables+prep kernel; individually neutral/mixed on ar713.
+
+**Correctness.** Combined queue job `e2e40_fmlalink_bvgkbnf3.pqEjkb` rc=0: 560 IDs, serial prefix equal, 130 blocks, 424/650 accepted. Default-flipped gate `e2e40_fmlalink_80xfawr5.QucPuS` (`neutral_combo5_b3_defaults_corr`) rc=0: 560 IDs, serial prefix equal, 130 blocks, 424/650 accepted.
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar713 default | 1202.8374 | 3.522223 ms | 3.068445 ms | 3.556575 ms |
+| neutral batch3 combined | 1207.6938 | 3.509461 ms | 3.063510 ms | 3.545932 ms |
+
++4.85 tok/s (+0.40%), block -12.8 us, verify -4.9 us, p90 -10.6 us. Strict80 countdown 4 -> 3 (not due). Patches saved `/home/saboxu/runs/patches/neutral_combo5_b3_ar713.patch` and component patches.
+
+**Pending negatives since 13.ar.713 (all reverted/off unless noted):**
+- G3 topk lane-pair pre-sort (`TR_STAGE1_PAIR=1`): 1201.50 tok/s, block 3.52709, verify 3.07414, p90 3.55664 vs ar713: negative/neutral (-1.33 tok/s, block +4.9 us, verify +5.7 us).
+- K4 full_r2 q_norm early placement (`DSV41_HAND_PLAN_QNORM_EARLY=1`): 1196.69 tok/s, block 3.54464, verify 3.08830, p90 3.57251: negative (-6.15 tok/s, block +22.4 us, verify +19.8 us).
+- H2 pv_rows_hash parallel mode1 (`DSV41_PV_ROWS_HASH_PAR=1`): 1202.19 tok/s, block 3.52585, verify 3.07323, p90 3.55827: negative (-0.65 tok/s, block +3.6 us, verify +4.8 us).
+- P3 index_k EVICT_LAST hint (`DSV41_STATIC_IS_INDEXK_EVICT_LAST=1`): 1201.94 tok/s, block 3.52546, verify 3.07283, p90 3.55578: negative/neutral (-0.90 tok/s, block +3.2 us, verify +4.4 us, p90 -0.8 us).
+- I3 per-shard head send+gather (`DSV41_HEAD_SEND_GATHER=1`): 1201.78 tok/s, block 3.52942, verify 3.07324, p90 3.55953: negative (-1.06 tok/s, block +7.2 us, verify +4.8 us).
+- B1 router gate fused last-arriver epilogue + 18-candidate merge (`DSV41_ROUTER_FUSED_EPI=1`): 1098.01 tok/s, block 3.86602, verify 3.40779, p90 3.89939: strongly negative (-104.83 tok/s, block +343.8 us).
+- B5 1-K-tile ring slots (`-DFP8_RING_SLOTS1K=1`): correctness gate hung/deadlocked (2400s timeout; no IDs); leftover torchrun PIDs killed, GPU verified empty; failed hang, not usable.
+- C2 64-row cmp/wp/wk index tiles (`DSV41_CMP64_TILES=1`): 1197.66 tok/s, block 3.53560, verify 3.08391, p90 3.57171: negative (-5.18 tok/s, block +13.4 us, verify +15.5 us).
+- Fused verify-tail argmax kernel (`DSV41_VERIFY_TAIL_FUSE=1`): 1202.95 tok/s, block 3.52559, verify 3.07352, p90 3.55945: neutral/negative (tok +0.11 noise, block +3.4 us, verify +5.1 us).
+- Schedule batch combined (`DSV41_INDEX_PREFIX_HOIST=2 + DSV41_HAND_PLAN_ATTN_INDEX=1 + DSV41_PDL_INDEXER_DEMOTE=1`): 1174.15 tok/s, block 3.60989, verify 3.15436, p90 3.64020: strongly negative (-28.69 tok/s, block +87.7 us). Mode1 alone (`HOIST=1`) 1187.66 tok/s, block 3.57023, verify 3.11200, p90 3.59657: negative (-15.18 tok/s, block +48.0 us). PDL demote alone neutral (1202.86 tok/s, block 3.51964, verify 3.07191); stored in neutral batch4.
+- Device-dispatched post graph attempt (`DSV41_DEVICE_DISPATCHED_POST=1`): initial build failed and fell back (`DevicePostDispatch: build failed rc=-100`); timing 1201.40 is fallback noise, not a valid candidate. Root cause fixed (CUDA conditional node `phGraph_out` output pointer) and refreshed `device_post_ar713.patch` queued for retest.
+- P2 compact W13 negative from ar713 baseline; F3/L39-Engram/PDL-demote neutral items tracked in local neutral batch4 (2/5).

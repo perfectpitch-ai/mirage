@@ -1056,11 +1056,39 @@ __device__ __noinline__ void it_csrc_write_mask_ni(uint16_t *keys, uint16_t *bke
 }
 #endif
 
-template <int CAP, int KTOP, int R, bool CSRC, int TOPB>
+// (C3) cold exact fallback: the compact candidate keys' threshold reached -inf
+// (or a key below it), so the dense tie rule over all n positions applies.
+// Refill the dense keys and run the dense select/compact; noinline keeps its
+// inlined select/compact out of the hot task's register frame.
+template <int CAP, int KTOP, int R>
+__device__ __noinline__ void it_dense_fallback(__nv_bfloat16 const *scores,
+                                               int t, int n, uint16_t *keys,
+                                               int *hist, int *red,
+                                               uint32_t *imask, int *sel) {
+  unsigned char const *sb =
+      reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
+  for (int i = 8 * threadIdx.x; i < n; i += 8 * 256) {
+    uint4 const v = ld16_poll(sb + 2 * i);
+    uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+    *reinterpret_cast<uint4 *>(keys + i) =
+        make_uint4(it_key2(wv[0]), it_key2(wv[1]), it_key2(wv[2]), it_key2(wv[3]));
+  }
+  __syncthreads();
+  int const k = min(KTOP, n);
+  uint32_t tk;
+  int gt;
+  it_select(keys, n, k, hist, tk, gt STAGE_STAMP_ARG(nullptr));
+  it_compact<CAP>(keys, n, tk, k - gt, red, imask, [&](int i, int j) {
+    sel[j] = i;
+  } STAGE_STAMP_ARG(nullptr));
+}
+
+template <int CAP, int KTOP, int R, bool CSRC, int TOPB, bool CAND = false>
 __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
                                                   int const *pos,
                                                   int *idx,
                                                   unsigned char *cand,
+                                                  unsigned char const *candin,
                                                   uint32_t const *s_cnt,
                                                   uint32_t s_target,
                                                   uint32_t *done_cnt,
@@ -1080,6 +1108,53 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       reinterpret_cast<uint32_t *>(sel + KTOP); // it_mask_words(CAP)
   __syncthreads(); // the shared memory may be the ring's of a GEMM before
   int *const out = idx + (size_t)t * KTOP;
+  __shared__ int it_cand_n_s;
+  // (C3) candidate-pruned reindex top-k: the candidate mask (buf slot 2, the
+  // same [T][CAP / 8] byte mask indexer_score used) selects the blocks of 8
+  // positions whose scores are not -inf. Compact their block ids in ascending
+  // order into bpos (the unused bkeys area: CAP / 8 uint16 entries; the mask
+  // has at most min(nb, TOPB) blocks); the keys array then holds only those
+  // blocks' positions in ascending original position order, so it_select and
+  // it_compact see the same keys and positional tie order as the dense path
+  // (the emitted index maps back through bpos). A threshold at or below -inf
+  // (or a candidate count under k) falls back to the dense path.
+  uint16_t *const bpos = bkeys;
+  int nb_cand = 0, n_cand = 0;
+  bool use_cand = false;
+  if constexpr (CAND) {
+    static_assert(!CSRC, "indexer_topk: CAND and CSRC are exclusive");
+    int const nb = (n + 7) / 8;
+    if (nb > TOPB) { // short context: the mask keeps every block, stay dense
+      int const per = (nb + 255) / 256;
+      int const lo = min(nb, tid * per), hi = min(nb, lo + per);
+      unsigned char const *const cb = candin + (size_t)t * (CAP / 8);
+      int cnt = 0;
+      for (int b = lo; b < hi; b++) {
+        cnt += cb[b] != 0;
+      }
+      int off, unused;
+      it_scan2(cnt, 0, off, unused, red);
+      for (int b = lo, q = off; b < hi; b++) {
+        if (cb[b] != 0) {
+          bpos[q++] = (uint16_t)b;
+        }
+      }
+      if (tid == 255) {
+        it_cand_n_s = off + cnt;
+      }
+      __syncthreads();
+      nb_cand = it_cand_n_s;
+      if (nb_cand > 0) {
+        n_cand = nb_cand * 8;
+        // only the last block can hold positions >= n; ascending order puts
+        // it last, so the invalid tail is the end of the compact key array.
+        if (bpos[nb_cand - 1] == nb - 1) {
+          n_cand = (nb_cand - 1) * 8 + (n - 8 * (nb - 1));
+        }
+      }
+      use_cand = n_cand >= k;
+    }
+  }
 #pragma unroll 1
 #if IT_TOPK_FAST
   __shared__ bool it_ready_s; // the token's scores complete: the real pass starts now, a dry pass would only delay it
@@ -1100,7 +1175,8 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
 #endif
     bool const real = pass == 1;
     // the dry pass has stand-ins, so it only needs to reach every loop body once; the real pass uses n
-    int const nd = (!real && IT_DRY_N && n > IT_DRY_N) ? IT_DRY_N : n;
+    int const nsel = (CAND && use_cand) ? n_cand : n;
+    int const nd = (!real && IT_DRY_N && nsel > IT_DRY_N) ? IT_DRY_N : nsel;
     int const kd = real ? k : min(k, nd);
     if (real) {
       if (tid == 0) {
@@ -1112,13 +1188,40 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
     // (13.ar.582) IT_REG: the keys in registers (it_reg_pass); otherwise the keys in shared memory and a
     // pass over them for each step. A post-release candidate body reads the keys from shared memory
     // (it_csrc_write_mask: CSRC without the split, the NOP or the PRE forms), so those keep the keys there.
-    if constexpr (IT_TMEM && CAP % 256 == 0 && CAP <= 32768 && !CSRC) {
+    if constexpr (IT_TMEM && CAP % 256 == 0 && CAP <= 32768 && !CSRC && !CAND) {
       unsigned char const *sb = reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
       it_tmem_pass<CAP>(sb, real, nd, kd, hist, red, sel, tb STAGE_STAMP_ARG(real ? stamp : nullptr));
-    } else if constexpr (IT_REG && !(CSRC && !IT_CSRC_SPLIT && !IT_CSRC_NOP && !IT_CSRC_PRE)) {
+    } else if constexpr (IT_REG && !CAND && !(CSRC && !IT_CSRC_SPLIT && !IT_CSRC_NOP && !IT_CSRC_PRE)) {
       unsigned char const *sb = reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
       it_reg_pass<CAP>(sb, real, nd, kd, hist, red, sel STAGE_STAMP_ARG(real ? stamp : nullptr));
     } else {
+    if constexpr (CAND) {
+      if (use_cand) {
+        // the compact key array: each candidate block's 8 bf16 scores are one
+        // aligned 16-B load, converted with it_key2 exactly as the dense fill.
+        unsigned char const *sb =
+            reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
+        if (real) {
+          for (int bi = tid; bi < nb_cand; bi += 256) {
+            uint4 const v = ld16_poll(sb + 2 * (size_t)(8 * bpos[bi]));
+            uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+            *reinterpret_cast<uint4 *>(keys + 8 * bi) =
+                make_uint4(it_key2(wv[0]), it_key2(wv[1]), it_key2(wv[2]), it_key2(wv[3]));
+          }
+        } else {
+          for (int bi = tid; bi < nb_cand && 8 * bi < nd; bi += 256) {
+            int const i0 = 8 * bi;
+            uint4 const v = make_uint4(i0 * 0x9E3779B9u, (i0 + 2) * 0x85EBCA6Bu,
+                                       (i0 + 4) * 0xC2B2AE35u, (i0 + 6) * 0x27D4EB2Fu);
+            uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+            *reinterpret_cast<uint4 *>(keys + i0) =
+                make_uint4(it_key2(wv[0]), it_key2(wv[1]), it_key2(wv[2]), it_key2(wv[3]));
+          }
+        }
+        __syncthreads();
+      }
+    }
+    if (!CAND || !use_cand) {
     { // the scores as keys (relaxed: written this launch by other SMs); the
       // dry pass: stand-ins, a key per position
       unsigned char const *sb =
@@ -1202,6 +1305,7 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       }
     }
     __syncthreads();
+    }
     if (real) {
       IT_MARK(2)
     }
@@ -1213,11 +1317,23 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
       if (real) {
         IT_MARK(4)
       }
-      it_compact<CAP>(keys, nd, tk, kd - gt, red, imask, [&](int i, int j) {
-        if (real) {
-          sel[j] = i;
+      if constexpr (CAND) {
+        if (real && use_cand && tk <= IT_KEY_NINF) {
+          it_dense_fallback<CAP, KTOP, R>(scores, t, n, keys, hist, red, imask, sel);
+        } else {
+          it_compact<CAP>(keys, nd, tk, kd - gt, red, imask, [&](int i, int j) {
+            if (real) {
+              sel[j] = use_cand ? (int)bpos[i >> 3] * 8 + (i & 7) : i;
+            }
+          } STAGE_STAMP_ARG(real ? stamp : nullptr));
         }
-      } STAGE_STAMP_ARG(real ? stamp : nullptr));
+      } else {
+        it_compact<CAP>(keys, nd, tk, kd - gt, red, imask, [&](int i, int j) {
+          if (real) {
+            sel[j] = i;
+          }
+        } STAGE_STAMP_ARG(real ? stamp : nullptr));
+      }
     }
     }
     __syncthreads(); // the keys free for the real pass's
@@ -1294,10 +1410,10 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
 
 // indexer_topk task t = token t, grid (T, 1, 1); SC: indexer_score's node (its
 // buffer scores [T][CAP] bf16, a counter per token of its SC::y chunk tasks).
-// PARAMS {CAP, KTOP, R, CSRC, TOPB}; BUF_SLOTS {positions ([T] int32),
+// PARAMS {CAP, KTOP, R, CSRC, TOPB[, CAND]}; BUF_SLOTS {positions ([T] int32),
 // compress_idx ([T][KTOP] int32: the node's output, a graph tensor), with CSRC
-// the candidate blocks ([T][CAP / 8] uint8, a graph tensor)}; the node's
-// counters: one per token
+// the candidate blocks ([T][CAP / 8] uint8, a graph tensor) or with CAND the
+// same mask as an input}; the node's counters: one per token
 
 // IT_CTAS > 1: split positions across CTAs; global hist in scratch; CTA 0 releases.
 template <int CAP, int KTOP, int R, bool CSRC, int TOPB, int CTAS>
@@ -1949,6 +2065,7 @@ __device__ __forceinline__ void run_indexer_topk(Maps const &,
   constexpr int CAP = PARAMS::v[0], KTOP = PARAMS::v[1], R = PARAMS::v[2],
                 TOPB = PARAMS::v[4];
   constexpr bool CSRC = PARAMS::v[3] != 0;
+  constexpr bool CAND = param_or<PARAMS, 5, 0>() != 0;
   constexpr int IT_TOPK_GRID_Y = (IT_CSRC_SPLIT && CSRC) ? 2 : IT_CTAS;
   static_assert(SELF::x == T && SELF::y == IT_TOPK_GRID_Y && SELF::z == 1,
                 "indexer_topk: grid (T, IT_TOPK_GRID_Y, 1)");
@@ -1965,15 +2082,23 @@ __device__ __forceinline__ void run_indexer_topk(Maps const &,
   if constexpr (CSRC) {
     cand = buf_at<unsigned char>(g, slot_at<BUF_SLOTS, 2>());
   }
+  unsigned char const *candin = nullptr;
+  if constexpr (CAND) {
+    static_assert(!CSRC, "indexer_topk: CAND and CSRC are exclusive");
+    static_assert(IT_CTAS == 1 && !IT_CLUSTER,
+                  "indexer_topk: CAND needs the single-CTA task");
+    candin = buf_at<unsigned char const>(g, slot_at<BUF_SLOTS, 2>());
+  }
   if constexpr (IT_CSRC_SPLIT && CSRC) {
     if (tk.y == 0) {
       // topk only: instantiate CSRC=false so select/compact match the non-CSRC
       // NOP shape (13.ar.199 claim). Mask CTA (y=1) owns the candidate path.
-      indexer_topk_task<CAP, KTOP, R, /*CSRC=*/false, TOPB>(
+      indexer_topk_task<CAP, KTOP, R, /*CSRC=*/false, TOPB, false>(
           buf_at<__nv_bfloat16 const>(g, SC::buf),
           buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
           buf_at<int>(g, slot_at<BUF_SLOTS, 1>()),
           /*cand=*/nullptr,
+          /*candin=*/nullptr,
           g.cnt + SC::counter,
           SC::y,
           g.cnt + SELF::counter,
@@ -1992,11 +2117,12 @@ __device__ __forceinline__ void run_indexer_topk(Maps const &,
           L.sm);
     }
   } else if constexpr (IT_CTAS == 1) {
-    indexer_topk_task<CAP, KTOP, R, CSRC, TOPB>(
+    indexer_topk_task<CAP, KTOP, R, CSRC, TOPB, CAND>(
         buf_at<__nv_bfloat16 const>(g, SC::buf),
         buf_at<int const>(g, slot_at<BUF_SLOTS, 0>()),
         buf_at<int>(g, slot_at<BUF_SLOTS, 1>()),
         cand,
+        candin,
         g.cnt + SC::counter,
         SC::y,
         g.cnt + SELF::counter,

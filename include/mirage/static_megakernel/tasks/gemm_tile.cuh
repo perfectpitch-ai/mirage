@@ -183,7 +183,8 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
                                                int share_blocks = 0,
                                                unsigned char *mc = nullptr,
                                                unsigned char *rv = nullptr,
-                                               size_t exoff = 0, bool exch = false) {
+                                               size_t exoff = 0, int exch = 0,
+                                               int rank = 0) {
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   int const a = acc_slot(wt), par = acc_round(wt) & 1;
   // After the CTA drains TMEM, the first ring tile can hold the DSM partials.
@@ -333,7 +334,7 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
       return;
     }
     if constexpr (!MX_CLUSTER && !MX) {
-      if (exch) {
+      if (exch == 1) {
         // (TP hc_mix shard) tiles of K part `split` go to the local slots buffer (below) AND are multicast
         // into the exchange buffer [parts][T][N] fp32 (BUF_SLOTS[0]; push16 adds the launch generation set).
         // (J3, HC_MIX_COMPACT48) the exchange buffer holds only the 2 * NMIX = 48 columns hc_coef reads: row stride
@@ -354,8 +355,35 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
                               __float_as_uint(a2), __float_as_uint(a3)));
           }
         }
+      } else if (exch == 2) {
+        // (I3 1b, DSV41_HEAD_EPI_EXCH) the LM head: bf16 rows straight into the node's own exchange buffer
+        // ([GPUS][T][N] bf16, at this GPU's slot) -- the exact values allreduce_send wrote after adding the one
+        // fp32 K-part to its 0.0f accumulator and rounding with pack_bf16x8 (round to nearest even), only from
+        // registers and without the slots round trip. The __fadd_rn(0.f, v) keeps its result for -0.0 and NaN
+        // payloads bit-identical to the slots read. Eight consecutive columns (lanes l4 .. l4 + 7) make one 16-B
+        // bf16 vector; push16_mc adds the launch set.
+        int const l4 = threadIdx.x & 31;
+        int const col = row0 + row;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+          float const a0 = __fadd_rn(0.f, v[t]);
+          float const a1 = __shfl_down_sync(0xffffffffu, a0, 1);
+          float const a2 = __shfl_down_sync(0xffffffffu, a0, 2);
+          float const a3 = __shfl_down_sync(0xffffffffu, a0, 3);
+          float const a4 = __shfl_down_sync(0xffffffffu, a0, 4);
+          float const a5 = __shfl_down_sync(0xffffffffu, a0, 5);
+          float const a6 = __shfl_down_sync(0xffffffffu, a0, 6);
+          float const a7 = __shfl_down_sync(0xffffffffu, a0, 7);
+          if (row >= 0 && (l4 & 7) == 0) {
+            push16_mc(mc, rv,
+                      exoff + rg_set() + (size_t)rank * ((size_t)T * N * 2) +
+                          ((size_t)t * N + col) * 2,
+                      pack_bf16x8(make_float4(a0, a1, a2, a3),
+                                  make_float4(a4, a5, a6, a7)));
+          }
+        }
       }
-      if (ROWS == 128 || row >= 0) {
+      if (exch != 2 && (ROWS == 128 || row >= 0)) {
         switch (mode) {
           case COMBINE_SLOTS:
             tile_epilogue<COMBINE_SLOTS>(out, N, row0, split, row, v);
@@ -471,7 +499,9 @@ __device__ __forceinline__ void run_gemm_tile(
   constexpr int MX_CLUSTER_MODE = param_or<PARAMS, 8, 0>();
   constexpr bool MX_STAGED = MX && MX_CLUSTER_MODE == 2;
   constexpr bool MX_CLUSTER = MX && (MX_CLUSTER_MODE == 1 || MX_STAGED);
-  constexpr bool EXCH = param_or<PARAMS, 9, 0>() != 0;
+  constexpr int EXCH_KIND = param_or<PARAMS, 9, 0>();
+  constexpr bool EXCH = EXCH_KIND == 1;
+  constexpr bool EXCH_BF16 = EXCH_KIND == 2;
   constexpr int EXSLOT = slot_or<BUF_SLOTS, 0, -1>();
   static_assert(!EXCH || (mode == COMBINE_SLOTS && !POLLED && !MX && SELF::counter < 0),
                 "exchange epilogue: a non-polled slots GEMM without a counter");
@@ -480,7 +510,12 @@ __device__ __forceinline__ void run_gemm_tile(
                               (size_t)SELF::y * T * (HC_MIX_COMPACT48 ? 48 : N) * 4 &&
                           (!HC_MIX_COMPACT48 || N == 128)),
                 "exchange epilogue: BUF_SLOTS[0] is the [grid y][T][N] fp32 exchange buffer");
-  constexpr size_t EXOFF = EXCH ? exchange_offset[EXSLOT < 0 ? 0 : EXSLOT] : 0;
+  static_assert(!EXCH_BF16 || (mode == COMBINE_SLOTS && !POLLED && !MX && SELF::counter < 0 &&
+                               SELF::buf >= 0 && SELF::y == 1 &&
+                               exchange_bytes[SELF::buf] == (size_t)GPUS * T * N * 2),
+                "head exchange epilogue: the node's own buffer is the [GPUS][T][N] bf16 exchange buffer, one K part");
+  constexpr size_t EXOFF = EXCH ? exchange_offset[EXSLOT < 0 ? 0 : EXSLOT]
+                          : EXCH_BF16 ? exchange_offset[SELF::buf < 0 ? 0 : SELF::buf] : 0;
   static_assert(MX_CLUSTER_MODE != 3, "staged wo_a requires an 8-CTA schedule");
   static_assert(!MX_CLUSTER || ((SHARE_READY != MX_STAGED) && SELF::y == 8 && K == 4096));
   static_assert(!MX_STAGED || (!POLLED && MX_READY && param_or<ACT, 8, 0>() == 6));
@@ -504,6 +539,7 @@ __device__ __forceinline__ void run_gemm_tile(
   }
   constexpr int pieces = K / 128 / SELF::y; // K tiles of 128 per task
   constexpr int ROWS = N / SELF::x;
+  static_assert(!EXCH_BF16 || ROWS == 128, "head exchange epilogue: whole 128-row tiles");
 #ifdef DSV41_GEMM_DBG
   // Diagnosis only: which task of which node actually ran. SELF::buf names the node's own buffer slot (the layer
   // declares them: buf.31 o_q, buf.32 wo_a_part, buf.34 wo_b_part ...), so a census is attributable.
@@ -589,7 +625,7 @@ __device__ __forceinline__ void run_gemm_tile(
                                MX && !MX_STAGED ? buf_at<float>(g, MX_PARTS) : nullptr, SELF::y, rope,
                                SHARE_READY ? cnt_now(g) + ACT::counter : nullptr,
                                ACT::z, param_or<ACT, 5, 0>() == 0 ? K / 128 : 64,
-                               g.mc, g.rv, EXOFF, EXCH);
+                               g.mc, g.rv, EXOFF, 0, g.rank);
     L.wt++;
   } else {
     TileJob const j = make_bf16_tile(&maps.m[ROWS == 64 ? WMAP + 1 : WMAP],
@@ -714,7 +750,7 @@ __device__ __forceinline__ void run_gemm_tile(
                          MX ? buf_at<float>(g, MX_PARTS) : nullptr,
                          SELF::y,
                          nullptr, nullptr, 0, 0,
-                         g.mc, g.rv, EXOFF, EXCH);
+                         g.mc, g.rv, EXOFF, EXCH_BF16 ? 2 : EXCH ? 1 : 0, g.rank);
     L.wt++;
   }
 #if GT_SLEEP_NS > 0

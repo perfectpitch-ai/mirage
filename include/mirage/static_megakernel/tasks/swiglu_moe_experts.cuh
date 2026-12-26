@@ -59,6 +59,17 @@
 #define SWIGLU_SKIP_HI 0
 #endif
 
+#ifndef SWIGLU_SKIP_UNSERVED_FRONT
+// (M3, default OFF) With SWIGLU_CTA_CAP > 0: a CTA whose rank is past the cap serves no plan entry; return from the
+// task after counting it done, without polling the pairs or laying the ring, so a queued Engram-gate task on the same
+// SM starts its dry pass at the PDL release instead of after an expert task. The served CTAs keep every entry, tile,
+// order and arithmetic: bit-identical.
+#define SWIGLU_SKIP_UNSERVED_FRONT 0
+#endif
+#if SWIGLU_SKIP_UNSERVED_FRONT && !(SWIGLU_CTA_CAP > 0)
+#error "SWIGLU_SKIP_UNSERVED_FRONT=1 needs SWIGLU_CTA_CAP > 0"
+#endif
+
 // (13.ar.186) the marks phase_switch hands back to the phase print. Defined here rather than beside the other
 // timing macros because the call site reads it, and a macro defined below its use is an error in this ebuild.
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
@@ -305,6 +316,18 @@
 // extra async-proxy fence; the closing global fence is needed only by the
 // two TMA loader threads (warp0 lane0 and warp7 lane0).
 #define SWIGLU_FENCE_TRIM 1
+#endif
+#ifndef SWIGLU_FRONT_NAMED
+// (E3, default OFF) With SWIGLU_FRONT_WARP=1: drop the front's closing CTA __syncthreads() on the FRONT_WARP path.
+// Warps 0 (x_q wait, ring re-init, TMA, queue publisher/loader), 1 (x_q scale copy into tensor memory, already
+// awaited on misc0+16 before it arrives), 2 (record builder) and 7 (second loader, whose proxy fence must follow the
+// front's acquire) meet on a 128-thread named barrier (id 4, unused by every static task). The qfull/qfull7 mbarrier
+// release/acquire publishes the record, the ring re-init and the x_q scales to the issuers and the epilogue warps,
+// and the two loader threads' fences stay ordered. Same front state, entries and arithmetic: bit-identical.
+#define SWIGLU_FRONT_NAMED 0
+#endif
+#if SWIGLU_FRONT_NAMED && !SWIGLU_FRONT_WARP
+#error "SWIGLU_FRONT_NAMED=1 needs SWIGLU_FRONT_WARP=1"
 #endif
 #include "../core.cuh"
 #include "moe_ready.cuh"
@@ -2438,6 +2461,28 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
                 "MoE ready-send supports only main T6 top6 legacy routing with registered scratch");
 #endif
   int const sm_id = L.sm_id;
+#if SWIGLU_SKIP_UNSERVED_FRONT
+  {
+    // (M3) mirror run_dynamic's served predicate; an unserved CTA only publishes its counter so the
+    // next task on this SM (the Engram gate) starts at the PDL release instead of after an expert task.
+    int const cap = SWIGLU_CTA_CAP;
+    int const nskip = SWIGLU_SKIP_HI > SWIGLU_SKIP_LO ? SWIGLU_SKIP_HI - SWIGLU_SKIP_LO : 0;
+    int const bx = (int)blockIdx.x;
+    int const skip = (nskip > 0 && bx >= SWIGLU_SKIP_LO && bx < SWIGLU_SKIP_HI) ? 1 : 0;
+    int const rank = bx - (bx <= SWIGLU_SKIP_LO ? 0 : (bx < SWIGLU_SKIP_HI ? (bx - SWIGLU_SKIP_LO) : nskip));
+    int const nsrv = (int)gridDim.x - nskip;
+    int const ncta_s = nsrv < cap || cap == 0 ? nsrv : cap;
+    if (skip || rank >= ncta_s) {
+      __syncthreads(); // every warp is done with the placed tiles
+      if (threadIdx.x == 0) {
+        g.stamps[sm_id * NSTAMP + STAMP_TASK0] = gtime();
+        g.stamps[sm_id * NSTAMP + STAMP_TASK1] = gtime();
+        cnt_add(g.cnt + SELF::counter, 1);
+      }
+      return;
+    }
+  }
+#endif
 #if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
   unsigned long long ph[6] = {0, 0, 0, 0, 0, 0};
   if (threadIdx.x == 0) ph[0] = gtime(); // entry
@@ -2703,7 +2748,21 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
       }
 #endif
     }
+#if SWIGLU_FRONT_NAMED
+    if constexpr (FRONT_WARP) {
+      // (E3) warps 0 (x_q wait/ring re-init/TMA/queue), 1 (x_q scale copy to TMEM), 2 (record builder) and 7 (second
+      // loader, whose proxy fence below must follow the front's acquire) meet on a 128-thread named barrier; id 4
+      // is unused by every static task type. The issuers and epilogue warps take the front state from qfull/qfull7
+      // (release/acquire) or misc0+16, so no CTA-wide barrier is needed.
+      if (warp < 3 || warp == 7) {
+        asm volatile("bar.sync 4, 128;" ::: "memory");
+      }
+    } else {
+      __syncthreads();
+    }
+#else
     __syncthreads();
+#endif
 #if SWIGLU_FENCE_TRIM && SWIGLU_FRONT_WARP
     if constexpr (FRONT_WARP) {
       if (threadIdx.x == 224) {

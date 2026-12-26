@@ -231,6 +231,21 @@ class PostVerify:
         self.side_on = os.environ.get("DSV41_POSTVERIFY_SIDE_STREAM", "1") == "1"
         if self.side_on:
             self.side_stream = torch.cuda.Stream(device=dev)
+        # DSV41_POST_KV_DIRECT (default off): on the side-stream path the projection epilogue still supports the
+        # direct prefix-KV writes (_pc_epilogue_kernel KV_COPY, used by the non-side path since 13.ar.634). With
+        # this flag the epilogue stores the writer's xf and pos buffers itself, so _run_writers skips its two D2D
+        # copies (xf [T,HID] bf16, pos [T] int32). Same bits: the epilogue writes y[t] = y[min(t,n-1)] to XF and
+        # KV_XF, and pos_dev + min(t, n-1) to KV_POS, which is what the xf copy and _pv_tables_kernel's self.pos
+        # (pos_dev + (i if i < n else n - 1)) hold; the writers read the same kv.xf/kv.pos buffers either way.
+        self.kv_direct = os.environ.get("DSV41_POST_KV_DIRECT", "1") == "1"
+        # DSV41_POST_WRITER_RESET_EARLY (default off): on the side-stream path launch the writer modules' reset
+        # fill (static_reset_fill_kernel) on the side stream under the projection, instead of between the epilogue
+        # and the writer launch in _run_writers. The reset list holds only the writer module's internal counters /
+        # exchange slots / 0xFF-prefilled buffers (attached input tensors are never in it); it is disjoint from the
+        # projection operands and outputs, mx/xf/hist, the draft tables, the target commit windows and the writer's
+        # input tensors, and the current stream waits the side stream before the writer runs, so the reset is
+        # ordered before the writer launch and after the previous block's replay (same stream order).
+        self.writer_reset_early = os.environ.get("DSV41_POST_WRITER_RESET_EARLY", "1") == "1"
         # DSV41_FUSED_PV_TABLES (default on since 13.ar.613; 0 restores the torch path): the draft
         # pos/window tables and integer fills as one kernel, with the same values and the same place
         # in the graph before _commit_dev.
@@ -245,7 +260,7 @@ class PostVerify:
             self.pc_plan = PostCommitFused(self.mx, self.xf, self.hist, self.hcnt,
                                            self.kv.xf, self.kv.pos, self.pos_dev, self.mn_w,
                                            self.eps, self.mx.shape[0], self.mx.shape[1],
-                                           kv_copy=not self.side_on)
+                                           kv_copy=(not self.side_on) or self.kv_direct)
 
     def _fill_qd6(self):
         hid = self.mx.shape[1]
@@ -305,8 +320,10 @@ class PostVerify:
             self.kv.xf.copy_(self.xf)
             self.kv.pos.copy_(self.pos)
         stream = torch.cuda.current_stream(dev).cuda_stream
+        _reset_done = self.writer_reset_early and self.side_on
         for w in self.writers:
-            w.sk.reset_state_mode(stream, 0)
+            if not _reset_done:
+                w.sk.reset_state_mode(stream, 0)
             w.run(self.kv.xf, self.kv.pos)
 
     def _launch(self, n):
@@ -329,6 +346,12 @@ class PostVerify:
             if self.pin is not None:
                 self.pos_dev.copy_(self.pin[0:1], non_blocking=True)
                 self.k_dev.copy_(self.pin[1:2], non_blocking=True)
+            if self.writer_reset_early:
+                # DSV41_POST_WRITER_RESET_EARLY: the writer reset fill joins the side-stream work under the
+                # projection; cur waits `side` before _run_writers launches the writer.
+                sst = torch.cuda.current_stream(dev).cuda_stream
+                for w in self.writers:
+                    w.sk.reset_state_mode(sst, 0)
             self._fill_tables_commit(n)
         if not self.precomputed:
             self._fill_qd6()

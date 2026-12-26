@@ -72,6 +72,7 @@ struct BufReset {
   int value;
   bool by_reader;
   size_t stride = 0; // STATIC_NO_START_BARRIER: the second set's offset
+  bool rearm_reader = false; // (F3) reader re-arms it; host reset plans skip the entry
 };
 
 inline void fill_buf_reset(BufReset const &b, cudaStream_t stream = nullptr) {
@@ -452,10 +453,10 @@ static void build_bufs(GpuState &s,
                        std::map<std::string, std::string> const &args) {
   auto const bufs = slot_args(args, "buf.", MAX_BUFS);
   for (int i = 0; i < MAX_BUFS; i++) {
-    if (!bufs[i].empty() && bufs[i].size() != 5) {
+    if (!bufs[i].empty() && bufs[i].size() != 5 && bufs[i].size() != 6) {
       fprintf(stderr,
               "static_host: buf.%d: expected <kind> <name> <bytes> <reset> <by "
-              "reader>\n",
+              "reader> [<re-arm reader>]\n",
               i);
       exit(1);
     }
@@ -469,6 +470,7 @@ static void build_bufs(GpuState &s,
       size_t const bytes = std::stoull(bufs[i][2]);
       int const reset = std::stoi(bufs[i][3]);
       bool const by_reader = bufs[i][4] == "1";
+      bool const rearm_reader = bufs[i].size() > 5 && bufs[i][5] == "1";
       auto it = given.find(name);
       void *p = (it != given.end() && it->second) ? it->second : nullptr;
       bool const dbg = getenv("DSV41_RESET_DEBUG") != nullptr;
@@ -508,7 +510,9 @@ static void build_bufs(GpuState &s,
             s.resets.push_back(BufReset{(unsigned char *)p + set * EXCHANGE_SET,
                                         bytes,
                                         reset,
-                                        by_reader});
+                                        by_reader,
+                                        0,
+                                        rearm_reader});
           }
         }
         s.g.buf[i] = p;
@@ -549,12 +553,15 @@ static void build_bufs(GpuState &s,
 #endif
       if (!p) {
         p = dmalloc<unsigned char>(s, bytes);
-        MKS_CK(cudaMemset(p, 0, bytes));
+        // (F3) a reader-re-armed buffer starts at its sentinel, since no host reset primes it.
+        MKS_CK(cudaMemset(p, rearm_reader ? reset : 0, bytes));
+      } else if (rearm_reader) {
+        MKS_CK(cudaMemset(p, reset, bytes));
       }
       s.g.buf[i] = p;
       s.bufs[name] = p;
       if (reset >= 0) {
-        s.resets.push_back(BufReset{p, bytes, reset, by_reader});
+        s.resets.push_back(BufReset{p, bytes, reset, by_reader, 0, rearm_reader});
       }
     }
   }
@@ -1090,6 +1097,7 @@ static void static_host_reset(int r,
   GpuState &s = gpu_state(r);
   G &g = s.g;
   for (BufReset const &b : s.resets) {
+    if (b.rearm_reader) continue; // (F3) its reader re-arms it after the launch's read
     fill_buf_reset(b, st);
   }
   MKS_CK(cudaMemsetAsync(g.stamps, 0, NSM * NSTAMP * 8, st));
@@ -1115,6 +1123,7 @@ static void static_host_collect_resets(int r, std::vector<static_host::ResetEntr
   unsigned char *rv0 = reinterpret_cast<unsigned char *>(s.g.rv);
   unsigned char *rv1 = rv0 + (size_t)static_mk::EXCHANGE_SETS * static_mk::EXCHANGE_SET;
   for (BufReset const &b : s.resets) {
+    if (b.rearm_reader) continue; // (F3) the reader re-arms it in the kernel: not in the host plan
     if (mode == 2) {
       unsigned char *p = reinterpret_cast<unsigned char *>(b.p);
       if (p >= rv0 && p < rv1) continue;   // an exchange generation: the protocol s business

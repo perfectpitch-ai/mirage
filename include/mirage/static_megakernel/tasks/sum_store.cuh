@@ -41,7 +41,7 @@
 #endif
 namespace static_mk {
 
-template <int N, int NC, int P, size_t XOFF, int RK = 0, bool SEND_ONLY = false, bool LOCAL_ONLY = false, bool FP32_MAILBOX = false, bool LAMPORT = false>
+template <int N, int NC, int P, size_t XOFF, int RK = 0, bool SEND_ONLY = false, bool LOCAL_ONLY = false, bool FP32_MAILBOX = false, bool LAMPORT = false, bool F3_REARM = false>
 __device__ __forceinline__ void sum_store_task(G const &g,
                                                float const *part,
                                                float const *rows,
@@ -271,6 +271,11 @@ __device__ __forceinline__ void sum_store_task(G const &g,
             }
           }
 #endif
+        } else if constexpr (F3_REARM) { // (F3) re-arm this single reader's producer slots
+#pragma unroll
+          for (int p = 0; p < P; p++) {
+            rearm16(part + ((size_t)p * T + t) * N + c);
+          }
         }
       }
     }
@@ -423,6 +428,14 @@ __device__ __forceinline__ void run_sum_store(Maps const &,
     rows_target = RR::x * RR::y * RR::z;
   }
   constexpr bool SEND_ONLY = slot_at<BUF_SLOTS, 0>() < 0;
+#if F3_READER_REARM
+  // (F3) targeted non-exchange reader re-arm: the T6 TP8 verify wo_b (RK 0, P 2) and
+  // shared-down (RK 6, P 1) slots; EXTERNAL / mailbox / local / Lamport paths keep host reset.
+  constexpr bool F3_PART_REARM = !EXTERNAL && GPUS == 8 && T == 6 && SEND_ONLY && !bool(LOCAL_ONLY) &&
+                                 !FP32_MAILBOX && !LAMPORT && N == 5120 && (RK == 0 || RK == 6);
+#else
+  constexpr bool F3_PART_REARM = false;
+#endif
 #if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
   uint32_t const *rows_ready = nullptr;
   if constexpr (RK > 0) {
@@ -438,7 +451,7 @@ __device__ __forceinline__ void run_sum_store(Maps const &,
   constexpr size_t XOFF =
       (GPUS > 1 ? exchange_offset[SELF::buf < 0 ? 0 : SELF::buf] : 0);
   if constexpr (EXTERNAL) {
-    sum_store_task<N, N / SELF::x, 1, XOFF, RK, SEND_ONLY, bool(LOCAL_ONLY), FP32_MAILBOX, LAMPORT>(
+    sum_store_task<N, N / SELF::x, 1, XOFF, RK, SEND_ONLY, bool(LOCAL_ONLY), FP32_MAILBOX, LAMPORT, F3_PART_REARM>(
         g, buf_at<float const>(g, slot_at<BUF_SLOTS, 1>()), rows, rows_cnt,
         rows_target, y, g.cnt + SELF::counter, tk.x, warm STAGE_STAMP_ARG(nullptr) WS_ARG(L.stage_stamps + 2)
 #if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND
@@ -446,7 +459,7 @@ __device__ __forceinline__ void run_sum_store(Maps const &,
 #endif
         );
   } else {
-    sum_store_task<N, N / SELF::x, OB::y, XOFF, RK, SEND_ONLY, bool(LOCAL_ONLY), FP32_MAILBOX, LAMPORT>(
+    sum_store_task<N, N / SELF::x, OB::y, XOFF, RK, SEND_ONLY, bool(LOCAL_ONLY), FP32_MAILBOX, LAMPORT, F3_PART_REARM>(
         g, buf_at<float const>(g, OB::buf), rows, rows_cnt, rows_target, y,
         g.cnt + SELF::counter, tk.x, warm STAGE_STAMP_ARG(nullptr) WS_ARG(L.stage_stamps + 2)
 #if defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND

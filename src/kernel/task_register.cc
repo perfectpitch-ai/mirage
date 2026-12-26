@@ -5580,7 +5580,8 @@ int TaskRegister::register_gemm_tile_sm100_task(
   // the grid's y; its tensor maps are the node's slots. inputs: activation [T,
   // K], weight [N, K]; output: [T, N] fp32 (mode 3: bf16).
   assert(params.size() == 4 || params.size() == 5 ||
-         ((params.size() == 8 || params.size() == 9) && params[5] == 1));
+         ((params.size() == 8 || params.size() == 9) && params[5] == 1) ||
+         (params.size() == 10 && (params[9] == 1 || params[9] == 2)));
   assert(params[0] >= 0 && params[0] <= 3 &&
          (params[3] == 0 || params[3] == 1) &&
          (params[3] == 0 || params[0] == 0));
