@@ -249,6 +249,20 @@
 #define SWIGLU_W13_EPI4W 1
 #endif
 
+#ifndef SWIGLU_W13_PAD_SKIP
+// (E4, default OFF): W13 item mt = MT13 - 1's pad-feature epilogue skip. At TP8 the
+// routed intermediate I = 288 is padded to IP = MT13 * 64 = 320; the last item's
+// feature rows 32..63 (features 288..319) have zero weights and 2^0 scales
+// (weights.py's local_inter padding), so their gate/up accumulator outputs are exact
+// zeros and the full epilogue would write h_q 0 bytes with xq_exponent(0)'s scale.
+// Skip swiglu_h/quant/shuffle on those two gate/up warps and write the same zero h_q
+// bytes and zero-safe (finite) scale bytes directly; W2's weight columns there are 0.
+// The layer builder passes PARAMS[3] = pad_features = 32 (moe demo / static_megakernel
+// swiglu_moe_experts_layer, pad_features); gated to that one-warp pad shape and the
+// standard (non-Mega-packed, non-Mega-route) row mapping.
+#define SWIGLU_W13_PAD_SKIP 1
+#endif
+
 #ifndef MOE_SLEEP_NS
 // (13.ar.175) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every expert task, before its SM counts
 // its rows. 13.ar.173 measured that sum_store ends every MoE launch after waiting on this node's counter, and the task
@@ -356,7 +370,8 @@ template <int HQ_,
           int LAT_,
           int I_,
           int LIMIT_BITS_,
-          bool MEGA_W2_PACK_>
+          bool MEGA_W2_PACK_,
+          int PAD_>
 struct Slots : ExpertSlots<HQ_,
                            HSF_,
                            CNT_,
@@ -379,7 +394,8 @@ struct Slots : ExpertSlots<HQ_,
                            LAT_,
                            (I_ + 127) / 128 * 128> {
   static constexpr int HQ_A8 = HQ_A8_, HQ_SF2 = HQ_SF2_, I = I_,
-                       IRP = (I_ + 127) / 128 * 128, LIMIT_BITS = LIMIT_BITS_;
+                       IRP = (I_ + 127) / 128 * 128, LIMIT_BITS = LIMIT_BITS_,
+                       PAD = PAD_;               // (E4) zero pad features in the last W13 item (0: none)
   static constexpr int MT13 = I_ / 64;         // W13 items per expert
   // Mega's small-batch record: one eight-row tile per selected expert.
   // The tables keep Mirage's slot -> start/count and entry -> (t,k,weight) ABI.
@@ -2063,6 +2079,15 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         int const slot = e.a, mt = e.b,
                   a = ACC_STAGES == 4 ? (wtt0 & 3) : acc_slot(wtt0),
                   par = (ACC_STAGES == 4 ? (wtt0 >> 2) : acc_round(wtt0)) & 1;
+#if SWIGLU_W13_PAD_SKIP
+        // (E4) the TP8 pad shape (PARAMS[3] = 32 from core-layer padding): the last
+        // item's feature rows 32..63 are the two pad warps (gate and up half) of
+        // the standard layout.
+        constexpr bool W13_PAD_SKIP_ON =
+            (RES::PAD == 32) && !RES::MEGA_W13_PACK && !RES::MEGA_ROUTE;
+#else
+        constexpr bool W13_PAD_SKIP_ON = false;
+#endif
         float v[TW];
 #ifdef WS_ON
         unsigned long long const ws_td_ = threadIdx.x == 64 ? gtime() : 0; // wait-split: the accumulator wait + its read
@@ -2121,6 +2146,19 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           int const row = physical_row;
           if (row < 64) { // a warp's 32 lanes: one 32-feature group of h
             int const f = mt * 64 + row, kt2 = f >> 7, kb = (f >> 5) & 3;
+            bool const pad_warp = W13_PAD_SKIP_ON && mt == RES::MT13 - 1 && row >= 32;
+            if (pad_warp) { // (E4) zero pad features: same zero h_q bytes + zero-safe scale
+              uint32_t const sf0 = (uint32_t)(xq_exponent(0.f) + 127);
+#pragma unroll 1
+              for (int tt = 0; tt < T; tt++) {
+                buf_at<uint8_t>(g, RES::HQ)[((size_t)slot * TW + tt) * IRP + f] = 0;
+                if (lane == 0) {
+                  buf_at<uint8_t>(
+                      g, RES::HSF)[((size_t)slot * KT2 + kt2) * SF_CHUNK +
+                                   (tt % 32) * 16 + 4 * (tt / 32) + kb] = (uint8_t)sf0;
+                }
+              }
+            } else {
             // 8 tokens at a time (the registers of 8; T = 8: once, t0 = 0)
             auto quant8 = [&](int t0) {
               // (batch20) skip the T..7 padding token columns entirely
@@ -2154,6 +2192,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                 quant8(t0);
               }
             }
+            }
           }
         } else {
           // (w13_epi4w) all four epilogue warps: row r (< 64) and r + 64 are the
@@ -2163,7 +2202,41 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           // swiglu_h, the same five shuffle steps and quant_store.
           int const row = physical_row & 63, half = physical_row >> 6;
           int const f = mt * 64 + row, kt2 = f >> 7, kb = (f >> 5) & 3;
-          if constexpr (TW == 8) {
+          bool const pad_warp = W13_PAD_SKIP_ON && mt == RES::MT13 - 1 && row >= 32;
+          if (pad_warp) { // (E4) zero pad features: same zero h_q bytes + zero-safe scales
+            uint32_t const sf0 = (uint32_t)(xq_exponent(0.f) + 127);
+            if constexpr (TW == 8) {
+              constexpr int QN = (T + 1) / 2;
+#pragma unroll
+              for (int i = 0; i < QN; i++) {
+                int const tt = half + 2 * i;
+                if (tt >= T) continue;
+                buf_at<uint8_t>(g, RES::HQ)[((size_t)slot * TW + tt) * IRP + f] = 0;
+                if (lane == 0) {
+                  buf_at<uint8_t>(
+                      g, RES::HSF)[((size_t)slot * KT2 + kt2) * SF_CHUNK +
+                                   (tt % 32) * 16 + 4 * (tt / 32) + kb] = (uint8_t)sf0;
+                }
+              }
+            } else {
+              constexpr int QN = 8;
+#pragma unroll 1
+              for (int i0 = 0; i0 < T / 2; i0 += QN) {
+#pragma unroll
+                for (int i = 0; i < QN; i++) {
+                  int const tt = half + 2 * (i0 + i);
+                  if (tt >= T) continue;
+                  buf_at<uint8_t>(g, RES::HQ)[((size_t)slot * TW + tt) * IRP + f] = 0;
+                  if (lane == 0) {
+                    buf_at<uint8_t>(
+                        g, RES::HSF)[((size_t)slot * KT2 + kt2) * SF_CHUNK +
+                                     (tt % 32) * 16 + 4 * (tt / 32) + kb] =
+                        (uint8_t)sf0;
+                  }
+                }
+              }
+            }
+          } else if constexpr (TW == 8) {
             constexpr int QN = (T + 1) / 2; // T <= 8: at most 4 tokens per warp
             float h[QN], am[QN];
 #pragma unroll
@@ -2331,7 +2404,8 @@ using SwigluSlotsOf = swiglu_moe::Slots<slot_at<BUF_SLOTS, 0>(),
                                         XQ::v[0],
                                         PARAMS::v[0],
                                         PARAMS::v[1],
-                                        param_or0<PARAMS, 2>() != 0>;
+                                        param_or0<PARAMS, 2>() != 0,
+                                        param_or0<PARAMS, 3>()>;
 
 // swiglu_moe_experts task (one per SM, task x on SM x): wait for x_q (its
 // node's counter: all of act_quant's tasks), phase switch, routing table, then

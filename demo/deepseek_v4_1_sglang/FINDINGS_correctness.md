@@ -30706,3 +30706,19 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 - P2 compact W13 pad-row layout (DSV41_STATIC_MOE_COMPACT_W13=1, 163840 B/expert saved): 1177.53 tok/s, block 3.59259, verify 3.13316, p90 3.64416: negative (-4.05 tok/s, block +11.7 us, p90 +19.6 us).
 - D6+D7 index per-warp staging/dequant + I1C_SA parallel poll (-DSA_PERWARP_CNODE=1 -DSA_I1C_PAR_POLL=1): 1156.96 tok/s, block 3.67541, verify 3.14739, p90 3.72839: negative (-24.63 tok/s, block +94.5 us).
 - neutral_combo5_b2 (B1/B4 router front + X1/X2 barrier + T3 qd decouple + C6 index spread + F2 reader re-arm): 1181.21 tok/s, block 3.58740, verify 3.14194, p90 3.62016: neutral/negative (-0.38 tok/s, block +6.5 us, verify +9.7 us, p90 -4.4 us); combo closed/cleared.
+
+### 13.ar.713 S1 reuse-layer list decoupling + E4 W13 pad-feature epilogue skip default on, B-only 1202.84 tok/s; correctness 560/424/130
+
+**What was measured.** On top of ar712 (`fd9f935`), two independently positive candidates (each originally positive on ar711: S1/E4 combo 1183.54 tok/s, verify -10.3 us; F3 targeted reader re-arm 1183.72 tok/s) were re-validated on the new baseline. S1/E4 was positive on ar712 and promoted default-on:
+- **S1** `demo/deepseek_v4_1_csa2/demo.py` hand_plan: extend `DSV41_HAND_PLAN_S1` (now default 1) reuse T=6 layer hc_post placement: keep the 24 token groups on 4 distinct non-sparse, non-q_norm-first SMs (hc_post x=0->132+y, x=1->114+y, x=2->138+y, x=3->126+y), dropping 4-task stacks; validate all 29 reuse schedules deadlock-free, schedule tables only.
+- **E4** `swiglu_moe_experts.cuh` + `moe/demo.py`: `SWIGLU_W13_PAD_SKIP` default 1 (Python default mirrors 1; auto-emits `PARAMS[3]=pad_features=32` for T6/E384/TP8 when I_real=288/IP=320). Skips SwiGLU/quant/shuffle for the last W13 item's two pad-feature gate/up warps (features 288..319 are exact-zero weights with 2^0 scales) and writes the identical zero h_q bytes and xq_exponent(0)+127 scale bytes.
+
+**Correctness.** Full gate `e2e40_fmlalink_vqa3xylk.U4DElo` (`s1_e4_on712`) rc=0: 560 IDs, serial prefix equal, 130 blocks, 424/650 accepted. S1/E4 timing run passed same gate. F3 on ar712 (`e2e40_fmlalink_fhi34cr6.a0GCvf`) passed correctness but was mixed/neutral on the new baseline: 1202.49 tok/s, block 3.52463 ms, verify 3.07764 ms, p90 3.55942 ms vs ar712 1200.72 / 3.52327 / 3.07459 / 3.56211 (tok +1.77, block +1.4 us, verify +3.1 us, p90 -2.7 us); F3 not included here and stored in neutral batch3.
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar712 default | 1200.7244 | 3.52327 ms | 3.07459 ms | 3.56211 ms |
+| S1/E4 on ar712 | 1202.8374 | 3.52222 ms | 3.06845 ms | 3.55657 ms |
+
++2.11 tok/s (+0.18%), block -1.0 us, verify -6.1 us, p90 -5.5 us. Strict80 countdown 5 -> 4 (not due; ar712 strict80 80/80 covers base). Patches saved `/home/saboxu/runs/patches/s1_e4_ar712.patch` and `/home/saboxu/runs/patches/f3_rearm_ar712.patch`.

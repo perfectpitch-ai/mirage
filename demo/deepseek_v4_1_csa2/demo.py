@@ -895,6 +895,12 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     # to SMs 76..147 (72) plus sparse SMs 0..7; sum_store's 40 tasks go to sparse SMs 8..47; hc_post_combine keeps
     # its round-robin slots (108..131). Only SM-list placement changes; same tasks, same graph order per SM.
     hp_attn = os.environ.get("DSV41_HAND_PLAN_ATTN", "1") == "1"
+    # DSV41_HAND_PLAN_S1=1 (default off; audit 18-3, T=6 verify reuse layers): reuse-layer tail/list
+    # decoupling. hc_post_combine's 24 tasks (grid (4,6)) leave the 4-task stacks 108..113 (with hc_coef)
+    # and the PDL-demoted q_norm-first lists 120..125; they sit on 114..119, 126..131 and the light
+    # 2-task lists 132..143 instead (same tasks/order/deps; every token's 4 parts stay on 4 distinct
+    # non-sparse SMs; no hc_post on a q_norm-first or sparse-only list).
+    hp_s1 = os.environ.get("DSV41_HAND_PLAN_S1", "1") == "1"
     _after_nodes = sorted({idx for idx, _ in after})
     _after_counts = [sum(1 for i2, _ in after if i2 == idx) for idx in _after_nodes]
     _hp_ok = (hp_attn and T == 6 and n == 60 and m == 60 and not hcp
@@ -922,6 +928,9 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
                 sm = 8 + (i - 96)
             else:
                 sm = 108 + (i - 136)
+                if hp_s1:
+                    hx, hy = tk[1][0], tk[1][1]
+                    sm = (132 + hy) if hx == 0 else (114 + hy) if hx == 1 else (138 + hy) if hx == 2 else (126 + hy)
             lists[sm].append(tk)
         else:
             # indexer_topk holds its own SM for the whole layer (it waits for every score chunk), so a node placed

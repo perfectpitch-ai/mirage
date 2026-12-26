@@ -362,7 +362,8 @@ class StaticMegakernel(PersistentKernel):
             name = {"out": lambda: names[n.outputs[0].guid],
                     "exchange": lambda: b.get("name") or names[n.outputs[0].guid],
                     "scratch": lambda: b["name"], "tensor": lambda: names[b["guid"]]}[b["kind"]]()
-            args[f"buf.{slot}"] = f"{b['kind']} {name} {nbytes} {reset} {int(by_reader)}"
+            args[f"buf.{slot}"] = f"{b['kind']} {name} {nbytes} {reset} {int(by_reader)}" + \
+                (" 1" if b.get("skip_reset_export") else "")
         set_bytes = self.exchange_layout()[0]
         for slot, (kind, source, dims, _) in enumerate(self._maps):
             if source[0] == "t":
@@ -1356,6 +1357,17 @@ class StaticMegakernel(PersistentKernel):
                            changeable_grid_dims={0: (128, 1, 8)}, counters=1,
                            buf_slots=[y_slot, part_slot], cost_inputs=[0], dry=True, **tp)
             return
+        # (F3) targeted non-exchange reader re-arm: when enabled, mark the producer's 0xFF slots buffer
+        # so host reset plans/loops skip it; sum_store's in-kernel reader re-arms its 16-B slots after
+        # the one real read (the C++ F3 gate requires exactly these shape/send-only conditions).
+        if (_flag_int("F3_READER_REARM", 0) == 1 and GPUS == 8 and T == 6 and N == 5120
+                and output is None and sent is not None and rk in (0, 6)
+                and not fp32_mailbox and not lamport
+                and p is not None and p.name == "gemm_fp8_tile" and p.params[0] == COMBINE["slots"]):
+            _fill = p.info["out_buffer"](p) if p.info.get("out_buffer") is not None else None
+            _bs = p.info.get("buf", -1)
+            if _fill is not None and _fill[1] == 0xFF and _fill[2] and _bs >= 0:
+                self._bufs[_bs]["skip_reset_export"] = True
         self._add_node("sum_store", (N // 128, 1, 1), block_dim, tensors,
                        [(1, -1, -1)] * len(tensors), [N] + ([rk] if rk else []),
                        changeable_grid_dims={0: (128, 1, 8)}, counters=1,
@@ -1830,7 +1842,7 @@ class StaticMegakernel(PersistentKernel):
         output: DTensor,    # R [T x K, L] fp32: this GPU's routed rows, one per (token, routed expert k)
         swiglu_limit: float,   # the SwiGLU clamp (model.py Expert: up to [-L, L], gate to <= L)
         block_dim: tuple = (256, 1, 1),
-        *, mega_w2_pack: bool = False,
+        *, mega_w2_pack: bool = False, pad_features: int = 0,
     ):
         """Declare DeepSeek-V4.1's routed experts (tasks/swiglu_moe_experts.cuh): moe_experts' queue, table and roles, with
         h = bf16(silu(gate) up) after gate and up are rounded to bf16 and clamped, act_quant's formula for h_q, W2 through the
@@ -1856,6 +1868,8 @@ class StaticMegakernel(PersistentKernel):
                      w13_scales=(w13_scales, uint8), w2=(w2, uint8), w2_scales=(w2_scales, uint8), output=(output, float32))
         dims = lambda t: tuple(t.dim(i) for i in range(t.num_dims))
         assert I % 64 == 0 and L % 128 == 0 and KT2 >= 3, "whole 64-feature items; W2 in at least 2 ring stages"
+        assert pad_features == 0 or (pad_features == 32 and not mega_w2_pack), \
+            "swiglu_moe_experts_layer: pad_features is E4's TP8 32-feature zero pad only"
         assert dims(w13) == (E, 2 * I, L // 2) and dims(w13_scales) == (E, 2 * I, L // 32)
         assert dims(w2) == (E, L, IRP // 2) and dims(w2_scales) == (E, L, IRP // 32)
         assert dims(output) == (T * K, L)
@@ -1902,7 +1916,8 @@ class StaticMegakernel(PersistentKernel):
         entries = (min(E, T * K) * (I // 64 + L // 128)) if getattr(self, "moe_stage_slot", False) else None
         self._add_node("swiglu_moe_experts", (entries, 1, 1) if entries else (self._num_sms(), 1, 1), block_dim,
                        tensors, [(-1, -1, -1)] * len(tensors),
-                       [I, float_bits(swiglu_limit)] + ([1] if mega_w2_pack else []),
+                       ([I, float_bits(swiglu_limit), 0, pad_features] if pad_features
+                        else [I, float_bits(swiglu_limit)] + ([1] if mega_w2_pack else [])),
                        one_task_per_sm=entries is None,
                        out_buffer=(lambda n: (T * K * L * 4, 0xFF, True)) if self.moe_rows_poll else   # (C12: polled, re-armed)
                        # (DSV41_HOP_GRAPH) reset even when not polled: the graph replay read a stale routed_rows at
@@ -2848,6 +2863,16 @@ class StaticMegakernel(PersistentKernel):
         mix = self.new_tensor(dims=(T, 128), dtype=float32, name="hc_mix")
         self.gemm_tile_layer(input=a("streams"), weight=a("hc_fn_w"), output=mix,
                              parts_split_over_gpus=shard_mix)     # the mixes, fn as bf16 rows hi | lo
+        # (F3) the sharded hc_mix local slots are fully overwritten by hc_coef's TP8 gather
+        # before any read, so its 0xFF host reset is unneeded: mark the buffer to skip the reset.
+        if (_flag_int("F3_READER_REARM", 0) == 1 and shard_mix and T == 6 and self.num_gpus == 8):
+            from .compiler import graph_nodes, producer_of
+            _p = producer_of(mix, graph_nodes(self))
+            if (_p is not None and _p.name == "gemm_tile" and _p.info.get("parts_split_over_gpus")
+                    and _p.info.get("buf", -1) >= 0):
+                _f = _p.info["out_buffer"](_p)
+                if _f[1] == 0xFF and _f[2]:
+                    self._bufs[_p.info["buf"]]["skip_reset_export"] = True
         coef = self.new_tensor(dims=(T, 32), dtype=float32, name="hc_coef")
         self.hc_coef_layer(mix=mix, residual=a("streams"), hc_small=a("hc_small"), h_pre=a("h_pre"), output=coef)
         norm = "gamma_next" in w

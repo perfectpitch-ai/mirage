@@ -62,7 +62,7 @@ import torch
 from mirage.core import bfloat16, float32, int64, uint8
 from mirage.mpk import compiler
 from mirage.mpk.static_harness import Harness
-from mirage.mpk.static_megakernel import StaticMegakernel
+from mirage.mpk.static_megakernel import StaticMegakernel, _flag_int
 
 try:
     from .weights import (checkpoint_reader, download_layer, layer_tensors, model_config, routed_tensors, unpack_pieces,
@@ -129,9 +129,20 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
                            swiglu_limit=SWIGLU_LIMIT if shared_fold else None,
                            weight_valid_k=384 if w["sd_weight"].shape[1] == 512 else None)
     routed = nt((T * K_, HID), float32, "routed_rows")
+    # (E4, default off) TP8's true intermediate I = 288 is padded to IP = 320 for the
+    # 64-row W13 items; pass the 32 zero-pad features so the flagged kernel can skip
+    # their epilogue warps and write the same zero h_q bytes + zero-safe scales.
+    _pad_features = 0
+    if ((_flag_int("SWIGLU_W13_PAD_SKIP", 1)
+         or _flag_int("SWIGLU_W13_PAD_SKIP", 1, env="DSV41_MOE_STATIC_FLAGS"))
+            and T == 6 and E_ == 384 and mpk.num_gpus == 8 and not mega_w2_pack):
+        _I_real = INTER // mpk.num_gpus
+        _IP = -(-_I_real // 64) * 64
+        if int(w["w13"].shape[1]) // 2 == _IP and _IP - _I_real == 32:
+            _pad_features = _IP - _I_real
     mpk.swiglu_moe_experts_layer(x_q=x_q, pairs=pairs, w13=a("w13"), w13_scales=a("w13_scales"), w2=a("w2"),
                                  w2_scales=a("w2_scales"), output=routed, swiglu_limit=SWIGLU_LIMIT,
-                                 mega_w2_pack=mega_w2_pack)
+                                 mega_w2_pack=mega_w2_pack, pad_features=_pad_features)
     if mhc and "streams" in w and "h_comb" not in w:     # the sublayer's end in the kernel: the sums land in mHC's post (StaticMegakernel.dsv41_mhc_nodes)
         # (FINDINGS 12.59.2) the head layer too: with NO_MOE_POST its post is the HOP's and its head_nodes move to a
         # standalone StaticHead kernel after the hop (the guard kept head_w on the static post and, with it, the barrier).
