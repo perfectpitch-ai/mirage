@@ -220,6 +220,23 @@
 #error "SWIGLU_W2_TAIL_SPLIT needs STATIC_SWIGLU_COARSE > 2"
 #endif
 
+#ifndef SWIGLU_W2_PAIR
+// (w2_pair, default ON with SWIGLU_W2_TAIL_SPLIT): pair two output tiles of a
+// W2 claim of even tile count (the bulk claims; single-tile tails keep the
+// unpaired path) into KT2 full ring stages. Stage s carries K tile s of both
+// tiles (weight pieces at +0 / +16384, their scale chunks at +0 / +512) and
+// ONE shared activation K tile and h_q scale chunk (both tiles are the same
+// expert slot). The stage -> issuer map is the unpaired one (K tiles 2q and
+// 2q+1 -> issuer q&1), each tile keeps its own accumulator tick and K order,
+// and drain_acc still adds issuer0 + issuer1: bit-identical.
+#define SWIGLU_W2_PAIR 1
+#endif
+#if SWIGLU_W2_PAIR && SWIGLU_W2_TAIL_SPLIT
+#define SWIGLU_W2_PAIR_ON 1
+#else
+#define SWIGLU_W2_PAIR_ON 0
+#endif
+
 #ifndef MOE_SLEEP_NS
 // (13.ar.175) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every expert task, before its SM counts
 // its rows. 13.ar.173 measured that sum_store ends every MoE launch after waiting on this node's counter, and the task
@@ -706,6 +723,144 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
   }
 }
 
+// (w2_pair) Loader for a pair of W2 output tiles (ot, ot + 1) of one expert
+// slot over KT2 full ring stages: stage s holds K tile s of both tiles. The two
+// weight pieces and their scale chunks are the single-piece maps W2 / W2SF at
+// the tiles' own piece indices (pA + s and pA + KT2 + s in the [E][OT2][KT2]
+// order); the activation K tile and its h_q scale chunk are loaded once and
+// shared by both atoms of the stage. Loader parity keeps the stage split
+// ((s & 1) == LOADER); the CHQ prefetch two-phase issue is the unpaired one.
+template <class RES, int LOADER>
+__device__ __forceinline__ void load_w2_pair_job(Maps const &maps,
+                                                 G const &g,
+                                                 uint32_t base,
+                                                 int &gq,
+                                                 int slot,
+                                                 int ex,
+                                                 int ot,
+                                                 int &chk WS_PARAM) {
+  constexpr int KT2 = RES::KT2;
+  constexpr int W_BYTES = 8192 + SF_CHUNK, // one tile's weight piece + scale chunk (tx bytes)
+                H_BYTES = TW * 128 + SF_CHUNK, // one shared activation K tile + h_q scale chunk
+                M_BYTES = 2 * W_BYTES + H_BYTES;
+  int const p0 = ex * (RES::OT2 * KT2) + ot * KT2; // tile A's first piece; tile B is +KT2
+#if SWIGLU_W2_CHQ_PREFETCH
+  {
+    int const gq0 = gq;
+    unsigned pf_mask = 0;
+    // Phase 1: arm each handled stage and issue both tiles' weight/scale TMAs.
+    for (int s = 0; s < KT2; s++) {
+      if ((s & 1) != LOADER) continue;
+      int const q = gq0 + s;
+      int const sts = q % SMAX;
+      int const phs = ((q / SMAX) - 1) & 1;
+      if (s != LOADER) {
+        if (q >= SMAX) {
+          uint32_t ok;
+          asm volatile("{\n.reg .pred P;\nmbarrier.try_wait.parity.shared::cta.b64 P, [%1], %2;\nselp.u32 %0, 1, 0, P;\n}"
+                       : "=r"(ok) : "r"(rt.empty0 + 8 * sts), "r"(phs) : "memory");
+          if (!ok) continue;
+        }
+      } else if (q >= SMAX) {
+#ifdef WS_ON
+        unsigned long long const ws_t_ = __ws ? gtime() : 0;
+#endif
+        mbar_wait(rt.empty0 + 8 * sts, phs);
+#ifdef WS_ON
+        WS_SET(1, true, __ws[1] + gtime() - ws_t_)
+#endif
+      }
+      uint32_t const full = rt.full0 + 8 * sts, dst = base + sts * FSTAGE;
+      mbar_expect(full, M_BYTES);
+      uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
+      tma3(&maps.m[RES::W2], full, dst, 0, 0, p0 + s, EVICT_FIRST);
+      tma3(&maps.m[RES::W2], full, dst + 16384, 0, 0, p0 + KT2 + s, EVICT_FIRST);
+      tma3(&maps.m[RES::W2SF], full, sf_dst, 0, 0, p0 + s, EVICT_FIRST);
+      tma3(&maps.m[RES::W2SF], full, sf_dst + SF_CHUNK, 0, 0, p0 + KT2 + s, EVICT_FIRST);
+      pf_mask |= 1u << s;
+    }
+    if (slot != chk) {
+#ifdef WS_ON
+      unsigned long long const ws_t_ = __ws ? gtime() : 0;
+#endif
+      cnt_wait(g.cnt + RES::CHQ + slot, RES::MT13);
+#ifdef WS_ON
+      WS_SET(0, true, __ws[0] + gtime() - ws_t_)
+#endif
+      asm volatile("fence.proxy.async.global;" ::: "memory");
+      chk = slot;
+    }
+    // Phase 2: shared activation + h_q scale TMAs after the dependency wait;
+    // a stage skipped in phase 1 does its blocking empty wait and weight issue
+    // here first.
+    for (int s = 0; s < KT2; s++) {
+      if ((s & 1) != LOADER) continue;
+      int const q = gq0 + s;
+      int const sts = q % SMAX;
+      int const phs = ((q / SMAX) - 1) & 1;
+      uint32_t const full = rt.full0 + 8 * sts, dst = base + sts * FSTAGE;
+      if (!((pf_mask >> s) & 1u)) {
+        if (q >= SMAX) {
+#ifdef WS_ON
+          unsigned long long const ws_t_ = __ws ? gtime() : 0;
+#endif
+          mbar_wait(rt.empty0 + 8 * sts, phs);
+#ifdef WS_ON
+          WS_SET(1, true, __ws[1] + gtime() - ws_t_)
+#endif
+        }
+        mbar_expect(full, M_BYTES);
+        uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
+        tma3(&maps.m[RES::W2], full, dst, 0, 0, p0 + s, EVICT_FIRST);
+        tma3(&maps.m[RES::W2], full, dst + 16384, 0, 0, p0 + KT2 + s, EVICT_FIRST);
+        tma3(&maps.m[RES::W2SF], full, sf_dst, 0, 0, p0 + s, EVICT_FIRST);
+        tma3(&maps.m[RES::W2SF], full, sf_dst + SF_CHUNK, 0, 0, p0 + KT2 + s, EVICT_FIRST);
+      }
+      uint32_t const hsf_dst = base + Smem<RES>::OFF_HSF + sts * 2 * SF_CHUNK;
+      tma2(&maps.m[RES::HQ_A8], full, dst + W_STAGE, s * 128, slot * TW, EVICT_LAST);
+      tma3(&maps.m[RES::HQ_SF], full, hsf_dst, 0, 0, slot * KT2 + s, EVICT_LAST);
+    }
+    gq = gq0 + KT2;
+    return;
+  }
+#else
+  for (int s = 0; s < KT2; s++, gq++) {
+    if ((s & 1) != LOADER) continue;
+    int const st = gq % SMAX;
+    if (gq >= SMAX) {
+#ifdef WS_ON
+      unsigned long long const ws_t_ = __ws ? gtime() : 0;
+#endif
+      mbar_wait(rt.empty0 + 8 * st, ((gq / SMAX) - 1) & 1);
+#ifdef WS_ON
+      WS_SET(1, true, __ws[1] + gtime() - ws_t_)
+#endif
+    }
+    uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
+    mbar_expect(full, M_BYTES);
+    uint32_t const sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK;
+    tma3(&maps.m[RES::W2], full, dst, 0, 0, p0 + s, EVICT_FIRST);
+    tma3(&maps.m[RES::W2], full, dst + 16384, 0, 0, p0 + KT2 + s, EVICT_FIRST);
+    tma3(&maps.m[RES::W2SF], full, sf_dst, 0, 0, p0 + s, EVICT_FIRST);
+    tma3(&maps.m[RES::W2SF], full, sf_dst + SF_CHUNK, 0, 0, p0 + KT2 + s, EVICT_FIRST);
+    if (slot != chk) {
+#ifdef WS_ON
+      unsigned long long const ws_t_ = __ws ? gtime() : 0;
+#endif
+      cnt_wait(g.cnt + RES::CHQ + slot, RES::MT13);
+#ifdef WS_ON
+      WS_SET(0, true, __ws[0] + gtime() - ws_t_)
+#endif
+      asm volatile("fence.proxy.async.global;" ::: "memory");
+      chk = slot;
+    }
+    uint32_t const hsf_dst = base + Smem<RES>::OFF_HSF + st * 2 * SF_CHUNK;
+    tma2(&maps.m[RES::HQ_A8], full, dst + W_STAGE, s * 128, slot * TW, EVICT_LAST);
+    tma3(&maps.m[RES::HQ_SF], full, hsf_dst, 0, 0, slot * KT2 + s, EVICT_LAST);
+  }
+#endif
+}
+
 // Legacy W2 splits even/odd stages across the two accumulators. FlashInfer
 // W2 follows Mega's K order in one accumulator; issuer 1 only acknowledges
 // each full stage and the completed tile, preserving the ring's arrive counts.
@@ -805,6 +960,105 @@ __device__ __forceinline__ void
   if (issuer_lane<true>()) {
     if (RES::MEGA_W2_PACK && iss != 0) mbar_arrive(rt.acc_full0 + 8 * a);
     else tc_commit(rt.acc_full0 + 8 * a);
+  }
+}
+
+// (w2_pair) Issuer for a paired W2 job: KT2 stages, stage s = K tile s of both
+// output tiles (atom 0 = tile A, atom 1 = tile B); both atoms share the stage's
+// activation K tile (db at +W_STAGE) and its h_q scale chunk. Stage ownership
+// is the unpaired one (K tiles 2q, 2q+1 -> issuer q&1); the two tiles accumulate
+// into their own ticks aA and aB and each tile's K order, per-atom K32 order and
+// scale ids are unchanged. Both issuers commit acc_full for both ticks.
+template <class RES>
+__device__ __forceinline__ void issue_w2_pair_job(uint32_t base, uint32_t tb,
+                                                  int iss, int &g, int aA, int aB
+#if SWIGLU_W2_SCALE_ONCE
+                                                  ,
+                                                  bool first_pair
+#endif
+                                                  WS_PARAM) {
+  constexpr int KT2 = RES::KT2;
+#if SWIGLU_W2_SCALE_ONCE
+  static_assert(TW == 8 && !RES::MEGA_W2_PACK && !RES::MEGA_GEMM2_PIPE,
+                "swiglu_moe_experts: SWIGLU_W2_SCALE_ONCE is written for the plain two-issuer second stage");
+  uint32_t const TM_HQE = 384u + 32u * (uint32_t)iss; // this issuer's per-entry input-scale slots
+  static_assert(384u + 32u + 4 * KT2 <= 512u && TM_HQ + 4 * 2 * SMAX <= 384u,
+                "swiglu_moe_experts: the per-entry input scales lie past the per-stage ones, inside tensor memory");
+#endif
+  uint32_t const accA = tb + TW * aA + ACC_STAGES * TW * iss,
+                 accB = tb + TW * aB + ACC_STAGES * TW * iss;
+  bool first[2] = {true, true}; // first K32 MMA of this issuer for tile A / tile B
+#if SWIGLU_W2_SCALE_ONCE
+  bool const one_tile = issuer_lane<true>();
+#endif
+  for (int s = 0; s < KT2; s++, g++) {
+    bool const mine = ((s >> 1) & 1) == iss; // as unpaired: stage s/2 belongs to issuer (s/2)&1
+    int const st = g % SMAX;
+#ifdef WS_ON
+    unsigned long long const ws_tf_ = __ws ? gtime() : 0;
+#endif
+    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+#ifdef WS_ON
+    WS_SET(10, true, __ws[10] + gtime() - ws_tf_)
+#endif
+    fence_after();
+#if SWIGLU_W2_SCALE_ONCE
+    bool const one = one_tile;
+    if (first_pair) { // one shared input-scale chunk per stage (K tile s)
+      if (one) {
+        cp_sf(tb + TM_HQE + 4 * s,
+              base + Smem<RES>::OFF_HSF + (st * 2) * SF_CHUNK);
+      }
+    }
+#else
+    bool const one = issuer_lane<true>();
+#endif
+    if (!mine) {
+#if SWIGLU_W2_SCALE_ONCE
+      if (first_pair) {
+        asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory"); // the copy has left the stage's shared memory
+      }
+#endif
+      if (one) {
+        mbar_arrive(rt.empty0 + 8 * st);
+      }
+      continue;
+    }
+    uint32_t const sfb =
+#if SWIGLU_W2_SCALE_ONCE
+        tb + TM_HQE + 4 * s;
+#else
+        tb + TM_HQ + 4 * (st * 2);
+#endif
+#if !SWIGLU_W2_SCALE_ONCE
+    if (one) {
+      cp_sf(sfb, base + Smem<RES>::OFF_HSF + (st * 2) * SF_CHUNK);
+    }
+#endif
+    uint64_t const db = mkdesc(base + st * FSTAGE + W_STAGE);
+#pragma unroll
+    for (int at = 0; at < 2; at++) { // at 0: tile A, at 1: tile B
+      uint32_t const sfa = tb + TM_W13_SF + 4 * (st * 2 + at);
+      if (one) {
+        cp_sf(sfa, base + OFF_WSF + (st * 2 + at) * SF_CHUNK);
+      }
+      uint64_t const dw = mkdesc(base + st * FSTAGE + at * 16384);
+      uint32_t const acc = at == 0 ? accA : accB;
+      if (one) {
+        mma_mx(acc, dw, db, idesc_mx(0), first[at] ? 0u : 1u, sfa, sfb);
+        mma_mx(acc, dw + 2, db + 2, idesc_mx(1), 1u, sfa, sfb);
+        mma_mx(acc, dw + 4, db + 4, idesc_mx(2), 1u, sfa, sfb);
+        mma_mx(acc, dw + 6, db + 6, idesc_mx(3), 1u, sfa, sfb);
+      }
+      first[at] = false;
+    }
+    if (one) {
+      tc_commit(rt.empty0 + 8 * st);
+    }
+  }
+  if (issuer_lane<true>()) {
+    tc_commit(rt.acc_full0 + 8 * aA);
+    tc_commit(rt.acc_full0 + 8 * aB);
   }
 }
 
@@ -1107,6 +1361,10 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                                             unsigned long long *w13mk = nullptr WS_PARAM) {
   constexpr int KT_LAT = RES::KT_LAT, MT13 = RES::MT13, OT2 = RES::OT2,
                 K = RES::K, LAT = RES::LAT, IRP = RES::IRP, KT2 = RES::KT2;
+  // (w2_pair) bulk W2 claims of an even tile count pair consecutive output
+  // tiles per KT2 full ring stages; single-tile claims keep the unpaired path.
+  constexpr bool W2_PAIR = SWIGLU_W2_PAIR_ON != 0 && !RES::MEGA_ROUTE &&
+                           !RES::MEGA_W2_PACK && !RES::MEGA_GEMM2_PIPE;
   int *const eid_s = RES::eid(), *const ntok_s = RES::ntok(),
              *const tok_s = RES::tok(), *const start_s = RES::start();
   float *const w_s = RES::wt();
@@ -1482,11 +1740,20 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #ifdef WS_ON
           WS_AT(18, __ws[18] == 0) // wait-split: the first second-stage entry reached
 #endif
-          for (int i = 0; i < e.b; i++) {
+          int const step = W2_PAIR && e.b >= 2 && (e.b & 1) == 0 ? 2 : 1;
+          for (int i = 0; i < e.b; i += step) {
 #ifdef WS_ON
             unsigned long long const ws_t_ = __ws ? gtime() : 0; // wait-split: a second-stage load (both waits + its issues)
 #endif
-            load_w2_job<RES, 0>(maps, g, base, gl, slot, ex, ot0 + i, chk WS_ARG(__ws + 24));
+            if constexpr (W2_PAIR) {
+              if (step == 2) {
+                load_w2_pair_job<RES, 0>(maps, g, base, gl, slot, ex, ot0 + i, chk WS_ARG(__ws + 24));
+              } else {
+                load_w2_job<RES, 0>(maps, g, base, gl, slot, ex, ot0 + i, chk WS_ARG(__ws + 24));
+              }
+            } else {
+              load_w2_job<RES, 0>(maps, g, base, gl, slot, ex, ot0 + i, chk WS_ARG(__ws + 24));
+            }
 #ifdef WS_ON
             WS_SET(26, true, __ws[26] + gtime() - ws_t_)
 #endif
@@ -1545,6 +1812,49 @@ __device__ __forceinline__ void run_dynamic(G const &g,
                          warp_same<true>(w2q[qpos][2])};
       if (e.kind == QE_END) {
         break;
+      }
+      if constexpr (W2_PAIR) {
+        if (e.kind == QE_W2 && e.b >= 2 && (e.b & 1) == 0) {
+          // (w2_pair) KT2 full stages per tile pair, two accumulator ticks.
+          for (int i = 0; i < e.b; i += 2) {
+            int const wttA = wtt0 + i, wttB = wtt0 + i + 1;
+            int const aA = ACC_STAGES == 4 ? (wttA & 3) : acc_slot(wttA),
+                      aB = ACC_STAGES == 4 ? (wttB & 3) : acc_slot(wttB);
+#ifdef WS_ON
+            unsigned long long const ws_t0_ = iss == 0 ? gtime() : 0; // wait-split: issuer 0 only
+#endif
+            if (wttA >= ACC_STAGES) {
+              mbar_wait(rt.acc_empty0 + 8 * aA,
+                        ((ACC_STAGES == 4 ? (wttA >> 2) : acc_round(wttA)) - 1) & 1);
+            }
+            if (wttB >= ACC_STAGES) {
+              mbar_wait(rt.acc_empty0 + 8 * aB,
+                        ((ACC_STAGES == 4 ? (wttB >> 2) : acc_round(wttB)) - 1) & 1);
+            }
+#ifdef WS_ON
+            WS_SET(28, iss == 0, __ws[28] + gtime() - ws_t0_) // wait-split: the accumulator slot's previous tile drained
+            unsigned long long const ws_t1_ = iss == 0 ? gtime() : 0;
+            unsigned long long const ws_t10_ = iss == 0 ? __ws[10] : 0; // wait-split: the landing waits before this issue call
+#endif
+            issue_w2_pair_job<RES>(baseu, tbu, iss, gi, aA, aB
+#if SWIGLU_W2_SCALE_ONCE
+                                   ,
+                                   i == 0 // (second-stage scales once) the entry's first pair
+#endif
+                                   WS_ARG(iss == 0 ? __ws : nullptr));
+#ifdef WS_ON
+            WS_SET(11, iss == 0, __ws[11] + gtime() - ws_t1_) // wait-split: issuer 0's second-stage issue calls (waits + MMAs)
+            WS_AT(12, true) // wait-split: issuer 0's last second-stage issue call ended (absolute)
+            if (iss == 0) { // wait-split: this pair's own work (the call without its waits for a stage to land): the entry's
+              unsigned long long const ws_own_ = gtime() - ws_t1_ - (__ws[10] - ws_t10_); // first pair in slot 16, the others summed in 17
+              __ws[i == 0 ? 16 : 17] += ws_own_;
+            }
+            WS_SET(29, iss == 0, __ws[29] + gtime() - ws_t1_) // wait-split: the issue call (its stage waits + the MMAs)
+#endif
+          }
+          wtt0 += e.b;
+          continue;
+        }
       }
       int const ntile = (e.kind == QE_W2) ? e.b : 1;
       for (int i = 0; i < ntile; i++) {
@@ -1614,11 +1924,20 @@ __device__ __forceinline__ void run_dynamic(G const &g,
       }
       if (e.kind == QE_W2) {
         int const slot = e.a / OT2, ex = eid_s[slot], ot0 = e.a - slot * OT2;
-        for (int i = 0; i < e.b; i++) {
+        int const step = W2_PAIR && e.b >= 2 && (e.b & 1) == 0 ? 2 : 1;
+        for (int i = 0; i < e.b; i += step) {
           if (lane == 0) {
-            load_w2_job<RES, 1>(maps, g, base, gl, slot, ex, ot0 + i, chk7 WS_ARG(__ws + 8));
+            if constexpr (W2_PAIR) {
+              if (step == 2) {
+                load_w2_pair_job<RES, 1>(maps, g, base, gl, slot, ex, ot0 + i, chk7 WS_ARG(__ws + 8));
+              } else {
+                load_w2_job<RES, 1>(maps, g, base, gl, slot, ex, ot0 + i, chk7 WS_ARG(__ws + 8));
+              }
+            } else {
+              load_w2_job<RES, 1>(maps, g, base, gl, slot, ex, ot0 + i, chk7 WS_ARG(__ws + 8));
+            }
           } else {
-            gl += RES::NST2;
+            gl += step == 2 ? RES::KT2 : RES::NST2;
           }
         }
         __syncwarp();

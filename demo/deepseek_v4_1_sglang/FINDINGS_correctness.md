@@ -30596,3 +30596,21 @@ countdown 4 -> 3 (not due).
 
 **Pending negatives/neutral since 13.ar.706:** engram_gate NODRY individual two-B mixed (numbers above), kept only
 as part of this combo; W2_TAIL_SLOTS=4 standalone mixed (numbers above), kept only as part of this combo.
+
+### 13.ar.708 swiglu W2 two output tiles per ring stage (bulk W2 pairing), B-only 1170.37 tok/s; correctness 560/424/130
+
+**What was measured.** `tasks/swiglu_moe_experts.cuh` (`SWIGLU_W2_PAIR`, default on with `SWIGLU_W2_TAIL_SPLIT=1`, active when `SWIGLU_W2_TAIL_SPLIT` and not legacy MEGA paths): bulk W2 claims pair two output tiles `(ot, ot+1)` of the same expert slot into `KT2=3` full ring stages. Stage `s` carries K tile `s` of both tiles (weights at `+0`/`+16384`, scale chunks at `+0`/`+512`) and ONE shared `HQ_A8` activation K tile + `HQ_SF` h_q scale chunk. A 4-tile bulk claim now uses 2 pairs x 3 stages = 6 ring stages (was 8, -25%), with a full 2x16 KB weight stage every time; shared activation TMA loads per pair are 6 -> 3 and h_q scale TMAs 4 -> 3. With the existing single-piece maps weight/scale TMA issues per pair rise 8 -> 12; no new maps, no other files changed. Single-tile tail W2 claims (`TAIL_TILES=1`) stay on the original 2-stage unpaired path. Per-tile issuer accumulator ticks (`aA`/`aB`), K32 atom order and scale slots are unchanged; `drain_acc` still adds issuer0 + issuer1, so arithmetic is bit-identical. CPU `nvcc` compile of the generated `moe0_t6/build/layer.cu` passed for default flags, `SCALE_ONCE=0/CHQ_PREFETCH=0`, and timing/wait-split builds.
+
+**Correctness.** Full gate `e2e40_fmlalink_bxwf1g_l.wDdFXw` (`swiglu_w2_pair_corr`) rc=0: 560 IDs, serial prefix equal, 130 blocks, 424/650 accepted. The timing run `e2e40_fmlalink_52rtrt2p.zo2COp` passed the same gate; no GPU processes left behind.
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar707 default B1 | 1168.8449 | 3.620277 ms | 3.166974 ms | 3.654605 ms |
+| ar707 default B2 | 1168.3639 | 3.620845 ms | 3.170387 ms | 3.668090 ms |
+| swiglu W2 pair B1 | 1170.3656 | 3.618509 ms | 3.163746 ms | 3.663402 ms |
+
+Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify -3.2 us (vs B2 -6.6 us); p90 +8.8 us vs B1 but -4.7 us vs B2. Strict80 countdown 3 -> 2 (not due). Patch saved `/home/saboxu/runs/patches/swiglu_w2_pair_ar707.patch`.
+
+**Pending negatives/neutral since 13.ar.707 (reverted):**
+- Combined old neutral four reimplemented on ar707 (`DSV41_VERIFY_TAIL_OVERLAP=1` qd6 side stream, `proj_fp8` unroll-8 weight prefetch, Markov slog store skip `DSV41_SPEC_MARKOV_SLOG=0`, `sparse_attn` PV active loop `#pragma unroll 1`): full gate 560/424/130 passed; B-only 1167.35 tok/s, block median 3.62346 ms, verify 3.17816 ms, p90 3.66779 ms vs ar707 default 1168.84/1168.36 tok/s, block 3.62028/3.62028 ms, verify 3.16697/3.17035 ms, p90 3.65461/3.66808 ms: neutral/negative (-1.1..-1.5 tok/s, block +3.2 us, verify +7..11 us); all four reverted to clean 9633a53. Patch saved `/home/saboxu/runs/patches/old_neutral_4_ar707.patch`.
