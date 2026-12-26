@@ -1502,3 +1502,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt579 (alpha=2.0 beta=1): 80 blocks emitted 301 tokens = exact golden prefix (target stream invariant), but accepted sum dropped 269->216, profile 738.37 tok/s -> worse.
 - opt580 (alpha=0.5 beta=1): emitted 323 tokens (exact golden prefix), accepted 238, profile 891.52 tok/s -> worse. alpha=1 is the calibrated optimum; rejected/reverted.
 - Remote tracked tree clean at 6e84a21; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
+
+### Round 75: gap/host-overhead patches all golden-exact but slower
+
+- impl-gap-chain: (a) 01_reset_target_tail.patch (DSV41_RESET_TARGET_TAIL=1, defer 84MB target reset fill to tail window; first patch version missed draft_stage_graph.py hunks -> opt581 TypeError, fixed then opt583): 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269) but launch 5.44 ms / profile 944.14 -> much slower (tail-window fill/barrier costs more than proj contention); (b) 02_qv_tail_overlap.patch (DSV41_VERIFY_TAIL_OVERLAP=1 isolated, opt582): golden-exact, profile 953.50 tok/s, launch 4.57 ms vs best 954.41 / 4.56 -> neutral/slower.
+- impl-host-overhead: 00_all_host_overhead.patch (DSV41_HOST_FAST_CUDA + POST_HOT_FINISH + VERIFY_SPIN_WAIT + safe python trim; raw cuGraphLaunch/stream APIs, post pre-queue, spin event wait): opt584 ran 80 blocks golden-exact but launch 5.05 ms slower (spin/raw host path regression); rejected/reverted. Individual host sub-patches not accepted.
+- Remote tracked tree clean at 8275d5e; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
