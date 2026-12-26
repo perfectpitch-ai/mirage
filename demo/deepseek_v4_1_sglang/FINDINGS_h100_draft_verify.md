@@ -1475,3 +1475,11 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 
 - opt575 (opt563c + DSV41_PROJ_FP8_CB_NS=6 so n=4/5 take default proj path instead of CB=2): 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269), profile 949.54 tok/s, launch 4.58 ms vs best 954.41 / 4.56 -> slower/no gain.
 - Remote tracked tree clean at 2a0df04; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
+
+### Round 71: L39 head MXFP4 (e2m1) path works golden-exact but slower
+
+- impl-head-fp4 delivered 01_head_fp4.patch (default-off DSV41_HEAD_FP4=1: target head weights converted FP8 83.2 MB -> MXFP4 44.2 MB, new hop_mx_gemm_w4 in gemm_fp8_tile using existing e2m1->e4m3 prmt/MMA, wblk/sf maps, head_demo _mxfp4 packing; relies on existing exact bf16 top-K refine to restore greedy top1).
+- opt576 initially blocked by over-strict guard vs DSV41_W8_TILEMAJOR/BF16_TILEMAJOR (both=1 in opt563c launch; FP4/refine branches already skip both transforms); relaxed guards in head_demo.py/dsv41_static_layer.py for the test.
+- opt576c (opt563c + DSV41_HEAD_FP4=1 DSV41_HEAD_REFINE_K=16, fresh r365): compiled/ran 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269), profile 948.65 tok/s, launch 4.59 ms -> slower.
+- opt576d (same with DSV41_HEAD_REFINE_K=4, same as baseline refine): also golden-exact, profile 951.41 tok/s, launch 4.56 ms vs best 954.41 / 4.56 -> no gain (FP4 e2m1->e4m3 LUT/issue overhead + full 512-B row scales offset the 39 MB weight reduction; head GEMM is not purely HBM-limited). Rejected/reverted.
+- Remote tracked tree clean at f48331f; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
