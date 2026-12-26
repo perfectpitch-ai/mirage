@@ -1546,3 +1546,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 ### Round 78 addendum: opt609 early-draft host fast without POST_TIMING
 
 - opt609 (same fixed early-draft host patch: DSV41_FAST_EARLY_DRAFT=1 DSV41_FAST_POST_REPLAY=1 DSV41_HOST_LOOP_TRIM=1, no POST_TIMING, cache r358): golden exact 354/md5 3b6bf73e..., acc 269; profile 954.53, median host_wall 4.673ms, steady mean 4.584ms vs baseline 4.674/4.587 -> tie within noise; rare host stalls inflate launch mean to 5.07ms. Rejected/reverted; early_draft host reduction is hidden under GPU tail. Remote tracked tree clean at b862197; best remains opt563c 954.41 tok/s.
+
+### Round 79: persistent pair L3 illegal access; hc_coef ssq pre-gather neutral
+
+- opt610 (impl-persistent-pair `01_static_layer_persistent_pair.patch` + `02_e2e_decode_persistent_pair_l3.patch`, DSV41_PERSISTENT_PAIR_LAYER=3 DSV41_E2E_FUSE=0, fresh r375): built/loaded (log `[pair] L3: 54 bufs, 50 maps, 16 counter lines, exchange set 991232 B` vs expected 1085440 B) but runtime CUDA illegal memory access on all ranks; rejected/reverted. Upper bound for single pair was only ~0.5 tok/s; not debugged further; persistent-allpairs agent stopped with no output.
+- attn-latency-next delivered hc_coef ssq pre-gather (`01_hc_coef_ssq_pre_gather.patch` + `02_layer_hc_ssq_env.patch`, DSV41_HC_SSQ_PRE_GATHER=1): moves residual sum-of-squares before TP gather peer wait (bit-exact). opt611 failed nvcc static_assert core.cuh(335) "node has fewer slots" (slot_at<BUF_SLOTS,5> unconditional for SHARD=0 draft nodes); fixed to slot_or<...,5,-1> with sharded assert back inside if constexpr.
+- opt612/613 (fixed patch, fresh r377, cached repeat): both golden exact 354/md5 3b6bf73e..., acc 269. opt612 955.61 tok/s / launch 4.55 / median 4.679 / steady 4.579; opt613 953.79 / 4.55 / median 4.698 / steady 4.589. Avg 954.70 vs baseline 954.41; steady avg 4.584 vs 4.587 -> neutral, not confirmed; rejected/reverted.
+- Remote tracked tree clean at 6c4d63e; best remains opt563c: 954.41 tok/s, 4.56 ms, 354 emitted tokens md5 3b6bf73ef631ee7baffbe48d536d6ae7, acc 269.
