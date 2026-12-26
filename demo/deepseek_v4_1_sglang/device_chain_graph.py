@@ -198,7 +198,7 @@ class PreVerify:
 
 class PostVerify:
     def __init__(self, commit, drafts, writers, kv_buffers, w_proj, mn_w, eps, rows, width, qd6=None, sources=None,
-                 pinned=False, proj=None, postn=None):
+                 pinned=False, proj=None, postn=None, pos_src=None):
         dev = w_proj.device
         self.commit, self.drafts, self.writers, self.kv = commit, drafts, writers, kv_buffers
         self.w_proj, self.mn_w, self.eps, self.width = w_proj, mn_w, eps, width
@@ -292,6 +292,28 @@ class PostVerify:
                                            self.kv.xf, self.kv.pos, self.pos_dev, self.mn_w,
                                            self.eps, self.mx.shape[0], self.mx.shape[1],
                                            kv_copy=not self.side_on)
+        # DSV41_FUSED_TABLES_COMMIT=1: one launch for the draft pos/window tables and the target commit
+        # (target_commit_gpu.FusedTablesCommit: the same values, K = n - 1 read from n_vals[n]).
+        self.fc_plan = None
+        if (os.environ.get("DSV41_FUSED_TABLES_COMMIT", "0") == "1"
+                and self.tables_plan is not None and self.commit is not None):
+            from target_commit_gpu import FusedTablesCommit
+            self.fc_plan = FusedTablesCommit(self.commit, self.tables_plan)
+        # DSV41_POST_POS_FROM_VERIFY=1 (needs DSV41_FUSED_TABLES_COMMIT=1 and the verify tables on the device,
+        # not TAIL_SINGLESTREAM): the post graph's P is positions[0], written for this block by the verify
+        # tables (P + t) before the verify replay and not rewritten until the next block's tail graph (after
+        # this post graph on the stream).  k is fixed per n (FusedTablesCommit's K = n - 1), so the graph's
+        # 8-byte pinned H2D copy node is dropped with its ~6 us dependency gap before pv_tables.
+        self._pos_from_verify = False
+        if (os.environ.get("DSV41_POST_POS_FROM_VERIFY", "0") == "1"
+                and os.environ.get("DSV41_TAIL_SINGLESTREAM", "0") != "1"
+                and self.fc_plan is not None and self.pin is not None
+                and isinstance(pos_src, torch.Tensor) and pos_src.dtype == torch.int32
+                and pos_src.is_contiguous() and pos_src.numel() >= 1):
+            self.pos_dev = pos_src[0:1]
+            if self.pc_plan is not None:
+                self.pc_plan.pos_dev = self.pos_dev
+            self._pos_from_verify = True
 
     def _fill_qd6(self):
         hid = self.mx.shape[1]
@@ -304,8 +326,12 @@ class PostVerify:
     def _fill_tables_commit(self, n):
         """Draft stages pos/window tables and the target commit. Reads only pos_dev/k_dev."""
         if self.tables_plan is not None:
-            self.tables_plan.launch(self.pos_dev, self.pos, n)
-            self.commit.run_device(self.pos_dev, self.k_dev)
+            _fc = getattr(self, "fc_plan", None)
+            if _fc is not None:
+                _fc.launch(self.pos_dev, self.pos, n)
+            else:
+                self.tables_plan.launch(self.pos_dev, self.pos, n)
+                self.commit.run_device(self.pos_dev, self.k_dev)
             return
         dev = self.pos.device
         base = self.pos_dev + (n - 1)
@@ -392,7 +418,7 @@ class PostVerify:
             side = self.tbl_stream
             side.wait_stream(cur)
             with torch.cuda.stream(side):
-                if self.pin is not None and not self._pin_precopy:
+                if self.pin is not None and not self._pin_precopy and not self._pos_from_verify:
                     self.pin_dev.copy_(self.pin, non_blocking=True)
                 self._fill_tables_commit(n)
             if not self.precomputed:
@@ -401,7 +427,7 @@ class PostVerify:
             self._run_writers()
             return
         if not self.side_on:
-            if self.pin is not None and not self._pin_precopy:
+            if self.pin is not None and not self._pin_precopy and not self._pos_from_verify:
                 self.pin_dev.copy_(self.pin, non_blocking=True)
             if not self.precomputed:
                 self._fill_qd6()
@@ -414,7 +440,7 @@ class PostVerify:
         side = self.side_stream
         side.wait_stream(cur)
         with torch.cuda.stream(side):
-            if self.pin is not None and not self._pin_precopy:
+            if self.pin is not None and not self._pin_precopy and not self._pos_from_verify:
                 self.pin_dev.copy_(self.pin, non_blocking=True)
             self._fill_tables_commit(n)
         if not self.precomputed:
@@ -427,7 +453,8 @@ class PostVerify:
         """DSV41_POST_PIN_PRECOPY=1: copy the pinned [P, k] pair to pos_dev/k_dev on the current
         stream before the post graph's eager launches or replay. Same values and ordering (before
         every graph kernel) as the graph's former first H2D memcpy node."""
-        if not getattr(self, "_pin_precopy", False) or self.pin is None:
+        if (not getattr(self, "_pin_precopy", False) or self.pin is None
+                or getattr(self, "_pos_from_verify", False)):
             return
         try:
             from target_commit_gpu import h2d_async

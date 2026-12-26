@@ -4975,6 +4975,11 @@ def _eager_argmax_tail():
 
 
 _QD_TAIL_PLAN = None
+# DSV41_VERIFY_TAIL_OVERLAP=1 (default off): the verify graph's tail qd6 kernel (layers 37..39 streams_out
+# mean + FP8 quant) and the argmax tail (logits) are independent.  In the single-segment verify graph
+# capture, fork qd6 onto a side stream after the last layer and join it after the argmax tail.  Same
+# kernels, same inputs/outputs, bit-exact; hides the ~2.2 us qd6 kernel under the ~5.4 us argmax tail.
+_VT_TAIL_OVERLAP = os.environ.get("DSV41_VERIFY_TAIL_OVERLAP", "0") == "1"
 
 
 def _dev_chain_qd_tail():
@@ -5113,6 +5118,13 @@ def capture_graph() -> None:
         if os.environ.get("DSV41_CAPTURE_GATE_LOG", "0") == "1":
             log("[capture-gate] warmup enqueued; waiting for device completion")
         torch.cuda.synchronize(dev)
+        _vt_ov_side = _vt_ov_fork = _vt_ov_join = None
+        if (_VT_TAIL_OVERLAP and _DEV_CHAIN_ON and _EAGER_GRAPHS_ON
+                and os.environ.get("DSV41_VERIFY_TAIL_FAST", "1") == "1"
+                and not _GRAPH_ARGMAX_REQUESTED and len(_SEGS) == 1):
+            _vt_ov_side = torch.cuda.Stream(device=dev)
+            _vt_ov_fork = torch.cuda.Event()
+            _vt_ov_join = torch.cuda.Event()
         _G = []
         for k, (lo, hi) in enumerate(_SEGS):
             g = torch.cuda.CUDAGraph()
@@ -5132,10 +5144,23 @@ def capture_graph() -> None:
                 _segment(lo, hi)
                 if _tail:
                     _argmax_tail()
-                if _DEV_CHAIN_ON and k == len(_SEGS) - 1:
-                    _dev_chain_qd_tail()
-                if _EAGER_GRAPHS_ON and k == len(_SEGS) - 1:
-                    _eager_argmax_tail()
+                if _vt_ov_side is not None and k == len(_SEGS) - 1:
+                    # DSV41_VERIFY_TAIL_OVERLAP: qd6 on a side stream forked after the last layer,
+                    # joined after the argmax tail (the argmax tail stays on the capture stream).
+                    _vt_cur = torch.cuda.current_stream(dev)
+                    _vt_ov_fork.record(_vt_cur)
+                    _vt_ov_side.wait_event(_vt_ov_fork)
+                    with torch.cuda.stream(_vt_ov_side):
+                        _dev_chain_qd_tail()
+                        _vt_ov_join.record(_vt_ov_side)
+                    if _EAGER_GRAPHS_ON:
+                        _eager_argmax_tail()
+                    _vt_cur.wait_event(_vt_ov_join)
+                else:
+                    if _DEV_CHAIN_ON and k == len(_SEGS) - 1:
+                        _dev_chain_qd_tail()
+                    if _EAGER_GRAPHS_ON and k == len(_SEGS) - 1:
+                        _eager_argmax_tail()
             _G.append(g)
         if _ADAPT.get("pre_ok") and _ADAPT.get("built"):
             _adapt_prepare_plans_and_capture()
@@ -7815,7 +7840,8 @@ if _GEN_N > 0:
                         log("[postn] disabled at init: %r" % (_e,))
             _post = PostVerify(_gpu_commit, _DRAFT_KV_TABLES, _DRAFT_KV_WRITERS, _kv, W_PROJ, MN_W, cfg["norm_eps"],
                                T, _W_TAB, globals().get("_QD6_BUF"), _sources, pinned=_EAGER_GRAPHS_ON,
-                               proj=globals().get("PROJ_FP8"), postn=_postn)
+                               proj=globals().get("PROJ_FP8"), postn=_postn,
+                               pos_src=(positions if os.environ.get("DSV41_POST_POS_FROM_VERIFY", "0") == "1" else None))
             _c = SimpleNamespace(pre=_pre, post=_post)
             globals()["_DEV_CHAIN_OBJ"] = _c
             log("[device-chain] ready: precompute=%s" % (_DEV_CHAIN_ON,))

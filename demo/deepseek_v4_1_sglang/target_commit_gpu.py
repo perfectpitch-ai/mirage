@@ -434,6 +434,112 @@ class PostVerifyTables:
 
 
 # ----------------------------------------------------------------------------
+# DSV41_FUSED_TABLES_COMMIT (default off): PostVerifyTables' draft pos/window
+# tables and TargetCommit's target window/state commit as ONE grid of
+# NW + NS + ND programs.  Both kernels are integer copies of the same values
+# into disjoint tensors; this one launch overlaps the two independent work sets
+# (3 + 43 + 3 programs on 132 SMs) and removes one graph node.  Each branch is
+# the verbatim body of _commit_dev (BLOCK = 4096) or _pv_tables_kernel
+# (TP / TW_PAD / DR_PAD); the accepted count is read from N_PTR (n_vals[n] = n):
+# K = n - 1, the same int32 value the per-n graph's k_dev holds.  Every stored
+# word is identical.
+@triton.jit
+def _fused_tables_commit_kernel(WPTR, SPTR, SRATIO, PP, NW: tl.constexpr, NS: tl.constexpr,
+                                N_PTR, SELF_POS, POS_PTR, WLOC_PTR, WROWS_PTR, DROWS_PTR, HLEN_PTR,
+                                T: tl.constexpr, W: tl.constexpr, TP: tl.constexpr, TW_N: tl.constexpr,
+                                TW_PAD: tl.constexpr, DR_N: tl.constexpr, DR_PAD: tl.constexpr,
+                                ROW: tl.constexpr = 528, BLOCK: tl.constexpr = 4096):
+    entry = tl.program_id(0)
+    offsets = tl.arange(0, BLOCK)
+    if entry < NW:
+        POS = tl.load(PP)
+        K = (tl.load(N_PTR) - 1).to(tl.int32)   # k = n - 1 (the per-n graph's k_dev value)
+        base = tl.load(WPTR + entry).to(tl.pointer_type(tl.uint8))
+        j = offsets // ROW
+        c = offsets % ROW
+        mask = (j <= K) & (offsets < (K + 1) * ROW)
+        value = tl.load(base + (128 + j) * ROW + c, mask=mask, other=0)
+        tl.store(base + ((POS + j) % 128) * ROW + c, value, mask=mask)
+    elif entry < NW + NS:
+        POS = tl.load(PP)
+        K = (tl.load(N_PTR) - 1).to(tl.int32)
+        state = entry - NW
+        base = tl.load(SPTR + state).to(tl.pointer_type(tl.float32))
+        ratio = tl.load(SRATIO + state)
+        parity = offsets // 1024
+        c = offsets % 1024
+        last = K - ((POS + K - parity) % ratio)
+        mask = (parity < ratio) & (last >= 0) & (offsets < ratio * 1024)
+        value = tl.load(base + last * ratio * 1024 + parity * 1024 + c, mask=mask, other=0)
+        tl.store(base + parity * 1024 + c, value, mask=mask)
+    else:
+        d = entry - (NW + NS)
+        pos_dev = tl.load(PP)
+        n = tl.load(N_PTR)
+        offs_t = tl.arange(0, TP)
+        mt = offs_t < T
+        vals = tl.where(offs_t < n, pos_dev + offs_t, pos_dev + (n - 1))
+        tl.store(SELF_POS + offs_t, vals, mask=mt & (d == 0))
+        pos_p = tl.load(POS_PTR + d).to(tl.pointer_type(tl.int32))
+        wloc_p = tl.load(WLOC_PTR + d).to(tl.pointer_type(tl.int32))
+        wrows_p = tl.load(WROWS_PTR + d).to(tl.pointer_type(tl.int32))
+        drows_p = tl.load(DROWS_PTR + d).to(tl.pointer_type(tl.int32))
+        hlen_p = tl.load(HLEN_PTR + d).to(tl.pointer_type(tl.int32))
+        tl.store(pos_p + offs_t, vals, mask=mt)
+        loc = vals % W
+        loc = tl.where(loc < 0, loc + W, loc)
+        tl.store(wloc_p + offs_t, loc, mask=mt)
+        offs_tw = tl.arange(0, TW_PAD)
+        row = offs_tw // W
+        col = offs_tw % W
+        prow = tl.where(row < n, pos_dev + row, pos_dev + (n - 1))
+        x = prow - col
+        r = x % W
+        r = tl.where(r < 0, r + W, r)
+        tl.store(wrows_p + offs_tw, r, mask=offs_tw < TW_N)
+        offs_dr = tl.arange(0, DR_PAD)
+        tl.store(drows_p + offs_dr, tl.full((DR_PAD,), -1, tl.int32), mask=offs_dr < DR_N)
+        tl.store(hlen_p + offs_t, tl.zeros((TP,), tl.int32), mask=mt)
+
+
+class FusedTablesCommit:
+    """DSV41_FUSED_TABLES_COMMIT: one launch for PostVerifyTables + TargetCommit commit_dev."""
+
+    BLOCK = 4096
+    NUM_WARPS = 4
+
+    def __init__(self, commit, tables_plan):
+        if commit is None or tables_plan is None:
+            raise ValueError("FusedTablesCommit: missing commit or tables plan")
+        tp = tables_plan
+        for nm in ("window_ptrs", "state_ptrs", "ratios"):
+            t = getattr(commit, nm, None)
+            if not (isinstance(t, torch.Tensor) and t.is_contiguous()):
+                raise ValueError("FusedTablesCommit: bad commit %s" % nm)
+        for nm in ("pos_ptrs", "wloc_ptrs", "wrows_ptrs", "drows_ptrs", "hlen_ptrs"):
+            if not (isinstance(getattr(tp, nm, None), torch.Tensor) and getattr(tp, nm).is_contiguous()):
+                raise ValueError("FusedTablesCommit: bad tables %s" % nm)
+        if max(int(tp.TW_N), int(tp.TW_PAD), int(tp.DR_N), int(tp.DR_PAD), int(tp.T)) > self.BLOCK:
+            raise ValueError("FusedTablesCommit: table length exceeds BLOCK")
+        if not isinstance(tp.n_vals, list) or not tp.n_vals or tp.n_vals[0] is not None:
+            raise ValueError("FusedTablesCommit: bad n_vals")
+        self.commit, self.tp = commit, tp
+        self.nw, self.ns, self.nd = len(commit.windows), len(commit.states), int(tp.nd)
+        if self.nw + self.ns + self.nd <= 0:
+            raise ValueError("FusedTablesCommit: empty grid")
+
+    def launch(self, pos_dev, pos, n):
+        tp, c = self.tp, self.commit
+        _fused_tables_commit_kernel[(self.nw + self.ns + self.nd,)](
+            c.window_ptrs, c.state_ptrs, c.ratios, pos_dev, NW=self.nw, NS=self.ns,
+            N_PTR=tp.n_vals[int(n)], SELF_POS=pos,
+            POS_PTR=tp.pos_ptrs, WLOC_PTR=tp.wloc_ptrs, WROWS_PTR=tp.wrows_ptrs,
+            DROWS_PTR=tp.drows_ptrs, HLEN_PTR=tp.hlen_ptrs,
+            T=tp.T, W=tp.W, TP=tp.TP, TW_N=tp.TW_N, TW_PAD=tp.TW_PAD,
+            DR_N=tp.DR_N, DR_PAD=tp.DR_PAD, BLOCK=self.BLOCK, num_warps=self.NUM_WARPS)
+
+
+# ----------------------------------------------------------------------------
 # DSV41_FUSED_QD_TAIL (default off): the verify graph's tail (main_hidden mean of
 # layers 36..38 streams + per-32 FP8 quantisation, feeding the post-verify projection)
 # as one Triton kernel instead of 23 torch kernels.  Exact arithmetic of
