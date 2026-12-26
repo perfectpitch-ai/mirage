@@ -104,16 +104,48 @@ def head_tensors(read, tp: int, rank: int, dev, shared: dict = None, fp8: bool =
     return w
 
 
-def build_graph(mpk, w: dict) -> None:
-    sys.path.insert(0, os.path.dirname(HERE))
-    from deepseek_v4_1_moe.demo import head_nodes
+def _moe_demo_module():
+    """The deepseek_v4_1_moe.demo module of this head_demo's T: the T == 8 package module, or the STATIC_TOKENS = T
+    copy (the same module name dsv41_static_layer._load_copy gives its T copy, so a T = 6 process shares it)."""
+    if T == 8:
+        sys.path.insert(0, os.path.dirname(HERE))
+        from deepseek_v4_1_moe import demo as md
+        return md
+    name = f"deepseek_v4_1_moe.demo_t{T}"
+    if name in sys.modules:
+        return sys.modules[name]
+    import importlib.util
+    path = os.path.join(os.path.dirname(HERE), "deepseek_v4_1_moe", "demo.py")
+    old = os.environ.get("STATIC_TOKENS")
+    os.environ["STATIC_TOKENS"] = str(T)
+    try:
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    finally:
+        if old is None:
+            os.environ.pop("STATIC_TOKENS", None)
+        else:
+            os.environ["STATIC_TOKENS"] = old
+    return mod
+
+
+def build_graph(mpk, w: dict, moe_demo=None) -> None:
+    """moe_demo (impl13-headsplit): the T-matched deepseek_v4_1_moe.demo module whose head_nodes builds the graph
+    (default: this module's T, see _moe_demo_module)."""
+    md = moe_demo if moe_demo is not None else _moe_demo_module()
     t = {}
     a = lambda k: t.setdefault(k, mpk.attach_input(torch_tensor=w[k], name=k))
-    head_nodes(mpk, a, w, "x")
+    md.head_nodes(mpk, a, w, "x")
 
 
-def hand_plan(mpk, sms: int) -> dict:
-    """The GEMM's tasks over every SM in turn, then the sends (after the K parts they add), then the gathers."""
+def _plan_tables(mpk):
+    """The plan grids and each node's tensor name (hand_plan and head_first_plan share them)."""
     from mirage.mpk import compiler
     nodes = compiler.graph_nodes(mpk)
     names = {n.graph_idx: compiler.tname(mpk, n.outputs[0]) for n in nodes}
@@ -124,8 +156,18 @@ def hand_plan(mpk, sms: int) -> dict:
     if "head_topk" in names.values():   # (head-refine26) DSV41_HEAD_FP8_REFINE: top-K, exact bf16 refine, reduce
         grid.update({"head_topk": (T, 1, 1), "head_cand": (T, HEAD_REFINE_K, 1), "head_refine_ids": (T, 1, 1)})
     grids = {idx: grid[name] for idx, name in names.items()}
-    tasks = lambda name: [(idx, (x, y, 0)) for idx in grids if names[idx] == name
-                          for x in range(grids[idx][0]) for y in range(grids[idx][1])]
+    return grids, names
+
+
+def _node_tasks(grids, names, name):
+    return [(idx, (x, y, 0)) for idx in grids if names[idx] == name
+            for x in range(grids[idx][0]) for y in range(grids[idx][1])]
+
+
+def hand_plan(mpk, sms: int) -> dict:
+    """The GEMM's tasks over every SM in turn, then the sends (after the K parts they add), then the gathers."""
+    grids, names = _plan_tables(mpk)
+    tasks = lambda name: _node_tasks(grids, names, name)
     lists = [[] for _ in range(sms)]
     k = 0
     for name in ("hx_q", "head_part", "head_sent", "head_topk", "logits", "logits_am", "head_cand", "head_refine_ids"):
@@ -135,16 +177,61 @@ def hand_plan(mpk, sms: int) -> dict:
     return {"grids": grids, "lists": [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]}
 
 
+def head_first_plan(mpk, sms: int) -> dict:
+    """(impl13-headsplit) A PDL-friendly plan for the split L39 head kernel (T = 6, TP8: one 127-task GEMM, 6 hx_q,
+    132 sends, 132 tails). One head GEMM task a SM as its FIRST task on SMs 0..len(head_part)-1, so its loader
+    prefills min(nst, SMAX) weight stages during the previous kernel's tail; the hx_q act_quant tasks sit on the SMs
+    without a GEMM (so no GEMM waits for a local act_quant before it may prefill); then one head_sent per SM; then the
+    tail tasks one per SM in dependency order (head_topk, logits gather, head_cand, head_refine_ids). Every SM list
+    keeps the node partial order (act_quant -> gemm -> send -> {topk, gather} -> cand -> refine), so
+    check_deadlock_free passes; compile_plan falls back to hand_plan if this shape does not hold."""
+    grids, names = _plan_tables(mpk)
+    tasks = lambda nm: _node_tasks(grids, names, nm)
+    hp, hx, hs = tasks("head_part"), tasks("hx_q"), tasks("head_sent")
+    tails = tasks("head_topk") + tasks("logits") + tasks("logits_am") + tasks("head_cand") + tasks("head_refine_ids")
+    if not hp or len(hp) >= sms or not hx or len(hs) != sms:
+        raise ValueError(f"head_first plan: needs fewer head_part tasks than SMs (one per SM, with SMs left for hx_q) "
+                         f"and one head_sent per SM (got {len(hp)} gemm for {sms} SMs, {len(hx)} hx_q, {len(hs)} send)")
+    lists = [[] for _ in range(sms)]
+    for i, tk in enumerate(hp):
+        lists[i].append(tk)
+    free = [sm for sm in range(sms) if not lists[sm]]
+    for i, tk in enumerate(hx):
+        lists[free[i % len(free)]].append(tk)
+    for i, tk in enumerate(hs):
+        lists[i].append(tk)
+    for i, tk in enumerate(tails):
+        lists[i % sms].append(tk)
+    return {"grids": grids, "lists": [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]}
+
+
 def build(ws: list, out: str, extra_flags: list = None, profile: bool = False, device: int = 0, num_gpus: int = None,
-          rank: int = None, exchange_pool=None):
-    """As moe_demo.build: the kernel, each GPU's node buffers, the information from compile_plan."""
+          rank: int = None, exchange_pool=None, max_bufs: int = None, kernel_name: str = None, moe_demo=None,
+          poll_ns: int = None, plan: str = "rr"):
+    """As moe_demo.build: the kernel, each GPU's node buffers, the information from compile_plan.
+    impl13-headsplit kwargs (defaults keep the T = 8 standalone head_demo/main() behavior): max_bufs, kernel_name
+    (StaticMegakernel.static_kernel_name: the CUDA graph node's symbol), moe_demo (the T-matched demo module),
+    poll_ns (mpk.poll_ns / cnt_poll_ns / data_poll_ns like moe_demo.build), plan "rr" (hand_plan) or "head_first"."""
     from mirage.mpk import compiler
     from mirage.mpk.static_megakernel import StaticMegakernel
     gpus = num_gpus or len(ws)
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     mpk = StaticMegakernel(num_gpus=gpus, num_sms=sms)
-    build_graph(mpk, ws[0])
-    p = hand_plan(mpk, sms)
+    if poll_ns is not None:
+        mpk.poll_ns = int(poll_ns)
+        mpk.cnt_poll_ns = int(os.environ.get("DSV41_CNT_POLL_NS", str(poll_ns)))
+        mpk.data_poll_ns = int(os.environ.get("DSV41_DATA_POLL_NS", str(poll_ns)))
+    if max_bufs:
+        mpk.max_bufs = int(max_bufs)
+    if kernel_name:
+        mpk.static_kernel_name = str(kernel_name)
+    build_graph(mpk, ws[0], moe_demo=moe_demo)
+    if plan == "head_first":
+        p = head_first_plan(mpk, sms)
+    elif plan == "rr":
+        p = hand_plan(mpk, sms)
+    else:
+        raise ValueError(f"head_demo.build: unknown plan {plan!r} (rr, head_first)")
     paths, info = compiler.compile_plan(mpk, p, os.path.join(out, "schedules"))
     nodes = compiler.graph_nodes(mpk)
     nb = any("STATIC_NO_START_BARRIER" in f for f in (extra_flags or []))

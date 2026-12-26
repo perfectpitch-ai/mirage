@@ -3679,7 +3679,9 @@ def _check_argmax_graph_tail(edges, kind, name, layer_symbol, layers, mapped=Fal
     consumers = {a for a, b, *_ in edges}
     incoming = {}
     for a, b, source_port, dest_port, dep in edges:
-        if (source_port, dest_port, dep) == (0, 0, 0):
+        # (impl13-headsplit) follow full-completion edges and our programmatic (PDL) edges alike: with the split
+        # L39 head kernel the last layer node reaches the argmax reduction through the programmatic moe39 -> head edge.
+        if (source_port, dest_port, dep) in ((0, 0, 0), (_PORT_PROG, _PORT_DEF, _EDGE_T_PROG)):
             incoming.setdefault(b, set()).add(a)
     layer_sources = {a for a, b, *_ in edges if a in layer_nodes and b in layer_nodes}
     final_layers = layer_nodes - layer_sources
@@ -3833,7 +3835,12 @@ def _pdl_edges(g, *, cross_layer_edges=0, verify_argmax=False) -> None:
             # collector, or the producer when the collector is elsewhere), starting the attention early is safe -- it
             # waits inside for the flag/counter it needs, exactly as it does when the edge is a projection edge.
             is_cross = MEGA_XLAYER_PDL and slots.get(b) == "mega_slot_attn" and slots.get(a) in slot_symbols
-            eligible = (pair in projection_pairs or is_cross) if MEGA_PROJECTION_SLOTS else a in mine and b in mine
+            # (impl13-headsplit) the split L39 head kernel has its own symbol (dsv41_static_layer's kernel_name
+            # "l39_head_kernel"); its incoming edge from the MoE kernel is ours too: it waits at griddepcontrol.wait
+            # (kernel_begin's deferred pdl wait) before reading x_out, so a programmatic edge is safe. Without
+            # MEGA_PROJECTION_SLOTS only (the projection-slot plans do not expect a non-slot sink).
+            is_head = (not MEGA_PROJECTION_SLOTS) and a in mine and "l39_head_kernel" in name[b]
+            eligible = (pair in projection_pairs or is_cross) if MEGA_PROJECTION_SLOTS else (a in mine and b in mine) or is_head
             oq_edge = f"{oq_kind(name[a])}->{oq_kind(name[b])}" if oq_pdl else ""
             eligible = eligible or oq_edge in oq_edges
             covered_kind = cross_covered if is_cross else covered
@@ -3957,6 +3964,32 @@ if _head_refine_exchange_sizes() is not None:
     _hre_buf, _hre_set = _head_refine_exchange_sizes()
     _RESET_EXCHANGE_BYTES = tuple(_RESET_EXCHANGE_BYTES) + (_hre_buf,)
     _RESET_EXCHANGE_SET_BYTES = tuple(_RESET_EXCHANGE_SET_BYTES) + (_hre_set,)
+
+# (impl13-headsplit) DSV41_L39_HEAD_KERNEL=1 moves the target head's head_sent (+ head_cand with refine) exchange
+# buffers into their own static kernel's exchange region: head-only exchange set = layout of [head_sent] or
+# [head_sent, head_cand] (no y_sent). The reset-active/trim parser must recognize that module's exchange triples.
+def _l39_head_kernel_exchange_sizes():
+    if os.environ.get("DSV41_L39_HEAD_KERNEL", "0") != "1" or T != 6:
+        return None
+    _ref = (os.environ.get("DSV41_HEAD_FP8", "0") != "0"
+            and os.environ.get("DSV41_HEAD_FP8_REFINE", "0") not in ("", "0"))
+    _k = int(os.environ.get("DSV41_HEAD_REFINE_K", "4"))
+    _vp = -(-(129280 // WORLD) // 128) * 128      # the head's padded vocab shard (16256)
+    _hs = WORLD * T * _vp * 2                     # head_sent: [GPUS][T][Vp] bf16
+    _hc = WORLD * T * _k * 16 if _ref else 0      # head_cand: [GPUS][T][K] 16 B
+    _align = lambda v: (v + 4095) // 4096 * 4096
+    _end, _hello = 0, None
+    for _s in sorted(x for x in (_hs, _hc) if x):
+        if _hello is None and _s >= 256 * 1024:
+            _hello = _end
+            _end = _align(_end + WORLD * 16)
+        _end = _align(_end + _s)
+    return _hc, _end
+if _l39_head_kernel_exchange_sizes() is not None:
+    _lhc, _lhset = _l39_head_kernel_exchange_sizes()
+    if _lhc and _lhc not in _RESET_EXCHANGE_BYTES:
+        _RESET_EXCHANGE_BYTES = tuple(_RESET_EXCHANGE_BYTES) + (_lhc,)
+    _RESET_EXCHANGE_SET_BYTES = tuple(_RESET_EXCHANGE_SET_BYTES) + (_lhset,)
 # DSV41_RESET_ACTIVE_DRAFT=1 (requires DSV41_RESET_ACTIVE_SET=1 + DSV41_RESET_MERGE_FILL=1): the draft
 # modules' reset plan in the merged side fill uses the same one-of-three active exchange-set rotation as
 # the 80 target modules instead of its full 3-generation plan (12.50 MB -> 4.17 MB of exchange fills,
@@ -4383,6 +4416,7 @@ def _reset_step_modules(rendezvous=True, target_fill=True):
                                  if FUSE else
                                  (list(attn) + list(moe) + list(ATTN_TAIL) + list(attn_post)))
                      if getattr(m, "sk", None) is not None]
+            _mods += [m.head_kernel for m in moe if getattr(m, "head_kernel", None) is not None]   # (impl13-headsplit) split L39 head kernel
             globals()["_STEP_RESET_MODS"] = _mods
         _st_rst = torch.cuda.current_stream().cuda_stream
         _rmode = int(os.environ.get("DSV41_E2E_STEP_RESET", "1"))
@@ -8874,6 +8908,7 @@ if _GEN_N > 0:
                                    if FUSE else
                                    (list(attn) + list(moe) + list(ATTN_TAIL) + list(attn_post)))
                         if getattr(m, "sk", None) is not None]
+    _STEP_RESET_MODS += [m.head_kernel for m in moe if getattr(m, "head_kernel", None) is not None]   # (impl13-headsplit) split L39 head kernel
     _g0_dev = g0.float().to(dev)                      # the layer-0 norm gamma, on the device (g0 is host)
     _toks, _dev_us, _wall_us, _lhs = [], [], [], []
     if RANK == 0:   # the head input as the fixture left it, before any decode step runs

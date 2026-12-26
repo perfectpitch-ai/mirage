@@ -1292,6 +1292,67 @@ class StaticAttnPost(MhcMixin):
         self.steps += 1
 
 
+# ---- (impl13-headsplit) DSV41_L39_HEAD_KERNEL=1: the L39 LM head as its own static kernel ----------------------------
+# The head leaves the L39 MoE kernel and becomes a second static megakernel launched right after it on the same stream
+# (a programmatic / PDL edge in the captured verify graph). The MoE kernel then carries no head nodes, so it is the same
+# layer.cu as the other plain MoE layers (module-shared under DSV41_SHARE_MODULES) and ends ~75 us earlier; the head
+# kernel is an FP8 GEMM-only graph (no swiglu static shared memory) whose ring depth can go from 4 to 5:
+# HOP_ACC_END = 227,584 B (with the SWIGLU_MOE_XSF128 128-B ring scale-slot layout) -> 229,376 B dynamic + ~1 KB
+# static <= 232,448 B. The head reads the MoE post's x_out buffer in place (head_demo.build_graph w["x"]) and writes the
+# same logits tensor (moe[-1].w["logits"]). Default off.
+_L39_HEAD_KERNEL = os.environ.get("DSV41_L39_HEAD_KERNEL", "0") == "1"
+_HEAD_SPLIT_KEYS = ("head_w", "logits", "head_ids", "head_w_q", "head_w_scales", "head_refine_k")
+
+
+class _ExtraKernel:
+    """One static kernel launched after a layer's own (the split L39 head): the same launch path as a static layer."""
+
+    def __init__(self, sk, w, info, pdl, bufs, flags):
+        self.sk, self.w, self.info, self.pdl, self.bufs = sk, w, info, pdl, bufs
+        self.flags, self.binds = list(flags), {}
+        self._serving = bool(sk.layout().get("serving"))
+
+    def launch(self):
+        _launch(self)
+
+
+def _head_split_flags(moe_flags, ring):
+    """The MoE build's flags for the standalone head kernel: the same serving / FP8 / PDL flags, the requested ring
+    depth, and -DSWIGLU_MOE_XSF128=1 whenever ring >= 5 (config.cuh HOP_MOE_SF_B = 128 -> HOP_ACC_END = 227,584 B at
+    SMAX = 5, so 229,376 B dynamic + the ~1 KB static shared memory fits the SM's 227 KB; swiglu_moe_experts is not in
+    this kernel's task headers, only the config.cuh ring layout constant is used).
+
+    (impl13-headsplit fix) -DFP8_ISSUER_FREE=1 requires an EVEN ring depth. gemm_fp8_tile.cuh's free issuers own ring
+    stages by job-local parity (s & 1) while the slot is CTA-lifetime g % SMAX: only with even SMAX is every slot owned
+    by one issuer parity for a whole job (gemm_fp8_tile.cuh:174-182). At SMAX = 5 a slot's owner parity alternates
+    every round; the pair that skipped the previous round never waited that `full` phase, so its
+    `mbar_wait(full, (g / SMAX) & 1)` can pass on the phase before it (or block on the wrong one), its two `empty`
+    arrivals desync the loader's `mbar_expect`, and the CTA deadlocks -- the round-58 ISSUER_FREE mbarrier parity root
+    cause, here inside a single job. Drop the free-issuer flag from the odd-ring head build and force it off; the
+    non-free branch keeps the same (s & 1) stage -> accumulator mapping (both issuer pairs wait every stage in order),
+    so the head GEMM remains bit-identical to the SMAX = 4 free-issuer kernel of the combined L39."""
+    out, free = [], []
+    for f in moe_flags:
+        if f.startswith("-DSTATIC_RING_STAGES_T16="):
+            continue
+        if f in ("-DGEMM_RELAID_PREFILL", "-DGEMM_ACT_PROXY_FENCE"):
+            continue
+        if f.startswith("-DDSV41_MOE_READY_SEND="):   # MoE-only host path (static_host_ready_stream)
+            continue
+        if f.startswith("-DFP8_ISSUER_FREE"):          # odd ring: unsafe (above); even ring: keep the MoE arm
+            free.append(f)
+            continue
+        out.append(f)
+    out.append(f"-DSTATIC_RING_STAGES_T16={ring}")
+    if ring >= 5 and "-DSWIGLU_MOE_XSF128=1" not in out:
+        out.append("-DSWIGLU_MOE_XSF128=1")
+    if ring & 1:
+        out.append("-DFP8_ISSUER_FREE=0")
+    else:
+        out += free
+    return out
+
+
 class StaticMoE(MhcMixin):
     def __init__(self, layer: int, ckpt: str, rank: int, tp: int, dev, out_root: str, pdl: bool,
                  exchange_pool: ExchangePool = None, mhc: bool = False, norm_next: bool = False, stats: bool = False,
@@ -1346,6 +1407,45 @@ class StaticMoE(MhcMixin):
                     eg["eg_gamma"] = read(f"layers.{layer + 1}.attn_norm.weight").bfloat16().to(dev).contiguous()
             w.update(eg)
         self.head = head
+        # (impl13-headsplit) target head only: the draft stages' mtp.2 head (name_prefix) stays in its MoE kernel
+        head_split = bool(head and _L39_HEAD_KERNEL and name_prefix is None)
+        head_hw = None
+        if head_split:
+            _why = None
+            if int(T) != 6 or int(tp) != 8:
+                _why = "T=6 TP8 only"
+            elif not (mhc and norm_next):
+                _why = "needs mHC + norm_next"
+            elif XFLAG:
+                _why = "not with DSV41_X_FLAG"
+            elif os.environ.get("DSV41_HEAD_ARGMAX", "0") not in ("", "0"):
+                _why = "not with DSV41_HEAD_ARGMAX (untested head-gather ids path)"
+            elif (os.environ.get("DSV41_ADAPT_VERIFY", "0") not in ("", "0")
+                  and os.environ.get("DSV41_ADAPT_RUNTIME_ROWS", "0") != "1"):
+                _why = "needs DSV41_ADAPT_RUNTIME_ROWS=1 with DSV41_ADAPT_VERIFY (single T=6 verify graph)"
+            elif os.environ.get("DSV41_MOE_SLOT", "0") not in ("", "0"):
+                _why = "not with DSV41_MOE_SLOT"
+            elif os.environ.get("DSV41_MOE_MEGA_SHARED_FOLD", "0") not in ("", "0"):
+                _why = "not with DSV41_MOE_MEGA_SHARED_FOLD"
+            elif os.environ.get("DSV41_STATIC_QUANT_IN_COMBINE", "0") not in ("", "0"):
+                _why = "not with DSV41_STATIC_QUANT_IN_COMBINE"
+            elif os.environ.get("DSV41_E2E_FUSE", "1") != "0":
+                # e2e_decode's FUSE defaults ON: the split head needs the two-kernel chain (e2e exports DSV41_E2E_FUSE=0)
+                _why = "not with DSV41_E2E_FUSE (needs DSV41_E2E_FUSE=0)"
+            elif os.environ.get("DSV41_MEGA_GRAPH_SLOTS", "0") not in ("", "0"):
+                _why = "not with DSV41_MEGA_GRAPH_SLOTS"
+            elif os.environ.get("DSV41_MEGA_FUSE_CHAIN", "0") not in ("", "0"):
+                _why = "not with DSV41_MEGA_FUSE_CHAIN"
+            for _env, _nm in (("DSV41_NO_MOE_POST", "DSV41_NO_MOE_POST"), ("DSV41_E2E_HOP", "DSV41_E2E_HOP"),
+                              ("DSV41_MEGA_PROJECTION_SLOTS", "DSV41_MEGA_PROJECTION_SLOTS"),
+                              ("DSV41_MEGA_HOP_B_SPLIT", "DSV41_MEGA_HOP_B_SPLIT"),
+                              ("DSV41_STATIC_MOE_READY_SEND", "DSV41_STATIC_MOE_READY_SEND")):
+                if _why is None and os.environ.get(_env, "0") not in ("", "0"):
+                    _why = "not with %s" % _nm
+            if _why is None and exchange_pool is None:
+                _why = "needs the layer's ExchangePool"
+            if _why is not None:
+                raise ValueError("DSV41_L39_HEAD_KERNEL: %s" % _why)
         if head:   # (11-20, DSV41_HEAD=2) the LM head in this kernel (moe_demo.head_nodes), after the post's next input
             head_demo = _head_demo()
             assert mhc and norm_next, "the head in the MoE kernel: mHC's post computes its input (norm.weight)"
@@ -1357,8 +1457,13 @@ class StaticMoE(MhcMixin):
             _fref = (os.environ.get("DSV41_HEAD_FP8_REFINE", "0") not in ("", "0")
                      if not (name_prefix or "").startswith("mtp.") else False)
             hw = head_demo.head_tensors(read, tp, rank, dev, sw, fp8=_dfp8, refine=_fref)
-            w.update({k: hw[k] for k in ("head_w", "logits", "head_ids", "head_w_q", "head_w_scales", "head_refine_k")
-                      if k in hw})
+            if head_split:
+                if "head_w_q" not in hw or "head_w_scales" not in hw:
+                    raise ValueError("DSV41_L39_HEAD_KERNEL requires the mxfp8 head (DSV41_HEAD_FP8=1)")
+                head_hw = hw     # kept out of w: moe_demo.build_graph only adds the head nodes when "head_w" is in w
+            else:
+                w.update({k: hw[k] for k in ("head_w", "logits", "head_ids", "head_w_q", "head_w_scales", "head_refine_k")
+                          if k in hw})
         if rows_tensor is not None:   # (patch 03) [1] int32 live-row scalar read by topk_route (runtime COPY0)
             w["valid_rows"] = rows_tensor
         if step_gen is not None:   # (FINDINGS 12.59.6) the Engram kv's generation for the gate in this kernel
@@ -1491,12 +1596,12 @@ class StaticMoE(MhcMixin):
         # build's value re-arm and shared its counter. The counter is now its own (engram_gate.cuh: NX_SYNC), so the
         # kernel keeps the validated default reset -- REARM is documented as unsafe for buffers with several readers
         # (config.cuh), and the MoE's mHC/hc and exchange have several.
-        if engram or head:   # the gate / the head's GEMM waits on the post's counter: a release (tasks/engram_gate.cuh)
+        if engram or (head and not head_split):   # the gate / the head's GEMM waits on the post's counter: a release (tasks/engram_gate.cuh)
             fast = any(f == "-DHCP_FAST_END" or f.startswith("-DHCP_FAST_END=") for f in flags)
             flags = [f for f in flags if not (f == "-DHCP_FAST_END" or f.startswith("-DHCP_FAST_END="))]
             if fast and os.environ.get("DSV41_FAST_REARM", "0") != "0":   # (11-20) its early re-arm only
                 flags.append("-DHCP_FAST_REARM")
-        if head:   # its GEMM tasks behind the experts prefill their weights before the wait; the post's x (generic stores)
+        if head and not head_split:   # its GEMM tasks behind the experts prefill their weights before the wait; the post's x (generic stores)
             # before the GEMM's TMA reads (tasks/gemm_tile.cuh)
             flags += ["-DGEMM_RELAID_PREFILL", "-DGEMM_ACT_PROXY_FENCE"]
         if QIC:   # (DSV41_STATIC_QUANT_IN_COMBINE) this kernel's post may write the next kernel's x_q
@@ -1549,6 +1654,58 @@ class StaticMoE(MhcMixin):
             self._init_binds(w, self.shared)
         if XFLAG_ATTN and "gamma_next" in w:   # stage B: this post computes the next attention's input
             _bind_xflag_out(self)
+        self.head_kernel = None
+        if head_split:
+            assert "x_out" in w and torch.is_tensor(w["x_out"]), "DSV41_L39_HEAD_KERNEL: the post's x_out tensor"
+            if "-DSTATIC_RESET_IN_KERNEL" not in flags:
+                raise ValueError("DSV41_L39_HEAD_KERNEL: needs the serving build (-DSTATIC_RESET_IN_KERNEL, DSV41_STATIC_SERVING=1)")
+            if "-DSTATIC_NO_START_BARRIER" not in flags:
+                # the head module's own launch counter (gen_sm) and the reset-active exchange-set rotation
+                # (e2e_decode._reset_active_begin_verify reads read_gen()) are the NBAR build's
+                raise ValueError("DSV41_L39_HEAD_KERNEL: needs the no-start-barrier serving build (-DSTATIC_NO_START_BARRIER)")
+            if any(f.startswith("-DDSV41_MOE_READY_SEND=") for f in flags):
+                raise ValueError("DSV41_L39_HEAD_KERNEL: not with the MoE ready-send path (-DDSV41_MOE_READY_SEND=1)")
+            ring = int(os.environ.get("DSV41_L39_HEAD_RING") or "5")
+            if ring not in (4, 5):
+                raise ValueError("DSV41_L39_HEAD_RING: 4 or 5 (5 is the gemm-only head kernel's SMAX)")
+            hflags = _head_split_flags(flags, ring)
+            if (ring & 1) and any(f.startswith("-DFP8_ISSUER_FREE") and f != "-DFP8_ISSUER_FREE=0" for f in hflags):
+                raise ValueError("DSV41_L39_HEAD_KERNEL: -DFP8_ISSUER_FREE=1 is incompatible with the odd ring depth %d" % ring)
+            out_h = os.path.join(out_root, f"rank{rank}", f"moe{layer}_head" + (f"_t{T}" if T != 8 else ""))
+            os.makedirs(out_h, exist_ok=True)
+            hr_w = dict(head_hw)
+            hr_w["x"] = w["x_out"]     # the head reads the MoE post's x_out where the post wrote it (same tensor object)
+            plan = os.environ.get("DSV41_L39_HEAD_PLAN") or "head_first"
+            _poll = int(os.environ.get("DSV41_MOE_POLL_NS", os.environ.get("DSV41_POLL_NS", "0")))
+            old_ring = os.environ.get("STATIC_RING_STAGES_T16")
+            os.environ["STATIC_RING_STAGES_T16"] = str(ring)
+            try:
+                _plan_used = plan
+                try:
+                    hsk, hbufs, hinfo = head_demo.build(
+                        [hr_w], out_h, extra_flags=hflags, profile=_timing_profile(name_prefix), device=dev.index,
+                        num_gpus=tp, rank=rank, exchange_pool=exchange_pool, max_bufs=64,
+                        kernel_name="l39_head_kernel", moe_demo=moe_demo, poll_ns=_poll, plan=plan)
+                except ValueError as _e:
+                    if plan == "rr" or ("head_first" not in str(_e) and "deadlock" not in str(_e)):
+                        raise
+                    print(f"[l39-head] plan {plan} rejected ({_e}); falling back to the round-robin head plan", flush=True)
+                    _plan_used = "rr"
+                    hsk, hbufs, hinfo = head_demo.build(
+                        [hr_w], out_h, extra_flags=hflags, profile=_timing_profile(name_prefix), device=dev.index,
+                        num_gpus=tp, rank=rank, exchange_pool=exchange_pool, max_bufs=64,
+                        kernel_name="l39_head_kernel", moe_demo=moe_demo, poll_ns=_poll, plan="rr")
+            finally:
+                if old_ring is None:
+                    os.environ.pop("STATIC_RING_STAGES_T16", None)
+                else:
+                    os.environ["STATIC_RING_STAGES_T16"] = old_ring
+            self.head_kernel = _ExtraKernel(hsk, hr_w, hinfo, pdl, hbufs, hflags)
+            if rank == 0:
+                print(f"[l39-head] L{layer}: standalone head kernel {out_h}/build/layer.cu "
+                      f"ring={ring} plan={_plan_used} issuer_free={int(any(f == '-DFP8_ISSUER_FREE=1' for f in hflags))} "
+                      f"exchange_pool_slot={exchange_pool.taken - 1}/{exchange_pool.slots}", flush=True)
+            w.update({k: head_hw[k] for k in _HEAD_SPLIT_KEYS if k in head_hw})   # the harness reads w["logits"] / w["head_w"]
 
     def run(self, x: torch.Tensor, R: torch.Tensor = None, emb: torch.Tensor = None) -> torch.Tensor:
         """One decode step of n <= T rows (n < T, DSV41_STATIC_ROWS: a build of n live rows, rows_variant, or this one with
@@ -1566,6 +1723,9 @@ class StaticMoE(MhcMixin):
                 self._rb("eg_emb", emb.data_ptr())
         self._own()
         _launch(self)
+        _hk = getattr(self, "head_kernel", None)
+        if _hk is not None:     # (impl13-headsplit) the split L39 head kernel, on this stream right after the MoE
+            _hk.launch()
         self.steps += 1
         return self.w["y"][:self.rows]
 
@@ -1580,7 +1740,10 @@ class StaticMoE(MhcMixin):
         v.steps, v.binds, v.live_rows = 0, {}, rows
         rk = dict(num_gpus=self.build_kw["num_gpus"], rank=self.build_kw["rank"], exchange_pool=exchange_pool) \
             if exchange_pool is not None else {}
-        vw = {k: val for k, val in self.w.items() if k != "xq_ghost"}   # (QUANT_IN_COMBINE) this build's act_quant stays: no link
+        vw = {k: val for k, val in self.w.items()
+              if k != "xq_ghost" and not (getattr(self, "head_kernel", None) is not None and k in _HEAD_SPLIT_KEYS)}
+        # (impl13-headsplit) a variant MoE must not rebuild the head nodes (head_w etc. on self.w are for the harness);
+        # its run() launches the parent's shared head_kernel after the variant kernel.
         v.sk, v.bufs, v.info, v.shared = _build_shared(moe_demo.build, [vw], self.out + f"_r{rows}",
                                                        extra_flags=self.flags, device=self.dev_index, profile=TIMING,
                                                        x_flag=XFLAG, x_flag_prefill=XFLAG_PREFILL, valid_rows=rows, **rk)
