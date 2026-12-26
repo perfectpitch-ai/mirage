@@ -54,6 +54,15 @@ static_assert(ACC_STAGES >= 2 &&
                   ACC_STAGES <= 4,
               "the accumulator ticks: both sets clear of the scale chunks "
               "(columns 232 .. 263; T = 64: none), at most 4 barriers each");
+// (J3, default off) compact the hc_mix_x exchange buffer to the 2 * NMIX = 48
+// columns hc_coef reads (the other 80 of N = 128 are never read): the gemm_tile
+// exchange epilogue multicasts only columns [0, 48) with a 48-float row stride,
+// hc_coef's gather copies those 48 columns into the unchanged [MIXN]-stride
+// local slots buffer, and static_megakernel.py sizes the exchange buffer to
+// grid.y * T * 48 * 4. Mirrored by -DHC_MIX_COMPACT48=1 in DSV41_STATIC_FLAGS.
+#ifndef HC_MIX_COMPACT48
+#define HC_MIX_COMPACT48 1
+#endif
 // tick -> its columns' index and its round (the barriers' parity: round & 1)
 __host__ __device__ constexpr int acc_slot(int tick) {
   return (int)((unsigned)tick % (unsigned)ACC_STAGES);

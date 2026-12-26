@@ -272,6 +272,13 @@ def header_code(pk, nodes: Dict[str, dict], num_gpus: int, num_lists: int, profi
             ["#define STATIC_DEFER_PDL_GT_SAFE 1   // graph-input gemm_tile weight prefill before the PDL wait",
              ""] if (os.environ.get("DSV41_DEFER_PDL_WAIT", "1") not in ("", "0")
                     and os.environ.get("DSV41_DEFER_PDL_GT_SAFE", "1") not in ("", "0")) else []) + (
+            ["// K3 (DSV41_XQ_PREWAIT_WARM): x_q graph-input act_quant dry pass before the deferred PDL wait",
+             "#if defined(STATIC_X_FLAG)",
+             "#undef ACT_XQ_PREWAIT",
+             "#define ACT_XQ_PREWAIT 0",
+             "#else",
+             "#define ACT_XQ_PREWAIT 1",
+             "#endif", ""] if any(xq_prewait_dry(n) for n in nodes.values()) else []) + (
             # the polls' sleep between rounds (runtime.cuh poll_pause): a layer of few tasks and short chains waits 0 (spin);
             # StaticMegakernel.poll_ns (None: runtime.cuh's defaults)
             [f"#define STATIC_CNT_POLL_NS {int(pk.poll_ns)}",
@@ -365,6 +372,17 @@ def smem_code(nodes: Dict[str, dict], name="STATIC_SMEM_BYTES", *, helper=True) 
                     f'static_assert({name} <= 227 * 1024, "the dynamic shared memory of one SM");', ""]
 
 
+def xq_prewait_dry(node: dict) -> bool:
+    """(K3, DSV41_XQ_PREWAIT_WARM) x_q's graph-input act_quant node (act_quant_layer prewait_warm): its
+    first task on an SM runs the no-load stand-in pass before the deferred PDL wait, then the real pass
+    (tasks/act_quant.cuh ACT_XQ_PREWAIT; its task body calls pdl_wait_task itself)."""
+    return (node["name"] == "act_quant" and bool(node.get("dry"))
+            and len(node.get("params") or []) == 1
+            and (node.get("inputs") or [None])[0] is None
+            and os.environ.get("DSV41_DEFER_PDL_WAIT", "1") not in ("", "0")
+            and "-DSTATIC_X_FLAG" not in os.environ.get("DSV41_STATIC_FLAGS", "").split())
+
+
 def pdl_prewait_safe(node: dict) -> bool:
     """(attn-persist, DSV41_DEFER_PDL_WAIT) a node whose task may enter before
     griddepcontrol.wait: its loader issues the weight TMA stages (static memory)
@@ -374,6 +392,8 @@ def pdl_prewait_safe(node: dict) -> bool:
     name = node["name"]
     p = node.get("params") or []
     ins = node.get("inputs") or []
+    if xq_prewait_dry(node):
+        return True   # K3: its no-load stand-in pass runs before the wait, the real pass calls pdl_wait_task
     if not ins or not isinstance(ins[0], dict):
         # graph-input gemm_tile also preloads weights when GT_SAFE is on
         if (name == "gemm_tile" and len(p) == 4 and p[0] == 0 and p[3] == 0
@@ -433,6 +453,23 @@ def pdl_order_schedules(schedules: List[dict]) -> None:
         schedule["worker_task_queues"] = new_queues
 
 
+def skip_dry(node: dict) -> bool:
+    """The node's per-SM first-task dry pass is skipped (NODRY), except for a folded MoE hc_post_combine
+    (DSV41_MOE_FOLD_SEND_HCP): its send half carries the sum_store node's warm=false stand-in pass that ar.167
+    measured load-bearing, while its post's own stand-in stays skipped. A folded node is recognized by the 4
+    extra ints after the standard BUF_SLOTS (tasks/hc_post_combine.cuh FOLD_BASE)."""
+    if node["name"] not in NO_DRY_TASKS:
+        return False
+    if node["name"] == "hc_post_combine":
+        p = node.get("params") or []
+        b = node.get("buf_slots") or []
+        norm = len(p) >= 3 and p[2] != 0
+        xq = len(p) >= 7 and p[6] == 1
+        if len(b) > 2 + (3 if norm else 0) + (1 if xq else 0):
+            return False
+    return True
+
+
 def case_code(idx: str, node: dict) -> str:
     """One node's case in the kernel loop. A node whose task type has a dry pass (its layer's `dry`): the task function gets
     `warm` last: false for the node's first task on this SM (its code is not in the instruction cache yet: the task first runs
@@ -441,6 +478,9 @@ def case_code(idx: str, node: dict) -> str:
     costs almost nothing (checking whether the inputs have already landed would cost loads and a CTA barrier per task).
       case 29: static_mk::run_topk_route<...>(maps, g, L, tk, warm_29); warm_29 = true; break;"""
     run = task_call(node)
+    if xq_prewait_dry(node):
+        # K3: the prewait-safe task: stand-in pass before the deferred PDL wait, real pass after
+        run = run.replace("static_mk::run_act_quant<", "static_mk::run_act_quant_prewait<", 1)
     if not node["dry"]:
         return f"      case {idx}: {run}; break;"
     return f"      case {idx}: {run[:-1]}, warm_{idx}); warm_{idx} = true; break;"
@@ -517,7 +557,7 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_ke
     if slot_lists is not None:
         lines.insert(lines.index("// ---- the kernel ----") + 1,
                      f"__device__ __constant__ int {name}_lists[] = {{{', '.join(map(str, slot_lists))}}};")
-    lines += [f"  bool warm_{idx} = {'true' if node['name'] in NO_DRY_TASKS else 'false'};   // a task of node {idx} ran on this SM: its code is in the instruction cache"
+    lines += [f"  bool warm_{idx} = {'true' if skip_dry(node) and not xq_prewait_dry(node) else 'false'};   // a task of node {idx} ran on this SM: its code is in the instruction cache"
               for idx, node in sorted(nodes.items(), key=lambda kv: int(kv[0])) if node["dry"]]
     defer_pdl = os.environ.get("DSV41_DEFER_PDL_WAIT", "1") not in ("", "0")
     if defer_pdl:
@@ -526,7 +566,12 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_ke
                   "  auto pdl_wait_needed = [](int node) {",
                   "    switch (node) {"]
         if safe:
-            lines += [f"      case {i}: return false;" for i in safe]
+            for i in safe:
+                if xq_prewait_dry(nodes[i]):
+                    lines += [f"      case {i}:", "#if defined(STATIC_X_FLAG)", "        return true;",
+                              "#else", "        return false;", "#endif"]
+                else:
+                    lines.append(f"      case {i}: return false;")
         lines += ["      default: return true;", "    }", "  };"]
     lines += [
              "  for (int ti = 0; ti < static_mk::MAX_TASKS_PER_SM; ti++) {",

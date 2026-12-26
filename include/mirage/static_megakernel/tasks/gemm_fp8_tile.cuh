@@ -23,6 +23,19 @@
 
 namespace static_mk {
 
+// (J1, default off) FP8_ACC_INTERLEAVE: interleave the two issuer banks of an accumulator tick (TW = 8: 16
+// contiguous TMEM columns: [2 TW a, 2 TW a + TW) issuer 0's, [2 TW a + TW, 2 TW a + 2 TW) issuer 1's) so the epilogue
+// drains both with ONE tcgen05.ld.x16 and adds them in the same order (v[t] = bank0[t] + bank1[t]); the total span
+// 2 ACC_STAGES TW is unchanged. Only TW == 8 (T <= 8) takes the new layout; other TW keep the original layout.
+#ifndef FP8_ACC_INTERLEAVE
+#define FP8_ACC_INTERLEAVE 1
+#endif
+constexpr bool FP8_ACC_ILV = FP8_ACC_INTERLEAVE && TW == 8;
+__device__ __forceinline__ constexpr uint32_t fp8_acc_col(int a, int iss) {
+  return FP8_ACC_ILV ? (uint32_t)(2 * TW * a + TW * iss)
+                     : (uint32_t)(TW * a + ACC_STAGES * TW * iss);
+}
+
 // A stage (ring slot st, its 2 K tiles at = 0, 1):
 //   base + st FSTAGE + 16 KB at            the weight tile: 128 rows x 128 B
 //   base + st FSTAGE + W_STAGE + 1 KB at   the activation tile: T rows x 128 B
@@ -356,7 +369,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
                                              int g,
                                              int a STAGE_STAMP_PARAM WS_PARAM) {
   uint32_t const acc =
-      tb + TW * a + ACC_STAGES * TW * iss; // (TW = 8: 8 a + 32 iss)
+      tb + fp8_acc_col(a, iss); // (F8: TW a + ACC_STAGES TW iss; J1: 2 TW a + TW iss)
   bool first = true;
   for (int s = 0; s < j.nst; s++, g++) {
     int const st = g % SMAX;
@@ -414,6 +427,32 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
   tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: both issuers own a
                                    // stage (nst >= 2)
   return g;
+}
+
+// (J1) drain_acc for gemm_fp8_tile: with FP8_ACC_INTERLEAVE (TW = 8) both issuer banks of tick a are the 16 contiguous
+// columns starting at fp8_acc_col(a, 0), read by one tcgen05.ld.x16; the add order v[t] = bank0[t] + bank1[t] is the same
+// and acc_empty still takes its 128 arrivals. Otherwise the shared drain_acc is used unchanged.
+template <int ROWS = 128>
+__device__ __forceinline__ int drain_acc_fp8(uint32_t tb, int a, int parity, float *v) {
+  static_assert(ROWS == 128, "gemm_fp8_tile: 128-row tiles");
+  if constexpr (!FP8_ACC_ILV) {
+    return drain_acc<ROWS>(tb, a, parity, v);
+  } else {
+    int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31, lgrp = warp & 3;
+    int const row = lgrp * 32 + lane;
+    mbar_wait(rt.acc_full0 + 8 * a, parity);
+    fence_after();
+    float vv[2 * TW];
+    tmem_ld_cols_nw<2 * TW>(tb + fp8_acc_col(a, 0) + ((uint32_t)(lgrp * 32) << 16), vv);
+    tmem_keep_cols<2 * TW>(vv);
+#pragma unroll
+    for (int t = 0; t < T; t++) {
+      v[t] = vv[t] + vv[TW + t];
+    }
+    fence_before();
+    mbar_arrive(rt.acc_empty0 + 8 * a); // 128 arrivals (unchanged)
+    return row;
+  }
 }
 
 // The whole CTA runs one tile, as gemm_tile_task (all 256 threads enter; roles
@@ -567,7 +606,7 @@ __device__ __noinline__ int
     }
 #endif
     float v[TW];
-    int const row = drain_acc<128>(tb, a, par, v);
+    int const row = drain_acc_fp8<128>(tb, a, par, v);
 #ifdef STATIC_TIMING_BUILD
     if (FP8_STAMP == 3 && threadIdx.x == 64 && stamp) {
       stamp[1] = gtime();

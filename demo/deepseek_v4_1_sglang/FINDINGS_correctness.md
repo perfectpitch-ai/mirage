@@ -30675,3 +30675,34 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 **Pending negatives/neutral since 13.ar.710 (reverted):**
 - E2 swiglu issuer non-owner `fence_after()` trim (`runtime.cuh issue_job_warp` + `swiglu_moe_experts.cuh issue_w2_job/issue_w2_pair_job`; owner and SCALE_ONCE first-tile/pair cp_sf fences preserved): full gate 560/424/130 passed; B-only 1180.93 tok/s, block 3.58178 ms, verify 3.13434 ms, p90 3.63054 ms vs ar710 1181.10 / 3.58430 / 3.13392 / 3.62215: neutral/mixed (-0.17 tok/s, block -2.5 us, verify +0.4 us, p90 +8.4 us); reverted. Patch saved `/home/saboxu/runs/patches/swiglu_fence_trim_ar709.patch`.
 - C1-alt stronger indexer score/q hoist (`DSV41_STATIC_INDEXER_HOIST=1` on ar710; score blocked by non-ancestor 56 -> 0 vs main C1 55 -> 5, q moved to sparse-only fronts): full gate 560/424/130 passed; B-only 1180.44 tok/s, block 3.58599 ms, verify 3.13175 ms, p90 3.62670 ms vs ar710 1181.10 / 3.58430 / 3.13392 / 3.62215: neutral/mixed (-0.65 tok/s, block +1.7 us, verify -2.2 us, p90 +4.6 us); reverted. Patch saved `/home/saboxu/runs/patches/indexer_score_hoist_alt_ar709.patch`.
+
+### 13.ar.712 Combined five positive candidates default on: D3 sparse-tail overlap, F1 sum_store->hc_post fold, K3/K5 x_q warm + LD32, J1/J3 fp8 acc interleave + hc_mix 48, host_trim; B-only 1200.72 tok/s; strict80 80/80
+
+**What was measured.** Five individually positive candidates (each gated 560/424/130 and B-only timed on ar711) were combined, conflicts resolved (static_schedule warm predicate keeps `skip_dry(node) and not xq_prewait_dry(node)`; J1/J3 hunks include gemm_tile exchange epilogue), and all switches flipped to default-on with explicit `0` still disabling:
+- **D3** `tasks/sparse_attn.cuh`: publish split-tail sums at softmax and overlap fac-chain warp with partial polling (`DSV41_SA_TAIL_FAC_OVERLAP`, already default 1; D2 direct publish preserved).
+- **F1** `hc_post_combine.cuh` + `tasks/sum_store.cuh` + `static_megakernel.py`/`moe/demo.py`/`static_schedule.py`: fold MoE `sum_store` SEND half into `hc_post_combine` (`DSV41_MOE_FOLD_SEND_HCP` default 0 -> 1; standalone T6/TP8/H5120/HC4 fold, fallback unchanged).
+- **K3/K5** `act_quant.cuh` + `static_schedule.py`/`static_megakernel.py`/`csa2/demo.py`/`e2e_decode.py`: x_q pre-PDL dry/warm pass (`DSV41_XQ_PREWAIT_WARM` default 1) and 32-byte relaxed `add_parts8` poll (`ACT_PARTS_LD32` / `DSV41_STATIC_ACT_PARTS_LD32` default 1).
+- **J1/J3** `gemm_fp8_tile.cuh`, `gemm_tile.cuh`, `hc_coef.cuh`, `config.cuh`, `static_megakernel.py`: `FP8_ACC_INTERLEAVE` default 1 (one `tcgen05.ld.x16` interleaved drain_acc for TW=8) and `HC_MIX_COMPACT48` default 1 (hc_mix exchange/gather 48 columns; Python default mirrors 1).
+- **host_trim** `e2e_decode.py`, `draft_stage_graph.py`, `device_chain_graph.py`: `DSV41_EARLY_DRAFT_TRIM` default 1 (cached pinned numpy writes, combined H2D staging, O(1) history/keep and incremental prefix hash, captured after_tail reset graph) and `DSV41_VERIFY_WAIT_HIDE` default 1 (host-only bookkeeping hidden in verify wait window; audit paths keep original ordering).
+
+**Correctness.** Combined queue job `e2e40_fmlalink_66a7j5lh.TYETJC` rc=0: 560 IDs, serial prefix equal, 130 blocks, 424/650 accepted. Strict80 `e2e40_fmlalink_11en4d8n.la6QbY` (`positive_combo5_strict80`) rc=0: **80/80 all-rank blocks pass** (countdown 4 -> reset 5). Individual results before combination (all on ar711 1181.59 tok/s): D3 1187.91, F1 1184.70, K3/K5 1184.62, J1/J3 1183.69, host_trim 1183.05.
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar711 default | 1181.59 | 3.58092 ms | 3.13220 ms | 3.62459 ms |
+| 5-positive combined | 1200.7244 | 3.52327 ms | 3.07459 ms | 3.56211 ms |
+
++19.13 tok/s (+1.62%), block -57.6 us, verify -57.6 us, p90 -62.5 us; super-additive versus individual gains. Separate individual positive results S1/E4 (+1.95 tok/s, verify -10.3 us) and F3 targeted reader re-arm (+2.13 tok/s, verify -5.0 us) on ar711 are not included in this commit and remain queued for promotion on top of ar712.
+
+**Pending negatives/neutral since 13.ar.711 (all reverted/off; neutral pool separate in local neutral_items/batch archives):**
+- K1 kv_post hidden dry/warm (kv_post.cuh + q_norm.cuh PACK=true + static_megakernel.py dry=True): full gate 560/424/130; B-only 1180.11 tok/s, block 3.58796 ms, verify 3.13778 ms, p90 3.62758 ms: negative (-1.48 tok/s, block +7.0 us, verify +5.6 us).
+- E1 bounded loader L2 lookahead D=2: 1173.42 tok/s, block 3.61358, verify 3.15703, p90 3.64811: negative (-8.17 tok/s, block +32.7 us, verify +24.8 us). D=4: 1178.19, block 3.59255, verify 3.14457, p90 3.63776: negative (-3.40 tok/s, block +11.6 us, verify +12.4 us).
+- D1 sparse split-tail 8-lane quads (d1_tail_quads_ar711.patch): 1179.81 tok/s, block 3.58993, verify 3.13724, p90 3.62673: negative (-1.78 tok/s, block +9.0 us, verify +5.0 us).
+- T1+T2 head argmax tail (DSV41_VERIFY_HEAD_ARGMAX=1 DSV41_VERIFY_ARGMAX_D2H_SIDE=1): 1176.33 tok/s, block 3.60293, verify 3.13289, p90 3.64226: negative (-5.26 tok/s, block +22.0 us, p90 +17.7 us).
+- C7 indexer_q epilogue fusion into iwq_b (DSV41_INDEXER_Q_FUSION=1): 1173.05 tok/s, block 3.60976, verify 3.15567, p90 3.65020: negative (-8.54 tok/s, block +28.8 us, verify +23.5 us).
+- B3 wo_b fused-path low-risk subset (FP8_FUSED_POLL_BACKOFF/PREFETCH_TRIM/DROP_BAR4/RING_FRESH_SKIP): 1175.66 tok/s, block 3.60615, verify 3.14683, p90 3.63477: negative (-5.93 tok/s, block +25.2 us, verify +14.6 us).
+- neutral_combo5 (E2 fence trim + C1-alt hoist + C2 wp/wk GRID_OVERRIDE + G1/G2 topk + I2 head straggler prefetch): 1179.00 tok/s, block 3.59004, verify 3.13481, p90 3.63267: negative (-2.59 tok/s, block +9.1 us, verify +2.6 us); combo closed/cleared.
+- P2 compact W13 pad-row layout (DSV41_STATIC_MOE_COMPACT_W13=1, 163840 B/expert saved): 1177.53 tok/s, block 3.59259, verify 3.13316, p90 3.64416: negative (-4.05 tok/s, block +11.7 us, p90 +19.6 us).
+- D6+D7 index per-warp staging/dequant + I1C_SA parallel poll (-DSA_PERWARP_CNODE=1 -DSA_I1C_PAR_POLL=1): 1156.96 tok/s, block 3.67541, verify 3.14739, p90 3.72839: negative (-24.63 tok/s, block +94.5 us).
+- neutral_combo5_b2 (B1/B4 router front + X1/X2 barrier + T3 qd decouple + C6 index spread + F2 reader re-arm): 1181.21 tok/s, block 3.58740, verify 3.14194, p90 3.62016: neutral/negative (-0.38 tok/s, block +6.5 us, verify +9.7 us, p90 -4.4 us); combo closed/cleared.

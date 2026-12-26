@@ -139,9 +139,28 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
         # kernel (the next Engram layer's attention runs it on the hop's streams/x) and only the kv stays here.
         if os.environ.get("DSV41_NO_MOE_POST", "0") == "0":
             fp32_mailbox = os.environ.get("DSV41_MOE_FP32_MAILBOX", "0") == "1"
+            # (DSV41_MOE_FOLD_SEND_HCP, default off) fold the MoE sum_store send half into hc_post_combine: the
+            # shared-down and routed-row reads, the ordered fp32 add, bf16 pack and the 16-B multicast into the same
+            # mailbox slot become the first phase of each hc_post_combine task (tasks/hc_post_combine.cuh), and the
+            # separate sum_store node is not added. Only the standalone T6 TP8 H5120 HC4 main-shape MoE build (not a
+            # draft/different shape, no fused bind, no hop, no fp32/Lamport mailbox, no rows-poll/ready-send/MoE-slot);
+            # every other build keeps the existing sum_store node unchanged.
+            fold_send = (os.environ.get("DSV41_MOE_FOLD_SEND_HCP", "1") == "1" and bind is None
+                         and T == 6 and mpk.num_gpus == 8 and E_ == 384 and K_ == 6
+                         and "streams" in w and "h_comb" not in w
+                         and not fp32_mailbox
+                         and os.environ.get("DSV41_MOE_LAMPORT", "0") != "1"
+                         and not getattr(mpk, "moe_rows_poll", False)
+                         and not getattr(mpk, "moe_ready_send", False)
+                         and not getattr(mpk, "moe_stage_slot", False)
+                         and os.environ.get("DSV41_X_FLAG", "0") in ("", "0"))
             sent = nt((mpk.num_gpus * T, HID), float32 if fp32_mailbox else bfloat16, "y_sent")
-            mpk.sum_store_layer(input=sd_part, routed=routed, output=None, sent=sent)
-            mpk.dsv41_mhc_nodes(a, w, sent, shard_mix=_shard_moe)
+            if fold_send:
+                mpk.dsv41_mhc_nodes(a, w, sent, shard_mix=_shard_moe,
+                                    fold_part=sd_part, fold_routed=routed, fold_rk=K_)
+            else:
+                mpk.sum_store_layer(input=sd_part, routed=routed, output=None, sent=sent)
+                mpk.dsv41_mhc_nodes(a, w, sent, shard_mix=_shard_moe)
         else:
             # DSV41_E2E_HOP: the MoE post runs outside the kernel (AllReduceMHC): a fixed local partial +
             # hc_coef; the Engram hosts (eg_wkv/eg_kv) keep the static post, which also writes streams_eg.
@@ -324,6 +343,10 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     assert len(order) <= sms + (sms - 16), f"{len(order)} tasks, {sms} SMs"
     ex = next(idx for idx, name in names.items() if name == "routed_rows")
     ys = tasks("y_sent" if mpk.num_gpus > 1 else "y")
+    # (DSV41_MOE_FOLD_SEND_HCP) with the sum_store node folded into hc_post_combine there are no y_sent tasks: keep the
+    # post tasks on the SMs they had (after the 40 SMs sum_store used to occupy) and keep busy's old value for the
+    # Engram / head placement below.
+    y_pos = len(ys) if ys else min(HID // 128, sms)
     lists = [([order[sm]] if sm < len(order) else []) for sm in range(sms)]
     for i, tk in enumerate(order[sms:]):
         lists[16 + i].append(tk)
@@ -343,11 +366,11 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
         more[k % sms].append((ex, (k, 0, 0)))
     lists = [lists[sm] + [(ex, (sm, 0, 0))] + more[sm] + ys[sm:sm + 1] for sm in range(sms)]
     for i, tk in enumerate(tasks("streams_out")):
-        lists[(len(ys) + i) % sms].append(tk)
+        lists[(y_pos + i) % sms].append(tk)
     if eg or "streams_eg" in names.values():   # (11-20) Engram: eg_emb's act_quant before the experts on SMs with no front task of their own (their experts wait
         # for the router anyway); the wkv GEMM after the experts, first on the SMs with no sum_store or post task (then the
         # others, behind theirs); the sends after the GEMM tasks, the gate last (it needs the post and every GPU's kv)
-        busy = len(ys) + len(tasks("streams_out"))
+        busy = y_pos + len(tasks("streams_out"))
         for i, tk in enumerate(tasks("eg_q")):
             sm = (len(order) + i) % sms
             lists[sm].insert(lists[sm].index((ex, (sm, 0, 0))), tk)
@@ -366,7 +389,7 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
             lists[gsms[i % len(gsms)]].append(tk)
     if hd:   # the head behind everything else: its GEMM tasks first on the SMs free after their expert task (their weights
         # stream while the post computes x: build with -DGEMM_RELAID_PREFILL), then over all SMs in turn; the sends, the gathers
-        busy = len(ys) + len(tasks("streams_out"))
+        busy = y_pos + len(tasks("streams_out"))
         turn = list(range(busy, sms)) + list(range(busy))
         k = 0
         for name in ("hx_q", "head_part", "head_sent", "logits", "logits_am"):

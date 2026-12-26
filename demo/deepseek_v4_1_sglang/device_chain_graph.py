@@ -16,6 +16,10 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+# DSV41_EARLY_DRAFT_TRIM (default off): write the pinned pre-verify hash prefix through a cached numpy view
+# of the same pinned buffer instead of torch's per-element __setitem__/zero_ dispatch. Same int64 values.
+_EARLY_DRAFT_TRIM = os.environ.get("DSV41_EARLY_DRAFT_TRIM", "1") == "1"
+
 # DSV41_POST_COMMIT_FUSED (default ON since 13.ar.634): the post-projection RMS epilogue, the
 # mx/xf copies, the history append and the KV buffer copies as one Triton kernel
 # instead of ~12 torch elementwise kernels + D2D copies.  The square and mean
@@ -113,6 +117,7 @@ class PreVerify:
         self.anchor = torch.zeros(1, dtype=torch.int64, device=dev)
         self.prefix = torch.zeros(max(self.ngram - 1, 1), dtype=torch.int64, device=dev)
         self.pin_prefix = torch.zeros(self.prefix.numel(), dtype=torch.int64, pin_memory=True)
+        self._pin_prefix_np = self.pin_prefix.numpy() if _EARLY_DRAFT_TRIM else None
         self.plen = torch.zeros(1, dtype=torch.int64, device=dev)
         self.dt = torch.zeros(self.n_draft, dtype=torch.int64, device=dev)
         self.slog = torch.empty(self.n_draft, logits.shape[-1], dtype=torch.float32, device=dev)
@@ -165,6 +170,13 @@ class PreVerify:
     def set_inputs_host(self, anchor, hash_prefix):
         """DSV41_SPEC_EAGER_GRAPHS: only the host half of set_inputs. The graph copies the pinned prefix to the
         device and fills anchor / plen from the pinned staging buffer (DraftHead)."""
+        _pn = self._pin_prefix_np
+        if _pn is not None:
+            _n = _pn.shape[0]
+            _pn[:] = 0
+            if hash_prefix:
+                _pn[_n - len(hash_prefix):] = hash_prefix
+            return
         self.pin_prefix.zero_()
         if hash_prefix:
             self.pin_prefix[self.prefix.numel() - len(hash_prefix):] = torch.as_tensor(hash_prefix, dtype=torch.int64)

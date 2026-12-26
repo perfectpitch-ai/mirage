@@ -8,6 +8,15 @@ import os
 import torch
 import torch.distributed as dist
 
+# DSV41_EARLY_DRAFT_TRIM (default off): lowered host cost of the per-block draft head / pre-verify inputs.
+# The cached numpy views alias the same pinned buffers (so values and graph replays are unchanged), the
+# four stage ints and the pre-verify hash prefix share one pinned/device staging buffer (one H2D copy),
+# and the env lookups of this hot path are read once. With the flag unset every path below is the old one.
+_EARLY_DRAFT_TRIM = os.environ.get("DSV41_EARLY_DRAFT_TRIM", "1") == "1"
+_DH_SIDE_COPY_ENV = os.environ.get("DSV41_DRAFT_HEAD_SIDE_COPY", "1") == "1"
+_DH_FUSED_ENV = os.environ.get("DSV41_DRAFT_HEAD_FUSED", "1") == "1"
+_VERIFY_GPU_EVENTS_ENV = os.environ.get("DSV41_VERIFY_GPU_EVENTS", "0") == "1"
+
 
 class DraftStageGraph:
     def __init__(self,atts,moes,device):
@@ -82,9 +91,13 @@ class DraftStageGraph:
         # NOT put in front of the stages inside their graph: measured, the draft logits are then all NaN
         # although every input the head writes is bit-equal to the host path's (DSV41_SPEC_EAGER_GRAPHS).
         _hobj = getattr(head, "__self__", None) if head is not None else None
-        _dh_side = (os.environ.get("DSV41_DRAFT_HEAD_SIDE_COPY", "1") == "1"
-                    and os.environ.get("DSV41_DRAFT_HEAD_FUSED", "1") == "1"
-                    and _hobj is not None and hasattr(_hobj, "side_copy"))
+        if _EARLY_DRAFT_TRIM:
+            _dh_side = (_DH_SIDE_COPY_ENV and _DH_FUSED_ENV
+                        and _hobj is not None and hasattr(_hobj, "side_copy"))
+        else:
+            _dh_side = (os.environ.get("DSV41_DRAFT_HEAD_SIDE_COPY", "1") == "1"
+                        and os.environ.get("DSV41_DRAFT_HEAD_FUSED", "1") == "1"
+                        and _hobj is not None and hasattr(_hobj, "side_copy"))
         if not prepared:
             self.x.copy_(x);self.R.view_as(R).copy_(R)
         if head is not None:
@@ -115,7 +128,7 @@ class DraftStageGraph:
                 self._launch()
             torch.cuda.synchronize(self.device)
             self.reset()
-        _ev = os.environ.get("DSV41_VERIFY_GPU_EVENTS", "0") == "1"
+        _ev = _VERIFY_GPU_EVENTS_ENV if _EARLY_DRAFT_TRIM else os.environ.get("DSV41_VERIFY_GPU_EVENTS", "0") == "1"
         if _ev and not hasattr(self, "_ev"):
             import time
             self._ev = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True),
@@ -190,6 +203,23 @@ class DraftHead:
         self.T, self.W = int(T), int(w_tab)
         self.pin = torch.zeros(4, dtype=torch.int64, pin_memory=True)
         self.stage = torch.zeros_like(self.pin, device=dev)
+        self._pin_np = None
+        self._comb_pin = None
+        self._comb_dev = None
+        if _EARLY_DRAFT_TRIM:
+            # One pinned / device staging buffer holds the four stage ints followed by the pre-verify hash
+            # prefix. The slices keep the exact shapes, dtypes and addresses the graphs use; one H2D copy
+            # replaces the two of side_copy. PreVerifyFused resolves pre.prefix at launch time, so rebinding
+            # these views before any capture is value- and address-stable for the captured graphs.
+            _np = self.pre.prefix.numel()
+            self._comb_pin = torch.zeros(4 + _np, dtype=torch.int64, pin_memory=True)
+            self._comb_dev = torch.zeros(4 + _np, dtype=torch.int64, device=dev)
+            self.pin = self._comb_pin[:4]
+            self.stage = self._comb_dev[:4]
+            self.pre.pin_prefix = self._comb_pin[4:]
+            self.pre.prefix = self._comb_dev[4:]
+            self.pre._pin_prefix_np = self.pre.pin_prefix.numpy()
+            self._pin_np = self.pin.numpy()
         self.pos = torch.zeros(self.T, dtype=torch.int32, device=dev)
         self.one_T = torch.arange(1, self.T + 1, dtype=torch.int64, device=dev)
         self.hist = torch.arange(self.W, dtype=torch.int64, device=dev)
@@ -199,10 +229,17 @@ class DraftHead:
 
     def set_host(self, P, anchor, hash_prefix, history_len):
         """Host only. The previous draft graph has completed (its replay is followed by a synchronize)."""
-        self.pin[0] = int(P)
-        self.pin[1] = int(anchor)
-        self.pin[2] = len(hash_prefix)
-        self.pin[3] = int(history_len)
+        _pn = self._pin_np
+        if _pn is not None:
+            _pn[0] = int(P)
+            _pn[1] = int(anchor)
+            _pn[2] = len(hash_prefix)
+            _pn[3] = int(history_len)
+        else:
+            self.pin[0] = int(P)
+            self.pin[1] = int(anchor)
+            self.pin[2] = len(hash_prefix)
+            self.pin[3] = int(history_len)
         self.pre.set_inputs_host(anchor, hash_prefix)
 
     def side_copy(self):
@@ -214,6 +251,13 @@ class DraftHead:
             st = torch.cuda.Stream(device=dev)
             self._side_stream = st
             self._side_ev = torch.cuda.Event()
+        if self._comb_dev is not None:
+            # DSV41_EARLY_DRAFT_TRIM: stage + prefix in one copy; the same ordering (both copies complete
+            # before the event, and the caller's stream waits the event before the head graph replay).
+            with torch.cuda.stream(st):
+                self._comb_dev.copy_(self._comb_pin, non_blocking=True)
+            self._side_ev.record(st)
+            return self._side_ev
         with torch.cuda.stream(st):
             self.stage.copy_(self.pin, non_blocking=True)
             self.pre.prefix.copy_(self.pre.pin_prefix, non_blocking=True)
@@ -221,13 +265,13 @@ class DraftHead:
         return self._side_ev
 
     def launch(self):
-        if os.environ.get("DSV41_DRAFT_HEAD_FUSED", "1") == "1":
+        if (_DH_FUSED_ENV if _EARLY_DRAFT_TRIM else os.environ.get("DSV41_DRAFT_HEAD_FUSED", "1") == "1"):
             if getattr(self, "_dh_plan", None) is None:
                 from target_commit_gpu import DraftHeadTables
                 self._dh_plan = DraftHeadTables(self.stage, self.pos, self.atts, self.pk.ids,
                                                 self.prep.pos, self.pre.anchor, self.pre.plen,
                                                 self.T, self.W, self.NOISE)
-            _side_copy = os.environ.get("DSV41_DRAFT_HEAD_SIDE_COPY", "1") == "1"
+            _side_copy = _DH_SIDE_COPY_ENV if _EARLY_DRAFT_TRIM else os.environ.get("DSV41_DRAFT_HEAD_SIDE_COPY", "1") == "1"
             if not _side_copy:
                 self.stage.copy_(self.pin, non_blocking=True)
             self._dh_plan.launch()

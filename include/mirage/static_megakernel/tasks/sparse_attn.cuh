@@ -156,6 +156,16 @@ constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
 #endif
 // (I1C_SA + DSV41_SA_TAIL_WARM) compatible: the staged combine is carried inside sa_tail_split;
 // the dry/stand-in pass skips staging and leaves the K staging area untouched.
+// (D3, DSV41_SA_TAIL_FAC_OVERLAP, default on; 0 restores the old tail) publish a split's block sums
+// at softmax (before PV) instead of in the tail, and run the per-head fac/denominator chain on an
+// otherwise idle warp concurrently with the share partials' poll. Same sums, same polled maxima, same
+// fac chain and same merge arithmetic (bit-exact); only the store's issue time and the executing
+// thread of the fac chain move. Falls back to the old combined path for !TC / HL > 8 / shapes where
+// the compact merge threads (16 * max_nb) would reach warp 2. The dry/stand-in tail (real = false)
+// publishes nothing and takes the same one-round loads + stand-in sv as before.
+#ifndef DSV41_SA_TAIL_FAC_OVERLAP
+#define DSV41_SA_TAIL_FAC_OVERLAP 1
+#endif
 #ifndef SA_PROLOGUE_FAST
 #define SA_PROLOGUE_FAST 0
 #endif
@@ -666,11 +676,25 @@ struct SaTailCtx {
   int t, g, s;
   unsigned long long *stamp;
 };
+#if DSV41_SA_TAIL_FAC_OVERLAP && SA_TAIL_COMPACT
+// (D3) the fac-overlap tail's compile-time precondition: the compact merge uses 16 * nb threads
+// (4-lane quads; nb <= (NB + NS - 1) / NS), so requiring 16 * max_nb <= 64 leaves warp 2 (threads
+// 64..95) wholly free for the HL <= 8 per-head fac threads (lanes 0..HL-1). (If an 8-lane merge
+// is ever composed with this, 32 * nb <= 128 for the same max_nb <= 4 bound: use warp 4.)
+constexpr int sa_tail_fac_warp = 2;
+template <int D, int NS, int HL, bool TC>
+constexpr bool sa_tail_fac_ovl_v =
+    TC && HL <= 8 && 16 * ((HL * D / 128 + NS - 1) / NS) <= 32 * sa_tail_fac_warp;
+#else
+template <int D, int NS, int HL, bool TC>
+constexpr bool sa_tail_fac_ovl_v = false;
+#endif
 template <int H, int D, int NS, int HL, bool BF16O, bool V4
 #if SA_TAIL_COMPACT
           , bool TC
 #endif
           , bool DIRECT_PO = false
+          , bool FAC_OVL = false
 >
 __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, bool real, float bs0, float bs1) {
   constexpr int G = H / HL;
@@ -679,6 +703,13 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
   constexpr int PART_ROWS = TC ? HL : SA_HPT;
 #else
   constexpr int NB = SA_HPT * D / 128, PART_ROWS = SA_HPT;
+#endif
+  constexpr bool OVL = FAC_OVL;
+#if SA_TAIL_COMPACT
+  static_assert(!OVL || (TC && sa_tail_fac_ovl_v<D, NS, HL, TC>),
+                "sparse_attn (D3): fac-overlap needs the compact tail and a free warp 2");
+#else
+  static_assert(!OVL, "sparse_attn (D3): fac-overlap needs SA_TAIL_COMPACT");
 #endif
   constexpr size_t N = (size_t)H * D;
   constexpr int RD = 64; // the task's (static_asserted)
@@ -810,24 +841,26 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
         }
         __syncthreads();
       }
-      if (real) {
-        if ((tid & 15) == 0) {
+      if constexpr (!OVL) {
+        if (real) {
+          if ((tid & 15) == 0) {
 #if defined(SA_XFENCE) && SA_XFENCE == 2 // measurement: the sums as one atomic exchange
-          atomicExch(reinterpret_cast<unsigned long long *>(
-                         pml + (cx.s * SA_HPT + (tid >> 4)) * 4 + 2),
-                     (unsigned long long)__float_as_uint(bs0) |
-                         ((unsigned long long)__float_as_uint(bs1) << 32));
+            atomicExch(reinterpret_cast<unsigned long long *>(
+                           pml + (cx.s * SA_HPT + (tid >> 4)) * 4 + 2),
+                       (unsigned long long)__float_as_uint(bs0) |
+                           ((unsigned long long)__float_as_uint(bs1) << 32));
 #else
-          *reinterpret_cast<float2 *>(pml + (cx.s * SA_HPT + (tid >> 4)) * 4 + 2) =
-              make_float2(bs0, bs1);
+            *reinterpret_cast<float2 *>(pml + (cx.s * SA_HPT + (tid >> 4)) * 4 + 2) =
+                make_float2(bs0, bs1);
 #endif
 #if defined(SA_XFENCE) && SA_XFENCE == 3 // measurement: the storing threads' fence
+            __threadfence();
+#endif
+          }
+#if defined(SA_XFENCE) && SA_XFENCE == 1 // measurement: every thread's fence
           __threadfence();
 #endif
         }
-#if defined(SA_XFENCE) && SA_XFENCE == 1 // measurement: every thread's fence
-        __threadfence();
-#endif
       }
       if (real) {
         SA_MARK(16)
@@ -836,10 +869,25 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
       // the share's partials (every quad: the share's 32-column groups 4 b0 ..
       // 4 b1 - 1; the quads past them the share's first group, nothing polled
       // or stored), their loads in flight together; then per head the
-      // official's chain over the pairs (-> fac, the denominator)
+      // official's chain over the pairs (-> fac, the denominator).
+      // (D3) OVL: the sums were published at softmax; warp 2 (threads 64..95,
+      // beyond the <= 64 merge threads) polls them and runs the fac chain while
+      // the merge threads poll only the partials (the same single loop body:
+      // each thread group has the other predicate all true).
       int const qq = tid >> 2, act = qq < 4 * nb, gq = 4 * b0 + (act ? qq : 0),
                 r = gq >> 4, gi = gq & 15, rh = tid >> 4;
       bool const sumt = (tid & 15) == 0;
+#if SA_TAIL_COMPACT
+      bool const sumt_live = sumt && (!TC || rh < HL);
+#else
+      bool const sumt_live = sumt;
+#endif
+      bool const facw = OVL && tid >= 32 * sa_tail_fac_warp &&
+                        tid < 32 * (sa_tail_fac_warp + 1);
+      bool const sum_head = OVL ? (facw && (tid & 31) < HL) : sumt_live;
+      int const srh = OVL ? (tid & 31) : rh;
+      (void)sumt_live;
+      (void)facw;
 #ifdef I1C_SA
       // (I1C_SA + DSV41_SA_TAIL_WARM) the other splits' values loaded one split at a time into the
       // shared K-area staging, the sums held in sv; the dry pass skips the polls and staging.
@@ -853,11 +901,7 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
 #pragma unroll
         for (int s2 = 0; s2 < NS; s2++) {
           ok[s2] = !act || s2 == cx.s;
-#if SA_TAIL_COMPACT
-          oks[s2] = !(sumt && (!TC || rh < HL));
-#else
-          oks[s2] = !sumt;
-#endif
+          oks[s2] = !sum_head;
           sv[s2] = make_float4(0.f, 0.f, 1.f, 1.f);
         }
         bool all;
@@ -866,7 +910,7 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
 #pragma unroll
             for (int s2 = 0; s2 < NS; s2++) {
               if (!oks[s2]) {
-                sv[s2] = ldf4_poll(pml + (s2 * SA_HPT + rh) * 4);
+                sv[s2] = ldf4_poll(pml + (s2 * SA_HPT + srh) * 4);
               }
             }
             all = true;
@@ -906,11 +950,7 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
 #pragma unroll
         for (int s2 = 0; s2 < NS; s2++) {
           ok[s2] = !act || s2 == cx.s; // (the dry run loads once: its loop ends after the first round)
-#if SA_TAIL_COMPACT
-          oks[s2] = !(sumt && (!TC || rh < HL));
-#else
-          oks[s2] = !sumt;
-#endif
+          oks[s2] = !sum_head;
           v[s2][0] = *reinterpret_cast<float4 const *>(own);
           v[s2][1] = *reinterpret_cast<float4 const *>(own + 4);
           sv[s2] = make_float4(0.f, 0.f, 1.f, 1.f);
@@ -920,7 +960,7 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
 #pragma unroll
           for (int s2 = 0; s2 < NS; s2++) {
             if (!oks[s2]) {
-              sv[s2] = ldf4_poll(pml + (s2 * SA_HPT + rh) * 4);
+              sv[s2] = ldf4_poll(pml + (s2 * SA_HPT + srh) * 4);
             }
             if (!ok[s2]) {
               v[s2][0] = ldf4_poll(src + (size_t)s2 * PART_ROWS * D);
@@ -947,11 +987,8 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
         }
       }
 #endif
-#if SA_TAIL_COMPACT
-      if (sumt && (!TC || rh < HL)) {
-#else
-      if (sumt) {
-#endif
+      if (sum_head) {
+        float const snk_f = OVL ? cx.sink[cx.g * HL + srh] : snk;
         float m = -1.0e30f, sum = 0.f;
 #pragma unroll
         for (int s2 = 0; s2 < NS; s2++) {
@@ -963,19 +1000,19 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
             float const new_scale = expf(__fsub_rn(local2, next));
             float const local_sum = __fmaf_rn(sv[s2].z, expf(__fsub_rn(local1, local2)), sv[s2].w);
             sum = __fmaf_rn(sum, old_scale, __fmul_rn(local_sum, new_scale));
-            *reinterpret_cast<float2 *>(fac + (s2 * SA_HPT + rh) * 2) =
+            *reinterpret_cast<float2 *>(fac + (s2 * SA_HPT + srh) * 2) =
                 make_float2(old_scale, new_scale);
             m = next;
           } else {
             float const m1 = fmaxf(m, sv[s2].x), m2 = fmaxf(m1, sv[s2].y);
             float const sc0 = expf(__fsub_rn(m, m1)), sc1 = expf(__fsub_rn(m1, m2));
             sum = __fmaf_rn(__fmaf_rn(sum, sc0, sv[s2].z), sc1, sv[s2].w);
-            *reinterpret_cast<float2 *>(fac + (s2 * SA_HPT + rh) * 2) =
+            *reinterpret_cast<float2 *>(fac + (s2 * SA_HPT + srh) * 2) =
                 make_float2(sc0, sc1);
             m = m2;
           }
         }
-        rs[4 * rh + 3] = __fadd_rn(sum, expf(__fsub_rn(snk, m)));
+        rs[4 * srh + 3] = __fadd_rn(sum, expf(__fsub_rn(snk_f, m)));
       }
       __syncthreads(); // fac, the denominators
       if (real) {
@@ -2165,6 +2202,15 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #if DSV41_SA_TAIL_WARM
   constexpr bool SA_TAIL_WARM_OK = SPLIT && !WINDOW_CLUSTER && !LOCAL_SOFTMAX && !V4_TILE && !BF16K &&
                                  DRAFT_TAIL == 0 && !COMPACT_PARTIALS;
+#if DSV41_SA_TAIL_FAC_OVERLAP && SA_TAIL_COMPACT
+  // (D3) active only for the default warm split tail with the compact share, HL <= 8 and the
+  // compact merge's <= 64 threads (see sa_tail_fac_ovl_v).
+  constexpr bool SA_FAC_OVL =
+      SA_TAIL_WARM_OK && !TILE_SOFTMAX && !COMPRESSED64 && SA_TAIL_COMPACT_ON &&
+      sa_tail_fac_ovl_v<D, NS, HL, SA_TAIL_COMPACT_ON>;
+#else
+  constexpr bool SA_FAC_OVL = false;
+#endif
   auto sa_dry_tail = [&] {
     if constexpr (SA_TAIL_WARM_OK) {
       if (warm) { // a cold task runs the whole dry pass anyway
@@ -2197,10 +2243,13 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                        , SA_TAIL_COMPACT_ON
 #endif
                        , SA_PART_DIRECT
+                       , SA_FAC_OVL
                        >(cx, false, 0.f, 0.f);
       }
     }
   };
+#else
+  constexpr bool SA_FAC_OVL = false;
 #endif
 // K at list positions 0 .. W - 2 (earlier launches' rows): warp w positions
 // w, w + 8, ..; lane l columns 16 l .. 16 l + 15 (scale byte l / 2); 0 for
@@ -2868,6 +2917,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       {
         int const r = tid >> 4, b = (tid >> 3) & 1, wh = (tid >> 2) & 1;
         int const base = 64 * b + 32 * wh + 2 * qd;
+        int const sa_s = s; // this split's index (the outer s; the sum accumulator below shadows s)
         float x[8];
 #pragma unroll
         for (int k = 0; k < 4; k++) {
@@ -2995,6 +3045,15 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
         float const sum0 = b ? so : s, sum1 = b ? s : so;
         bs0 = sum0;
         bs1 = sum1;
+        if constexpr (SA_FAC_OVL) {
+          // (D3) publish this pair's block sums now, ~PV before the tail needs them: the same
+          // thread (tid & 15) == 0 of each live head that stored them in the tail, the same
+          // values (sum0/sum1 -> bs0/bs1), the same pml slot (already 0xFF-filled, data-as-flag).
+          if (real && (tid & 15) == 0 && r < HL) {
+            *reinterpret_cast<float2 *>(pml + (sa_s * SA_HPT + r) * 4 + 2) =
+                make_float2(sum0, sum1);
+          }
+        }
         float const sc0 = expf(__fsub_rn(mr, m1)),
                     sc1 = expf(__fsub_rn(m1, m2));
         sr = __fmaf_rn(__fmaf_rn(sr, sc0, sum0), sc1, sum1);
@@ -3518,6 +3577,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                        , SA_TAIL_COMPACT_ON
 #endif
                        , SA_PART_DIRECT
+                       , SA_FAC_OVL
                        >(cx, real, bs0, bs1);
       }
 #if SA_TAIL_COMPACT

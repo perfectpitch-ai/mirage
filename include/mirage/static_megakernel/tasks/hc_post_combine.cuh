@@ -264,9 +264,120 @@ __device__ __forceinline__ void hcp_cluster_sync() {
                "barrier.cluster.wait.acquire.aligned;" ::: "memory");
 }
 
+#if defined(MOE_ROWS_POLL) || (defined(DSV41_MOE_READY_SEND) && DSV41_MOE_READY_SEND) || \
+    (defined(DSV41_MOE_MEGA_FINALIZE) && DSV41_MOE_MEGA_FINALIZE)
+// (DSV41_MOE_FOLD_SEND_HCP) the folded send helper replaces the MoE sum_store task's send half; these variants
+// change its producer wait / finalize bits and are rejected where the fold is instantiated.
+#define HCP_FOLD_SEND_UNSUPPORTED 1
+#else
+#define HCP_FOLD_SEND_UNSUPPORTED 0
+#endif
+// (DSV41_MOE_FOLD_SEND_HCP) the local partial of the MoE all-reduce that sum_store's send task used to compute,
+// for this hc_post_combine thread's 8 columns c .. c + 7 of token t:
+//   s = routed rows t RK + 0 .. t RK + RK - 1 (in order), then the shared part's P slots in part order
+// (the same fp32 additions as tasks/sum_store.cuh), rounded to bf16 with the same __floats2bfloat162_rn pair
+// packing into one 16-B vector = pack_bf16x8(s0, s1), multicast into the mailbox slot g.rank at
+// SOFF + rank S_RANK + (t H + c) * 2 (the same [GPUS][T][H] bf16 slot sum_store wrote).
+// real = false is the dry stand-in pass (the row/part loads and arithmetic, one poll round, no wait and no store:
+// the warm=false first-task pass sum_store's node ran while the experts were finishing). The part slots are
+// polled with ldf4_poll (0xFF before the launch) exactly as sum_store did; with REARM their one reader re-arms them.
+template <size_t S_RANK, int H, int RK, int P>
+__device__ __forceinline__ void hcp_fold_send(G const &g,
+                                              float const *fold_part,
+                                              float const *fold_rows,
+                                              int t,
+                                              int c,
+                                              size_t soff,
+                                              bool real) {
+  static_assert(RK >= 1 && RK <= 16 && P >= 1 && P <= 16,
+                "hcp_fold_send: the routed rows / shared parts in registers");
+  float4 r0[RK], r1[RK];
+#pragma unroll
+  for (int k = 0; k < RK; k++) {
+    float const *const pr = fold_rows + ((size_t)t * RK + k) * H + c;
+    r0[k] = *reinterpret_cast<float4 const *>(pr);
+    r1[k] = *reinterpret_cast<float4 const *>(pr + 4);
+  }
+  float4 v0[P], v1[P];
+  if constexpr (P == 1) {
+    float const *const pp = fold_part + (size_t)t * H + c;
+    for (;;) {
+      v0[0] = ldf4_poll(pp);
+      v1[0] = ldf4_poll(pp + 4);
+      if ((validf4(v0[0]) && validf4(v1[0])) || !real) {
+        break;
+      }
+      poll_pause(STATIC_POLL_NS);
+    }
+  } else {
+    bool ok[P];
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      ok[p] = false;
+    }
+    bool all; // all P parts (both 4-column halves) in flight at once
+    do {
+      all = true;
+#pragma unroll
+      for (int p = 0; p < P; p++) {
+        if (!ok[p]) {
+          float const *const pp = fold_part + ((size_t)p * T + t) * H + c;
+          v0[p] = ldf4_poll(pp);
+          v1[p] = ldf4_poll(pp + 4);
+        }
+      }
+#pragma unroll
+      for (int p = 0; p < P; p++) {
+        if (!ok[p]) {
+          ok[p] = validf4(v0[p]) && validf4(v1[p]);
+        }
+        all = all && ok[p];
+      }
+      if (!all && real) {
+        poll_pause(STATIC_POLL_NS);
+      }
+    } while (!all && real);
+  }
+  float4 s0 = r0[0], s1 = r1[0];
+#pragma unroll
+  for (int k = 1; k < RK; k++) {
+    s0.x += r0[k].x;
+    s0.y += r0[k].y;
+    s0.z += r0[k].z;
+    s0.w += r0[k].w;
+    s1.x += r1[k].x;
+    s1.y += r1[k].y;
+    s1.z += r1[k].z;
+    s1.w += r1[k].w;
+  }
+#pragma unroll
+  for (int p = 0; p < P; p++) { // the shared expert's parts, in part order
+    s0.x += v0[p].x;
+    s0.y += v0[p].y;
+    s0.z += v0[p].z;
+    s0.w += v0[p].w;
+    s1.x += v1[p].x;
+    s1.y += v1[p].y;
+    s1.z += v1[p].z;
+    s1.w += v1[p].w;
+  }
+  uint4 const packed = pack_bf16x8(s0, s1);
+  if (real) {
+    push16(g, soff + (size_t)g.rank * S_RANK + ((size_t)t * H + c) * 2, packed);
+    if constexpr (REARM) { // the one reader of these shared parts (config.cuh)
+#pragma unroll
+      for (int p = 0; p < P; p++) {
+        float const *const pp = fold_part + ((size_t)p * T + t) * H + c;
+        rearm16(pp);
+        rearm16(pp + 4);
+      }
+    }
+  }
+}
+
 template <size_t SOFF, int H, int HC, int Q, bool NORM, bool CHECK_WORDS = false,
           bool FP32_MAILBOX = false, int CLUSTER_WIDTH = 0, bool LAMPORT = false,
-          bool XQ = false>
+          bool XQ = false, int FOLD_RK = 0, int FOLD_P = 0>
 __device__ HC_TASK_INLINE void
     hc_post_combine_task(G const &g,
                          float const *coef,
@@ -283,6 +394,10 @@ __device__ HC_TASK_INLINE void
                          int q,
                          int t,
                          float norm_eps,
+                         float const *fold_part, // (FOLD_RK > 0) the shared parts [P][T][H] fp32 (polled)
+                         float const *fold_rows, // (FOLD_RK > 0) the routed rows [T RK][H] fp32
+                         uint32_t const *fold_rows_cnt,
+                         uint32_t fold_rows_target,
                          bool warm STAGE_STAMP_PARAM WS_PARAM) {
   constexpr int ELEM_BYTES = FP32_MAILBOX ? 4 : 2;
   constexpr size_t S_RANK = (size_t)T * H * ELEM_BYTES;
@@ -297,6 +412,13 @@ __device__ HC_TASK_INLINE void
   static_assert(CLUSTER_WIDTH == 0 ||
                     (CLUSTER_WIDTH == 8 && (Q == 4 || Q == 5) && NORM),
                 "hc_post_combine: cluster RMSNorm requires four or five data ranks");
+  constexpr bool FOLD = FOLD_RK > 0;
+  static_assert(!FOLD || (FOLD_RK >= 1 && FOLD_RK <= 16 && FOLD_P >= 1 && FOLD_P <= 16),
+                "hc_post_combine fold: the routed rows / shared parts in registers");
+  static_assert(!FOLD || (!FP32_MAILBOX && !LAMPORT && CLUSTER_WIDTH == 0),
+                "hc_post_combine fold: fallback bf16 mailbox only");
+  static_assert(!FOLD || !HCP_FOLD_SEND_UNSUPPORTED,
+                "hc_post_combine fold: not with MOE_ROWS_POLL / DSV41_MOE_READY_SEND / DSV41_MOE_MEGA_FINALIZE");
   int const v = threadIdx.x, lane = v & 31;
   if constexpr (CLUSTER_WIDTH != 0) {
     // A different task order across ranks is a schedule error. The local
@@ -349,12 +471,28 @@ __device__ HC_TASK_INLINE void
     }
   }
 #else
+  // (DSV41_MOE_FOLD_SEND_HCP) with the rolled ea path the fold keeps R out of registers across
+  // the send half (prefetched to L1 now, loaded after the send, as I1C_HCP does for the index
+  // layers); the other branches keep the eager load.
+#if DSV41_HCP_ROLL_EA && !defined(I1C_HCP)
+  constexpr bool FOLD_LATE_R = FOLD;
+#else
+  constexpr bool FOLD_LATE_R = false;
+#endif
   uint4 ru[HC], gm = {};
   if (v < NV) {
+    if constexpr (FOLD_LATE_R) {
 #pragma unroll
-    for (int i = 0; i < HC; i++) {
-      ru[i] =
-          *reinterpret_cast<uint4 const *>(res + ((size_t)t * HC + i) * H + c);
+      for (int i = 0; i < HC; i++) {
+        asm volatile("prefetch.global.L1 [%0];" ::"l"(
+            res + ((size_t)t * HC + i) * H + c));
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < HC; i++) {
+        ru[i] =
+            *reinterpret_cast<uint4 const *>(res + ((size_t)t * HC + i) * H + c);
+      }
     }
     if constexpr (NORM) {
       gm = __ldg(reinterpret_cast<uint4 const *>(gamma + c));
@@ -368,11 +506,39 @@ __device__ HC_TASK_INLINE void
 #if HCP_LAND_ON
   __shared__ unsigned hcp_landed; // (HCP_PACK measurement) the warps that have landed
 #endif
+  // (DSV41_MOE_FOLD_SEND_HCP) the send half's dry pass: warm = false (the node's
+  // first task on the SM) runs the local partial + pack code once with no waits
+  // and no store, the stand-in pass sum_store's node ran while the experts were
+  // finishing (tasks/sum_store.cuh: warm = false). The post's own stand-in pass
+  // stays skipped (NODRY): only the folded send half is warmed here.
+  if constexpr (FOLD) {
+    if (!warm && v < NV) {
+      hcp_fold_send<S_RANK, H, FOLD_RK, FOLD_P>(g, fold_part, fold_rows, t, c, SOFF, false);
+    }
+  }
   // warm = false (this node's first task on the SM): a dry pass of the same
   // code on stand-ins, with no waits or stores, while the sums are on their way
+  // (FOLD: only the real pass here; the send half's stand-in ran above)
+  int const pass_begin = FOLD ? 1 : (warm ? 1 : -HCP_EXTRA_DRY);
 #pragma unroll 1
-  for (int pass = warm ? 1 : -HCP_EXTRA_DRY; pass < 2; pass++) {
+  for (int pass = pass_begin; pass < 2; pass++) {
   bool const real = pass == 1;
+  if constexpr (FOLD) {
+    // The routed rows are complete when the expert node's counter reaches its
+    // tasks (acquire, as sum_store's task did); then this thread sends its 8
+    // columns' bf16 partial into the mailbox slot g.rank BEFORE the mailbox
+    // poll below (send-before-poll: every task publishes its own columns
+    // without waiting on any peer).
+    if (real) {
+      if (v == 0) {
+        cnt_wait(fold_rows_cnt, fold_rows_target);
+      }
+      __syncthreads();
+    }
+    if (v < NV) {
+      hcp_fold_send<S_RANK, H, FOLD_RK, FOLD_P>(g, fold_part, fold_rows, t, c, SOFF, real);
+    }
+  }
   if (v == 0 && real) {
 #ifdef DSV41_HCP_DEBUG
     // (rebuild 2026-12-10) DIAGNOSTIC (inert unless -DDSV41_HCP_DEBUG): what the post sees at its wait.
@@ -429,6 +595,13 @@ __device__ HC_TASK_INLINE void
 #pragma unroll
     for (int i = 0; i < HC; i++) {
       ru[i] = *reinterpret_cast<uint4 const *>(res + ((size_t)t * HC + i) * H + c);
+    }
+#elif DSV41_HCP_ROLL_EA && !defined(I1C_HCP)
+    if constexpr (FOLD_LATE_R) {
+#pragma unroll
+      for (int i = 0; i < HC; i++) {
+        ru[i] = *reinterpret_cast<uint4 const *>(res + ((size_t)t * HC + i) * H + c);
+      }
     }
 #endif
     float rf[HC][8];
@@ -1207,7 +1380,14 @@ __device__ HC_TASK_INLINE void hc_post_combine_one_task(
 // hc_post_combine task (part x, token y). SEND: [GPUS][T][H] mailbox;
 // RES: the input streams; COEF: the hc_coef node.
 // PARAMS {H, HC, NORM, norm eps (fp32 bits), optional cluster width (0 or 8), optional data ranks (4 or 5)}.
-// BUF_SLOTS {R, R', [gamma, x, [ssq]]}; ssq is required only for fallback RMSNorm.
+// BUF_SLOTS {R, R', [gamma, x, [ssq[, xq[?]]]]}; ssq is required only for fallback RMSNorm.
+// (DSV41_MOE_FOLD_SEND_HCP) folded MoE send: BUF_SLOTS additionally has {RK, coef slot, coef
+// counter, coef need} after those (index FOLD_BASE); SELF::buf is the node's own mailbox exchange
+// buffer; SEND is the shared-down slots GEMM; COEF is the routed-rows expert node; RES is the coef
+// node (unused by the body: the residual is BUF_SLOTS[0]). The task waits the expert counter, computes
+// its columns' local partial in sum_store's order, multicasts the same bf16 16-B vector into its rank's
+// mailbox slot, then runs the existing mailbox poll and post (tasks/sum_store.cuh is not used for
+// this build).
 // Both mailbox formats use 16-byte publication vectors. The producer's
 // exchange slot size selects BF16 or FP32. Grid (8,T,1), block (256,1,1),
 // with x equal to the hardware CTA rank.
@@ -1242,15 +1422,38 @@ __device__ __forceinline__ void run_hc_post_combine(
   static_assert(CLUSTER_WIDTH == 0 ||
                     (CLUSTER_WIDTH == 8 && SELF::x == 8 && SELF::z == 1 && NORM),
                 "hc_post_combine: cluster mode requires a normalized (8,T,1) grid");
-  constexpr bool FP32_MAILBOX = SEND::buf >= 0 &&
+  // (DSV41_MOE_FOLD_SEND_HCP) BUF_SLOTS[base .. base + 3] = {RK, coef slot, coef counter,
+  // coef need}: the MoE sum_store's send half folded into this task. The node owns the mailbox
+  // exchange buffer (SELF::buf), its first input is the shared part's slots GEMM (SEND) and its
+  // third the routed rows' expert node (COEF), whose buffer/counter/grid are the routed rows.
+  // A non-fold hc_post_combine has exactly `base` buffer slots (the trailing -1 sentinel is
+  // not reached), so slot_or returns 0 and every existing path is unchanged.
+  constexpr int XQ = param_or0<PARAMS, 6>() != 0;
+  constexpr int FOLD_BASE = 2 + (NORM ? 3 : 0) + (XQ ? 1 : 0);
+  constexpr int FOLD_RK = slot_or<BUF_SLOTS, FOLD_BASE, 0>();
+  constexpr bool FOLD = FOLD_RK > 0;
+  constexpr int MAILBOX_SLOT = FOLD ? SELF::buf : SEND::buf;
+  constexpr bool FP32_MAILBOX = !FOLD && SEND::buf >= 0 &&
       exchange_bytes[SEND::buf < 0 ? 0 : SEND::buf] == (size_t)GPUS * T * H * 4;
   static_assert(
-      SEND::buf >= 0 && exchange_bytes[SEND::buf] == (size_t)GPUS * T * H * (FP32_MAILBOX ? 4 : 2),
+      MAILBOX_SLOT >= 0 && exchange_bytes[MAILBOX_SLOT] == (size_t)GPUS * T * H * (FP32_MAILBOX ? 4 : 2),
       "hc_post_combine: expected [GPUS][T][H] mailbox");
-  static_assert(COEF::buf >= 0 && COEF::counter >= 0 && COEF::x == T,
-                "hc_post_combine: an hc_coef node's coefficients");
+  static_assert(!FOLD || (!FP32_MAILBOX && SELF::buf >= 0),
+                "hc_post_combine fold: the node owns a bf16 mailbox exchange buffer");
+  static_assert(COEF::buf >= 0 && COEF::counter >= 0 && (FOLD || COEF::x == T),
+                "hc_post_combine: an hc_coef node's coefficients (fold: the routed rows' expert node)");
   static_assert(SELF::y == T && SELF::counter >= 0,
                 "hc_post_combine: grid (parts, T tokens), its counter");
+  constexpr int COEF_SLOT = FOLD ? slot_or<BUF_SLOTS, FOLD_BASE + 1, -1>() : COEF::buf;
+  constexpr int COEF_COUNTER = FOLD ? slot_or<BUF_SLOTS, FOLD_BASE + 2, 0>() : COEF::counter;
+  constexpr int COEF_NEED = FOLD ? slot_or<BUF_SLOTS, FOLD_BASE + 3, 0>() : COEF::x;
+  static_assert(COEF_SLOT >= 0 && COEF_COUNTER >= 0 && COEF_NEED > 0,
+                "hc_post_combine fold: the hc_coef buffer/counter/need in BUF_SLOTS");
+  static_assert(!FOLD || (SEND::buf >= 0 && SEND::y >= 1 && SEND::y <= 16 &&
+                          param_or0<SEND, 0>() == 0 && param_or0<SEND, 2>() == H),
+                "hc_post_combine fold: the first input is the shared-down slots GEMM [P][T][H] fp32");
+  static_assert(!FOLD || (COEF::x * COEF::y * COEF::z > 0 && COEF::buf >= 0 && COEF::counter >= 0),
+                "hc_post_combine fold: the third input is the routed rows' expert node");
   __nv_bfloat16 const *gamma = nullptr;
   __nv_bfloat16 *x = nullptr;
   float *ssq = nullptr;
@@ -1264,7 +1467,6 @@ __device__ __forceinline__ void run_hc_post_combine(
   }
   // (DSV41_STATIC_QUANT_IN_COMBINE) params[6] = 1: this post also writes the next kernel's x_q (HCP_WRITE_XQ);
   // its buffer is the node's 6th buffer slot. The fallback post only (one with x: NORM)
-  constexpr bool XQ = param_or0<PARAMS, 6>() != 0;
 #ifndef HCP_WRITE_XQ
   static_assert(!XQ, "hc_post_combine: x_q from the post needs -DHCP_WRITE_XQ");
 #endif
@@ -1274,18 +1476,31 @@ __device__ __forceinline__ void run_hc_post_combine(
     xq = buf_at<unsigned char>(g, slot_at<BUF_SLOTS, 5>());
   }
   // GEMM publishers describe N in parameter 2; sum_store has only N and optional RK.
-  constexpr bool GEMM_PUBLISH = param_or0<SEND, 2>() == H;
+  constexpr bool GEMM_PUBLISH = !FOLD && param_or0<SEND, 2>() == H;
 #if defined(DSV41_MOE_LAMPORT) && DSV41_MOE_LAMPORT
-  constexpr bool LAMPORT = !GEMM_PUBLISH && !FP32_MAILBOX && param_or0<SEND, 1>() > 0;
+  constexpr bool LAMPORT = !FOLD && !GEMM_PUBLISH && !FP32_MAILBOX && param_or0<SEND, 1>() > 0;
 #else
   constexpr bool LAMPORT = false;
 #endif
   // The Lamport reader resets its own slot independently of scratch-buffer REARM.
   static_assert(!LAMPORT || EXCHANGE_SETS >= 3,
                 "Lamport routed mailbox requires at least three exchange generations");
+  static_assert(!FOLD || !LAMPORT, "hc_post_combine fold: not with a Lamport mailbox");
   // DSV41_HC_ONE_TASK: the fallback's grid (1, T, 1) -- one task per token
   // (hc_post_combine_one_task); every other grid: the four-task code, as before.
   constexpr bool ONE_TASK = CLUSTER_WIDTH == 0 && SELF::x == 1;
+  static_assert(!FOLD || !ONE_TASK, "hc_post_combine fold: not with DSV41_HC_ONE_TASK");
+  float const *fold_part = nullptr;
+  float const *fold_rows = nullptr;
+  uint32_t const *fold_rows_cnt = nullptr;
+  uint32_t fold_rows_target = 0;
+  if constexpr (FOLD) {
+    fold_part = buf_at<float const>(g, SEND::buf);
+    fold_rows = buf_at<float const>(g, COEF::buf);
+    fold_rows_cnt = cnt_now(g) + COEF::counter;
+    fold_rows_target = (uint32_t)(COEF::x * COEF::y * COEF::z);
+  }
+  constexpr size_t SOFF = exchange_offset[MAILBOX_SLOT < 0 ? 0 : MAILBOX_SLOT];
   if constexpr (ONE_TASK) {
     hc_post_combine_one_task<exchange_offset[SEND::buf], H, HC, NORM, GEMM_PUBLISH,
                              FP32_MAILBOX, LAMPORT, XQ>(
@@ -1302,12 +1517,13 @@ __device__ __forceinline__ void run_hc_post_combine(
         tk.y,
         __int_as_float(PARAMS::v[3]));
   } else {
-  hc_post_combine_task<exchange_offset[SEND::buf], H, HC, Q, NORM,
-                       GEMM_PUBLISH, FP32_MAILBOX, CLUSTER_WIDTH, LAMPORT, XQ>(
+  hc_post_combine_task<SOFF, H, HC, Q, NORM,
+                       GEMM_PUBLISH, FP32_MAILBOX, CLUSTER_WIDTH, LAMPORT, XQ,
+                       FOLD_RK, FOLD ? SEND::y : 0>(
       g,
-      buf_at<float const>(g, COEF::buf),
-      cnt_now(g) + COEF::counter,
-      COEF::x,
+      buf_at<float const>(g, COEF_SLOT),
+      cnt_now(g) + COEF_COUNTER,
+      COEF_NEED,
       buf_at<__nv_bfloat16 const>(g, slot_at<BUF_SLOTS, 0>()),
       buf_at<__nv_bfloat16>(g, slot_at<BUF_SLOTS, 1>()),
       gamma,
@@ -1319,6 +1535,10 @@ __device__ __forceinline__ void run_hc_post_combine(
       tk.x,
       tk.y,
       __int_as_float(PARAMS::v[3]),
+      fold_part,
+      fold_rows,
+      fold_rows_cnt,
+      fold_rows_target,
       warm STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2));
 #ifdef STATIC_X_FLAG
   // H1: one flag per output partition. With re-arm, the data rank published

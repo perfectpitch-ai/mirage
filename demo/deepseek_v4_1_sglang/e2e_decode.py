@@ -27,6 +27,26 @@ import ctypes
 import sys
 import time
 
+# DSV41_EARLY_DRAFT_TRIM=1 (default off): compress the early-draft launch prep and queue: cached numpy views of the
+# pinned DraftHead/PreVerify inputs (same pinned memory, same int64 values), one combined H2D copy for the four
+# stage ints and the pre-verify hash prefix, O(1) history/keep computation (maintained contiguous-tail marker with
+# the original list/assert as the fallback), an O(ngram) hash-prefix tail reader in place of copying the whole
+# emitted list, hoisted env checks on this path, and one captured reset graph for after_tail (draft->target
+# ladder, step generation bump, reset fill, target->verify ladder). Same stream order, same kernels, same values;
+# DSV41_RESET_SIDE_DRAFT_EVENT / DSV41_RESET_SIDE_EVENT waits in _eager3_post_verify are unchanged.
+_EARLY_DRAFT_TRIM = os.environ.get("DSV41_EARLY_DRAFT_TRIM", "1") == "1"
+# DSV41_VERIFY_WAIT_HIDE=1 (default off): run the previous block's device-chain post-verify bookkeeping (draft log,
+# trace/emitted bookkeeping, history mirror, spec log, perf) inside the next block's verify GPU wait window, after
+# the verify replay launch and before the synchronize, instead of after the verify returns. Only the plain eager3
+# device-chain path without audit/diagnostic modes is eligible; all other modes keep the original ordering. The
+# accept compare reuses _eager3_post_verify's returned k instead of rescanning; the reference-prefix check is an
+# equivalent incremental tail check so a mismatch still raises with the same diagnostics before the next verify.
+_VERIFY_WAIT_HIDE = os.environ.get("DSV41_VERIFY_WAIT_HIDE", "1") == "1"
+_VWH_ACTIVE = False
+_VWH_PENDING = None
+_TRIM_EAGER3_DRAFT_RESET_ONCE = os.environ.get("DSV41_EAGER3_DRAFT_RESET_ONCE", "1") == "1"
+
+
 # Private W2 publication prototype: only the audited normal step entry owns
 # reset/replay ordering. Reject bypass modes before any CUDA import/init.
 _MOE_READY_SEND = os.environ.get("DSV41_STATIC_MOE_READY_SEND", "0") == "1"
@@ -154,6 +174,17 @@ for _name, _flag in (("DSV41_STATIC_HCP_FAST_END", "-DHCP_FAST_END=1"),):
 #                              0 turns it off). Same bytes, same validity test, same values.
 for _name, _flag in (("DSV41_STATIC_FP8_ACT_LD32", "-DFP8_ACT_LD32=1"),):
     if os.environ.get(_name, "1") != "0" and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
+        os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
+
+#   DSV41_XQ_PREWAIT_WARM  (K3) demo/deepseek_v4_1_csa2/demo.py build_graph: x_q's graph-input act_quant is marked dry
+#                          and its first task per SM runs a no-load stand-in pass before the deferred PDL wait
+#                          (tasks/act_quant.cuh ACT_XQ_PREWAIT; static_schedule.xq_prewait_dry). Default off; no nvcc flag
+#                          (the generated layer defines the macro from the node's dry flag).
+#   DSV41_STATIC_ACT_PARTS_LD32  act_quant.cuh add_parts8: q_norm/kv_post/act_quant-parts poll each K part's 8 floats
+#                          with one 32-byte relaxed vector load instead of two 16-byte loads (13-6.3 K5; default off,
+#                          0 turns it off). Same bytes, same validf4 halves, same values. Compile flag -DACT_PARTS_LD32=1.
+for _name, _flag in (("DSV41_STATIC_ACT_PARTS_LD32", "-DACT_PARTS_LD32=1"),):
+    if os.environ.get(_name, "1") not in ("", "0") and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
         os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
 
 import torch
@@ -1343,6 +1374,88 @@ for L in range(a.layers):
         # processed in this run. The draft's ring is REBUILT from it before every draft forward, so no incremental
         # seeding state can lag: the ring the drafter reads is always the last 128 real positions.
         _DHIST = []
+        # DSV41_EARLY_DRAFT_TRIM: tail-contiguity marker of _DHIST (contig = length of the contiguous run ending
+        # at last, capped at _W_TAB). Maintained by the only mutators below; lets the per-block keep/assert turn
+        # from O(len(_DHIST)) list builds into O(1) while the original expression remains the fallback.
+        _HIST_TRIM = {"contig": 0, "last": None}
+
+        def _hist_trim_scan_tail():
+            """Recompute the contiguous-tail marker after a pop (rare: steady appends strictly forward)."""
+            _hn = len(_DHIST)
+            if not _hn:
+                _HIST_TRIM["contig"], _HIST_TRIM["last"] = 0, None
+                return
+            _c = 1
+            _expect = _DHIST[-1][0] - 1
+            _lo = max(0, _hn - _W_TAB)
+            for _j in range(_hn - 2, _lo - 1, -1):
+                if _DHIST[_j][0] != _expect:
+                    break
+                _c += 1
+                _expect -= 1
+            _HIST_TRIM["contig"] = _c
+            _HIST_TRIM["last"] = _DHIST[-1][0]
+
+        def _hist_trim_appended(_prev_last, _prev_c, _p_start, _n_add):
+            """Update the marker after appending positions _p_start .. _p_start+_n_add-1."""
+            if _n_add:
+                _c = (_prev_c + _n_add) if (_prev_last is not None and _prev_last == _p_start - 1) else _n_add
+                _HIST_TRIM["contig"] = _W_TAB if _c > _W_TAB else _c
+                _HIST_TRIM["last"] = _p_start + _n_add - 1
+            else:
+                _HIST_TRIM["last"] = _prev_last
+
+        def _hist_trim_truncated():
+            if len(_DHIST) > 256:
+                del _DHIST[:len(_DHIST) - 256]
+            if _HIST_TRIM["contig"] > len(_DHIST):
+                _HIST_TRIM["contig"] = len(_DHIST)
+            if not _DHIST:
+                _HIST_TRIM["last"] = None
+
+        def _early_trim_keep_ending(_P_i):
+            """O(1) equivalent of [p for p,_ in _DHIST if p <= _P_i][-_W_TAB:] and its contiguity assert.
+            (True, len(_keep)) when the marker proves the assert passes; (False, 0) falls back to the original."""
+            if not _DHIST:
+                return True, 0
+            if _HIST_TRIM["last"] != _P_i:
+                return False, 0
+            _n = len(_DHIST)
+            _kl = _W_TAB if _n >= _W_TAB else _n
+            if _HIST_TRIM["contig"] < _kl:
+                return False, 0
+            return True, _kl
+
+        def _early_trim_keep_after(_P, _Pn):
+            """O(1) len of ([p for p,_ in _DHIST if p < _P] + range(_P, _Pn+1))[-_W_TAB:] (no assert)."""
+            if not _DHIST:
+                _before = 0
+            elif _DHIST[-1][0] < _P:
+                _before = len(_DHIST)
+            elif _DHIST[0][0] >= _P:
+                _before = 0
+            else:
+                return False, 0
+            _hl = _before + (int(_Pn) - int(_P) + 1)
+            return True, (_W_TAB if _hl > _W_TAB else _hl)
+
+        def _early_trim_keep_merged(_P, _Pn):
+            """O(1) equivalent of _head_into_post_verify's history list and contiguity assert."""
+            if not _DHIST:
+                _before, _c = 0, 0
+            elif _DHIST[-1][0] < _P:
+                _before = len(_DHIST)
+                _c = (_HIST_TRIM["contig"]
+                      if (_HIST_TRIM["last"] == _DHIST[-1][0] and _HIST_TRIM["last"] == _P - 1) else 0)
+            elif _DHIST[0][0] >= _P:
+                _before, _c = 0, 0
+            else:
+                return False, 0
+            _add = int(_Pn) - int(_P) + 1
+            _hl = _before + _add
+            _kl = _W_TAB if _hl > _W_TAB else _hl
+            _combined = (_c + _add) if _before else _add
+            return (_combined >= _kl), _kl
 
         _draft_context_file = os.environ.get("DSV41_DRAFT_CONTEXT_FILE")
         if _draft_context_file:
@@ -1353,6 +1466,12 @@ for L in range(a.layers):
             assert len(_ctx_pos) == min(128, pos), "full real prompt tail required"
             _history_device = dev if os.environ.get("DSV41_DRAFT_DEVICE_HISTORY", "0") == "1" else "cpu"
             _DHIST.extend((int(_p), _m.to(_history_device).float().clone()) for _p, _m in zip(_ctx_pos, _ctx["main_x"]))
+            if _EARLY_DRAFT_TRIM:
+                if _DHIST:
+                    _HIST_TRIM["contig"] = _W_TAB if len(_DHIST) > _W_TAB else len(_DHIST)
+                    _HIST_TRIM["last"] = _DHIST[-1][0]
+                else:
+                    _HIST_TRIM["contig"], _HIST_TRIM["last"] = 0, None
             if RANK == 0:
                 log("[draft-context] loaded actual stock main_x positions %d..%d" % (_ctx_pos[0], _ctx_pos[-1]))
 
@@ -1360,16 +1479,26 @@ for L in range(a.layers):
             # (13.ar.351) POSITION-DEDUP: the seed re-adds the warm s newest position; a duplicate shifts the
             # rebuilt 128-row window by one and every later block stays shifted (measured: 4/5, 3/5 then 0/5 x8).
             _p0i = int(_P)
+            _npop = 0
             while _DHIST and _DHIST[-1][0] >= _p0i:
                 _DHIST.pop()
-            for _i in range(_mx.shape[0]):
+                _npop += 1
+            if _EARLY_DRAFT_TRIM and _npop:
+                _hist_trim_scan_tail()
+            _hist_prev_last = _DHIST[-1][0] if _DHIST else None
+            _hist_prev_c = _HIST_TRIM["contig"] if _EARLY_DRAFT_TRIM else 0
+            _n_add = int(_mx.shape[0])
+            for _i in range(_n_add):
                 if os.environ.get("DSV41_DRAFT_DEVICE_HISTORY", "0") == "1":
                     # Keep exact BF16 values ondevice; clone so a future producer
                     # cannot mutate a retained view. Metadata positions stayhost.
                     _DHIST.append((_p0i + _i, _mx[_i].detach().clone()))
                 else:
                     _DHIST.append((_p0i + _i, _mx[_i].float().cpu()))
-            if len(_DHIST) > 256:
+            if _EARLY_DRAFT_TRIM:
+                _hist_trim_appended(_hist_prev_last, _hist_prev_c, _p0i, _n_add)
+                _hist_trim_truncated()
+            elif len(_DHIST) > 256:
                 del _DHIST[:len(_DHIST) - 256]
 
         _draft_ring_initialized = [False]
@@ -1584,9 +1713,21 @@ for L in range(a.layers):
             _draft_forward on that path still builds the embedding, the stream broadcast and the input norm
             on the host; nothing reads them there (the prep kernel writes the graph's x and R), so they are
             not built here."""
-            _hist_positions = [p for p, _ in _DHIST if p <= int(_P)]
-            _keep = _hist_positions[-_W_TAB:]
-            assert _keep == list(range(int(_P) - len(_keep) + 1, int(_P) + 1))
+            _P_i = int(_P)
+            _hist_fast = False
+            _keep_len = 0
+            if _VWH_ACTIVE and _EARLY_DRAFT["armed"]:
+                # DSV41_VERIFY_WAIT_HIDE: the previous block's history mirror runs inside this block's verify
+                # wait, after the replay launch; the armed early-draft path below returns before any history
+                # value is used (the queued draft head already got its history length from the post-verify).
+                _hist_fast = True
+            elif _EARLY_DRAFT_TRIM:
+                _hist_fast, _keep_len = _early_trim_keep_ending(_P_i)
+            if not _hist_fast:
+                _hist_positions = [p for p, _ in _DHIST if p <= _P_i]
+                _keep = _hist_positions[-_W_TAB:]
+                assert _keep == list(range(_P_i - len(_keep) + 1, _P_i + 1))
+                _keep_len = len(_keep)
             _atts, _moes = DRAFT, DRAFT_MOE
             if _draft_graph[0] is None:
                 from draft_stage_graph import DraftStageGraph
@@ -1618,14 +1759,14 @@ for L in range(a.layers):
                 _HEAD_IN_POST["armed"] = False
                 if os.environ.get("DSV41_SPEC_HEAD_IN_POSTVERIFY_CHECK", "0") == "1":
                     _pin = _hk.pin.tolist()
-                    assert _pin == [int(_P), int(_toks[0]), len(_DEV_INPUT["prefix"]), len(_keep)], (
+                    assert _pin == [int(_P), int(_toks[0]), len(_DEV_INPUT["prefix"]), _keep_len], (
                         "head in post-verify: the block's head numbers differ", _pin, (int(_P), int(_toks[0]),
-                        len(_DEV_INPUT["prefix"]), len(_keep)))
+                        len(_DEV_INPUT["prefix"]), _keep_len))
                     _pp = _hk.pre.pin_prefix[_hk.pre.prefix.numel() - len(_DEV_INPUT["prefix"]):].tolist()
                     assert _pp == [int(v) for v in _DEV_INPUT["prefix"]], "head in post-verify: the hash prefix differs"
                 _head = None
             else:
-                _hk.set_host(int(_P), int(_toks[0]), _DEV_INPUT["prefix"], len(_keep))
+                _hk.set_host(int(_P), int(_toks[0]), _DEV_INPUT["prefix"], _keep_len)
                 _head = _hk.launch
             _tail = _device_chain_prepare(int(_P) + 1)
             # DSV41_SPEC_EAGER_GRAPHS=3: in the steady state the next step's bump and reset go on the stream
@@ -1638,7 +1779,7 @@ for L in range(a.layers):
                 from draft_small_grid import compare_with_six
                 _SMALL_GRID_REF[0] = True
                 compare_with_six(_atts, _moes, DRAFT6, DRAFT_MOE6, _draft_graph[0].x, _draft_graph[0].R, _P, _W_TAB, T, dev,
-                                 _draft_reset, log, len(_keep), globals().get("_MW1"), globals().get("_MW2"), int(_toks[0]))
+                                 _draft_reset, log, _keep_len, globals().get("_MW1"), globals().get("_MW2"), int(_toks[0]))
             if _SPEC_GRAPH_NODES and not globals().get("_GRAPH_NODES_LOGGED"):
                 # DSV41_SPEC_GRAPH_NODES=1: once, the number of nodes a capture of the pre-verify work alone holds
                 # on the default path and on this run's path (preverify_fused.graph_nodes_of)
@@ -3478,6 +3619,18 @@ def _reset_side_enabled():
     its completion and runs the draft reset fill -> ch1 rendezvous -> target module reset fill; the main
     stream waits that side stream's event before the post-verify graph so the fill runs in the
     verify->post host gap, not against the post-verify projection.  The Engram KV fill stays after ch2."""
+    if _EARLY_DRAFT_TRIM:
+        _cache = globals().setdefault("_TRIM_RESET_SIDE_CACHE", {})
+        if "v" in _cache:
+            return _cache["v"]
+        _v = (os.environ.get("DSV41_RESET_SIDE_EARLY", "1") == "1"
+              and _SPEC_EARLY_DRAFT and _EAGER3["on"] and not _EAGER3["audit"]
+              and not _HEAD_IN_POST["on"]
+              and os.environ.get("DSV41_E2E_STEP_RESET", "0") == "1"
+              and os.environ.get("DSV41_FAST_RESET_FILL", "1") == "1"
+              and os.environ.get("DSV41_RESET_EXTERNAL_ENGRAM", "1") != "0")
+        _cache["v"] = _v
+        return _v
     return (os.environ.get("DSV41_RESET_SIDE_EARLY", "1") == "1"
             and _SPEC_EARLY_DRAFT and _EAGER3["on"] and not _EAGER3["audit"]
             and not _HEAD_IN_POST["on"]
@@ -3520,8 +3673,9 @@ def _eager3_draft_rendezvous():
 def _eager3_draft_reset_queued():
     """DSV41_SPEC_EAGER_GRAPHS=3: True once, after the loop queued the draft modules' reset fill and its rank
     rendezvous behind the verify graph (_eager3_post_verify)."""
-    if (_EAGER3["on"] and os.environ.get("DSV41_EAGER3_DRAFT_RESET_ONCE", "1") == "1"
-            and globals().get("_EAGER3_DRAFT_RESET_DONE")):
+    _once = (_TRIM_EAGER3_DRAFT_RESET_ONCE if _EARLY_DRAFT_TRIM
+             else os.environ.get("DSV41_EAGER3_DRAFT_RESET_ONCE", "1") == "1")
+    if (_EAGER3["on"] and _once and globals().get("_EAGER3_DRAFT_RESET_DONE")):
         globals()["_EAGER3_DRAFT_RESET_DONE"] = False
         return True
     return False
@@ -5402,6 +5556,43 @@ if _GEN_N > 0:
             the fill is one captured replay of the same launches."""
             if globals().get("_EAGER3_GEN_DONE"):
                 return                                   # already on the stream for this step
+            if (_EARLY_DRAFT_TRIM and _EAGER3["on"] and not _EAGER3["audit"] and not _BAR_STRUCT
+                    and os.environ.get("DSV41_P2P_BARRIER", "1") == "1"
+                    and bool(globals().get("_RESET_SIDE_ACTIVE"))):
+                # DSV41_EARLY_DRAFT_TRIM: after_tail's draft->target barrier, generation bump, Engram reset fill
+                # and target->verify barrier as one captured graph replay (same nodes, same channels, same order
+                # on the same stream). The first use still performs the eager reset (rendezvous included) and
+                # captures the body; steady blocks replay one graph instead of four host launches. The
+                # POST_SIDE_LATE event waits in _eager3_post_verify are untouched.
+                _gkey = "_EAGER3_RESET_GRAPH_SIDE_COMBINED"
+                _g = globals().get(_gkey)
+                if _g is None:
+                    def _trim_reset_body():
+                        _eager3_draft_rendezvous()
+                        if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
+                            STEP_GEN.add_(1)
+                        if STEP_GEN_OFF is not None:
+                            STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
+                        _EAGER3["reset_fn"](rendezvous=False, target_fill=False)
+                        _eager3_step_rendezvous()
+                    _eager3_draft_rendezvous()
+                    if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
+                        STEP_GEN.add_(1)
+                    if STEP_GEN_OFF is not None:
+                        STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
+                    _EAGER3["reset_fn"](rendezvous=True, target_fill=False)   # target fill is on the side stream
+                    torch.cuda.synchronize(dev)
+                    _g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(_g):
+                        _trim_reset_body()
+                    torch.cuda.synchronize(dev)
+                    globals()[_gkey] = _g
+                else:
+                    _g.replay()
+                globals()["_EAGER3_GEN_DONE"] = True
+                globals()["_EAGER3_RESET_DONE"] = True
+                globals()["_EAGER3_DRAFT_RDV_DONE"] = True
+                return
             if _BAR_STRUCT:
                 _side_rst = bool(globals().get("_RESET_SIDE_ACTIVE"))
                 if _side_rst:
@@ -5467,11 +5658,21 @@ if _GEN_N > 0:
             if _HEAD_IN_POST["on"]:
                 return False   # the head is already the end of the post-verify graph
             _Pn = int(_P) + int(_k)
-            _hist = [p for p, _ in _DHIST if p < _P] + list(range(_P, _Pn + 1))
-            _keep = _hist[-_W_TAB:]
-            _hk.set_host(_Pn, int(_out[_k]), _hash_prefix_list(list(_emitted) + [int(v) for v in _out[:_k + 1]]),
-                         len(_keep))
-            _hk.last_host = (_Pn, int(_out[_k]), len(_keep))
+            _keep_len = None
+            if _EARLY_DRAFT_TRIM:
+                _fast_keep, _fast_len = _early_trim_keep_after(_P, _Pn)
+                if _fast_keep:
+                    _keep_len = _fast_len
+            if _keep_len is None:
+                _hist = [p for p, _ in _DHIST if p < _P] + list(range(_P, _Pn + 1))
+                _keep = _hist[-_W_TAB:]
+                _keep_len = len(_keep)
+            if _EARLY_DRAFT_TRIM:
+                _hp = _hash_prefix_extend([int(v) for v in _out[:_k + 1]])
+            else:
+                _hp = _hash_prefix_list(list(_emitted) + [int(v) for v in _out[:_k + 1]])
+            _hk.set_host(_Pn, int(_out[_k]), _hp, _keep_len)
+            _hk.last_host = (_Pn, int(_out[_k]), _keep_len)
             _tail = _device_chain_prepare(_Pn + 1)
             _dg.run(None, None, prepared=True, tail=_tail, head=_hk.launch,
                     after_tail=_eager3_target_reset, reset_queued=_eager3_draft_reset_queued(), wait=False)
@@ -5563,12 +5764,22 @@ if _GEN_N > 0:
             _hk = globals().get("__DRAFT_HEAD")
             assert _hk is not None, "the draft head exists: the first block's draft forward ran before its verify"
             _Pn = _P + _k
-            _hist = [p for p, _ in _DHIST if p < _P] + list(range(_P, _Pn + 1))
-            _keep = _hist[-_W_TAB:]
-            assert _keep == list(range(_Pn - len(_keep) + 1, _Pn + 1)), (_P, _k, _keep[:1], _keep[-1:])
-            _hk.set_host(_Pn, int(_out[_k]), _hash_prefix_list(list(_emitted) + [int(v) for v in _out[:_k + 1]]),
-                         len(_keep))
-            _hk.last_host = (int(_Pn), int(_out[_k]), len(_keep))
+            _keep_len = None
+            if _EARLY_DRAFT_TRIM:
+                _fast_ok, _fast_len = _early_trim_keep_merged(_P, _Pn)
+                if _fast_ok:
+                    _keep_len = _fast_len
+            if _keep_len is None:
+                _hist = [p for p, _ in _DHIST if p < _P] + list(range(_P, _Pn + 1))
+                _keep = _hist[-_W_TAB:]
+                assert _keep == list(range(_Pn - len(_keep) + 1, _Pn + 1)), (_P, _k, _keep[:1], _keep[-1:])
+                _keep_len = len(_keep)
+            if _EARLY_DRAFT_TRIM:
+                _hp = _hash_prefix_extend([int(v) for v in _out[:_k + 1]])
+            else:
+                _hp = _hash_prefix_list(list(_emitted) + [int(v) for v in _out[:_k + 1]])
+            _hk.set_host(_Pn, int(_out[_k]), _hp, _keep_len)
+            _hk.last_host = (int(_Pn), int(_out[_k]), _keep_len)
             _HEAD_IN_POST["armed"] = True
             if not _HEAD_IN_POST["wrapped"]:
                 from draft_head_postverify import wrap_post_verify
@@ -5628,6 +5839,11 @@ if _GEN_N > 0:
                     # 24-byte argmax D2H copy, queued on the main stream after the side reset's completion
                     # event so the side chain starts at the verify kernels' end, not after this copy.
                     _EAGER_ARGMAX[2].copy_(_EAGER_ARGMAX[1], non_blocking=True)
+                if _VWH_ACTIVE:
+                    # DSV41_VERIFY_WAIT_HIDE: the previous block's host-only bookkeeping runs here, after the
+                    # verify replay/side-reset/argmax-copy launches and before the synchronize, hidden under
+                    # the verify GPU work (pure CPU state; no GPU tensor read).
+                    _vwh_flush_pending()
                 if _side_reset:
                     if _HOST_TRIM:
                         _ms = globals().get("_HOST_TRIM_MAIN_STREAM")
@@ -5646,6 +5862,8 @@ if _GEN_N > 0:
                         globals()["_EAGER_ARGMAX_NP"] = _a
                     return _a.tolist()
                 return [int(v) for v in _EAGER_ARGMAX[2].tolist()]   # the graph's tail filled the pinned copy
+            if _VWH_ACTIVE:
+                _vwh_flush_pending()
             # (fix 13.ar.288) DO NOT set _GEN_PENDING: step() then runs positions.add_(1) (the gen loop's own
             # advance), and the rows would be verified at p+1 -- the measured symptom was the row 0 of a block
             # reading an even position (no ckv fire, an empty group row, the state slots parity-flipped).
@@ -6004,6 +6222,34 @@ if _GEN_N > 0:
                 _prefix = list(ids[-_k:]) + _prefix
             return _prefix
 
+        def _hash_prefix_extend(_extra):
+            """DSV41_EARLY_DRAFT_TRIM: exact equivalent of _hash_prefix_list(list(_emitted) + _extra) without
+            copying the whole growing emitted list -- reads only the last _tail_n tokens (the suffix before
+            _extra's last element), then the same dec_tok / ids fallback when the history is shorter."""
+            assert _spec_eg is not None and _spec_eg_oracle is None
+            assert os.environ.get("DSV41_SPEC_ENGRAM_TAIL", "1") == "1"
+            _tail_n = _spec_eg.layout.max_ngram_size - 1
+            _n_em = len(_emitted)
+            _n_ex = len(_extra)
+            _total = _n_em + _n_ex
+            _lim = _total - 1
+            _take = _tail_n if _tail_n < _lim else (_lim if _lim > 0 else 0)
+            _prefix = []
+            if _take:
+                _start = _lim - _take
+                if _start < _n_em:
+                    _prefix.extend(_emitted[_start:min(_n_em, _lim)])
+                _lo = max(_start, _n_em)
+                if _lo < _lim:
+                    _prefix.extend(_extra[_lo - _n_em:_lim - _n_em])
+            _k = _tail_n - len(_prefix)
+            if _k:
+                _prefix = [int(dec_tok)] + _prefix
+                _k -= 1
+            if _k:
+                _prefix = list(ids[-_k:]) + _prefix
+            return _prefix
+
         def _get_device_chain(prep):
             _c = globals().get("_DEV_CHAIN_OBJ")
             if _c is not None:
@@ -6080,6 +6326,20 @@ if _GEN_N > 0:
 
         def _dev_hist_mirror(_P, _n):
             """Host list of processed positions; the rows live in the graph's ring."""
+            if _EARLY_DRAFT_TRIM:
+                _npop = 0
+                while _DHIST and _DHIST[-1][0] >= _P:
+                    _DHIST.pop()
+                    _npop += 1
+                if _npop:
+                    _hist_trim_scan_tail()
+                _prev_last = _DHIST[-1][0] if _DHIST else None
+                _prev_c = _HIST_TRIM["contig"]
+                for _i in range(_n):
+                    _DHIST.append((_P + _i, None))
+                _hist_trim_appended(_prev_last, _prev_c, int(_P), int(_n))
+                _hist_trim_truncated()
+                return
             while _DHIST and _DHIST[-1][0] >= _P:
                 _DHIST.pop()
             for _i in range(_n):
@@ -6341,6 +6601,100 @@ if _GEN_N > 0:
             log("[head-in-postverify] requested (DSV41_SPEC_HEAD_IN_POSTVERIFY=1): %s"
                 % ("on" if _HEAD_IN_POST["on"] else "ignored: this configuration does not run the eager graphs at "
                    "level 3 with the draft head graph"))
+        if _VERIFY_WAIT_HIDE:
+            # DSV41_VERIFY_WAIT_HIDE: eligible only on the plain steady eager3 device-chain path. Audit and
+            # diagnostic modes keep the original ordering (the flag is inactive there). Trace/topk defaults to
+            # deferred only for this active path unless set explicitly.
+            _vwh_defer_trace = os.environ.get("DSV41_SPEC_DEFER_TRACE_IO", "1") == "1"
+            _vwh_defer_topk = os.environ.get("DSV41_SPEC_DEFER_TOPK", "1") == "1"
+            _VWH_ACTIVE = bool(
+                _EAGER3["on"] and not _EAGER3["audit"] and _DEV_CHAIN and _POST_SIDE_LATE
+                and _SPEC_EARLY_DRAFT and not _HEAD_IN_POST["on"] and _VERIFY_TAIL_SPLIT
+                and not _VEVENTS and not _GRAPH_ARGMAX_REQUESTED
+                and _stock_teacher_blocks is None and not _STAMP_BLOCKS
+                and _vwh_defer_trace and _vwh_defer_topk
+                and os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") != "1"
+                and not os.environ.get("DSV41_SPEC_LOGIT_AUDIT")
+                and not os.environ.get("DSV41_E2E_DUMPS")
+                and not os.environ.get("DSV41_E2E_DLDUMP")
+                and not os.environ.get("DSV41_E2E_SENT")
+                and not os.environ.get("DSV41_E2E_DRAFT_FULLSYNC")
+                and not os.environ.get("DSV41_SPEC_DRAFT_RANK")
+                and not os.environ.get("DSV41_SPEC_ARGMAX_AUDIT")
+                and float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0")) == 0
+                and os.environ.get("DSV41_SPEC_SERIAL_ONLY", "0") != "1")
+            if _VWH_ACTIVE:
+                _defer_trace_io = True
+                if RANK == 0:
+                    log("[verify-wait-hide] on: previous-block device-chain bookkeeping runs inside the verify "
+                        "GPU wait window (after replay launch, before synchronize); trace/topk deferred")
+
+        def _vwh_flush_pending():
+            """DSV41_VERIFY_WAIT_HIDE: execute the pending block's deferred device-chain bookkeeping.
+            Pure host state (CPU lists, logs, history mirror, trace record); never reads a GPU tensor.
+            Called inside _block_launch after the verify replay launch and before synchronize, and at loop
+            exit/finally for a last block whose wait window never came."""
+            _pd = globals().get("_VWH_PENDING")
+            if _pd is None:
+                return
+            globals()["_VWH_PENDING"] = None
+            _s, _P, _k = _pd["s"], _pd["P"], _pd["k"]
+            _draft, _out, _bonus = _pd["draft"], _pd["out"], _pd["bonus"]
+            _anchor = _pd["anchor"]
+            _t0, _t1 = _pd["t0"], _pd["t1"]
+            if RANK == 0:
+                log("[draft] block %d markov drafts at %d: %s (device chain)" % (_s, _P, _draft))
+            _th0 = time.perf_counter()
+            _dev_hist_mirror(_P, _k + 1)
+            _hist_dt = time.perf_counter() - _th0
+            _t2 = _t1 + _hist_dt
+            _PERF.append((_t1 - _t0, _t2 - _t1))
+            if RANK == 0:
+                log("[spec] block %d at pos %d: accepted %d/%d, emitted %s, next %d (launch %.1f ms, commit %.1f ms)"
+                    % (_s, _P, _k, len(_draft), _draft[:_k], _bonus, 1e3 * (_t1 - _t0), 1e3 * (_t2 - _t1)))
+            _block_trace.append(dict(block=_s, anchor_pos=_P, anchor_token=int(_anchor),
+                                     draft_tokens=list(_draft), target_predict=list(_out),
+                                     target_topk=_pd["row_topk"], correct_drafts=_k, bonus_token=_bonus,
+                                     accept_len=_k + 1))
+            if RANK == 0 and not _defer_trace_io:
+                _flush_spec_trace()
+
+        def _vwh_check_ref_tail(_s, _P, _k, _bonus, _draft, _out, _anchor, _old_len, _temp):
+            """DSV41_VERIFY_WAIT_HIDE: equivalent of the full-prefix reference check for the tokens appended
+            by this block (earlier tokens were checked in earlier blocks and initial asserts). On a mismatch
+            this appends the same current block record and raises the same RuntimeError/spec_failure_rank
+            file as the original check, before the next block's verify is launched."""
+            if _spec_ref_ids is None:
+                return
+            _em = _emitted
+            _new_len = len(_em)
+            _ref = _spec_ref_ids
+            _bad = -1
+            for _j in range(_old_len, _new_len):
+                _ai = 1 + _j
+                if _ai >= len(_ref) or _em[_j] != _ref[_ai]:
+                    _bad = _ai
+                    break
+            if _bad < 0:
+                return
+            _actual_prefix = [int(dec_tok)] + list(_em)
+            _expected_prefix = _ref[:len(_actual_prefix)]
+            _block_trace.append(dict(block=_s, anchor_pos=_P, anchor_token=int(_anchor),
+                                     draft_tokens=list(_draft), target_predict=list(_out),
+                                     target_topk=[], correct_drafts=_k, bonus_token=_bonus,
+                                     accept_len=_k + 1))
+            with open(os.path.join(a.out, "spec_failure_rank%d.json" % RANK), "w") as _failure_f:
+                json.dump(dict(rank=RANK, block=_s, actual=_actual_prefix,
+                               expected=_expected_prefix, blocks=_block_trace), _failure_f)
+            _bad_row = _bad - (len(_actual_prefix) - (_k + 1))
+            _bad_topk = None
+            if 0 <= _bad_row <= _k and _temp == 0:
+                _values, _indices = torch.topk(_GEN_LOGITS[_bad_row].float(), 8)
+                _bad_topk = list(zip(_indices.cpu().tolist(), _values.cpu().tolist()))
+            raise RuntimeError(
+                f"reference spec mismatch after block {_s} at generated offset {_bad}; "
+                f"verify_row={_bad_row}, actual={_actual_prefix[_bad:_bad+1]}, "
+                f"expected={_expected_prefix[_bad:_bad+1]}, topk={_bad_topk}")
         # (13.ar.684) rank-0-only stop-the-world cyclic GC was observed as a ~385 ms host pause
         # inside target_verify while the GPU and every other rank completed the block normally.
         # Freeze the permanent generation and disable cyclic GC before the spec loop by default;
@@ -6652,11 +7006,12 @@ if _GEN_N > 0:
                                         else _DEV_CHAIN_OBJ.pre.dt).tolist()
                                        if _DEV_CHAIN else None)
                 _eager3_launched = False
+                _vwh_k = -1
                 if _EAGER3["on"] and not _EAGER3["audit"]:
                     # DSV41_SPEC_EAGER_GRAPHS=3: the post-verify graph, the draft reset and its rendezvous
                     # now; the bookkeeping below runs under them
                     _eager3_launched = True
-                    _eager3_post_verify(_P, _out, _verified_draft, _DEV_CHAIN_ON)
+                    _vwh_k = _eager3_post_verify(_P, _out, _verified_draft, _DEV_CHAIN_ON)
                 if _STAMP_BLOCKS and _s in _STAMP_BLOCKS:
                     from mirage.mpk.static_harness import Harness as _TimingHarness
                     for _li in _STAMP_LAYERS:
@@ -6672,14 +7027,15 @@ if _GEN_N > 0:
                     # The draft ids stayed on the device; the host reads them once,
                     # together with the verify result it already waited for.
                     _draft = _verified_draft
-                    # The graph assembled the six verify rows from these draft ids on
-                    # the device; rebuild the host copy with the same rule so the
-                    # same-state serial audit, the trace and the emitted list see
-                    # the tokens that were actually verified.
-                    _bt = ([_emitted[-1]] + list(_draft) + [list(_draft)[-1]] * _NB)[:_NB]
-                    globals()["_STEP_LOGITS"] = [_DEV_CHAIN_OBJ.pre.slog[_j] for _j in range(_NB - 1)]
-                    if RANK == 0:
-                        log("[draft] block %d markov drafts at %d: %s (device chain)" % (_s, _P, _draft))
+                    if not _VWH_ACTIVE:
+                        # The graph assembled the six verify rows from these draft ids on
+                        # the device; rebuild the host copy with the same rule so the
+                        # same-state serial audit, the trace and the emitted list see
+                        # the tokens that were actually verified.
+                        _bt = ([_emitted[-1]] + list(_draft) + [list(_draft)[-1]] * _NB)[:_NB]
+                        globals()["_STEP_LOGITS"] = [_DEV_CHAIN_OBJ.pre.slog[_j] for _j in range(_NB - 1)]
+                        if RANK == 0:
+                            log("[draft] block %d markov drafts at %d: %s (device chain)" % (_s, _P, _draft))
                 if _branch_mode == -2:
                     _probe_k = 0
                     while _probe_k < len(_draft) and _out[_probe_k] == _draft[_probe_k]:
@@ -6848,14 +7204,23 @@ if _GEN_N > 0:
                     _eager3_launched = True
                     _eager3_post_verify(_P, _out, _draft, _DEV_CHAIN_ON and _branch_mode == -1)
                 _row_topk = []
-                if (os.environ.get("DSV41_SPEC_LOGIT_AUDIT") or _spec_ref_ids is not None and
-                        os.environ.get("DSV41_SPEC_DEFER_TOPK", "0") != "1"):
+                if _VWH_ACTIVE:
+                    _vwh_need_topk = bool(os.environ.get("DSV41_SPEC_LOGIT_AUDIT"))
+                else:
+                    _vwh_need_topk = bool(os.environ.get("DSV41_SPEC_LOGIT_AUDIT") or _spec_ref_ids is not None and
+                                          os.environ.get("DSV41_SPEC_DEFER_TOPK", "0") != "1")
+                if _vwh_need_topk:
                     for _r in range(_NB):
                         _values, _indices = torch.topk(_GEN_LOGITS[_r].float(), 8)
                         _row_topk.append(list(zip(_indices.cpu().tolist(), _values.cpu().tolist())))
                 _k = 0
                 _TEMP = float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0"))
-                if _TEMP > 0 and _slog_dbg is not None:
+                if _VWH_ACTIVE:
+                    # DSV41_VERIFY_WAIT_HIDE: reuse _eager3_post_verify's accept compare (same while loop)
+                    _k = _vwh_k
+                    _bonus = _out[_k]
+                    _t1 = time.perf_counter()
+                elif _TEMP > 0 and _slog_dbg is not None:
                     # (13.ar.297) THE CHAIN REJECTION SAMPLING (the reference s AcceptSampling): accept draft j with
                     # probability min(1, p_target(t_j)/p_draft(t_j)); on the first rejection, the replacement comes from
                     # the normalized residual (p_target - p_draft)+. Temperature T on both distributions.
@@ -6877,7 +7242,8 @@ if _GEN_N > 0:
                     while _k < len(_draft) and _out[_k] == _draft[_k]:
                         _k += 1
                     _bonus = _out[_k]
-                _t1 = time.perf_counter()
+                if not _VWH_ACTIVE:
+                    _t1 = time.perf_counter()
                 if os.environ.get("DSV41_E2E_DUMPS"):
                     _db = os.path.join(a.out, "spec")
                     os.makedirs(_db, exist_ok=True)
@@ -6891,7 +7257,12 @@ if _GEN_N > 0:
                             if _t2 is not None:
                                 np.save(os.path.join(_db, "b%d_L%d_%s.npy" % (_s, _L2, _nm)),
                                         _t2.view(torch.uint8).cpu().numpy())
-                if _DEV_CHAIN:
+                if _VWH_ACTIVE:
+                    # DSV41_VERIFY_WAIT_HIDE: _dev_hist_mirror and the rest of the post bookkeeping run in
+                    # the next block's verify wait; _eager3_post_verify already replayed the post graph and
+                    # set precomputed. Device-chain audit is excluded from _VWH_ACTIVE.
+                    pass
+                elif _DEV_CHAIN:
                     _chain = _get_device_chain(globals()["_VERIFY_PREP_GRAPH"])
                     # After a same-state serial audit the verify graph's tail is stale.
                     _chain.post.precomputed = _DEV_CHAIN_ON and _branch_mode == -1
@@ -6924,6 +7295,24 @@ if _GEN_N > 0:
                     _commit(_P, _k)
                     if os.environ.get("DSV41_E2E_DRAFT", "0") != "0" and "DRAFT" in globals():
                         _draft_prefix_kv(_P, list(range(_k + 1)))
+                if _VWH_ACTIVE:
+                    # DSV41_VERIFY_WAIT_HIDE: update the emitted list and check only the new reference
+                    # tail on the critical path (same failure diagnostics), then defer the rest (draft
+                    # log, history mirror, trace record, spec log, perf) to the next verify wait window.
+                    _vwh_anchor = int(_emitted[-1])
+                    _vwh_emitted_before = len(_emitted)
+                    _emitted.extend(_draft[:_k])
+                    _emitted.append(_bonus)
+                    _vwh_check_ref_tail(_s, _P, _k, _bonus, _draft, _out, _vwh_anchor,
+                                        _vwh_emitted_before, _TEMP)
+                    _p0 = _P + _k
+                    _stall_end(_s)
+                    if _decode_prof is not None:
+                        _decode_prof.end_block(_k + 1)
+                    globals()["_VWH_PENDING"] = dict(
+                        s=_s, P=_P, k=_k, bonus=_bonus, draft=_draft, out=_out, anchor=_vwh_anchor,
+                        t0=_t0, t1=_t1, row_topk=_row_topk)
+                    continue
                 _t2 = time.perf_counter()
                 _PERF.append((_t1 - _t0, _t2 - _t1))
                 if RANK == 0 and os.environ.get("DSV41_E2E_SENT"):
@@ -6968,6 +7357,8 @@ if _GEN_N > 0:
                 if _decode_prof is not None:
                     _decode_prof.end_block(_k + 1)
         finally:
+            if _VWH_ACTIVE:
+                _vwh_flush_pending()
             if _decode_prof is not None:
                 _decode_prof.finish(completed=False)
             if _stall_on:

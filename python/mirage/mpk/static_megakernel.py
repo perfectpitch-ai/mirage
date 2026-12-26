@@ -507,9 +507,12 @@ class StaticMegakernel(PersistentKernel):
                        parts_split_over_gpus=parts_split_over_gpus)
         idx = self.kn_graph.get_num_operators() - 1
         if parts_split_over_gpus:
+            _mixcols = 48 if _flag_int("HC_MIX_COMPACT48", 1) else N   # (J3) hc_coef reads 2 * NMIX = 48 columns
+            if _mixcols != N:
+                assert N == 128, "HC_MIX_COMPACT48: the sharded hc_mix GEMM is N = 128 (48 of 128 columns read)"
             exslot = self._new_buf({
                 "kind": "exchange", "node": idx, "name": "hc_mix_x",
-                "fill": lambda n, T=T, N=N: (n.grid[1] * T * N * 4, 0xFF, True)})
+                "fill": lambda n, T=T, _mixcols=_mixcols: (n.grid[1] * T * _mixcols * 4, 0xFF, True)})
             self._static_nodes[idx]["buf_slots"] = [exslot]
             self._static_nodes[idx]["shard_exch"] = exslot
         if staged_rotated:
@@ -699,12 +702,15 @@ class StaticMegakernel(PersistentKernel):
         swiglu_limit: float = None,   # x = SwiGLU of a gemm_fp8_tile's gate | up K parts, clamped at this limit (below)
         poll: bool = False,   # (11-20) x a graph tensor 0xFF before the launch, written in it (engram_rows): polled, re-armed
         ghost: bool = False,  # (DSV41_STATIC_QUANT_IN_COMBINE) no task: the kernel before's hc_post_combine writes this buffer
+        prewait_warm: bool = False,  # (K3, DSV41_XQ_PREWAIT_WARM) graph-input x_q only: dry pass + its own deferred PDL wait
     ):
         """Task (t, y) = token t, columns [y K / C, (y + 1) K / C) (default C = 1 for x a graph input, K / 2048 for a GEMM's K
         parts): DeepSeek-V4.1's act_quant of row t (per 32 columns a power-of-2 scale, e8m0), into the node's buffer
         (x_q, then its scale chunks: per 128 columns 4 scale bytes per row, the layout gemm_fp8_tile's MMA reads; every byte
         written each launch); the node's counter counts the tasks. x a graph input (read by pointer), or a GEMM's K parts
         (wo_a's output before wo_b), added in part order (polled) and rounded to bf16 first. params = [K].
+        prewait_warm (K3): a graph-input node whose first task on an SM runs a no-load stand-in pass before the deferred
+        PDL wait (dry=True, tasks/act_quant.cuh ACT_XQ_PREWAIT; static_schedule.xq_prewait_dry).
         swiglu_limit L: input = a gemm_fp8_tile's K parts [T, 2 I] of gate (columns [0, I)) and up ([I, 2 I)); x = bf16(silu(
         min(gate, L)) * clamp(up, -L, L)) with gate and up rounded to bf16 first (model.py Expert.forward, the shared expert);
         output [T, K], K >= I a multiple of 256 (the next GEMM's K), columns [I, K) zero. One task per token. params = [K, I, L's
@@ -764,6 +770,8 @@ class StaticMegakernel(PersistentKernel):
             buf_slots = [self._tensor_slot(input)]
         assert input.num_dims == 2 and output.num_dims == 2 and (output.dim(0), output.dim(1)) == (T, K)
         assert fused or K % 512 == 0   # tasks/act_quant.cuh: 16 columns per thread, 2 per 32-column group, whole warps
+        assert not prewait_warm or (p is None and not poll), \
+            "act_quant_layer: prewait_warm needs the graph-input act_quant (not fused, not polled)"
         if not fused:         # (token, column slice): slices of whole warps' 512 columns; default one per token
             grid, maps, changeable = (T, 1, 1), [(0, 1, -1), (0, 1, -1)], {1: (512, 1, None)}
         else:                 # (token, column slice): a task polls only its columns' K parts; slices of whole 128-column blocks
@@ -772,7 +780,7 @@ class StaticMegakernel(PersistentKernel):
                        changeable_grid_dims=changeable,
                        out_buffer=lambda n: (zq_bytes(T, K), -1, False), counters=1, buf_slots=buf_slots,
                        cost_inputs=[0] if fused else [],   # adds the GEMM's K parts
-                       dry=fused)   # K parts: its first task on an SM runs once dry while the parts are on their way
+                       dry=fused or prewait_warm)   # K parts: its first task on an SM runs once dry while the parts are on their way
 
     def gemm_fp8_tile_layer(
         self,
@@ -2595,15 +2603,31 @@ class StaticMegakernel(PersistentKernel):
         cluster: bool = False,
         xq: DTensor = None,   # (DSV41_STATIC_QUANT_IN_COMBINE) the NEXT kernel's x_q buffer [zq_bytes(T, H)] uint8, a graph
                               # tensor: the post also writes act_quant's x_q of its x there (its 6th buffer slot, params[6] = 1)
+        fold_part: DTensor = None,    # (DSV41_MOE_FOLD_SEND_HCP) the shared-down slots GEMM's output [T, H] fp32
+        fold_routed: DTensor = None,  # (fold) swiglu_moe_experts' routed rows [T RK, H] fp32
+        fold_rk: int = 0,             # (fold) RK (the routed rows per token)
     ):
         """Task (q, t): columns of token t: the sums over the GPUs, R', and with x the next sublayer's input (tasks of a token
         exchange their sums of squares, so they run at the same time). Its counter counts its tasks. params = [H, HC, NORM,
         norm_eps (fp32 bits)]. DSV41_HC_ONE_TASK=1 (default off; outside cluster mode): grid (1, T, 1), one task per token
-        that does the four parts' work itself (the kernel's hc_post_combine_one_task); ssq is then not read."""
+        that does the four parts' work itself (the kernel's hc_post_combine_one_task); ssq is then not read.
+        (DSV41_MOE_FOLD_SEND_HCP) fold_part / fold_routed: the MoE sum_store's send half is folded into this node (no
+        sum_store node): the node owns the mailbox exchange buffer (`sent` a fresh tensor, named by the host as before),
+        its inputs are [fold_part (SEND), coef (RES, unused: residual is BUF_SLOTS[0]), fold_routed (COEF)],
+        and BUF_SLOTS gets 4 extra ints {fold_rk, coef slot, coef counter, coef need} after the normal
+        slots for the kernel template (tasks/hc_post_combine.cuh FOLD_BASE)."""
         from .compiler import graph_nodes, producer_of
         nodes = graph_nodes(self)
         s, c = producer_of(sent, nodes), producer_of(coef, nodes)
-        if (s is None or not s.info["exchange"] or
+        fold = fold_part is not None or fold_routed is not None or fold_rk != 0
+        if fold:
+            if fold_part is None or fold_routed is None or not fold_rk:
+                raise ValueError("hc_post_combine_layer: fold needs fold_part, fold_routed and fold_rk")
+            if s is not None:
+                raise ValueError("hc_post_combine_layer: fold: sent must be a fresh mailbox tensor (this node owns the exchange buffer)")
+            if c is None or c.name != "hc_coef" or c.info["buf"] < 0 or c.info["counter"] < 0:
+                raise ValueError("hc_post_combine_layer: fold: coef from an hc_coef node")
+        elif (s is None or not s.info["exchange"] or
                 (s.name != "sum_store" and not s.info.get("publish_split_k")) or
                 c is None or c.name != "hc_coef"):
             raise ValueError("hc_post_combine_layer: sent from a mailbox producer, coef from hc_coef")
@@ -2628,14 +2652,46 @@ class StaticMegakernel(PersistentKernel):
         data_ranks = int(os.environ.get("DSV41_HCP_DATA_RANKS", "4")) if cluster else 0
         if cluster and (data_ranks not in (4, 5) or H % (data_ranks * 8) or (data_ranks == 5 and H != 5120)):
             raise ValueError(f"hc_post_combine: unsupported partition of H={H} over {data_ranks} data ranks")
+        if fold:
+            pp, pr = producer_of(fold_part, nodes), producer_of(fold_routed, nodes)
+            if (cluster or one_task or (T, GPUS, H, HC, parts) != (6, 8, 5120, 4, 4) or
+                    sent.num_dims != 2 or sent.dim(0) != GPUS * T or sent.dtype != bfloat16 or
+                    int(fold_rk) < 1 or int(fold_rk) > 16 or
+                    getattr(self, "moe_rows_poll", False) or getattr(self, "moe_ready_send", False) or
+                    getattr(self, "moe_stage_slot", False) or
+                    os.environ.get("DSV41_MOE_LAMPORT", "0") == "1" or
+                    os.environ.get("DSV41_MOE_FP32_MAILBOX", "0") == "1"):
+                raise ValueError("hc_post_combine_layer: fold: T6 TP8 H5120 HC4 four-part fallback bf16 post only, no cluster/one-task/Lamport/fp32/rows-poll/ready-send")
+            if (pp is None or pp.name != "gemm_fp8_tile" or len(pp.params) < 4 or pp.params[0] != COMBINE["slots"]
+                    or pp.info["buf"] < 0 or not (1 <= pp.grid[1] <= 16)):
+                raise ValueError("hc_post_combine_layer: fold: fold_part must be a shared-down slots gemm_fp8_tile output")
+            if pr is None or pr.name != "swiglu_moe_experts" or pr.info["buf"] < 0 or pr.info["counter"] < 0:
+                raise ValueError("hc_post_combine_layer: fold: fold_routed must be swiglu_moe_experts' routed rows")
+            if (fold_part.num_dims, fold_part.dim(0), fold_part.dim(1)) != (2, T, H) or \
+                    (fold_routed.num_dims, fold_routed.dim(0), fold_routed.dim(1)) != (2, T * int(fold_rk), H):
+                raise ValueError("hc_post_combine_layer: fold: fold_part [T, H], fold_routed [T RK, H]")
+            self._dtypes("hc_post_combine_layer", fold_part=(fold_part, float32), fold_routed=(fold_routed, float32))
+            slots += [int(fold_rk), int(c.info["buf"]), int(c.info["counter"]),
+                      int(c.grid[0] * c.grid[1] * c.grid[2])]   # tasks/hc_post_combine.cuh FOLD_BASE ..
         params = [H, HC, int(norm), float_bits(norm_eps)]
         if xq is not None:
             assert not cluster, "hc_post_combine_layer: x_q from the fallback post (HCP_WRITE_XQ: no cluster mode)"
             params = params + [0, 0, 1]   # params[6] = 1: this post also writes the next kernel's x_q
-        if (os.environ.get("DSV41_MOE_LAMPORT", "0") == "1" and s.name == "sum_store"
+        if (not fold and os.environ.get("DSV41_MOE_LAMPORT", "0") == "1" and s.name == "sum_store"
                 and len(s.params) > 1 and s.params[1] > 0 and sent.dtype == bfloat16
                 and s.info["out_buffer"](s)[1] != 0x8000):
             raise ValueError("Lamport mHC requires a send-only routed sum_store")
+        if fold:
+            # The mailbox exchange buffer belongs to this node (host_slot_args names it by the tensor name).
+            self._add_node("hc_post_combine", (parts, T, 1), block_dim,
+                           [fold_part, coef, fold_routed, output],
+                           [(1, -1, -1), (-1, -1, -1), (1, -1, -1), (-1, -1, -1)], params,
+                           counters=1, concurrent_along_axis=0 if norm else None, buf_slots=slots,
+                           dry=True,   # the send half keeps sum_store's warm=false dry pass (static_schedule.nodry)
+                           out_buffer=lambda n: (GPUS * T * H * 2, 0xFF, True), exchange=True)
+            info = self._static_nodes[self.kn_graph.get_num_operators() - 1]
+            self._bufs[info["buf"]]["name"] = self._tensor_names[sent.guid]
+            return
         cluster_params = params + [8, data_ranks] if cluster else None
         self._add_node("hc_post_combine", (8 if cluster else (1 if one_task else parts), T, 1), block_dim,
                        [sent, residual, coef, output],
@@ -2781,10 +2837,12 @@ class StaticMegakernel(PersistentKernel):
                        buf_slots=[self._tensor_slot(output), self._tensor_slot(ids)], counters=T,
                        out_buffer=lambda n: (T * parts * 8, -1, False))
 
-    def dsv41_mhc_nodes(self, a, w: dict, sent: DTensor, cluster: bool = False, shard_mix: bool = False):
+    def dsv41_mhc_nodes(self, a, w: dict, sent: DTensor, cluster: bool = False, shard_mix: bool = False,
+                        fold_part: DTensor = None, fold_routed: DTensor = None, fold_rk: int = 0):
         """The mHC nodes of a DeepSeek-V4.1 sublayer whose tensors w holds them (the sublayer's sum_store only sends): a(name) =
         the graph tensor. streams, hc_fn, hc_small, h_pre, streams_out; gamma_next and x_out when the next sublayer's input is
-        computed here. The buffer slots are then exactly the graph's."""
+        computed here. The buffer slots are then exactly the graph's. fold_part/fold_routed/fold_rk (DSV41_MOE_FOLD_SEND_HCP):
+        fold the MoE sum_store send half into hc_post_combine_layer (see there)."""
         T = w["streams"].shape[0]
         self.max_bufs = 64   # (until the slots are known, below)
         mix = self.new_tensor(dims=(T, 128), dtype=float32, name="hc_mix")
@@ -2799,7 +2857,8 @@ class StaticMegakernel(PersistentKernel):
         self.hc_post_combine_layer(sent=sent, residual=a("streams"), coef=coef, output=a("streams_out"),
                                    x=a("x_out") if norm else None, gamma=a("gamma_next") if norm else None,
                                    parts=8 if cluster and norm else int(os.environ.get("HC_PARTS", 4)),
-                                   cluster=cluster, xq=xq)
+                                   cluster=cluster, xq=xq,
+                                   fold_part=fold_part, fold_routed=fold_routed, fold_rk=fold_rk)
         self.max_bufs = len(self._bufs)
 
     def dsv41_mhc_stats_nodes(self, a, w: dict):

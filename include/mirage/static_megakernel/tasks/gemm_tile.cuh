@@ -336,17 +336,20 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
       if (exch) {
         // (TP hc_mix shard) tiles of K part `split` go to the local slots buffer (below) AND are multicast
         // into the exchange buffer [parts][T][N] fp32 (BUF_SLOTS[0]; push16 adds the launch generation set).
+        // (J3, HC_MIX_COMPACT48) the exchange buffer holds only the 2 * NMIX = 48 columns hc_coef reads: row stride
+        // 48 floats and stores past column 47 are skipped; the local slots buffer keeps its [N] stride and values.
         int const l4 = threadIdx.x & 31;
         int const col = row0 + row;
+        int const excols = HC_MIX_COMPACT48 ? 48 : N;
 #pragma unroll
         for (int t = 0; t < T; ++t) {
           float const a0 = v[t];
           float const a1 = __shfl_down_sync(0xffffffffu, a0, 1);
           float const a2 = __shfl_down_sync(0xffffffffu, a0, 2);
           float const a3 = __shfl_down_sync(0xffffffffu, a0, 3);
-          if (row >= 0 && (l4 & 3) == 0) {
+          if (row >= 0 && (l4 & 3) == 0 && (!HC_MIX_COMPACT48 || col + 3 < 48)) {
             push16_mc(mc, rv,
-                      exoff + rg_set() + ((size_t)split * T + t) * (size_t)N * 4 + (size_t)col * 4,
+                      exoff + rg_set() + ((size_t)split * T + t) * (size_t)excols * 4 + (size_t)col * 4,
                    make_uint4(__float_as_uint(a0), __float_as_uint(a1),
                               __float_as_uint(a2), __float_as_uint(a3)));
           }
@@ -473,7 +476,9 @@ __device__ __forceinline__ void run_gemm_tile(
   static_assert(!EXCH || (mode == COMBINE_SLOTS && !POLLED && !MX && SELF::counter < 0),
                 "exchange epilogue: a non-polled slots GEMM without a counter");
   static_assert(!EXCH || (EXSLOT >= 0 && GPUS > 1 &&
-                          exchange_bytes[EXSLOT < 0 ? 0 : EXSLOT] == (size_t)SELF::y * T * N * 4),
+                          exchange_bytes[EXSLOT < 0 ? 0 : EXSLOT] ==
+                              (size_t)SELF::y * T * (HC_MIX_COMPACT48 ? 48 : N) * 4 &&
+                          (!HC_MIX_COMPACT48 || N == 128)),
                 "exchange epilogue: BUF_SLOTS[0] is the [grid y][T][N] fp32 exchange buffer");
   constexpr size_t EXOFF = EXCH ? exchange_offset[EXSLOT < 0 ? 0 : EXSLOT] : 0;
   static_assert(MX_CLUSTER_MODE != 3, "staged wo_a requires an 8-CTA schedule");

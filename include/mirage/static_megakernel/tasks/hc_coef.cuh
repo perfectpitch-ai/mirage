@@ -33,6 +33,13 @@ namespace static_mk {
 #define HC_SSQ_UNROLL 2
 #endif
 
+#ifndef HC_GATHER_PIPE
+// (J3, default off) pipelined hc_mix_tp_gather: issue every round's 16-B load
+// before waiting on the first round's vector (the rounds are independent), then
+// check/copy each; same bytes, same validity check, same fence.
+#define HC_GATHER_PIPE 0
+#endif
+
 #ifndef HC_STAMP0
 #define HC_STAMP0 0
 #endif
@@ -247,23 +254,61 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
 }
 
 // (TP hc_mix shard) gather all KS K parts of token t from the exchange buffer into the local slots buffer.
+// (HC_MIX_COMPACT48, J3) the exchange buffer holds only the 2 * NMIX = 48 columns hc_coef reads (row stride 48
+// floats); the local slots buffer keeps its [MIXN] row stride, so the gather copies the 48 columns into it.
 template <int KS, int MIXN>
 __device__ __forceinline__ void hc_mix_tp_gather(G const &g, float *mix, size_t exoff, int t) {
   static_assert(GPUS > 1 && MIXN % 4 == 0 && MIXN > 0, "hc_mix_tp_gather: GPUS > 1, whole 16-B vectors");
-  constexpr int VECS = MIXN / 4;
-  constexpr size_t ROW_BYTES = (size_t)MIXN * 4;
+  constexpr int EXCOLS = HC_MIX_COMPACT48 ? 48 : MIXN;
+  static_assert(EXCOLS % 4 == 0 && EXCOLS <= MIXN, "hc_mix_tp_gather: whole 16-B exchange vectors");
+  constexpr int VECS = EXCOLS / 4;
+  constexpr size_t EX_ROW_BYTES = (size_t)EXCOLS * 4;
+  constexpr size_t MIX_ROW_BYTES = (size_t)MIXN * 4;
   unsigned char const *const ex = g.rv + exoff + rg_set();
+  unsigned char *const dst = reinterpret_cast<unsigned char *>(mix);
   int const nall = KS * VECS;
+#if HC_GATHER_PIPE
+  constexpr int MAXR = (KS * VECS + 255) / 256;
+  uint4 u[MAXR];
+  uint32_t soff[MAXR], doff[MAXR];
+  bool active[MAXR];
+#pragma unroll
+  for (int r = 0; r < MAXR; r++) {
+    int const i = threadIdx.x + r * 256;
+    active[r] = i < nall;
+    if (active[r]) {
+      int const pp = i / VECS, v = i % VECS;
+      soff[r] = (uint32_t)(((size_t)pp * T + t) * EX_ROW_BYTES + (size_t)v * 16);
+      doff[r] = (uint32_t)(((size_t)pp * T + t) * MIX_ROW_BYTES + (size_t)v * 16);
+      u[r] = ld16_poll(ex + soff[r]);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < MAXR; r++) {
+    if (active[r]) {
+      while (!valid16w(u[r])) {
+        poll_pause(STATIC_POLL_NS);
+        u[r] = ld16_poll(ex + soff[r]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < MAXR; r++) {
+    if (active[r]) *reinterpret_cast<uint4 *>(dst + doff[r]) = u[r];
+  }
+#else
   for (int i = threadIdx.x; i < nall; i += 256) {
     int const pp = i / VECS, v = i % VECS;
-    size_t const off = ((size_t)pp * T + t) * ROW_BYTES + (size_t)v * 16;
-    uint4 u = ld16_poll(ex + off);
+    size_t const soff = ((size_t)pp * T + t) * EX_ROW_BYTES + (size_t)v * 16;
+    size_t const doff = ((size_t)pp * T + t) * MIX_ROW_BYTES + (size_t)v * 16;
+    uint4 u = ld16_poll(ex + soff);
     while (!valid16w(u)) {
       poll_pause(STATIC_POLL_NS);
-      u = ld16_poll(ex + off);
+      u = ld16_poll(ex + soff);
     }
-    *reinterpret_cast<uint4 *>(reinterpret_cast<unsigned char *>(mix) + off) = u;
+    *reinterpret_cast<uint4 *>(dst + doff) = u;
   }
+#endif
   asm volatile("fence.acq_rel.gpu;" ::: "memory");
   __syncthreads();
 }
@@ -309,7 +354,9 @@ __device__ __forceinline__ void run_hc_coef(
   if constexpr (SHARD != 0) {
     constexpr int EXSLOT = slot_at<BUF_SLOTS, 5>();
     static_assert(SHARD == 1 && EXSLOT >= 0 && GPUS > 1 && MIX::y > 0 &&
-                      exchange_bytes[EXSLOT] == (size_t)MIX::y * T * MIX::v[2] * 4 && MIX::v[2] % 4 == 0,
+                      exchange_bytes[EXSLOT] ==
+                          (size_t)MIX::y * T * (HC_MIX_COMPACT48 ? 48 : MIX::v[2]) * 4 &&
+                      MIX::v[2] % 4 == 0 && (!HC_MIX_COMPACT48 || MIX::v[2] == 128),
                   "hc_coef: a sharded hc_mix needs its exchange buffer [MIX::y][T][MIX::v[2]] fp32 in buf_slots[5]");
     constexpr size_t EXOFF = exchange_offset[EXSLOT];
     hc_mix_tp_gather<MIX::y, MIX::v[2]>(g, buf_at<float>(g, MIX::buf), EXOFF, tk.x);

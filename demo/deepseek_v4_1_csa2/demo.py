@@ -84,6 +84,11 @@ ROW, CROW, IROW = D + D // 32, D // 2 + D // 16, 64 + 4          # bytes per row
 # the variants whose wo_b quantizes wo_a's output itself (no act_quant node between them; build_graph); the SWA layer keeps the
 # node (faster there)
 OA_Q_FUSED_IN = ("reuse", "reindex", "full_r2", "full_r1")
+# (K3, DSV41_XQ_PREWAIT_WARM=1; default off) x_q's graph-input act_quant is marked dry: its first task on an SM runs a
+# no-load stand-in pass before the deferred PDL wait, then the real pass after it (warm instruction cache;
+# tasks/act_quant.cuh ACT_XQ_PREWAIT, static_schedule.xq_prewait_dry). Read at graph build, so the schedule carries
+# the node's dry flag and the generated layer defines ACT_XQ_PREWAIT.
+XQ_PREWAIT_WARM = os.environ.get("DSV41_XQ_PREWAIT_WARM", "1") not in ("", "0")
 
 
 def mega_dsm_enabled() -> bool:
@@ -244,7 +249,8 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         return t[k]
     nt = lambda dims, dtype, name: mpk.new_tensor(dims=dims, dtype=dtype, name=name)
     x_q, qr_q = nt((T, HID), uint8, "x_q"), nt((T, QL), uint8, "qr_q")
-    mpk.act_quant_layer(input=a("x"), output=x_q, ghost=bool(w.pop("xq_ghost", False)))   # x -> e4m3, per 32 (popped: w becomes the kernel's tensors; xq_ghost: the kernel before's post wrote it)
+    mpk.act_quant_layer(input=a("x"), output=x_q, ghost=bool(w.pop("xq_ghost", False)),
+                        prewait_warm=XQ_PREWAIT_WARM)   # x -> e4m3, per 32 (popped: w becomes the kernel's tensors; xq_ghost: the kernel before's post wrote it)
     wq_a_part = nt((T, QL), float32, "wq_a_part")
     mpk.gemm_fp8_tile_layer(input=x_q, weight=a("wq_a_weight"), weight_scales=a("wq_a_scales"), output=wq_a_part)
     mpk.q_norm_layer(input=wq_a_part, gamma=a("q_norm_weight"), output=qr_q)                       # qr -> e4m3

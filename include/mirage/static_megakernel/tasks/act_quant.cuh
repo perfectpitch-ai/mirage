@@ -18,6 +18,18 @@
 #pragma once
 #include "../core.cuh"
 
+#ifndef ACT_XQ_PREWAIT
+// (K3, default off) x_q's graph-input act_quant: its first task on an SM (warm false) runs a no-load
+// stand-in pass before the deferred griddepcontrol.wait (instruction-cache warm), then the real pass
+// after it. static_schedule.header_code defines ACT_XQ_PREWAIT 1 when the x_q node is marked dry
+// (DSV41_XQ_PREWAIT_WARM=1 in demo/deepseek_v4_1_csa2/demo.py, act_quant_layer prewait_warm); the
+// generated loop then skips pdl_wait_cta for it and the task waits itself.
+#define ACT_XQ_PREWAIT 0
+#endif
+#if ACT_XQ_PREWAIT && !defined(STATIC_DEFER_PDL_WAIT)
+#error "ACT_XQ_PREWAIT needs STATIC_DEFER_PDL_WAIT (the deferred PDL wait)"
+#endif
+
 namespace static_mk {
 
 #ifndef DSV41_XQ_SKIP_ZERO
@@ -104,6 +116,27 @@ __device__ __forceinline__ void xq_scale_line(
   }
 }
 
+#ifndef ACT_PARTS_LD32
+// (K5, default off) add_parts8 polls each K part's 8 floats with one 32-byte relaxed vector load
+// (`ld.relaxed.gpu.global.v4.u64`, 32-byte aligned) instead of two adjacent 16-byte loads: the same
+// bytes, the same per-16-byte validf4 test and the same values (FP8_ACT_LD32's load, gemm_fp8_tile.cuh,
+// applied to add_parts8's consumers: q_norm, kv_post, act_quant parts and compressor). Enable with
+// -DACT_PARTS_LD32=1 (DSV41_STATIC_ACT_PARTS_LD32=1 in e2e_decode.py).
+#define ACT_PARTS_LD32 0
+#endif
+#if ACT_PARTS_LD32
+__device__ __forceinline__ void add_parts_ld32(float const *p, float4 &a, float4 &b) {
+  unsigned long long r0, r1, r2, r3;
+  asm volatile("ld.relaxed.gpu.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+               : "=l"(r0), "=l"(r1), "=l"(r2), "=l"(r3)
+               : "l"(p));
+  a = make_float4(__uint_as_float((uint32_t)r0), __uint_as_float((uint32_t)(r0 >> 32)),
+                  __uint_as_float((uint32_t)r1), __uint_as_float((uint32_t)(r1 >> 32)));
+  b = make_float4(__uint_as_float((uint32_t)r2), __uint_as_float((uint32_t)(r2 >> 32)),
+                  __uint_as_float((uint32_t)r3), __uint_as_float((uint32_t)(r3 >> 32)));
+}
+#endif
+
 // columns c .. c + 7 of token t's row of a gemm_fp8_tile node's output in
 // slots (fp32 [P][T][K], 0xFF before the launch: polled, all 2 P loads in
 // flight at once), its P K parts added in part order into x (not rounded).
@@ -125,6 +158,8 @@ __device__ __forceinline__ void rearm_parts8(float const *part, int t, int c) {
 template <int K, int P>
 __device__ __forceinline__ void add_parts8(
     float const *part, int t, int c, float (&x)[8], bool dry = false) {
+  static_assert(!ACT_PARTS_LD32 || K % 8 == 0,
+                "add_parts8: ACT_PARTS_LD32 polls 8-float (32-B aligned) row units");
   float4 v[P][2];
   bool ok[P];
 #pragma unroll
@@ -138,8 +173,12 @@ __device__ __forceinline__ void add_parts8(
     for (int p = 0; p < P; p++) {
       if (!ok[p]) {
         float const *src = part + ((size_t)p * T + t) * K + c;
+#if ACT_PARTS_LD32
+        add_parts_ld32(src, v[p][0], v[p][1]);
+#else
         v[p][0] = ldf4_poll(src);
         v[p][1] = ldf4_poll(src + 4);
+#endif
       }
     }
 #pragma unroll
@@ -172,19 +211,22 @@ __device__ __forceinline__ void add_parts8(
 // POLL (11-20, DSV41_EG_ROWS): x is a 0xFF-prefilled buffer written 16 B at a
 // time (engram_rows' multicast stores): each 16 B polled until written, then
 // re-armed (REARM: this task is its one reader)
-template <int K, int NC, bool POLL = false>
-__device__ __forceinline__ void act_quant_task(__nv_bfloat16 const *x,
-                                               unsigned char *out,
-                                               uint32_t *done_cnt,
-                                               int t,
-                                               int cy STAGE_STAMP_PARAM WS_PARAM) {
-  // columns [cy NC, (cy + 1) NC): thread i columns 16 i .. 16 i + 15 of each
-  // pass of 4096; 2 threads = one 32-column group, 8 threads = one 128-column
-  // block, j = the thread's place in the block. NC % 512 == 0: a warp is in a
-  // pass whole. A loop (unroll 1): this code runs cold once per SM. timing
-  // build: stamp [0] thread 0's first loads landed, [1] its stores issued
+// columns [cy NC, (cy + 1) NC): thread i columns 16 i .. 16 i + 15 of each
+// pass of 4096; 2 threads = one 32-column group, 8 threads = one 128-column
+// block, j = the thread's place in the block. NC % 512 == 0: a warp is in a
+// pass whole. A loop (unroll 1): this code runs cold once per SM. timing
+// build: stamp [0] thread 0's first loads landed, [1] its stores issued
+// real: the real pass (stores the output); false: the K3 no-load stand-in pass (no global x read, no
+// global store; a side-effecting 0/1 ns sink keeps the math for the instruction cache)
+template <int K, int NC, bool POLL>
+__device__ __forceinline__ void
+    act_quant_block_loop(__nv_bfloat16 const *x, unsigned char *out, int t, int cy,
+                         bool real STAGE_STAMP_PARAM WS_PARAM) {
   static_assert(NC % 512 == 0 && K % NC == 0,
                 "act_quant: whole warps of 128-column blocks");
+#if !ACT_XQ_PREWAIT
+  (void)real;
+#endif
   int const j = threadIdx.x & 7;
   for (int c = cy * NC + 16 * threadIdx.x; c < (cy + 1) * NC; c += 16 * 256) {
     uint4 u[2];
@@ -207,8 +249,20 @@ __device__ __forceinline__ void act_quant_task(__nv_bfloat16 const *x,
         rearm16(p + 16);
       }
     } else {
+#if ACT_XQ_PREWAIT
+      if (real) {
+        u[0] = *reinterpret_cast<uint4 const *>(x + (size_t)t * K + c);
+        u[1] = *reinterpret_cast<uint4 const *>(x + (size_t)t * K + c + 8);
+      } else {
+        // stand-in values: no global x read before griddepcontrol.wait (finite bf16 pairs, opaque to t)
+        uint32_t const z = 0x3f003f00u ^ (uint32_t)t;
+        u[0] = make_uint4(z, z, z, z);
+        u[1] = make_uint4(z, z, z, z);
+      }
+#else
       u[0] = *reinterpret_cast<uint4 const *>(x + (size_t)t * K + c);
       u[1] = *reinterpret_cast<uint4 const *>(x + (size_t)t * K + c + 8);
+#endif
     }
     float v[16];
 #pragma unroll
@@ -222,7 +276,13 @@ __device__ __forceinline__ void act_quant_task(__nv_bfloat16 const *x,
       }
     }
     if (threadIdx.x == 0 && c == cy * NC) {
+#if ACT_XQ_PREWAIT
+      if (real) {
+        STAGE_STAMP_AT(0)
+      }
+#else
       STAGE_STAMP_AT(0)
+#endif
     }
     float amax = 0.0f;
 #pragma unroll
@@ -231,6 +291,27 @@ __device__ __forceinline__ void act_quant_task(__nv_bfloat16 const *x,
     }
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1)); // the group's
     int const ex = xq_exponent(amax);
+#if ACT_XQ_PREWAIT
+    uint4 const q = make_uint4(xq_pack4(v, ex),
+                               xq_pack4(v + 4, ex),
+                               xq_pack4(v + 8, ex),
+                               xq_pack4(v + 12, ex));
+    uint32_t const s4 = xq_scale_word<8>(ex); // 8 threads = a 128-column block
+    if (real) {
+      *reinterpret_cast<uint4 *>(out + (size_t)t * K + c) = q;
+    }
+    if (j < XQ_LINES) {
+      if (real) {
+        xq_scale_line(out, K, c / 128, t, j, s4);
+      }
+    }
+    if (!real) {
+      // anti-DCE sink for the dry pass's math/shuffles: a side-effecting instruction (0/1 ns)
+      // consuming every packed word and the scale word, so ptxas keeps the dry computation
+      uint32_t const sig = (q.x ^ q.y ^ q.z ^ q.w ^ s4) & 1u;
+      asm volatile("nanosleep.u32 %0;" ::"r"(sig));
+    }
+#else
     *reinterpret_cast<uint4 *>(out + (size_t)t * K + c) =
         make_uint4(xq_pack4(v, ex),
                    xq_pack4(v + 4, ex),
@@ -240,7 +321,49 @@ __device__ __forceinline__ void act_quant_task(__nv_bfloat16 const *x,
     if (j < XQ_LINES) {
       xq_scale_line(out, K, c / 128, t, j, s4);
     }
+#endif
   }
+}
+
+// PREWAIT (K3, ACT_XQ_PREWAIT): the generated loop calls run_act_quant_prewait for the x_q node; its
+// task body runs act_quant_block_loop with real=false first (no-load stand-in, warm=false on the
+// node's first task on the SM), then pdl_wait_task() itself, then the same body with real=true.
+// One copy of the body (#pragma unroll 1): the stand-in pass warms the real pass's instructions.
+template <int K, int NC, bool POLL = false, bool PREWAIT = false>
+__device__ __forceinline__ void act_quant_task(__nv_bfloat16 const *x,
+                                               unsigned char *out,
+                                               uint32_t *done_cnt,
+                                               int t,
+                                               int cy STAGE_STAMP_PARAM WS_PARAM
+#if ACT_XQ_PREWAIT
+                                               , bool warm = true
+#endif
+) {
+  static_assert(!PREWAIT || !POLL, "act_quant_task: a prewait task is never polled");
+#if ACT_XQ_PREWAIT
+  if constexpr (PREWAIT) {
+    // K3: pass 0 = stand-in (no global x read, no stores), pass 1 = real, one copy (unroll 1)
+#pragma unroll 1
+    for (int pass = warm ? 1 : 0; pass < 2; pass++) {
+      bool const real = pass == 1;
+      if (real) {
+        // the deferred PDL wait the generated loop skipped for this prewait-safe node
+        if (threadIdx.x == 0) {
+          pdl_wait_task();
+        }
+        __syncthreads();
+      }
+      act_quant_block_loop<K, NC, POLL>(x, out, t, cy, real STAGE_STAMP_ARG(stamp)
+                                            WS_ARG(__ws));
+    }
+  } else {
+    act_quant_block_loop<K, NC, POLL>(x, out, t, cy, true STAGE_STAMP_ARG(stamp)
+                                          WS_ARG(__ws));
+  }
+#else
+  act_quant_block_loop<K, NC, POLL>(x, out, t, cy, true STAGE_STAMP_ARG(stamp)
+                                        WS_ARG(__ws));
+#endif
   if (threadIdx.x == 0) {
     STAGE_STAMP_AT(1)
   }
@@ -437,7 +560,7 @@ __device__ __forceinline__ void act_quant_swiglu_task(float const *part,
 // (y + 1) K / C); x a graph input (BUF_SLOTS {x, a graph tensor [T][K] bf16})
 // or a gemm_fp8_tile's output in slots (X::y K parts, X::v[2] = K; BUF_SLOTS
 // {}); warm: below (the dry pass; true for a
-// graph input's node, which has none). PARAMS {K}, or {K, I, L as fp32 bits}:
+// graph input's node, which has none unless ACT_XQ_PREWAIT gives it the K3 pre-PDL stand-in pass). PARAMS {K}, or {K, I, L as fp32 bits}:
 // h = SwiGLU of a gemm_fp8_tile's gate | up K parts (X::v[2] = 2 I; grid (T,
 // 1, 1); act_quant_swiglu_task)
 template <class SELF,
@@ -519,6 +642,52 @@ __device__ __forceinline__ void run_act_quant(Maps const &,
         warm STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2));
   }
   }
+}
+
+#if ACT_XQ_PREWAIT
+// K3 (generated for the x_q node only: static_schedule.xq_prewait_dry -> case calls this):
+// the graph-input act_quant whose task body runs the stand-in pass before the deferred PDL wait and
+// the real pass after it (act_quant_task<K, NC, false, true>); every later task of the node on the SM
+// just waits and runs the real pass.
+#endif
+// Always defined for the generated case: with ACT_XQ_PREWAIT off (e.g. -DSTATIC_X_FLAG, where the
+// generated pdl_wait_needed returns true and pdl_wait_cta already waited) it is the baseline task.
+template <class SELF,
+          class PARAMS,
+          class BUF_SLOTS,
+          class MAP_SLOTS,
+          class X,
+          class... REST>
+__device__ __forceinline__ void run_act_quant_prewait(Maps const &,
+                                                      G const &g,
+                                                      KernelLocals &L,
+                                                      StaticTask const &tk,
+                                                      bool warm = true) {
+  constexpr int K = PARAMS::v[0];
+  static_assert(param_or0<PARAMS, 1>() == 0 && param_or<PARAMS, 3, 0>() == 0,
+                "run_act_quant_prewait: the graph-input (not swiglu, not polled) x_q only");
+  static_assert(SELF::x == T && SELF::z == 1 && K % SELF::y == 0,
+                "act_quant: grid (T, column slices)");
+  static_assert(SELF::buf >= 0 && exchange_bytes[SELF::buf] == 0 && SELF::counter >= 0,
+                "act_quant: its output in this GPU's memory, a counter of its tasks");
+  static_assert(X::buf < 0, "run_act_quant_prewait: x is a graph input (by pointer)");
+#if ACT_XQ_PREWAIT
+  act_quant_task<K, K / SELF::y, false, true>(
+      buf_at<__nv_bfloat16 const>(g, slot_at<BUF_SLOTS, 0>()),
+      buf_at<unsigned char>(g, SELF::buf),
+      g.cnt + SELF::counter,
+      tk.x,
+      tk.y STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2),
+      warm);
+#else
+  (void)warm;
+  act_quant_task<K, K / SELF::y, false>(
+      buf_at<__nv_bfloat16 const>(g, slot_at<BUF_SLOTS, 0>()),
+      buf_at<unsigned char>(g, SELF::buf),
+      g.cnt + SELF::counter,
+      tk.x,
+      tk.y STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2));
+#endif
 }
 
 template <class SELF,
