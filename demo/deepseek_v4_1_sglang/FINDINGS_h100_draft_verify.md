@@ -1463,3 +1463,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - impl-draft-markov-pdl delivered 01_draft_stage5_markov_pdl.patch (DSV41_MARKOV_PDL=1: mk_tile_fused variant prefetches/does int8 product before griddepcontrol.wait, only logits add/argmax after; programmatic edge stage5->mk0 via tail graph hook; guards pdl/eager graphs/markov kernel3/int8/tcache).
 - opt573 (opt563c + flag, r358): logs confirm markov step0 PDL on; 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269), profile 951.41 tok/s, launch 4.58 ms vs best 954.41 / 4.56 -> slightly slower, rejected/reverted.
 - Remote tracked tree clean at e21033a; best remains opt563c (L39_HEAD_KERNEL=1 L39_HEAD_RING=4 + tmix4s): 954.41 tok/s, 4.56 ms, golden exact.
+
+### Round 69: tmix5 adaptive policy golden-exact but no measured gain
+
+- optimize-adapt-policy delivered 01_adapt_tmix5.patch (DSV41_ADAPT_POLICY=tmix5, policy id6: tmix + tmix4s row4 rules + 6 new lossless rules lowering 7 extra blocks, saved rows 115->125 vs clean oracle 131; offline model +3.2-3.8 tok/s). New features en0/en1/en4/dup5 inside fused scorer, no new args.
+- opt574: 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269; policy tmix5 active), profile 953.82 tok/s, launch 4.56 ms.
+- opt574b repeat: golden-exact, profile 953.31 tok/s, launch 4.57 ms. vs opt563c tmix4s 954.41 / 4.56 (and repeat 953.86 / 4.57) -> no confirmed gain; extra in-kernel features/rule overhead appears to offset the saved rows in the 24-block profile. Rejected/reverted; keep tmix4s.
+- Remote tracked tree clean at a936d84; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
