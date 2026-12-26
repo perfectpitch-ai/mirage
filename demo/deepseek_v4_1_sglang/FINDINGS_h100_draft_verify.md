@@ -1495,3 +1495,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - port-micro-wins delivered 01_sa_idle_rows_exit.patch (fixed builder integration for DSV41_SA_IDLE_EXIT=1 idle-row exit) and 02_w13_scale_half.patch (DSV41_W13_SCALE_HALF=1 W13 scale chunks packed as 256-B halves).
 - opt578 (opt563c + both flags, fresh r367): compiled/loaded/ran 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269), profile 952.08 tok/s, launch 4.56 ms vs best 954.41 / 4.56 -> no confirmed gain; reverted.
 - Remote tracked tree clean at 7641827; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
+
+### Round 74: draft Markov-bias scaling knob hurts acceptance
+
+- tune-draft-accept delivered 01_draft_scale_knob.patch (DSV41_DRAFT_MARKOV_SCALE alpha / DSV41_DRAFT_LOGIT_SCALE beta in mk_tile_fused_bf16_i8: s = v*alpha + lg*beta; default 1/1 bit-identical; alpha==beta is argmax no-op).
+- opt579 (alpha=2.0 beta=1): 80 blocks emitted 301 tokens = exact golden prefix (target stream invariant), but accepted sum dropped 269->216, profile 738.37 tok/s -> worse.
+- opt580 (alpha=0.5 beta=1): emitted 323 tokens (exact golden prefix), accepted 238, profile 891.52 tok/s -> worse. alpha=1 is the calibrated optimum; rejected/reverted.
+- Remote tracked tree clean at 6e84a21; best remains opt563c: 954.41 tok/s, 4.56 ms, golden exact.
