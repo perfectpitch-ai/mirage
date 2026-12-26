@@ -58,7 +58,7 @@ from typing import Dict, List, Optional
 # one task per SM, so its stand-in is a whole extra pass; engram_gate is L0's only dry node.
 # NODRY= (explicitly empty) restores the pass for every name.
 NO_DRY_TASKS = frozenset(t for t in os.environ.get('NODRY',
-                                                  'act_quant,hc_post_combine,indexer_topk,engram_gate').split(',') if t)
+                                                  'act_quant,hc_post_combine,indexer_topk').split(',') if t)
 
 
 # ---------------- schedule file ----------------

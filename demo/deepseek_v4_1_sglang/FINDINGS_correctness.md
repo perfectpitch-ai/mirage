@@ -30566,3 +30566,33 @@ p90 -7.3..-11.5 us; both runs positive on all metrics. Strict80 countdown 5 -> 4
   (reference check bypassed): 1027.38 tok/s, block 4.17706 ms, verify 3.71142 ms,
   p90 4.21877 ms, accepted 427/650 — slower than ar705 (+0.545 ms block, +0.535 ms
   verify), so rejected even without bit-exactness; all experimental edits reverted.
+
+### 13.ar.707 Neutral combo promoted: drop engram_gate from NODRY + SWIGLU_W2_TAIL_SLOTS 5 -> 4, B-only 1168.36/1168.84 tok/s (two B); correctness 560/424/130
+
+**What was measured.** Two previously neutral/mixed items combined:
+- `python/mirage/mpk/static_schedule.py`: default `NO_DRY_TASKS` no longer includes `engram_gate`, so at T=6 the
+  Engram gate runs its dry pass on its free-SM placement (env NODRY without engram_gate). Individual B-only runs
+  were mixed: 1168.43 tok/s (block 3.62333 ms, verify 3.16838 ms, p90 3.66776 ms) and 1166.91 tok/s (block
+  3.62428 ms, verify 3.16281 ms, p90 3.67634 ms) vs ar706 1167.94 / 3.62683 / 3.17265 / 3.66931.
+- `include/mirage/static_megakernel/tasks/swiglu_moe_experts.cuh`: `SWIGLU_W2_TAIL_SLOTS` default 5 -> 4
+  (`-DSWIGLU_W2_TAIL_SLOTS=4`, COARSE=4 / TILES=1). Earlier standalone test on the ar704 base was mixed/slightly
+  negative: 1163.21 tok/s, block 3.63870 ms, verify 3.19217 ms, p90 3.68073 ms vs 1163.91 / 3.64141 / 3.19262
+  / 3.67815.
+
+**Correctness.** Both combined timing runs passed full gate: 560 IDs, serial prefix equal, 130 blocks, 424/650
+accepted (`e2e40_fmlalink_p06l8ts4.VcamIj` B1, `e2e40_fmlalink_4_1844ek.9v6wo4` B2).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar706 default | 1167.9355 | 3.626826 ms | 3.172652 ms | 3.669306 ms |
+| combo B1 | 1168.8449 | 3.620277 ms | 3.166974 ms | 3.654605 ms |
+| combo B2 | 1168.3639 | 3.620845 ms | 3.170387 ms | 3.668090 ms |
+
+Both runs positive on tok/s (+0.90 / +0.43), block (-6.6 / -6.0 us), verify (-5.7 / -2.3 us) and p90 (-14.7 /
+-1.2 us): mean +0.66 tok/s (+0.06%), block -6.3 us, verify -4.0 us. The combo is promoted as a bundle; the two
+individual contributions were neutral/mixed in their own runs, so per-item attribution is not claimed. Strict80
+countdown 4 -> 3 (not due).
+
+**Pending negatives/neutral since 13.ar.706:** engram_gate NODRY individual two-B mixed (numbers above), kept only
+as part of this combo; W2_TAIL_SLOTS=4 standalone mixed (numbers above), kept only as part of this combo.
