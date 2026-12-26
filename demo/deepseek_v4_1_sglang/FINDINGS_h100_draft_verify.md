@@ -1424,3 +1424,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt563b (DSV41_L39_HEAD_RING=4, plan=head_first, issuer_free=1, same r358): golden-exact; profile **953.86** tok/s, launch 4.57 ms.
 - opt563c repeat: golden-exact; profile **954.41** tok/s, launch **4.56 ms** -> confirmed NEW BEST (+4.0..+4.6 tok/s vs opt544b/545 949.35-949.84 / 4.58-4.59). Gain comes from the split head kernel + head_first prefill + shared plain MoE module, not the extra ring stage.
 - Committed head split patch (default-off `DSV41_L39_HEAD_KERNEL=1`, best env also `DSV41_L39_HEAD_RING=4`; launch_opt563c.sh). Best remains far from 1000 (~46 tok/s gap).
+
+### Round 63: head-split plan/ring arms: head_first+ring4 confirmed best (954.4 tok/s)
+
+- opt564 (opt563b stack, DSV41_L39_HEAD_PLAN=rr): golden-exact, profile 950.54 tok/s, launch 4.57 ms -> slower than head_first (953.86-954.41); keep plan=head_first.
+- Attempted a slot-parity issuer ownership fix for odd SMAX in gemm_fp8_tile.cuh (`(SMAX%2==0)?(s&1):(st&1)`), plus env DSV41_L39_HEAD_ODD_FREE=1 to allow FP8_ISSUER_FREE=1 at head ring=5.
+- opt565 (L39_HEAD_KERNEL=1 L39_HEAD_RING=5 L39_HEAD_ODD_FREE=1, fresh r359, issuer_free=1): 80 blocks golden-exact (354 tokens md5 3b6bf73e..., acc 269), no deadlock (slot-parity fix works), but profile 944.06 tok/s, launch 4.58 ms -> slower than ring4 head_first (954.41 / 4.56 ms): with odd SMAX the slot-parity split gives one issuer pair 3 slots and the other 2, unbalancing the MMA issue. Reverted the temp header/Python edits; clean HEAD remains 67e5f92.
+- Best remains opt563c: L39_HEAD_KERNEL=1 + L39_HEAD_RING=4 (plan=head_first) on opt544b/545 tmix4s stack, profile 954.4 tok/s, launch 4.56 ms, 354 emitted tokens md5 3b6bf73e..., acc 269.
