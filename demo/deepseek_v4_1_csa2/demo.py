@@ -982,6 +982,7 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     if os.environ.get("DSV41_STATIC_INDEXER_ONE_WAVE", "0") == "1":
         score = next((n.graph_idx for n in nodes if n.name == "indexer_score"), None)
         if score is not None:
+            by_idx = {n.graph_idx: n for n in nodes}
             waiting = [sm for sm in range(sms) if len(lists[sm]) == 1 and lists[sm][0][0] == sa]
             second = []
             for sm, lst in enumerate(lists):
@@ -993,6 +994,61 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
             moved = [lists[sm].pop(k) for sm, k in second]
             for sm, tk in zip(waiting, moved):
                 lists[sm].insert(0, tk)
+            # C1 (audit 09-1 / 18-1): finish the indexer one-wave schedule. Only the order of
+            # tasks on the SMs' lists changes: the same tasks, grid positions, inputs, params and arithmetic.
+            # (a) indexer_q: it sat behind the compressor/ckv_post prefix on its SM; put it at the front of a
+            #     sparse-only SM whose sparse_attn task is a compressed split (grid z > 1, task z > 0: it waits
+            #     for indexer_topk, which waits for every score chunk, which waits for this q). Such a CTA has
+            #     no useful work before top-k, so the delay is free; window splits (z == 0) run from t = 0 and
+            #     are not used while a compressed split SM is free. Prefer a split of the same token.
+            # (b) indexer_score: move each score task ahead of every task before it on its SM whose node is not
+            #     an ancestor of indexer_score in the graph (wq_b, wkv/kv_proj, kv_post, ckv_post, another
+            #     token's indexer_q/index_k_post ...), keeping its true ancestors before it (act_quant -> wq_a
+            #     -> q_norm -> iwq_b -> indexer_q, wp's gemm_tile, and on full layers cmp_part's gemm_tile ->
+            #     compressor -> wk's gemm_tile -> index_k_post). The moved non-ancestors follow the score task in
+            #     their relative order; score tasks keep theirs. compile_plan's check_deadlock_free validates
+            #     every resulting list (and the ancestors kept before each score task keep every dep edge).
+            iq = next((n.graph_idx for n in nodes if n.name == "indexer_q"), None)
+            sa_grid = by_idx[sa].grid if sa in by_idx else None
+            if iq is not None and sa_grid is not None and sa_grid[2] > 1:
+                split_of = lambda tk: tk[1][2] if len(tk[1]) > 2 else 0
+                iq_tasks = sorted((tk for lst in lists for tk in lst if tk[0] == iq),
+                                  key=lambda tk: (tk[1][0], tk[1][1], tk[1][2]))
+                free = [sm for sm in range(sms) if len(lists[sm]) == 1 and lists[sm][0][0] == sa
+                        and split_of(lists[sm][0]) > 0]   # compressed, topk-gated splits only
+                used = set()
+                for tk in iq_tasks:
+                    tok = tk[1][0]
+                    pick = next((sm for sm in free if sm not in used and lists[sm][0][1][0] == tok), None)
+                    if pick is None:
+                        pick = next((sm for sm in free if sm not in used), None)
+                    if pick is None:
+                        break
+                    used.add(pick)
+                    src = next((sm for sm in range(sms) if tk in lists[sm]), None)
+                    if src is not None:
+                        lists[src].remove(tk)
+                    lists[pick].insert(0, tk)
+            if score in by_idx:
+                prod = {t.guid: n.graph_idx for n in nodes for t in n.outputs}
+                anc, stack = set(), [prod[t.guid] for t in by_idx[score].inputs if t.guid in prod]
+                while stack:
+                    g = stack.pop()
+                    if g in anc or g == score:
+                        continue
+                    anc.add(g)
+                    stack.extend(prod[t.guid] for t in by_idx[g].inputs if t.guid in prod)
+                for sm, lst in enumerate(lists):
+                    if not any(tk[0] == score for tk in lst):
+                        continue
+                    cur = list(lst)
+                    for tk in [t for t in lst if t[0] == score]:
+                        k = cur.index(tk)
+                        before = cur[:k]
+                        keep = [t for t in before if t[0] in anc or t[0] == score]
+                        move = [t for t in before if t[0] not in anc and t[0] != score]
+                        cur = keep + [tk] + move + cur[k + 1:]
+                    lists[sm] = cur
     # parts_split_over_gpus nodes: each GPU's lists keep only its owned grid-y positions.
     split_nodes = {n.graph_idx for n in nodes if n.info.get("parts_split_over_gpus")}
     lists_gpu = [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]

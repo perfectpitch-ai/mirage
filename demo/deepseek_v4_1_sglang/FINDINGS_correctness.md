@@ -30631,3 +30631,25 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 
 **Pending negatives/neutral since 13.ar.708 (reverted):**
 - `SWIGLU_W2_TAIL_TILES=2` with paired bulk W2: full gate 560/424/130 passed; B-only 1169.22 tok/s, block 3.62587 ms, verify 3.17133 ms, p90 3.66189 ms vs ar708 default 1170.37 / 3.61851 / 3.16375 / 3.66340: negative (-1.15 tok/s, block +7.4 us, verify +7.6 us, p90 -1.5 us); default remains TAIL_TILES=1.
+
+### 13.ar.710 index-layer C1 score/q hoist scheduling, B-only 1181.10 tok/s; strict80 80/80
+
+**What was measured.** `demo/deepseek_v4_1_csa2/demo.py` hand_plan, inside the existing default-on `DSV41_STATIC_INDEXER_ONE_WAVE` block, adds two placement-only changes for the 8 index layers:
+- `indexer_q` (6 tasks) moved to qpos 0 of sparse-only SMs whose sole `sparse_attn` task is a compressed split (`sa_grid[2] > 1`, z > 0), preferring same token then any compressed split; window splits (z == 0) never used. Only the 6 `indexer_q` tasks change SM; task multiset unchanged.
+- `indexer_score`: computed transitive node-ancestor closure from graph deps; each SM's score task is placed after all earlier ancestor-node tasks/scores, and earlier non-ancestor tasks (`wq_b`, `wkv/kv_proj`, `kv_post`, `ckv_post`, other-token `iq`/`index_k_post`) are moved immediately after it in relative order. Blocked score-task events: full_r2 55/62 -> 5/5, L20 51/62 -> 5/5, reindex 43/51 -> 0/0 (10/114 tasks remain after conservative same-token ancestor `index_k_post`). Only list/order changes; no kernel, params, grids, buffers or arithmetic touched.
+
+**Structural validation (CPU-only).** A CPU-only harness reproduced ar706 serving hand_plan/compile_plan byte-identically for L2/L20/L24 all 8 ranks before the edit and verified reuse L3 stays byte-identical after. All 8 index layers x 8 ranks passed `compile_plan` + `static_schedule.check_deadlock_free`; assertions verified every earlier same-SM task is a node ancestor and all same-SM direct deps precede consumers; `indexer_q` all at qpos 0 on compressed-split sparse-only SMs; generated `layer.cu` for L2/L20/L24 differs only in `static_tasks_gpu*`/`static_list_begin_gpu*` tables; CPU nvcc compiles all three.
+
+**Correctness.** Full gate `e2e40_fmlalink_kw9s1bya.6DlNg1` (`c1_index_hoist_corr`) rc=0: 560 IDs, serial prefix equal, 130 blocks, 424/650 accepted. Timing run `e2e40_fmlalink_vv4c18p8.weed6c` passed same gate. Strict80 `e2e40_fmlalink_uxveq683.FlJm7i` (`c1_index_hoist_strict80`) rc=0: **80/80 all-rank blocks pass** (5th positive since ar705; countdown reset to 5).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar709 default (B1) | 1179.4208 | 3.590449 ms | 3.139718 ms | 3.624286 ms |
+| C1 index hoist | 1181.0967 | 3.584305 ms | 3.133921 ms | 3.622151 ms |
+
++1.68 tok/s (+0.14%), block -6.1 us, verify -5.8 us, p90 -2.1 us; all reported metrics positive. Patch saved `/home/saboxu/runs/patches/indexer_score_hoist_ar709.patch`.
+
+**Pending negatives/neutral since 13.ar.709 (all reverted/off):**
+- WOA producer quantization, true enablement (`DSV41_WOA_PRODUCER_QUANT=1` + `-DWOA_PRODUCER_QUANT=1` ran in the dedicated timing build): full gate 560/424/130 passed; B-only 1143.11 tok/s, block 3.70085 ms, verify 3.25324 ms, p90 3.74487 ms vs ar709 1179.42 / 3.59045 / 3.13972 / 3.62429: negative (-36.3 tok/s, block +110.4 us, verify +113.5 us, p90 +120.6 us); kept off (code unchanged). A macro-only earlier run (runtime env missing, producer path inactive) measured 1180.81/3.58460/3.13624/3.61944, i.e. plain B-only noise, not producer-quant.
+- M1 separate-cache-line completion counters (`MOE_CNT_SHARDS=4` default on: expert->sum_store 148 releases split across 4 distinct 128-B lines, hc_post->Engram/head 24 releases across 4 lines; config/runtime/swiglu/sum_store/hc_post/engram/gemm_tile/static_schedule changes): full gate 560/424/130 passed; B-only 1171.86 tok/s, block 3.61446 ms, verify 3.16125 ms, p90 3.65213 ms vs ar709 default 1179.42 / 3.59045 / 3.13972 / 3.62429: negative (-7.56 tok/s, block +24.0 us, verify +21.5 us, p90 +27.8 us); reverted to clean 16424b9. Patch saved `/home/saboxu/runs/patches/moe_cnt_shards_ar709.patch`.
