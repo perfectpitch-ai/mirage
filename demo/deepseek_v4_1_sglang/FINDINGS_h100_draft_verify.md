@@ -1810,3 +1810,6 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 
 ### Round 117: reset fill grid 528 neutral — rejected
 - opt782 (opt778 best env + DSV41_RESET_FILL_GRID=528, r416 env-only): golden exact 354/md5 3b6bf73e..., acc 269; 978.79 / median 4.539 / steady 4.471 (launch_mean_log 6.28) vs opt778-781 979.97 / 4.545 / 4.466 -> neutral/noise, keep grid 264. Best unchanged: opt778-781 avg 979.97 tok/s (peak 980.41), golden exact.
+
+### Round 118: TAIL_PREFETCH off on best — slightly slower, rejected
+- opt783 (opt778 best env + DSV41_TAIL_PREFETCH=0, r416): golden exact 354/md5 3b6bf73e..., acc 269; 978.10 / median 4.546 / steady 4.474 vs opt778-781 979.97 / 4.545 / 4.466 -> prefetch still helps slightly; rejected. Best unchanged: opt778-781 avg 979.97 (peak 980.41), golden exact.
