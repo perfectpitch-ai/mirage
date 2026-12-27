@@ -1252,6 +1252,55 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
                 _, _, _, src, tk = item
                 lists[src].remove(tk)
                 lists[sm].insert(0, tk)
+    # (ar718 WIN_HOST, default off; DSV41_WIN_HOST=1|2; 0 disables)
+    # Index full layers: move the blocked prefix tasks that INDEX_PREFIX_MOVE left on front
+    # SMs to list position 0 of the single window-split sparse SMs (z == 0; a window split
+    # waits kv_post, not top-k, and has slack before its first window round).  =1 moves
+    # wp_part (4 graph-input gemm_tile tasks; wp_part was omitted from _pref_prio above,
+    # leaving two of its tasks behind wq_a in full_r2); =2 also moves the remaining
+    # index_k_post / ckv_post tasks in priority order with DSV41_WIN_HOST_BUDGET tasks per
+    # window SM (default 2 for mode 2, 1 for mode 1); tasks are inserted before the window
+    # sparse task, never after score, and a rank with fewer window SMs than wp_part tasks
+    # leaves the plan unchanged.  Only the SM lists change: same tasks, grids, params,
+    # counters, deps and arithmetic; compile_plan's check_deadlock_free validates every rank.
+    _wh = os.environ.get("DSV41_WIN_HOST", "0")
+    if (_wh not in ("", "0") and T == 6 and n == 60 and sa is not None
+            and any(nd.name == "indexer_score" for nd in nodes)):
+        _wh_mode = int(_wh)
+        assert _wh_mode in (1, 2), "DSV41_WIN_HOST must be 0, 1 (wp_part) or 2 (+index_k_post/ckv_post)"
+        _wh_budget = int(os.environ.get("DSV41_WIN_HOST_BUDGET", "2" if _wh_mode == 2 else "1"))
+        assert _wh_budget >= 1
+        _wh_split = lambda tk: tk[1][2] if len(tk[1]) > 2 else 0
+        _wh_win = [sm for sm in range(n) if len(lists[sm]) == 1
+                   and lists[sm][0][0] == sa and _wh_split(lists[sm][0]) == 0]
+        _wh_prio = {}
+        for nd in nodes:
+            nm = names.get(nd.graph_idx)
+            if nd.name == "gemm_tile" and nm == "wp_part":
+                _wh_prio[nd.graph_idx] = 0
+            elif nd.name == "index_k_post":
+                _wh_prio[nd.graph_idx] = 1
+            elif nd.name == "ckv_post":
+                _wh_prio[nd.graph_idx] = 2
+        _wh_allowed = {k for k, v in _wh_prio.items() if v == 0 or _wh_mode == 2}
+        _wh_cand = []
+        for sm, lst in enumerate(lists):
+            for j, tk in enumerate(lst):
+                if j > 0 and tk[0] in _wh_allowed:
+                    _wh_cand.append((_wh_prio[tk[0]], tk[1], tk[0], sm, tk))
+        _wh_cand.sort(key=lambda x: (x[0], x[1], x[2]))
+        _wh_wp = [x for x in _wh_cand if x[0] == 0]
+        # one wp task per window SM: skip wp if there are more wp tasks than window SMs
+        if _wh_wp and len(_wh_win) < len(_wh_wp):
+            _wh_cand = []
+        # slots task-major so the first len(win) prefix tasks land on distinct window SMs
+        _wh_slots = [(sm, k) for k in range(_wh_budget) for sm in _wh_win]
+        _wh_ins = {sm: 0 for sm in _wh_win}
+        for (sm, k), item in zip(_wh_slots, _wh_cand):
+            _, _, _, src, tk = item
+            lists[src].remove(tk)
+            lists[sm].insert(_wh_ins[sm], tk)
+            _wh_ins[sm] += 1
     # parts_split_over_gpus nodes: each GPU's lists keep only its owned grid-y positions.
     split_nodes = {n.graph_idx for n in nodes if n.info.get("parts_split_over_gpus")}
     lists_gpu = [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]

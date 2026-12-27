@@ -423,7 +423,8 @@ def pdl_prewait_safe(node: dict) -> bool:
     return False
 
 
-def _pdl_first_rank(node: dict, keep_hs_q: bool = False, demote_hc_mix: bool = False) -> tuple:
+def _pdl_first_rank(node: dict, keep_hs_q: bool = False, demote_hc_mix: bool = False,
+                    gate_first: bool = False) -> tuple:
     """(moe-overlap, DSV41_PDL_ORDER) dispatch priority of a list whose first task is `node` when the kernel is
     launched through PDL: the hardware dispatches the downstream CTAs in blockIdx order as the previous grid's SMs
     free, so blockIdx 0 gets the longest prefill window. Keep the scheduler's order for every prefilling or critical
@@ -444,6 +445,15 @@ def _pdl_first_rank(node: dict, keep_hs_q: bool = False, demote_hc_mix: bool = F
         if keep_hs_q:
             return (0, 0)
         return (1, 0)   # hs_q (the len-1 act_quant is x_q, on the t=0 path)
+    if gate_first and name == "act_quant" and len(p) == 1:
+        # (ar718, DSV41_PDL_GATE_FIRST default ON since ar718 combo; env "0" disables) the MoE x_q (len-1 act_quant) is non-safe: it
+        # waits at griddepcontrol.wait like topk_route, so its SM launch position does
+        # not buy prefill. Rank it just after every other prefill/critical list of rank 0
+        # so the 48 router gate CTAs shift from blockIdx 12..59 to 6..53 and prefill
+        # their 5 weight stages on earlier-freed SMs. topk_route (blocks 0..5) stays
+        # first: it is the t=0 critical path. x_q (~2.5 us) has ~4 us slack before the
+        # expert front needs it. List permutation only: deadlock-free.
+        return (0, 1)
     if is_hc_mix(node):
         # (ar.717 sched2; DSV41_PDL_HC_MIX_DEMOTE=1, default off) J3 made hc_mix params len 10,
         # so the old len-4 test missed it; preserve the old len-4 behavior and demote the
@@ -471,13 +481,19 @@ def pdl_order_schedules(schedules: List[dict]) -> None:
         demote_hc_mix = os.environ.get("DSV41_PDL_HC_MIX_DEMOTE", "0") not in ("", "0")
         demote_sa = os.environ.get("DSV41_PDL_DEMOTE_SA", "0") not in ("", "0")
         has_indexer = any(nd.get("name") == "indexer_score" for nd in nodes.values())
+        # (ar718, DSV41_PDL_GATE_FIRST default ON since ar718 combo; env "0" disables) router-gate-first dispatch on
+        # MoE layers without the Engram gate (whose M3 dedicated placement keeps its
+        # hs_q/base-SM contract): x_q is demoted behind the router gate's lists.
+        gate_first = (os.environ.get("DSV41_PDL_GATE_FIRST", "1") not in ("", "0")
+                      and any(nd.get("name") == "topk_route" for nd in nodes.values())
+                      and not any(nd.get("name") == "engram_gate" for nd in nodes.values()))
 
         def _list_rank(sm):
             q = queues[sm]
             if not q:
                 return (9, 0)
             nd = nodes[str(tasks[q[0]]["node"])]
-            r = _pdl_first_rank(nd, keep_hs_q, demote_hc_mix)
+            r = _pdl_first_rank(nd, keep_hs_q, demote_hc_mix, gate_first)
             # (ar.717 sched2; DSV41_PDL_DEMOTE_SA=1, default off) on index layers demote only
             # single sparse_attn lists whose split is compressed (z > 0, runtime waits topk);
             # keep window z=0 (no topk wait), score/indexer_q/indexer_topk lists early.

@@ -52,6 +52,23 @@
 #define IS_SCORE_FAST 1
 #endif
 
+#ifndef SCORE_KDEFER
+// (ar718 SCORE_KDEFER; macro default 0; StaticAttn injects -DSCORE_KDEFER=1 by default since
+// ar718 combo: DSV41_STATIC_SCORE_KDEFER=0 or -DSCORE_KDEFER=0 disables)
+// indexer_score_task5 (IS_SCORE_FAST path): when this chunk loads a page an
+// index_k_post task writes this launch (kmask != 0, the last chunk(s) of the
+// after-topk tokens), run the q counter wait + q e2m1/scale transform first,
+// then wait the kmask index-K tokens, then copy the chunk pages; otherwise keep
+// the original pages-then-q order so the cp.async latency still overlaps the q
+// transform on every chunk that waits nothing.  Same q bytes/transform, page
+// sources, MMA/TMEM epilogue and stores; only the issue order of independent
+// reads/waits moves.  Requires IS_SCORE_FAST.
+#define SCORE_KDEFER 0
+#endif
+#if SCORE_KDEFER && !IS_SCORE_FAST
+#error "indexer_score: SCORE_KDEFER requires IS_SCORE_FAST=1"
+#endif
+
 // (ar717 IS_CAND_PACK, default off; -DIS_CAND_PACK=1 / DSV41_STATIC_IS_CAND_PACK=1)
 // candidate-packed reindex indexer_score: CAND=1 layers gather only the mask-set
 // 8-position blocks into packed 128-position MMA pages (TOPB*8 packed capacity),
@@ -755,6 +772,41 @@ __device__ __forceinline__ void
       ws[wi] = bf16r(s) * 0x1p-6f;
     }
 #endif
+#if SCORE_KDEFER
+    static_assert(IS_SCORE_FAST, "SCORE_KDEFER requires IS_SCORE_FAST=1");
+    int const nh =
+        CH == 256 ? 1 : min(CH, min((n_eff + 255) / 256 * 256, n_lim) - k0) / 256;
+    uint64_t kmask = 0;
+    if constexpr (KNODE) { // tokens whose new index-K page this chunk loads
+      if ((tid & 31) == 0) {
+        int wpg[T];
+#pragma unroll
+        for (int tt = 0; tt < T; tt++) {
+          int const ptt = pos[tt];
+          wpg[tt] = ((ptt + 1) % R == 0 && ptt / R < CAP)
+                        ? pages[(size_t)tt * (CAP / IX_PAGE) +
+                                (ptt / R) / IX_PAGE]
+                        : -1;
+        }
+        int const *const pt0 =
+            pages + (size_t)t * (CAP / IX_PAGE) + k0 / IX_PAGE;
+        for (int g = 0; g < 2 * nh; ++g) {
+          int const phys = pt0[g];
+#pragma unroll
+          for (int tt = 0; tt < T; tt++) {
+            if (wpg[tt] == phys) {
+              kmask |= (uint64_t)1 << tt;
+            }
+          }
+        }
+      }
+      uint32_t klo = (uint32_t)kmask, khi = (uint32_t)(kmask >> 32);
+      klo = __shfl_sync(0xffffffffu, klo, 0);
+      khi = __shfl_sync(0xffffffffu, khi, 0);
+      kmask = ((uint64_t)khi << 32) | klo;
+    }
+    bool const sa_klate = (kmask != 0);
+#else
 #if IS_SCORE_FAST
     int const nh =
         CH == 256 ? 1 : min(CH, min((n_eff + 255) / 256 * 256, n_lim) - k0) / 256;
@@ -811,6 +863,160 @@ __device__ __forceinline__ void
       __syncthreads();
     }
 #endif
+#endif
+#if SCORE_KDEFER
+    // The pages-then-q order overlaps cp.async with the q transform when no page
+    // depends on a launch-written index-K row; for a kmask chunk (the critical
+    // one), do q first, wait the kmask tokens, then copy the pages.
+#pragma unroll 1
+    for (int ph = 0; ph < 2; ph++) {
+      bool const sa_do_q = sa_klate ? (ph == 0) : (ph == 1);
+      if (sa_do_q) {
+        if (tid == 0) {
+          cnt_wait(q_cnt + t, 1); // indexer_q wrote token t's q
+        }
+        IWS_AT(3, threadIdx.x == 0);
+        __syncthreads();
+        IWS_AT(4, threadIdx.x == 0);
+        IS_MARK(1)
+    // q: head tid / 8, columns 16 (tid % 8) .. + 15 (2 threads a group of 32;
+    // relaxed: written this launch) -> 8 bytes of e2m1, the group's scale byte
+    int const hq = tid >> 3, c8 = tid & 7;
+    unsigned char const *qb = reinterpret_cast<unsigned char const *>(
+        q + ((size_t)t * H + hq) * HD + 16 * c8);
+    uint4 const v0 = ld16_relaxed(qb), v1 = ld16_relaxed(qb + 16);
+    uint32_t const wd[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    float x[16], amax = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+      float2 const f =
+          __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&wd[k]));
+      x[2 * k] = f.x;
+      x[2 * k + 1] = f.y;
+      amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1)); // the group's
+    // the scale byte e' + 127 = amax's exponent field - 2 (at least 0)
+    uint32_t const ef = (__float_as_uint(amax) >> 23) & 0xFFu,
+                   sb = ef > 2u ? ef - 2u : 0u;
+    float const inv = __uint_as_float((254u - sb) << 23); // 2^-e'
+#pragma unroll
+    for (int k = 0; k < 16; k++) {
+      x[k] = __fmul_rn(x[k], inv);
+    }
+    uint32_t const p0 = is5_pack4(x[0], x[1], x[2], x[3]) |
+                        is5_pack4(x[4], x[5], x[6], x[7]) << 16,
+                   p1 = is5_pack4(x[8], x[9], x[10], x[11]) |
+                        is5_pack4(x[12], x[13], x[14], x[15]) << 16;
+    asm volatile("st.shared.v2.b32 [%0], {%1, %2};" ::"r"(
+                     base + is5_off_q(CH) + hq * 64 +
+                     (((c8 >> 1) ^ ((hq >> 1) & 3)) << 4) + 8 * (c8 & 1)),
+                 "r"(p0),
+                 "r"(p1)
+                 : "memory");
+    // the head's 4 scale bytes (its 8 lanes: groups c8 / 2) -> line hq
+    uint32_t const s2 = sb | __shfl_xor_sync(0xffffffffu, sb, 2) << 8,
+                   s4 = s2 | __shfl_xor_sync(0xffffffffu, s2, 4) << 16;
+    if (c8 == 0) {
+      asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};" ::"r"(
+                       base + is5_off_qsf(CH) + 16 * hq),
+                   "r"(s4),
+                   "r"(0u),
+                   "r"(0u),
+                   "r"(0u)
+                   : "memory");
+    }
+        if (sa_klate && ph == 0) {
+          if (tid == 0) {
+            for (int tt = 0; tt < T; ++tt) {
+              if ((kmask >> tt) & 1u) {
+                cnt_wait(k_cnt + tt, 1);
+              }
+            }
+          }
+          __syncthreads();
+        }
+      } else {
+        IWS_AT(0, threadIdx.x == 0);
+    {
+      constexpr int PG16 = IX_PAGE * IX_ROW / 16, // a page's 16-B chunks
+          KV16 = IS5_PG / 16;                     // of them, the e2m1 bytes'
+      if constexpr (PACK) {
+        // Gather the packed page's 16 candidate blocks from the index K cache:
+        // a block's 8 e2m1 rows are one contiguous 512-B run, its 8 scale rows
+        // one contiguous 32-B run (16-B aligned), so the chunk count/page stays
+        // PG16=544. Missing blocks past nb_cand use cp.async src-size 0.
+        int const *const ptab = pages + (size_t)t * (CAP / IX_PAGE);
+        int const page_base = k0 / IX_PAGE;
+        for (int i = tid; i < nh * 2 * PG16; i += 256) {
+          int const g = i / PG16, j = i % PG16;
+          bool okb;
+          unsigned char const *src;
+          uint32_t dst;
+          if (j < KV16) {
+            int const op = j >> 2, c4 = j & 3, blk = op >> 3;
+            int const bi = 16 * (page_base + g) + blk;
+            okb = bi < nb_cand;
+            int const b = okb ? (int)bpos[bi] : 0;
+            int const phys = ptab[b >> 4];
+            int const os = (b & 15) * 8 + (op & 7);
+            src = kc + (size_t)phys * IX_PAGE * IX_ROW
+                     + (size_t)os * (IX_HD / 2) + 16 * c4;
+            int const rw = 32 * (op & 3) + (op >> 2);
+            dst = base + g * IS5_PG + rw * 64 +
+                  (((c4) ^ ((rw >> 1) & 3)) << 4);
+          } else {
+            int const qs = j - KV16; // 0..31: 4 packed positions' scales each
+            int const blk = qs >> 1;
+            int const bi = 16 * (page_base + g) + blk;
+            okb = bi < nb_cand;
+            int const b = okb ? (int)bpos[bi] : 0;
+            int const phys = ptab[b >> 4];
+            src = kc + (size_t)phys * IX_PAGE * IX_ROW
+                     + IX_PAGE * (IX_HD / 2) + (b & 15) * 32 + (qs & 1) * 16;
+            dst = base + is5_off_ksf(CH) + g * SF_CHUNK + 16 * qs;
+          }
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst),
+                       "l"(src),
+                       "r"(okb ? 16 : 0)
+                       : "memory");
+        }
+      } else {
+        int const *const pt = pages + (size_t)t * (CAP / IX_PAGE) + k0 / IX_PAGE;
+        for (int i = tid; i < nh * 2 * PG16; i += 256) {
+          int const g = i / PG16, j = i % PG16, o = j >> 2,
+                    rw = 32 * (o & 3) + (o >> 2);
+          unsigned char const *src =
+              kc + (size_t)pt[g] * IX_PAGE * IX_ROW + 16 * j;
+          uint32_t const dst =
+              j < KV16 ? base + g * IS5_PG + rw * 64 +
+                             (((j & 3) ^ ((rw >> 1) & 3)) << 4)
+                       : base + is5_off_ksf(CH) + g * SF_CHUNK + 16 * (j - KV16);
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst),
+                       "l"(src)
+                       : "memory");
+        }
+      }
+      asm volatile("cp.async.commit_group;" ::: "memory");
+    }
+        IWS_AT(1, threadIdx.x == 0);
+      }
+    }
+    if (tid == 0) { // a page's MMAs done: one commit
+#pragma unroll
+      for (int g = 0; g < 4; g++) {
+        mbar_init(bar + 8 * g, 1);
+      }
+      asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    IWS_AT(2, threadIdx.x == 0);
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    // the tensor core (the async proxy) reads q, the pages and the scales
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    __syncthreads();
+    IWS_AT(5, threadIdx.x == 0);
+    IS_MARK(2)
+#else
     IWS_AT(0, threadIdx.x == 0);
     // the chunk's halves below n (inside CAP): their 2 pages each, whole
     // (cp.async.cg: L2): position o's 4 chunks of e2m1 to MMA row 32 (o % 4)
@@ -983,6 +1189,7 @@ __device__ __forceinline__ void
     __syncthreads();
     IWS_AT(5, threadIdx.x == 0);
     IS_MARK(2)
+#endif
     // rounds of 2 halves (4 pages: the TMEM columns and the mbarriers of a
     // round; CH <= 512: one round). A later round starts when every thread
     // has read the one before (the CTA barrier), and a page's mbarrier

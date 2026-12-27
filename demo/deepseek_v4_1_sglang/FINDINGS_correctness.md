@@ -30841,3 +30841,35 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 - v1 NX4 failed compile (`core.cuh:349 static_assert "node has fewer slots"` from params[11]=25 vs slot-list index 8; fixed, then +0.92 tok/s). W2_PAIR_BOX2 v1 failed compile (missing `>` in `SwigluSlotsOf` alias; fixed, then +1.28 tok/s).
 - Mixed/neutral recorded (batch6 4/9): flattencond (1209.74), chq_perk (1210.64), posdev_alias (1209.93), pv_hash_inline (1210.51).
 - Other single-arm negatives: moe_xq_prewait 1207.11 (verify +8.0 us); prequeue_verify, merge_reset_tail, l39_fold_skip, pin_dt_out_graph, eg_l0_free individually mixed/neutral but promoted in neutral batch5 combo (measured +4.72 tok/s).
+
+### 13.ar.718 Positive batch: proj M=4 reg fix + HQS_PAR4 + router gate-first/group64 + Markov hit skip + SCORE_KDEFER, B-only 1239.32 tok/s; correctness 560/424/130
+
+**What was measured.** Combined default-ON patch `/home/saboxu/runs/patches/positive_combo_ar718.patch` (12 files) on ar717 base `9f13694`; 8 selected flags default ON (explicit `0` / `-D...=0` disables), all other flags remain OFF:
+- **PROJ_N4_OPT** (`DSV41_PROJ_N4_OPT`): fix `proj_split_kernel<4,128>` M=4 register starvation (40 regs vs M=6 56, prefetch loads sunk -> 83-85us vs 66us for n=6) via `proj_accum_tile_opt` (12 fewer live floats), `proj_split_kernel_opt<M,64|128>` with `__launch_bounds__(NT,1)`, preserving S=8/grid and identical ascending-k fma order (individual 1230.34 tok/s, +5.89, block -20.0 us, verify -3.8 us, p90 -22.5 us).
+- **HQS_PAR4** (`DSV41_HQS_PAR4`): 4-col/thread hs_q activation quant (`add_parts4`/`rearm_parts4`, `xq_scale_word<32>`, same part-order sums/scales/layout; shape fallback) (individual 1229.50 tok/s, +5.05, block -19.5 us, verify -18.7 us, p90 -15.0 us).
+- **PDL_GATE_FIRST** (`DSV41_PDL_GATE_FIRST`): MoE router gate dispatch moved 12-59 -> 6-53 keeping topk 0-5 (x_q demoted; L0/L13 untouched; deadlock/multiset checked) (individual 1227.72 tok/s, +3.27, block -14.7 us, verify -15.6 us).
+- **TR_GROUP64** (`DSV41_STATIC_TR_GROUP64`): 6x64-expert stage1 matching TR_SCORE2 6 warps (register keys, no score barrier/key_s traffic, 36 candidates/9 comparisons) (individual 1225.81 tok/s, +1.36, block -6.5 us, verify -6.7 us).
+- **TR_BIAS_HOIST + TR_MERGE_TAIL** (`DSV41_STATIC_TR_BIAS_HOIST`, `DSV41_STATIC_TR_MERGE_TAIL`): bias load before router poll; guard+wsel single barrier (individual combined 1224.85 tok/s, +0.40, block -8.6 us, verify -8.8 us).
+- **MARKOV_HIT_SKIP_XS** (`DSV41_MARKOV_HIT_SKIP_XS`): Markov cache-hit path skips unused W1 shared load and 32x float4 `xr` preload (miss branch unchanged) (individual 1225.78 tok/s, +1.33, block -5.1 us, verify -7.4 us).
+- **SCORE_KDEFER** (`DSV41_STATIC_SCORE_KDEFER`): indexer_score runs q transform before kmask index-K wait only on launch-written-page chunks, preserving page/q overlap (individual 1225.44 tok/s, +0.99, block -6.6 us, verify -6.6 us).
+- Small positive not in combo: `DEVPOST_FIXED` (`DSV41_DEVPOST_FIXED`: fixed-shape device-n post graph + n=1/2/3 host fixup) measured 1224.89 tok/s (+0.44), block -8.5 us, verify -3.5 us, p90 -2.4 us; and `SWIGLU_CHQ_PERK` 1224.89 (+0.44, verify +1.0 us mixed); `IS_KPIPE` 1224.06 (-0.39, block -1.9 us mixed). Held for later combo.
+- Neutral/negative new-HEAD results: `PV_HASH_INLINE` 1219.77 (-4.68, p90 +23.9 us); `EG_KV_FILL_EARLY` 1221.31 (-3.14, p90 +15.6 us); `DRAFT4_COMBO` 1221.55 (-2.90, p90 +14.5 us); `micro_combo_b6_3` 1219.42 (-5.03); `micro_head_flags` 1223.37 (-1.08); `DRAFT_TAIL_STRUCT`+`POSDEV_ALIAS` incompatibility found (posdev_alias unsound with side-stream DraftHead rewriting `pre.prep.pos`; gated off).
+
+**Correctness.** Combined default-on queue gate `e2e40_fmlalink_a1_ydrbx.Dl4MEl` (`positive_combo_ar718`) rc=0: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650 (`DSV41_TC_MEASURE=1` timing gate validates IDs/prepend/accept). Each selected arm individually passed correctness in its timing gate on `9f13694`. Strict80 countdown 5 -> 4 (not due).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar717 default (`9f13694`) | 1224.4528 | 3.462433 ms | 3.019479 ms | 3.489542 ms |
+| ar718 combo default | 1239.3213 | 3.416254 ms | 2.988247 ms | 3.446225 ms |
+
++14.87 tok/s (+1.21%), block -46.2 us, verify -31.2 us, p90 -43.3 us; individual deltas sum ~+17.2 tok/s (near-additive). Patch saved `/home/saboxu/runs/patches/positive_combo_ar718.patch`.
+
+**Negatives/neutral since 13.ar.717 (all reverted/off):**
+- `WO_B_LEADER_QUANT` (wo_b leader act_quant + 39 tiles TMA load): 1202.24 tok/s, block +60.4 us, verify +62.0 us, p90 +62.4 us: strongly negative (release/acquire+TMA hop > saved duplicated quant).
+- `XREADY_FRONT` (attention->MoE narrow ticket on 24 partitions, 37 standard layers): 1176.10 tok/s, block +140.1 us, verify +137.8 us: strongly negative (ticket/acquire waits serialize MoE front).
+- `MOE_SD_LATE` (swap sd after swiglu): 1189.88 tok/s, verify +96.6 us: strongly negative (sd late-join ordering critical).
+- Attention `WSPLIT_NI`: 1220.27 tok/s, block +6.5 us, verify +6.2 us; `WIN_HOST=1`: 1221.40, p90 +13.0 us: negative.
+- Draft `EG_KV_FILL_EARLY`: 1221.31, verify -5.5 us but p90 +15.6 us; `DRAFT4_COMBO` (MARKOV_GRID=444+hit unroll+rowshash unroll+pad skip+fold send): 1221.55, p90 +14.5 us; `PV_HASH_INLINE` on 9f13694 1219.77 (-4.68, p90 +23.9 us): negative/mixed; `IS_KPIPE` 1224.06 mixed.
+- `micro_header`/micro bundles: `micro_head_flags` (EG_EPOST+LOCAL48+EG_WINDOW_KV+PDL_DEMOTE_SA+HC_MIX_RANK_SYMMETRIC+PDL_HC_MIX_DEMOTE) 1223.37 (-1.08); `micro_combo_b6_3` (IS_KPIPE+FLATTENCOND+CHQ_PERK+PV_HASH_INLINE) 1219.42 (-5.03).
+- T-shape economics (A05): NO-GO T=7/8/10/16; 2500 tok/s requires verify <=1.26 ms at T=6 (block <=1.705 ms); T=8 OOD acceptance regression (13.ar.598).

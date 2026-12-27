@@ -130,6 +130,114 @@ __global__ void proj_split_kernel(const float *__restrict__ q,
   }
 }
 
+// ---------------------------------------------------------------------------
+// DSV41_PROJ_N4_OPT (proj_fp8.py, default ON since ar718 combo; env 0 disables): bit-identical register-lean fast path
+// for the default split-K kernel.  proj_split_kernel<4,128> materialises all 16 converted
+// weight floats (wv[16]) before the 4x4 fmaf sweep, on top of the four prefetched uint4
+// tiles (16 regs) and the q tile (M float4 = 16 regs at M=4).  That live set does not fit
+// the 40 registers ptxas keeps for M=4 (the ar717 nsys capture shows proj_split_kernel
+// 40x8x128: 40 regs/thread at M=4, 84 us; 44 regs at M=2, 50 us; 56 regs at M=6, 67 us),
+// so the prefetched weight loads are sunk and the cold-HBM post-verify projection loses
+// memory-level parallelism.  Here each 4-k weight group is converted and consumed in
+// place (12 fewer live floats), and __launch_bounds__(NT, 1) lets ptxas schedule for the
+// real 2-3 CTAs/SM grid instead of the 7-CTA shared-memory occupancy cap.  The arithmetic
+// per output column is unchanged: fp8x4_to_f32 (cvt.rn.f16x2.e4m3x2 -> f32 ->
+// __fmul_rn(scale)) on the same bytes, then __fmaf_rn ascending in k from +0, the same
+// S/chunk boundaries (S=8 for n=2..5, S=10 for n=6) and the same combine order, so every
+// partial and output bit equals proj_split_kernel for M = 1..6.
+template <int M>
+__device__ __forceinline__ void proj_accum_tile_opt(float const *__restrict__ qsh,
+                                                    float *acc, uint4 const v,
+                                                    float const scale, int const chunk,
+                                                    int const qbase) {
+#pragma unroll
+  for (int g = 0; g < 4; g++) {
+    uint32_t const wg = (g == 0) ? v.x : (g == 1) ? v.y : (g == 2) ? v.z : v.w;
+    float4 const a = fp8x4_to_f32(wg, scale);
+    float4 qv[M];
+#pragma unroll
+    for (int i = 0; i < M; i++) {
+      qv[i] = *reinterpret_cast<float4 const *>(
+          qsh + (size_t)i * chunk + qbase + 4 * g);
+    }
+#pragma unroll
+    for (int kk = 0; kk < 4; kk++) {
+      float const w = kk == 0 ? a.x : kk == 1 ? a.y : kk == 2 ? a.z : a.w;
+#pragma unroll
+      for (int i = 0; i < M; i++) {
+        float const qq = kk == 0 ? qv[i].x : kk == 1 ? qv[i].y : kk == 2 ? qv[i].z : qv[i].w;
+        acc[i] = __fmaf_rn(qq, w, acc[i]);
+      }
+    }
+  }
+}
+
+template <int M, int NT>
+__global__ void __launch_bounds__(NT, 1) proj_split_kernel_opt(
+    const float *__restrict__ q, const uint8_t *__restrict__ w16,
+    const float *__restrict__ sp, float *__restrict__ partial,
+    int R, int C, int S) {
+  extern __shared__ float qsh[];
+  int const tid = threadIdx.x;
+  int const split = blockIdx.y;
+  int const chunk = C / S;              // multiple of 16
+  int const j = (int)blockIdx.x * NT + tid; // output column (one per thread)
+  int const chunk4 = chunk >> 2;
+  for (int idx = tid; idx < M * chunk4; idx += NT) {
+    int const r = idx / chunk4, c4 = idx - r * chunk4;
+    float4 const v = *reinterpret_cast<float4 const *>(
+        q + (size_t)r * C + (size_t)split * chunk + (size_t)4 * c4);
+    *reinterpret_cast<float4 *>(qsh + (size_t)r * chunk + (size_t)4 * c4) = v;
+  }
+  __syncthreads();
+  float acc[M];
+#pragma unroll
+  for (int i = 0; i < M; i++) acc[i] = 0.f;
+  int const jb = j >> 5;                 // scale row block
+  float const *const sprow = sp + (size_t)jb * (C / 32);
+  int const kt0 = split * (chunk >> 4), nkt = chunk >> 4;
+#ifdef PROJ_NO_PREFETCH
+#pragma unroll 1
+  for (int t = 0; t < nkt; t++) {
+    int const kt = kt0 + t;
+    uint4 const v = *reinterpret_cast<uint4 const *>(
+        w16 + ((size_t)kt * R + j) * 16);
+    float const scale = sprow[kt >> 1];
+    proj_accum_tile_opt<M>(qsh, acc, v, scale, chunk, t * 16);
+  }
+#else
+  int t = 0;
+#pragma unroll 1
+  for (; t + 4 <= nkt; t += 4) {
+    int const kt = kt0 + t;
+    uint4 const v0 = *reinterpret_cast<uint4 const *>(w16 + ((size_t)(kt + 0) * R + j) * 16);
+    uint4 const v1 = *reinterpret_cast<uint4 const *>(w16 + ((size_t)(kt + 1) * R + j) * 16);
+    uint4 const v2 = *reinterpret_cast<uint4 const *>(w16 + ((size_t)(kt + 2) * R + j) * 16);
+    uint4 const v3 = *reinterpret_cast<uint4 const *>(w16 + ((size_t)(kt + 3) * R + j) * 16);
+    float const s0 = sprow[(kt + 0) >> 1];
+    float const s1 = sprow[(kt + 1) >> 1];
+    float const s2 = sprow[(kt + 2) >> 1];
+    float const s3 = sprow[(kt + 3) >> 1];
+    proj_accum_tile_opt<M>(qsh, acc, v0, s0, chunk, (t + 0) * 16);
+    proj_accum_tile_opt<M>(qsh, acc, v1, s1, chunk, (t + 1) * 16);
+    proj_accum_tile_opt<M>(qsh, acc, v2, s2, chunk, (t + 2) * 16);
+    proj_accum_tile_opt<M>(qsh, acc, v3, s3, chunk, (t + 3) * 16);
+  }
+#pragma unroll 1
+  for (; t < nkt; ++t) {
+    int const kt = kt0 + t;
+    uint4 const v = *reinterpret_cast<uint4 const *>(
+        w16 + ((size_t)kt * R + j) * 16);
+    float const scale = sprow[kt >> 1];
+    proj_accum_tile_opt<M>(qsh, acc, v, scale, chunk, t * 16);
+  }
+#endif
+#pragma unroll
+  for (int i = 0; i < M; i++) {
+    partial[((size_t)split * M + i) * R + j] = acc[i];
+  }
+}
+
 
 // ---------------------------------------------------------------------------
 // DSV41_PROJ_FP8_WS: warp-specialised producer/consumer variant of proj_split_kernel.
@@ -257,6 +365,29 @@ extern "C" int proj_launch(const float *q, const uint8_t *w16, const float *sp,
   else return -1;
 #undef PROJ_NT
 #undef PROJ_LAUNCH
+  int const total = M * R;
+  proj_combine_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, M, S, R);
+  return (int)cudaGetLastError();
+}
+
+extern "C" int proj_launch_opt(const float *q, const uint8_t *w16, const float *sp,
+                               float *partial, float *out, int M, int S, int R,
+                               int C, int nt, void *stream) {
+  int const chunk = C / S;
+  if (C % S != 0 || chunk % 16 != 0 || R % nt != 0 || M < 1 || M > 6) return -2;
+  if (M * chunk * (int)sizeof(float) > 46 * 1024) return -3;
+  if (nt != 64 && nt != 128) return -1;
+  cudaStream_t st = (cudaStream_t)stream;
+  dim3 const grid(R / nt, S);
+  size_t const shmem = (size_t)M * chunk * sizeof(float);
+#define PROJ_OPT_LAUNCH(MM, NTT) \
+  if (M == MM && nt == NTT) proj_split_kernel_opt<MM, NTT><<<grid, NTT, shmem, st>>>(q, w16, sp, partial, R, C, S);
+#define PROJ_OPT_NT(MM) PROJ_OPT_LAUNCH(MM, 64) else PROJ_OPT_LAUNCH(MM, 128)
+  if (0) {}
+  PROJ_OPT_NT(1) else PROJ_OPT_NT(2) else PROJ_OPT_NT(3) else PROJ_OPT_NT(4) else PROJ_OPT_NT(5) else PROJ_OPT_NT(6)
+  else return -1;
+#undef PROJ_OPT_NT
+#undef PROJ_OPT_LAUNCH
   int const total = M * R;
   proj_combine_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, M, S, R);
   return (int)cudaGetLastError();

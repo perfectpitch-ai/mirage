@@ -125,6 +125,20 @@ __device__ __forceinline__ void xq_scale_line(
 // -DACT_PARTS_LD32=1 (DSV41_STATIC_ACT_PARTS_LD32=1 in e2e_decode.py).
 #define ACT_PARTS_LD32 0
 #endif
+#ifndef HQS_PAR4
+// (A02 ar718) HQS_PAR4 macro default 0; StaticMoE injects -DHQS_PAR4=1 by default since ar718 combo
+// (DSV41_HQS_PAR4=0 or -DHQS_PAR4=0 disables): the shared-expert SwiGLU act_quant (hs_q, main TP8
+// K=512 / I=320 / P=5) runs with 4 columns per thread (128 active threads, 80 for the real
+// SwiGLU columns) instead of 8 (64 active, 40 real): one 16-B relaxed poll load per part
+// (add_parts4), the same part-order fp32 sums, the same shared_swiglu, one xq_pack4 store
+// at out+t*K+c, 32-col amax over 8 lanes (d=1,2,4), xq_scale_word<32> (one warp per
+// 128-col block) and rearm_parts4 (one rearm16 per part per gate/up half). Bit-exact:
+// every column's arithmetic, bf16 rounding, scale bytes and output layout are unchanged;
+// only which thread owns which columns and the max tree over non-negative finite values
+// (associative/commutative) change. Other shapes keep the old path even with the flag.
+#define HQS_PAR4 0
+#endif
+
 #if ACT_PARTS_LD32
 __device__ __forceinline__ void add_parts_ld32(float const *p, float4 &a, float4 &b) {
   unsigned long long r0, r1, r2, r3;
@@ -463,6 +477,63 @@ __device__ __forceinline__ void
   }
 }
 
+#if HQS_PAR4
+// (HQS_PAR4) four-column helpers for the main shared SwiGLU shape: 16-B poll per part (aligned: c % 4 == 0,
+// row stride 2 I * 4 B is a multiple of 16 B), same part-order fp32 sum and rearm as add_parts8.
+template <int K, int P>
+__device__ __forceinline__ void rearm_parts4(float const *part, int t, int c) {
+  static_assert(K % 4 == 0, "rearm_parts4: 4-column rows");
+#pragma unroll
+  for (int p = 0; p < P; p++) {
+    float const *src = part + ((size_t)p * T + t) * K + c;
+    rearm16(src);
+  }
+}
+template <int K, int P>
+__device__ __forceinline__ void add_parts4(
+    float const *part, int t, int c, float (&x)[4], bool dry = false) {
+  static_assert(K % 4 == 0, "add_parts4: 4-column rows");
+  float4 v[P];
+  bool ok[P];
+#pragma unroll
+  for (int p = 0; p < P; p++) {
+    ok[p] = false;
+  }
+  bool all;
+  do {
+    all = true;
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      if (!ok[p]) {
+        float const *src = part + ((size_t)p * T + t) * K + c;
+        v[p] = ldf4_poll(src);
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      if (!ok[p]) {
+        ok[p] = validf4(v[p]);
+      }
+      all = all && ok[p];
+    }
+    if (!all && !dry) {
+      poll_pause(STATIC_POLL_NS);
+    }
+  } while (!all && !dry);
+  x[0] = v[0].x;
+  x[1] = v[0].y;
+  x[2] = v[0].z;
+  x[3] = v[0].w;
+#pragma unroll
+  for (int p = 1; p < P; p++) { // in part order
+    x[0] += v[p].x;
+    x[1] += v[p].y;
+    x[2] += v[p].z;
+    x[3] += v[p].w;
+  }
+}
+#endif // HQS_PAR4
+
 __device__ __forceinline__ float shared_swiglu(float gate, float up, float limit) {
   float const g = fminf(bf16r(gate), limit);
   float const u = fminf(fmaxf(bf16r(up), -limit), limit);
@@ -557,6 +628,91 @@ __device__ __forceinline__ void act_quant_swiglu_task(float const *part,
   }
 }
 
+#if HQS_PAR4
+// (A02 ar718, HQS_PAR4) 4-column/thread variant of act_quant_swiglu_task for the main TP8 shared
+// expert (K=512, I=320, P=5). Same arithmetic per column and same output bytes as the 8-column
+// version (see the header comment); the CTA's 256 threads split 512 output columns 4 per thread
+// (threads 0..79 real gate/up, 80..127 zero pad, 128..255 idle; warps 0..3 make 128-col blocks).
+template <int K, int I, int P, int LIMIT_BITS>
+__device__ __forceinline__ void act_quant_swiglu_task_par4(float const *part,
+                                                           unsigned char *out,
+                                                           uint32_t *done_cnt,
+                                                           int t,
+                                                           bool warm
+                                                               STAGE_STAMP_PARAM WS_PARAM) {
+  static_assert(K == 512 && I == 320 && P == 5,
+                "act_quant_swiglu_task_par4: main TP8 shared-expert shape only");
+  static_assert(K % 128 == 0 && I % 32 == 0 && I <= K,
+                "act_quant_swiglu_task_par4: whole 128-col blocks / 32-col groups");
+  float const lim = __int_as_float(LIMIT_BITS);
+  int const l = threadIdx.x & 31;
+#pragma unroll 1
+  for (int pass = warm ? 1 : 0; pass < 2; pass++) {
+    bool const real = pass == 1;
+    if (real && threadIdx.x == 0) {
+      STAGE_STAMP_AT(0)
+    }
+    for (int c = 4 * threadIdx.x; c < K; c += 4 * 256) {
+      float y[4];
+      if (c < I) { // a group is all h or all padding (I % 32 == 0)
+        float gt[4], up[4];
+        add_parts4<2 * I, P>(part, t, c, gt, !real);
+        add_parts4<2 * I, P>(part, t, I + c, up, !real);
+#ifdef WS_ON
+        WS_AT(16 + (threadIdx.x >> 5), real && (threadIdx.x & 31) == 0)
+#endif
+        if (real && threadIdx.x == 0) {
+          STAGE_STAMP_AT(1)
+        }
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          y[k] = shared_swiglu(gt[k], up[k], lim);
+        }
+      } else {
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          y[k] = 0.f;
+        }
+      }
+      float amax = 0.f;
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        amax = fmaxf(amax, fabsf(y[k]));
+      }
+      for (int d = 1; d < 8; d <<= 1) { // over the 8 threads of the 32-col group
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+      }
+      int const ex = xq_exponent(amax);
+      uint32_t const q = xq_pack4(y, ex);
+      uint32_t const s4 = xq_scale_word<32>(ex); // 32 threads: one 128-col block per warp
+      if (real) {
+        *reinterpret_cast<uint32_t *>(out + (size_t)t * K + c) = q;
+        if ((l & 31) < XQ_LINES) {
+          xq_scale_line(out, K, c / 128, t, l & 31, s4);
+        }
+      }
+    }
+#ifdef WS_ON
+    WS_AT(13, real && threadIdx.x == 0)
+#endif
+  }
+  __syncthreads();
+#ifdef WS_ON
+  WS_AT(14, threadIdx.x == 0)
+#endif
+  if (threadIdx.x == 0) {
+    cnt_add(done_cnt, 1);
+#ifdef WS_ON
+    WS_AT(15, true)
+#endif
+  }
+  for (int c = 4 * threadIdx.x; c < I; c += 4 * 256) { // after the count
+    rearm_parts4<2 * I, P>(part, t, c);
+    rearm_parts4<2 * I, P>(part, t, I + c);
+  }
+}
+#endif // HQS_PAR4
+
 // act_quant task (t, y) of grid (T, C, 1): token t, columns [y K / C,
 // (y + 1) K / C); x a graph input (BUF_SLOTS {x, a graph tensor [T][K] bf16})
 // or a gemm_fp8_tile's output in slots (X::y K parts, X::v[2] = K; BUF_SLOTS
@@ -600,6 +756,16 @@ __device__ __forceinline__ void run_act_quant(Maps const &,
                       SELF::y == 1,
                   "act_quant (SwiGLU): a GEMM's 2 I columns in at most 10 K "
                   "parts in slots, one task per token");
+#if HQS_PAR4
+    if constexpr (K == 512 && I == 320 && X::y == 5) {
+      act_quant_swiglu_task_par4<K, I, X::y, param_at<PARAMS, 2>()>(
+          buf_at<float const>(g, X::buf),
+          buf_at<unsigned char>(g, SELF::buf),
+          g.cnt + SELF::counter,
+          tk.x,
+          warm STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2));
+    } else
+#endif
     act_quant_swiglu_task<K, I, X::y, param_at<PARAMS, 2>()>(
         buf_at<float const>(g, X::buf),
         buf_at<unsigned char>(g, SELF::buf),

@@ -80,6 +80,11 @@ import subprocess
 import torch
 
 _LIB = None
+# DSV41_MARKOV_HIT_SKIP_XS (default ON since ar718 combo; env "0" disables; draft3 ar718): compile mk_tile_fused_bf16 with the Markov cache-hit
+# path skipping the W1 row load into shared memory and the 32 x float4 shared->register preload (both are only
+# read by the miss/streaming branch). Same kernel signature, same hit/miss outputs bit for bit; affects the
+# build hash/command only (the default build compiles the original body unchanged).
+_MKBF_HIT_SKIP = os.environ.get("DSV41_MARKOV_HIT_SKIP_XS", "1") not in ("", "0")
 
 HID_DEFAULT, THREADS = 5120, 512
 
@@ -929,22 +934,31 @@ __global__ void __launch_bounds__(MKBF_T) mk_tile_fused_bf16(
   float* xs = reinterpret_cast<float*>(smem + MKBF_NBUF * MKBF_SLAB * MKBF_SB);
   const int tid = threadIdx.x, pair = tid >> 1, half = tid & 1, pairs = MKBF_T >> 1;
   const int lane = tid & 31, warp = tid >> 5;
-  {
-    const float* x = MW1 + (*idx_ptr) * K;
-    for (int i = tid; i < K4; i += MKBF_T) reinterpret_cast<float4*>(xs)[i] = reinterpret_cast<const float4*>(x)[i];
-  }
-  __syncthreads();
   // MARKOV_TCACHE: a direct-mapped cache of y = W2 * W1[tok] keyed by the input token.
   // All blocks of a launch see the same tag (the previous launch publishes it only after
   // every block has finished), so they agree on hit/miss; the hit path reads the cached
   // fp32 vector instead of streaming the bf16 head. Same y bits, same logits add and argmax.
   __shared__ int sh_tok, sh_slot, sh_hit;
+#ifdef MKBF_HIT_SKIP
   if (tid == 0) {
     sh_tok = (int)idx_ptr[0];
     sh_slot = (nslots > 0) ? (sh_tok & (nslots - 1)) : 0;
     sh_hit = (nslots > 0 && cache != nullptr && tags != nullptr && tags[sh_slot] == sh_tok) ? 1 : 0;
   }
   __syncthreads();
+#else
+  {
+    const float* x = MW1 + (*idx_ptr) * K;
+    for (int i = tid; i < K4; i += MKBF_T) reinterpret_cast<float4*>(xs)[i] = reinterpret_cast<const float4*>(x)[i];
+  }
+  __syncthreads();
+  if (tid == 0) {
+    sh_tok = (int)idx_ptr[0];
+    sh_slot = (nslots > 0) ? (sh_tok & (nslots - 1)) : 0;
+    sh_hit = (nslots > 0 && cache != nullptr && tags != nullptr && tags[sh_slot] == sh_tok) ? 1 : 0;
+  }
+  __syncthreads();
+#endif
   const int nb_active = (hit_blocks > 0 && sh_hit && hit_blocks < (int)gridDim.x)
                         ? hit_blocks : (int)gridDim.x;
   if ((int)blockIdx.x >= nb_active) return;
@@ -971,10 +985,22 @@ __global__ void __launch_bounds__(MKBF_T) mk_tile_fused_bf16(
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
   };
+#ifdef MKBF_HIT_SKIP
+  float4 xr[32];
+  if (!sh_hit) {
+    const float* x = MW1 + (int64_t)sh_tok * K;
+    for (int i = tid; i < K4; i += MKBF_T) reinterpret_cast<float4*>(xs)[i] = reinterpret_cast<const float4*>(x)[i];
+    __syncthreads();
+    const float4* x4 = reinterpret_cast<const float4*>(xs) + half;
+#pragma unroll
+    for (int m = 0; m < 32; ++m) xr[m] = x4[2 * m];
+  }
+#else
   const float4* x4 = reinterpret_cast<const float4*>(xs) + half;
   float4 xr[32];
 #pragma unroll
   for (int m = 0; m < 32; ++m) xr[m] = x4[2 * m];
+#endif
   float bv = NEG_INF;
   int bi = 0, nn = V;
   if (sh_hit) {
@@ -1272,6 +1298,10 @@ int pv_engram1_launch(const void* ids, void* out, const void* wb, const void* sb
 
 }
 """
+if _MKBF_HIT_SKIP:
+    # The compile-time switch only alters mk_tile_fused_bf16's cache-hit prologue; prepending the define
+    # changes _SRC before build() hashes/writes it, so the cached .so rebuilds when the flag toggles.
+    _SRC = "#define MKBF_HIT_SKIP 1\n" + _SRC
 
 
 def _check(rc, what, sync=False):
@@ -2235,7 +2265,39 @@ def _selftest_markov_bf16(lib):
               and int(ticket[0]) == 0 and int(key[0]) == 0)
         bad_edge += not ok
     print("markov fused bf16 edge cases: %d of %d differ" % (bad_edge, len(edge_cases)))
-    return int((not exact) or words != 0 or bad_arg != 0 or bad_ticket != 0 or bad_mv != 0 or bad_edge != 0)
+    # DSV41_MARKOV_HIT_SKIP_XS: exercise the token-cache hit branch and the write-on-miss path (the plain
+    # tests above pass nslots=0 so they only cover the miss branch). Same slog/dt/mv bits on hit and miss.
+    nslots = 16
+    cache = torch.empty((nslots, V), dtype=torch.float32, device=dev)
+    tags = torch.full((nslots,), -1, dtype=torch.int32, device=dev)
+    def run_cache(tok):
+        idx_t = torch.tensor([int(tok)], dtype=torch.int64, device=dev)
+        lg_in = (torch.randn(V, device=dev) * 4).bfloat16().contiguous()
+        ref = torch.add(lg_in.float(), torch.mv(A, MW1[idx_t[0]]))
+        slog_c = torch.empty(V, device=dev)
+        dt_c = torch.zeros(1, dtype=torch.int64, device=dev)
+        ticket.zero_(); key.zero_(); mv.zero_()
+        _check(lib.mk_tile_fused_bf16_launch(P(A_bf.data_ptr()), P(MW1.data_ptr()), P(idx_t.data_ptr()),
+            P(lg_in.data_ptr()), P(slog_c.data_ptr()), P(dt_c.data_ptr()), P(mv.data_ptr()), P(key.data_ptr()),
+            P(ticket.data_ptr()), P(cache.data_ptr()), P(tags.data_ptr()), nslots, V, K, blocks, 0, P(s)),
+            "mk_tile_fused_bf16 cache", sync=True)
+        ok = (bool((slog_c.view(torch.int32) == ref.view(torch.int32)).all())
+              and int(dt_c[0]) == int(torch.argmax(ref))
+              and int(ticket[0]) == 0 and int(key[0]) == 0
+              and bool(torch.equal(mv.view(torch.int32), ref.view(torch.int32)))
+              and int(tags[int(idx_t[0]) & (nslots - 1)]) == int(idx_t[0]))
+        return ok
+    tok_a = int(idx2[0])
+    if tok_a + nslots < MW1.shape[0]:
+        tok_b = tok_a + nslots
+    elif tok_a >= nslots:
+        tok_b = tok_a - nslots
+    else:
+        tok_b = tok_a
+    bad_cache = int(not (run_cache(tok_a) and run_cache(tok_a) and run_cache(tok_b)))
+    print("markov fused bf16 token cache hit/miss: %d differing" % bad_cache)
+    return int((not exact) or words != 0 or bad_arg != 0 or bad_ticket != 0 or bad_mv != 0
+               or bad_edge != 0 or bad_cache != 0)
 
 if __name__ == "__main__":
     if "--selftest" in __import__("sys").argv:

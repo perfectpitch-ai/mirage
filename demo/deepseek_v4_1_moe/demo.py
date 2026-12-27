@@ -390,7 +390,22 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     def tasks(name):
         ts = [(idx, (x, y, 0)) for idx in grids if names[idx] == name and idx not in _ghost for x in range(grids[idx][0]) for y in range(grids[idx][1])]
         return sorted(ts, key=lambda tk: (tk[1][1], tk[1][0])) if ts and ts[0][0] in conc else ts
-    order = [tk for name in ("pairs", "hs_q", "x_q", "logit_part", "sgu_part", "sd_part") for tk in tasks(name)]
+    # (A02 ar718, DSV41_MOE_SD_LATE=1, default off) shared-down after swiglu: on the 40 SM lists that served
+    # sd_part before swiglu, keep swiglu first and append sd_part after it. Those SMs enter the routed-expert
+    # ticket at the normal front join instead of after the sgu->hs_q->sd chain; sd still waits hs_q's counter and
+    # fold still polls sd_part, so the task graph, arithmetic and counters are unchanged (schedule-only). Main
+    # T6/TP8/E384/H5120 hand plan only; head layer (L39) keeps the old order unless DSV41_MOE_SD_LATE_HEAD=1;
+    # L0/L13 keep their M3 dedicated Engram-gate lists (dedicated gate tasks stay after the sd task, no cycle).
+    _sd_late = (os.environ.get("DSV41_MOE_SD_LATE", "0") not in ("", "0")
+                and T == 6 and _E == 384 and HID == 5120 and sms == 148 and ex_grid[0] == sms)
+    if _sd_late and hd and os.environ.get("DSV41_MOE_SD_LATE_HEAD", "0") in ("", "0"):
+        _sd_late = False
+    _sd_tasks = tasks("sd_part") if _sd_late else []
+    _front_names = ("pairs", "hs_q", "x_q", "logit_part", "sgu_part") if _sd_late else \
+                   ("pairs", "hs_q", "x_q", "logit_part", "sgu_part", "sd_part")
+    order = [tk for name in _front_names for tk in tasks(name)]
+    _front_len = len(order) + len(_sd_tasks)   # the historical front length (131 in the main shape)
+    _sd_base = _front_len - len(_sd_tasks)     # base lists that held sd_part before swiglu (91..130)
     if T > 8 and len(order) > sms + (sms - 16):   # (11-21, T = 64: the front's tasks fill more than two rounds) round robin
         from mirage.mpk import plan_gen
         return plan_gen.round_robin_plan(mpk, grids)
@@ -407,9 +422,9 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     for i, tk in enumerate(order[sms:]):
         lists[16 + i].append(tk)
     # mHC's coefficients before the experts' queue opens; the sublayer's end after sum_store's tasks
-    idle = max(sms - len(order), 1)   # the SMs with no task before the experts: the mixes run there first (their input is ready)
+    idle = max(sms - _front_len, 1)   # the SMs with no task before the experts: the mixes run there first (their input is ready)
     for i, tk in enumerate(tasks("hc_mix")):
-        lists[len(order) % sms + i % idle].append(tk)
+        lists[_front_len % sms + i % idle].append(tk)
     for i, tk in enumerate(tasks("hc_coef")):
         lists[sms - 1 - i].append(tk)
     # (DSV41_MOE_SLOT) the expert node can be bigger than the GPU: with its own launch its grid is the plan's entry upper
@@ -421,6 +436,10 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     for k in range(sms, grids[ex][0]):
         more[k % sms].append((ex, (k, 0, 0)))
     lists = [lists[sm] + [(ex, (sm, 0, 0))] + more[sm] + ys[sm:sm + 1] for sm in range(sms)]
+    if _sd_late:
+        assert len(_sd_tasks) <= sms - _sd_base, (_sd_base, len(_sd_tasks), sms)
+        for i, tk in enumerate(_sd_tasks):   # after this SM's swiglu task (and any sum_store/ys slot; disjoint lists)
+            lists[_sd_base + i].append(tk)
     for i, tk in enumerate(tasks("streams_out")):
         lists[(y_pos + i) % sms].append(tk)
     if eg or "streams_eg" in names.values():   # (11-20) Engram: eg_emb's act_quant before the experts on SMs with no front task of their own (their experts wait

@@ -64,6 +64,33 @@ namespace static_mk {
 // integer rank sums via shfl_xor 1/2 reproduce the serial rank bit-exactly.
 #define TR_STAGE2_PAR4 1
 #endif
+#ifndef TR_GROUP64
+// (ar718) 6 x 64-expert stage-1 decomposition for the main NE=384 gate: TR_SCORE2's
+// 192 score threads are 6 warps x 32 lanes x 2 experts, i.e. one warp per 64-expert
+// gate row block; each warp keeps its two keys per lane in registers, selects its
+// top K immediately (no key_s shared stores/loads, no CTA barrier before stage 1)
+// and stage 2 ranks GROUPS*K = 6*K = 36 candidates instead of 8*K = 48 (9 instead
+// of 12 comparisons per lane). Bit-exact: keys are unique, so the global top K is
+// the union of each group's top K for any partition, and every selected key's rank
+// among the 36 candidates equals its rank among all NE keys. Macro default 0; StaticMoE injects
+// -DTR_GROUP64=1 by default since ar718 combo (DSV41_STATIC_TR_GROUP64=0 or -DTR_GROUP64=0
+// disables; main shape only; other shapes keep the 8-group path).
+#define TR_GROUP64 0
+#endif
+#ifndef TR_BIAS_HOIST
+// (ar718) issue the topk bias load before the router-part poll loop so its global
+// load latency overlaps the poll of the router's K-part partials. Same values, same
+// addresses, same arithmetic: bit-exact. Macro default 0; StaticMoE injects -DTR_BIAS_HOIST=1
+// by default since ar718 combo (DSV41_STATIC_TR_BIAS_HOIST=0 or -DTR_BIAS_HOIST=0 disables).
+#define TR_BIAS_HOIST 0
+#endif
+#ifndef TR_MERGE_TAIL
+// (ar718) merge the sel_s guard and the wsel_s score gather into one K-thread pass
+// with one CTA barrier instead of thread 0's serial guard loop plus two barriers.
+// Same guarded ids and scores, bit-exact. Macro default 0; StaticMoE injects -DTR_MERGE_TAIL=1
+// by default since ar718 combo (DSV41_STATIC_TR_MERGE_TAIL=0 or -DTR_MERGE_TAIL=0 disables).
+#define TR_MERGE_TAIL 0
+#endif
 #if TR_STAGE1_REDUX
 __device__ __forceinline__ uint32_t tr_warp_max_u32(uint32_t v) {
   uint32_t r;
@@ -231,10 +258,19 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
   }
   // stage 1: each warp ranks PER_WARP of the keys and keeps its top K; stage 2
   // ranks those NCAND candidates
-  constexpr int PER_WARP = NE / 8, NCAND = 8 * K;
+  // (ar718 TR_GROUP64) on the main NE=384 gate the 6 TR_SCORE2 warps already own
+  // 64 experts each (gate row blocks); they select from their own register keys and
+  // stage 2 ranks 6*K instead of 8*K candidates. See TR_GROUP64 above.
+  constexpr bool G64 = TR_GROUP64 && TR_STAGE1_REDUX && TR_SCORE2 && NE > 128 &&
+                       (NE % 128 == 0) && (NE / 2 <= 256) &&
+                       ((NE / 64) * K * 4 <= 256);
+  constexpr int GROUPS = G64 ? NE / 64 : 8;
+  constexpr int PER_WARP = G64 ? 64 : NE / 8, NCAND = GROUPS * K;
   static_assert(NE % 32 == 0 && PER_WARP <= 128 && PER_WARP >= K &&
                     NCAND <= 256,
                 "topk_route: 8 warps of up to 128 experts, top K of each");
+  static_assert(!G64 || (TR_SCORE2 && TR_STAGE1_REDUX && PER_WARP == 64),
+                "topk_route TR_GROUP64: needs TR_SCORE2 + TR_STAGE1_REDUX, 64 experts per score warp");
   static_assert(SCORE == 0 || (SCORE == 1 && (K == 6 || K == 3)),
                 "topk_route: gate 0 (sigmoid) or 1 (DeepSeek-V4: torch's sum "
                 "order is fitted for K = 6, and K = 3 for the DSpark draft)");
@@ -252,6 +288,7 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
 #pragma unroll 1
   for (int pass = warm ? 1 : 0; pass < 2; pass++) {
     bool const real = pass == 1;
+    unsigned long long g64_key[2] = {0ull, 0ull}; // (TR_GROUP64) this lane's two keys
 #ifdef WS_ON
     WS_AT(0, threadIdx.x == 0) // wait-split: the real pass begins (the router's logits are polled next)
 #endif
@@ -319,6 +356,11 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
       for (int k = 0; k < 2; k++)
 #pragma unroll
         for (int p_ = 0; p_ < NSPLIT; p_++) lp[k][p_] = 0.f;
+#if TR_BIAS_HOIST
+      // (ar718) issue the bias load before the router-part poll loop: its latency
+      // overlaps the wait for the router's partial sums (same value/address).
+      float2 const b2 = *reinterpret_cast<float2 const *>(bias + threadIdx.x * 2);
+#endif
       if (real) {
         bool all;
         do {
@@ -343,7 +385,9 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
       for (int k = 0; k < 2; k++)
 #pragma unroll
         for (int p_ = 0; p_ < NSPLIT; p_++) acc[k] += lp[k][p_];
+#if !TR_BIAS_HOIST
       float2 const b2 = *reinterpret_cast<float2 const *>(bias + threadIdx.x * 2);
+#endif
       float const bs[2] = {b2.x, b2.y};
 #pragma unroll
       for (int k = 0; k < 2; k++) {
@@ -366,7 +410,15 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
         sc_s[e] = sg;
         uint32_t u = __float_as_uint(biased);
         u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-        key_s[e] = ((unsigned long long)u << 32) | (unsigned long long)(0xFFFFFFFFu - (uint32_t)e);
+        unsigned long long const key =
+            ((unsigned long long)u << 32) | (unsigned long long)(0xFFFFFFFFu - (uint32_t)e);
+        if constexpr (G64) {
+          // constant indices keep the two keys in registers (no local-memory array)
+          if (k == 0) g64_key[0] = key;
+          else g64_key[1] = key;
+        } else {
+          key_s[e] = key;
+        }
       }
     } else if ((!TR_SCORE2 || (NE / 2 > 256)) && threadIdx.x < NE / 4) {
       float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -431,19 +483,27 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
                                  (uint32_t)e); // ties: lower expert id wins
       }
     }
-    __syncthreads();
+    if constexpr (!G64) __syncthreads(); // G64: stage 1 uses the warp's own register keys
 #ifdef WS_ON
     WS_AT(1, threadIdx.x == 0) // wait-split: every router part landed, the scores and keys formed
 #endif
     // Same unique 64-bit key ordering; only the per-warp selection algorithm changes.
 #if TR_STAGE1_REDUX
     if constexpr (NE > 128) { // leave the DSpark draft route unchanged
+      if (!G64 || warp < GROUPS) { // G64: warps GROUPS..7 hold no group
       constexpr int QN = (PER_WARP + 31) / 32;
       unsigned long long mine[QN];
+      if constexpr (G64) {
+        static_assert(QN == 2 && PER_WARP == 64 && !TR_STAGE1_PAIR,
+                      "TR_GROUP64: two register keys per lane, no lane-pair pre-sort");
+        mine[0] = g64_key[0];
+        mine[1] = g64_key[1];
+      } else {
 #pragma unroll
-      for (int q = 0; q < QN; q++) {
-        int const i = lane + 32 * q;
-        mine[q] = i < PER_WARP ? key_s[warp * PER_WARP + i] : 0ull;
+        for (int q = 0; q < QN; q++) {
+          int const i = lane + 32 * q;
+          mine[q] = i < PER_WARP ? key_s[warp * PER_WARP + i] : 0ull;
+        }
       }
 #if TR_STAGE1_PAIR
       // (G3) Lane-pair pre-sort + lean exact round. Sorting each lane's QN keys descending once
@@ -501,6 +561,7 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
         if (lane == 0) cand_s[warp * K + r] = winner;
       }
 #endif
+      }
     } else
 #endif
     {
@@ -537,7 +598,7 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
 #endif
     // stage 2: select the K largest candidates (keys unique, same order as ranking)
 #if TR_STAGE2_PAR4
-    if (threadIdx.x < NCAND * 4) { // 4 lanes per candidate: 12 comparisons each instead of 48
+    if (threadIdx.x < NCAND * 4) { // 4 lanes per candidate: NCAND/4 comparisons each
       int const c = threadIdx.x >> 2, part = threadIdx.x & 3;
       unsigned long long const mine = cand_s[c];
       int rk = 0;
@@ -545,8 +606,19 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
       for (int j = part; j < NCAND; j += 4) {
         rk += (cand_s[j] > mine);
       }
-      rk += __shfl_xor_sync(0xffffffffu, rk, 1);
-      rk += __shfl_xor_sync(0xffffffffu, rk, 2);
+#if TR_GROUP64
+      if constexpr (G64) {
+        // G64: NCAND*4 = 6*K*4 = 144 threads is 4.5 warps; each candidate's 4-lane
+        // quad is wholly active or inactive, so synchronize within the quad only.
+        unsigned const qmask = 0xFu << ((threadIdx.x & 31) & ~3);
+        rk += __shfl_xor_sync(qmask, rk, 1);
+        rk += __shfl_xor_sync(qmask, rk, 2);
+      } else
+#endif
+      {
+        rk += __shfl_xor_sync(0xffffffffu, rk, 1);
+        rk += __shfl_xor_sync(0xffffffffu, rk, 2);
+      }
       if (part == 0 && rk < K) {
         sel_s[rk] = (int)(0xFFFFFFFFu - (uint32_t)(mine & 0xFFFFFFFFull));
       }
@@ -565,6 +637,19 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
     }
 #endif
     __syncthreads();
+#if TR_MERGE_TAIL
+    // (ar718) guard + score gather in one K-thread pass, one CTA barrier fewer.
+    if (threadIdx.x < K) {
+      int e = sel_s[threadIdx.x];
+      if (e < 0 || e >= NE) e = 0;
+      sel_s[threadIdx.x] = e;
+      wsel_s[threadIdx.x] = sc_s[e];
+    }
+    __syncthreads();
+#ifdef WS_ON
+    WS_AT(3, threadIdx.x == 0) // wait-split: stage 2 (the candidates ranked, the experts chosen) done
+#endif
+#else
     if (threadIdx.x == 0) { // a guard: the ranks above always fill sel_s
       for (int j = 0; j < K; j++) {
         if (sel_s[j] < 0 || sel_s[j] >= NE) {
@@ -580,6 +665,7 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
       wsel_s[threadIdx.x] = sc_s[sel_s[threadIdx.x]];
     }
     __syncthreads();
+#endif
     if (threadIdx.x < K) {
       float w;
       unsigned at = threadIdx.x; // the pair's place in the token's K

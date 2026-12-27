@@ -225,6 +225,24 @@ __device__ __forceinline__ void sa_ld32_poll(float const *p, float4 &a, float4 &
 // no other draft-tail change.
 #define SA_DRAFT_WINDOW_EARLY 1
 #endif
+#ifndef SA_WIN_SPLIT_NI
+// (ar718 WSPLIT_NI, default off; -DSA_WIN_SPLIT_NI=1 / DSV41_STATIC_SA_WIN_SPLIT_NI=1)
+// The window split's last round is split into the rows that no task of this launch writes
+// (list positions [0, W - T), staged in an out-of-line __noinline__ helper before the kv
+// wait) and the T newest positions [W - T, W - 1) (staged after the kv wait). The same
+// rows, bytes, sa_dequant16 and ks destinations as SA_WINDOW_EARLY's rounds; only the
+// issue time of the safe rows moves. The runtime guard below keeps the original order
+// when any safe row is a row this launch writes (padded/multi-request/draft launches).
+// Requires SA_WINDOW_EARLY=1 and SA_WROUND_HALF=0; default off keeps the old source path
+// byte-identical.
+#define SA_WIN_SPLIT_NI 0
+#endif
+#if SA_WIN_SPLIT_NI && !SA_WINDOW_EARLY
+#error "sparse_attn: SA_WIN_SPLIT_NI requires SA_WINDOW_EARLY=1"
+#endif
+#if SA_WIN_SPLIT_NI && SA_WROUND_HALF
+#error "sparse_attn: SA_WIN_SPLIT_NI is not with SA_WROUND_HALF"
+#endif
 #if SA_WINDOW_EARLY && !defined(KVP_LOC_FROM_POS)
 #define KVP_LOC_FROM_POS 1 // kv_post.cuh's own default, for a translation unit that includes this header first
 #endif
@@ -1973,6 +1991,178 @@ __device__ __forceinline__ void sa_unpack_k(unsigned char const *cache,
   }
 }
 
+#if SA_WIN_SPLIT_NI
+// (ar718 WSPLIT_NI) Out-of-line copy of the window round staging for the list positions
+// [li_lo, li_hi) only. The body is the same as sa_window_round below (same V4 / SA_PROLOGUE_FAST
+// bridges, cp.async staging, sa_dequant16 per row and ks + li*SA_QLD destination; unselected
+// rows are skipped and no zero is written for them here). Kept __noinline__ so the sparse task's
+// register allocation is not changed by the extra row-range predicates (the reason the inlined
+// 13.ar.622 SA_WIN_LAST_EARLY raised attn10 stack/spills and lost B-only).
+template <int W, int D, int RD, bool V4, bool DRAFT>
+__device__ __noinline__ void sa_window_rows(char *sm, unsigned char const *cache,
+                                            int const *wr, int lo, __nv_bfloat16 *ks,
+                                            int li_lo, int li_hi) {
+  static_assert(W == 128 && D == 512 && RD == 64,
+                "sa_window_rows: the window shape of sparse_attn");
+  constexpr int ROW = D + D / 32; // a cache row's bytes
+  int const w = threadIdx.x >> 5, l = threadIdx.x & 31;
+#pragma unroll 1
+  for (int h = 0; h < W / 32; ++h) {
+    if (h * 32 >= li_hi || (h + 1) * 32 <= li_lo) {
+      continue; // this chunk has no selected list position
+    }
+    uint4 v[4];
+    uint32_t s[4];
+    uint4 pa[4], pb[4];
+    uint32_t ps[4];
+    int pid[4];
+    (void)v; (void)s; (void)pa; (void)pb; (void)ps; (void)pid;
+#if SA_V4_STAGE
+#if SA_PROLOGUE_FAST
+    static_assert(SA_V4_STAGE && SA_WST_ROW >= D + D / 32,
+                  "SA_PROLOGUE_FAST: the window staging area");
+    if constexpr (!V4) {
+      char *const wst = sm + SA_OFF_W;
+      uint32_t const wb = su32(wst);
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        int const li = w + 8 * (4 * h + i);
+        if (li >= li_lo && li < li_hi && li < W - 1 && li >= lo &&
+            (!DRAFT || wr[W - 1 - li] >= 0)) {
+          int const id = wr[W - 1 - li];
+          auto const *row = cache + (size_t)id * ROW;
+          uint32_t const d = wb + (uint32_t)((w * 4 + i) * SA_WST_ROW);
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;" ::"r"(d + 16 * l),
+                       "l"(row + 16 * l)
+                       : "memory");
+          if (l == 0) {
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16, 16;" ::"r"(d + D),
+                         "l"(row + D)
+                         : "memory");
+          }
+        }
+      }
+      asm volatile("cp.async.commit_group;" ::: "memory");
+      asm volatile("cp.async.wait_group 0;" ::: "memory");
+      __syncwarp();
+    }
+#endif
+    if constexpr (V4) {
+      char *const wst = sm + SA_OFF_W;
+      char *const wsf = sm + SA_OFF_WF;
+      uint32_t const wb = su32(wst), fb = su32(wsf);
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        int const li = w + 8 * (4 * h + i);
+        if (li >= li_lo && li < li_hi && li < W - 1 && li >= lo) {
+          int const id = wr[W - 1 - li];
+          auto const *row = sa_v4_data(cache, id);
+          uint32_t const d = wb + (uint32_t)((w * 4 + i) * SA_WST_ROW);
+          if (l < 28) {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;" ::"r"(d + 16 * l),
+                         "l"(row + 16 * l)
+                         : "memory");
+            if (l == 0) {
+              auto const *sf = row - (id % 128) * 576 + 128 * 576 + (id % 128) * 8;
+              asm volatile("cp.async.ca.shared.global [%0], [%1], 8, 8;" ::"r"(
+                               fb + (uint32_t)((w * 4 + i) * 8)),
+                           "l"(sf)
+                           : "memory");
+            }
+          } else {
+            auto const *rope = row + 448 + (l - 28) * 32;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;" ::"r"(
+                             d + 448 + (l - 28) * 32),
+                         "l"(rope)
+                         : "memory");
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;" ::"r"(
+                             d + 448 + (l - 28) * 32 + 16),
+                         "l"(rope + 16)
+                         : "memory");
+          }
+        }
+      }
+      asm volatile("cp.async.commit_group;" ::: "memory");
+      asm volatile("cp.async.wait_group 0;" ::: "memory");
+      __syncwarp();
+    }
+#endif
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      int const li = w + 8 * (4 * h + i);
+      pid[i] = -1;
+      if (li >= li_lo && li < li_hi && li < W - 1 && li >= lo &&
+          (!DRAFT || wr[W - 1 - li] >= 0)) {
+        if constexpr (!V4) {
+#if SA_PROLOGUE_FAST
+          // staged above into SA_OFF_W
+#else
+          unsigned char const *row = cache + (size_t)wr[W - 1 - li] * ROW;
+          v[i] = *reinterpret_cast<uint4 const *>(row + 16 * l);
+          s[i] = row[D + l / 2];
+#endif
+        } else if (SA_V4_PIPE) {
+          pid[i] = wr[W - 1 - li];
+          sa_v4_issue(cache, pid[i], l, pa[i], pb[i], ps[i]);
+        }
+      }
+    }
+    if constexpr (V4) {
+      if (!SA_V4_PIPE) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          int const li = w + 8 * (4 * h + i);
+          if (li >= li_lo && li < li_hi && li < W - 1 && li >= lo) {
+            pid[i] = wr[W - 1 - li];
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      int const li = w + 8 * (4 * h + i);
+      if (li < li_lo || li >= li_hi) {
+        continue;
+      }
+      __nv_bfloat16 *dst = ks + li * SA_QLD + 16 * l;
+      if (li < W - 1 && li >= lo && (!DRAFT || wr[W - 1 - li] >= 0)) {
+        if constexpr (V4) {
+#if SA_V4_STAGE
+          char const *const st = sm + SA_OFF_W + (w * 4 + i) * SA_WST_ROW;
+          if (l < 28) {
+            sa_dequant16(*reinterpret_cast<uint4 const *>(st + 16 * l),
+                         (uint32_t)(unsigned char)
+                             *(sm + SA_OFF_WF + (w * 4 + i) * 8 + l / 4),
+                         dst);
+          } else {
+            reinterpret_cast<uint4 *>(dst)[0] =
+                *reinterpret_cast<uint4 const *>(st + 448 + (l - 28) * 32);
+            reinterpret_cast<uint4 *>(dst)[1] =
+                *reinterpret_cast<uint4 const *>(st + 448 + (l - 28) * 32 + 16);
+          }
+#else
+          if (SA_V4_PIPE) sa_v4_place(pa[i], pb[i], ps[i], l, pid[i], dst);
+          else sa_v4_load16(cache, pid[i], l, dst);
+#endif
+#if SA_PROLOGUE_FAST
+        } else {
+          char const *const st = sm + SA_OFF_W + (w * 4 + i) * SA_WST_ROW;
+          uint4 const vv = *reinterpret_cast<uint4 const *>(st + 16 * l);
+          uint32_t const ss = (uint32_t)(unsigned char)st[D + (l >> 1)];
+          sa_dequant16(vv, ss, dst);
+        }
+#else
+        } else sa_dequant16(v[i], s[i], dst);
+#endif
+      } else if (li < W - 1) {
+        reinterpret_cast<uint4 *>(dst)[0] = make_uint4(0, 0, 0, 0);
+        reinterpret_cast<uint4 *>(dst)[1] = make_uint4(0, 0, 0, 0);
+      }
+    }
+  }
+}
+#endif
+
 // whether the compressed K is dequantized once per token into the bf16 buffer:
 // a Reuse layer (no node writes the list or the rows this launch) with a task
 // per pair or more (H / 16 >= NC / 128: one pair each in the prologue);
@@ -2594,6 +2784,33 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // fill has 0 for both). Any such row among the loaded ones: sa_early_n = 0, the original order (the wait, then
   // every round). The tables are the same for every task, so the choice is the same for all of a launch.
   int sa_early_n = 0;
+#if SA_WIN_SPLIT_NI
+  // (ar718 WSPLIT_NI) safe rows are list positions [0, W - T) (cache rows wr[t][T .. W-1]);
+  // the T newest positions [W - T, W) are the rows a T-token launch can write. Scan every
+  // token's safe rows against every token's written row (and the position-derived row with
+  // KVP_LOC_FROM_POS); any match keeps the original wait-then-all-rows order.
+  if constexpr (DRAFT_TAIL == 0 || (DRAFT_TAIL == 5 && SA_DRAFT_WINDOW_EARLY)) {
+    if (win && !V4_TILE) {
+      static_assert(T < W, "sparse_attn (SA_WIN_SPLIT_NI): T < W");
+      constexpr int SA_SJ = W - T;
+      int sa_bad = 0;
+      int own[T];
+#pragma unroll
+      for (int tt = 0; tt < T; ++tt) own[tt] = wrows[(size_t)tt * W];
+      for (int e = tid; e < T * SA_SJ; e += 256) {
+        int const r = wrows[(size_t)(e / SA_SJ) * W + T + (e % SA_SJ)];
+        for (int tt = 0; tt < T; ++tt) {
+#if KVP_LOC_FROM_POS
+          sa_bad |= (r == own[tt]) | (r == tt * W + pos[tt] % W);
+#else
+          sa_bad |= (r == own[tt]);
+#endif
+        }
+      }
+      sa_early_n = __syncthreads_and(sa_bad == 0) ? 1 : 0;
+    }
+  }
+#else
   if constexpr (SA_EARLY_R > 0) {
     if (win && !V4_TILE) {
       constexpr int SA_EJ = 32 * SA_EARLY_R; // a row's list positions the early rounds load
@@ -2614,6 +2831,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       sa_early_n = __syncthreads_and(sa_bad == 0) ? SA_EARLY_R : 0;
     }
   }
+#endif
   auto sa_kv_wait = [&] {
 #ifdef SA_SHARED_RING
   // (draft, DRAFT_TAIL > 0) the draft's window rows wr[0..W-1] are history rows of earlier launches (the shared ring);
@@ -2655,6 +2873,63 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #endif
   }
   };
+#if SA_WIN_SPLIT_NI
+  constexpr int SA_WS_SAFE = W - T; // the guard asserted T < W
+  if constexpr (!V4_TILE) {
+    if (win) {
+      if (sa_early_n) { // safe rows before the kv wait, the T newest positions after it
+        sa_window_rows<W, D, RD, V4, (DRAFT_TAIL > 0)>(sm, cache, wr, lo, ks, 0, SA_WS_SAFE);
+#ifdef WS_ON
+        WS_PAT(stamp ? stamp + 2 : nullptr, 17, threadIdx.x == 0);
+#endif
+#if DSV41_SA_TAIL_WARM
+        sa_dry_tail();
+#endif
+#ifdef WS_ON
+        WS_PAT(stamp ? stamp + 2 : nullptr, 20, threadIdx.x == 0);
+#endif
+        sa_kv_wait();
+#ifdef WS_ON
+        WS_PAT(stamp ? stamp + 2 : nullptr, 21, threadIdx.x == 0);
+#endif
+        sa_window_rows<W, D, RD, V4, (DRAFT_TAIL > 0)>(sm, cache, wr, lo, ks, SA_WS_SAFE, W - 1);
+      } else { // guard match (padded/multi-request/draft): the original wait then all rows
+#ifdef WS_ON
+        WS_PAT(stamp ? stamp + 2 : nullptr, 17, threadIdx.x == 0);
+#endif
+#if DSV41_SA_TAIL_WARM
+        sa_dry_tail();
+#endif
+#ifdef WS_ON
+        WS_PAT(stamp ? stamp + 2 : nullptr, 20, threadIdx.x == 0);
+#endif
+        sa_kv_wait();
+#ifdef WS_ON
+        WS_PAT(stamp ? stamp + 2 : nullptr, 21, threadIdx.x == 0);
+#endif
+        sa_window_rows<W, D, RD, V4, (DRAFT_TAIL > 0)>(sm, cache, wr, lo, ks, 0, W - 1);
+      }
+    }
+  }
+  if (V4_TILE || !win) {
+#ifdef WS_ON
+    WS_PAT(stamp ? stamp + 2 : nullptr, 17, threadIdx.x == 0);
+#endif
+#if DSV41_SA_TAIL_WARM
+    sa_dry_tail();
+#endif
+#ifdef WS_ON
+    WS_PAT(stamp ? stamp + 2 : nullptr, 20, threadIdx.x == 0);
+#endif
+    sa_kv_wait();
+#ifdef WS_ON
+    WS_PAT(stamp ? stamp + 2 : nullptr, 21, threadIdx.x == 0);
+#endif
+  }
+#ifdef WS_ON
+  WS_PAT(stamp ? stamp + 2 : nullptr, 23, threadIdx.x == 0);
+#endif
+#else
 #pragma unroll 1
   for (int h = key0 / 32; !V4_TILE && win &&
        h < key0 / 32 + (SA_WROUND_HALF ? 1 : (key1 - key0) / 32); h++) {
@@ -2692,6 +2967,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   }
 #ifdef WS_ON
   WS_PAT(stamp ? stamp + 2 : nullptr, 23, threadIdx.x == 0); // (prologue probe) window rounds done
+#endif
 #endif
 #else
 #if DSV41_SA_TAIL_WARM

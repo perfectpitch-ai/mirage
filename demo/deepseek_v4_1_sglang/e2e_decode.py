@@ -211,6 +211,15 @@ for _name, _flag in (("DSV41_STATIC_ACT_PARTS_LD32", "-DACT_PARTS_LD32=1"),):
 #     DSV41_HC_MIX_LOCAL48=1 -> -DHC_MIX_LOCAL48=1    compact local hc_mix slots
 #     DSV41_STATIC_SA_Q32=1 -> -DSA_Q32=1             sparse_attn.cuh sa_q_parts 8-col/thread 32-B q poll
 #     DSV41_STATIC_POLL32EXT=1 -> -DDSV41_POLL32EXT=1 indexer_q.cuh + allreduce_send.cuh slots 32-B polls
+#   ar718 attention flags:
+#     DSV41_STATIC_SCORE_KDEFER   indexer_score.cuh task5 q transform before the launch-written index-K
+#                                 page wait on kmask chunks; default ON since ar718 combo (env 0 or
+#                                 explicit -DSCORE_KDEFER=0 disables)
+#     DSV41_STATIC_SA_WIN_SPLIT_NI=1 -> -DSA_WIN_SPLIT_NI=1  sparse_attn.cuh window safe-row split in an
+#                                                           out-of-line helper (+SA_WINDOW_EARLY=1); default OFF
+#     DSV41_WIN_HOST=1|2 (read by csa2/demo.py hand_plan)   move blocked wp_part (1) / + index_k_post,
+#                                                           ckv_post (2) to pos0 on window-split sparse SMs;
+#                                                           DSV41_WIN_HOST_BUDGET caps tasks per window SM; default OFF
 for _name, _flag, _def in (("DSV41_SA_SPARSE32", "-DDSV41_SA_SPARSE32=1", "1"),
                            ("DSV41_HC_MIX_LOCAL48", "-DHC_MIX_LOCAL48=1", "0"),
                            ("DSV41_STATIC_IT_C3FILL", "-DIT_C3FILL=1", "1"),
@@ -3568,10 +3577,12 @@ def _reset_prepare_plans(mod_blobs, device):
         log("[reset-active] built 3 exchange-set plans, chunks %s" % ([p.n_chunks for p in plans],))
 
 
-def _reset_step_modules(rendezvous=True, target_fill=True):
+def _reset_step_modules(rendezvous=True, target_fill=True, engram_fill=True):
     """Reset all executed target modules, on the current launch stream, before a whole-chain pass.
     target_fill=False (DSV41_RESET_SIDE_EARLY): the target modules' fill was already queued on the
-    dedicated reset side stream; only the Engram KV fill and the rendezvous run here."""
+    dedicated reset side stream; only the Engram KV fill and the rendezvous run here.
+    engram_fill=False (DSV41_EG_KV_FILL_EARLY): the Engram KV 0xFF fill already ran on the reset side
+    stream behind that block's verify, so the steady reset body skips it (same bytes, hidden)."""
     if _MOE_READY_SEND and not torch.cuda.is_current_stream_capturing():
         _stream = torch.cuda.current_stream().cuda_stream
         _previous = globals().setdefault("_MOE_READY_LAUNCH_STREAM", _stream)
@@ -3641,7 +3652,7 @@ def _reset_step_modules(rendezvous=True, target_fill=True):
         # Engram KV is an external symmetric allocation, NOT a module reset
         # entry. With reader REARM disabled, every generation otherwise retains
         # finite old inputs and a gate may consume them before this step's gather.
-        if os.environ.get("DSV41_RESET_EXTERNAL_ENGRAM", "1") != "0":
+        if engram_fill and os.environ.get("DSV41_RESET_EXTERNAL_ENGRAM", "1") != "0":
             for _kv_view, _kv_keep, _kv_mc in EG_KV.values():
                 _kv_keep[0].fill_(0xFF)
         _t1r = time.perf_counter()
@@ -3817,6 +3828,16 @@ _POST_WRITERS_OVERLAP = {"requested": _POST_WRITERS_OVERLAP_HEAD, "on": False, "
 # path; audits/dumps/head-in-post keep the old in-graph copy.
 _PIN_DT_OUT_OF_GRAPH = os.environ.get("DSV41_PIN_DT_OUT_OF_GRAPH", "1") == "1"
 _PIN_DT_OUT_ON = False
+# DSV41_EG_KV_FILL_EARLY=1 (default OFF; draft3 ar718): fill the Engram KV sentinel (0xFF) on the reset side
+# stream behind the draft-reset fill + ch1 rendezvous (hidden under the post-verify graph, long after the
+# previous verify completed on every rank), drop the two EG_KV fill kernels and the draft->target barrier 2
+# from the steady tail+reset graph, and keep only the generation bump + target->verify barrier 3 (which still
+# completes only after every rank's draft tail and bump are done). Same 0xFF bytes, same generation/bump
+# order and cross-rank guarantees: every rank's fill is ordered before its own post/tail (main waits the
+# side-reset event after post), and barrier 3 releases only after every rank reached it, i.e. after all
+# fills. Steady plain VWH/eager3 side-reset path only; audit/dump/other paths keep the original reset body.
+_EG_KV_FILL_EARLY = os.environ.get("DSV41_EG_KV_FILL_EARLY", "0") == "1"
+_EG_KV_FILL_EARLY_ON = False
 # DSV41_DRAFT_TAIL_STRUCT=1 (default ON; audit 04 draft candidate TAILSTRUCT; 0 disables): replay the DraftHead graph
 # on a side stream concurrently with the post-verify graph and capture the prefix-KV writer launch as the
 # first node of a second draft-tail graph (tail_graph_w, captured once at block 0 without executing).
@@ -5762,6 +5783,7 @@ if _GEN_N > 0:
                    and getattr(_dg, "_reset_plan", None) is not None)
             if not _ok:
                 globals()["_RESET_SIDE_PENDING"] = False
+                globals()["_EG_KV_FILL_EARLY_DONE"] = False
                 return False
             _rside = globals().get("_RESET_SIDE_STREAM")
             if _rside is None:
@@ -5786,6 +5808,13 @@ if _GEN_N > 0:
                 _dg.reset_drain()
                 if _POST_SIDE_LATE and not _BAR_STRUCT:
                     globals()["_RESET_SIDE_DRAFT_EVENT"].record(_rside)
+                if globals().get("_EG_KV_FILL_EARLY_ON", False):
+                    # DSV41_EG_KV_FILL_EARLY: ch1 rendezvous above guarantees every rank's previous verify
+                    # completed, and no later draft/post work touches the Engram KV; fill the same 0xFF
+                    # sentinel here, hidden under the post-verify graph instead of after the draft tail.
+                    for _kv_view, _kv_keep, _kv_mc in EG_KV.values():
+                        _kv_keep[0].fill_(0xFF)
+                    globals()["_EG_KV_FILL_EARLY_DONE"] = True
                 _reset_srst_launch()
             globals()["_RESET_SIDE_EVENT"].record(_rside)
             globals()["_RESET_SIDE_PENDING"] = True
@@ -5870,12 +5899,15 @@ if _GEN_N > 0:
                 _g = globals().get(_gkey)
                 if _g is None:
                     def _trim_reset_body():
-                        _eager3_draft_rendezvous()
+                        _early = bool(globals().get("_EG_KV_FILL_EARLY_ON", False)
+                                      and globals().get("_EG_KV_FILL_EARLY_DONE", False))
+                        if not _early:
+                            _eager3_draft_rendezvous()
                         if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
                             STEP_GEN.add_(1)
                         if STEP_GEN_OFF is not None:
                             STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
-                        _EAGER3["reset_fn"](rendezvous=False, target_fill=False)
+                        _EAGER3["reset_fn"](rendezvous=False, target_fill=False, engram_fill=not _early)
                         _eager3_step_rendezvous()
                     _eager3_draft_rendezvous()
                     if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
@@ -7089,6 +7121,21 @@ if _GEN_N > 0:
                 log("[merge-reset-tail] %s" % (
                     "on: steady draft tail + reset body captured as one graph (fallback: separate reset graph)"
                     if _mt_ok else "requested (DSV41_MERGE_RESET_TAIL=1) but ignored: %s" % _MERGE_TAIL["disabled"]))
+        if _EG_KV_FILL_EARLY:
+            _egfe_ok = bool(
+                _EARLY_DRAFT_TRIM and _VWH_ACTIVE and _POST_SIDE_LATE
+                and _EAGER3["on"] and not _EAGER3["audit"]
+                and _DEV_CHAIN and _SPEC_EARLY_DRAFT and not _HEAD_IN_POST["on"]
+                and not _BAR_STRUCT and os.environ.get("DSV41_P2P_BARRIER", "1") == "1"
+                and _reset_side_enabled())
+            globals()["_EG_KV_FILL_EARLY_ON"] = _egfe_ok
+            if RANK == 0:
+                log("[eg-kv-fill-early] %s" % (
+                    "on: Engram KV 0xFF fill moves to the reset side stream under post; steady tail+reset "
+                    "body drops the two EG_KV fills and barrier 2 (keeps generation bump + barrier 3)"
+                    if _egfe_ok else
+                    "requested (DSV41_EG_KV_FILL_EARLY=1) but ignored: requires the plain steady "
+                    "VWH/eager3 side-reset path (no audit/dump/head-in-post)"))
         if _DEVICE_DISPATCHED_POST:
             _dd_ok = bool(
                 _VWH_ACTIVE and _POST_SIDE_LATE and not _BAR_STRUCT

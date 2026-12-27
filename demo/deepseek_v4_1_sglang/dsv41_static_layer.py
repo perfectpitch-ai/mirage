@@ -833,6 +833,28 @@ class StaticAttn(MhcMixin):
         # (tasks/sparse_attn.cuh SA_WINDOW_EARLY). Default off: without the flag the kernel's code is the same (SASS compared).
         if os.environ.get("DSV41_STATIC_SA_WINDOW_EARLY", "0") != "0":
             flags.append("-DSA_WINDOW_EARLY=1")
+        # (ar718 WSPLIT_NI, default off; DSV41_STATIC_SA_WIN_SPLIT_NI=1 / -DSA_WIN_SPLIT_NI=1):
+        # the window split's safe last-round rows ([0, W - T)) are staged by an out-of-line
+        # __noinline__ helper before the kv wait (same rows/bytes/dequant/ks destinations;
+        # runtime guard falls back to the original order). Needs SA_WINDOW_EARLY=1; default
+        # off leaves the kernel source/PTX unchanged.
+        if os.environ.get("DSV41_STATIC_SA_WIN_SPLIT_NI", "0") != "0":
+            if "-DSA_WINDOW_EARLY=0" in flags or any(t.startswith("-DSA_WIN_SPLIT_NI=0") for t in flags):
+                raise ValueError("DSV41_STATIC_SA_WIN_SPLIT_NI: not with SA_WINDOW_EARLY=0 / SA_WIN_SPLIT_NI=0")
+            if "-DSA_WINDOW_EARLY=1" not in flags:
+                flags.append("-DSA_WINDOW_EARLY=1")
+            flags.append("-DSA_WIN_SPLIT_NI=1")
+        # (ar718 SCORE_KDEFER, default ON since ar718 combo; env "0" / explicit -DSCORE_KDEFER=0 disables):
+        # indexer_score.cuh task5: on a chunk that loads a page an index_k_post writes
+        # this launch, run the q wait/transform first, then wait those index-K tokens,
+        # then copy the pages; other chunks keep the pages-then-q overlap.  Needs
+        # IS_SCORE_FAST (default 1); default off leaves the source path unchanged.
+        if (self.variant not in ("swa", "reuse")
+                and not any(t.startswith("-DSCORE_KDEFER=") for t in flags)
+                and os.environ.get("DSV41_STATIC_SCORE_KDEFER", "1") not in ("", "0")):
+            if any(t.startswith("-DIS_SCORE_FAST=0") for t in flags):
+                raise ValueError("DSV41_STATIC_SCORE_KDEFER: not with IS_SCORE_FAST=0")
+            flags.append("-DSCORE_KDEFER=1")
         # I1c (11-19; default off): DSV41_I1C=1 builds the index layers' attention kernels (DSV41_I1C_VARIANTS) with
         # -DI1C_HCP: the post's R and gamma prefetched into L1 instead of held in registers across the all-reduce wait
         # (tasks/hc_post_combine.cuh; the same values). DSV41_I1C=2 adds -DI1C_SA for full_r2 and full_r1: sparse_attn's
@@ -1235,12 +1257,31 @@ class StaticMoE(MhcMixin):
         # only. Same record, entries, tiles and arithmetic: bit-identical.
         if os.environ.get("DSV41_STATIC_EXPERT_FRONT_WARP", "0") != "0":
             flags.append("-DSWIGLU_FRONT_WARP=1")
+        # (ar718) router/topk front flags, default ON since ar718 combo (env "0" disables;
+        # tasks/topk_route.cuh):
+        #   DSV41_STATIC_TR_GROUP64=0     -> no -DTR_GROUP64 (6x64 group topk, 36 candidates)
+        #   DSV41_STATIC_TR_BIAS_HOIST=0  -> no -DTR_BIAS_HOIST (bias load before router poll)
+        #   DSV41_STATIC_TR_MERGE_TAIL=0  -> no -DTR_MERGE_TAIL (guard+wsel one barrier)
+        # An explicit -DTR_*=... already in the flags wins (e.g. -DTR_GROUP64=0 disables it).
+        for _env, _def in (("DSV41_STATIC_TR_GROUP64", "TR_GROUP64"),
+                           ("DSV41_STATIC_TR_BIAS_HOIST", "TR_BIAS_HOIST"),
+                           ("DSV41_STATIC_TR_MERGE_TAIL", "TR_MERGE_TAIL")):
+            if os.environ.get(_env, "1") not in ("", "0") and not any(
+                    f.split("=", 1)[0] == f"-D{_def}" for f in flags):
+                flags.append(f"-D{_def}=1")
         # (E3) DSV41_STATIC_EXPERT_FRONT_NAMED=1 (default off): with SWIGLU_FRONT_WARP=1, replace the front's
         # closing CTA __syncthreads() with a 128-thread named barrier (warps 0, 1, 2, 7; warp 1 already waited on
         # misc0+16 for the x_q scale copy), letting qfull/qfull7 publish the front state
         # (tasks/swiglu_moe_experts.cuh SWIGLU_FRONT_NAMED).
         if os.environ.get("DSV41_STATIC_EXPERT_FRONT_NAMED", "1") not in ("", "0"):
             flags.append("-DSWIGLU_FRONT_NAMED=1")
+        # (A02 ar718) DSV41_HQS_PAR4 (default ON since ar718 combo; env "0" disables; explicit -D...=0 wins): the shared-expert SwiGLU act_quant (hs_q) runs
+        # 4 columns per thread (128 threads active, 80 real) instead of 8 (64/40) for the main TP8
+        # K=512/I=320/P=5 shape (tasks/act_quant.cuh HQS_PAR4). Same per-column arithmetic, part-order
+        # sums, scales and output bytes; other shapes keep the old path even with the flag. MoE build only.
+        if (os.environ.get("DSV41_HQS_PAR4", "1") not in ("", "0")
+                and not any(f.startswith("-DHQS_PAR4=") for f in flags)):
+            flags.append("-DHQS_PAR4=1")
         # (M3) DSV41_EG_GATE_DEDICATED=1 (default off): L0/L13 Engram gate runs on the 24 CTAs that serve no
         # routed-expert plan entry; the expert node serves the same entries over sms-24 CTAs (SWIGLU_CTA_CAP) and
         # those CTAs return from the task after counting it (SWIGLU_SKIP_UNSERVED_FRONT). Needs the matching

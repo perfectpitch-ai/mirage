@@ -100,6 +100,9 @@ def load():
     if hasattr(lib, "proj_launch_ws2"):
         lib.proj_launch_ws2.restype = ctypes.c_int
         lib.proj_launch_ws2.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 7 + [ctypes.c_void_p]
+    if hasattr(lib, "proj_launch_opt"):
+        lib.proj_launch_opt.restype = ctypes.c_int
+        lib.proj_launch_opt.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
     if hasattr(lib, "proj_prepare"):
         lib.proj_prepare.restype = ctypes.c_int
         lib.proj_prepare.argtypes = []
@@ -144,6 +147,18 @@ class ProjFp8:
         # every CB, so CB per-n gating still works with one layout).
         self.ws_tm = os.environ.get("DSV41_PROJ_FP8_TM", "0") == "1"
         self.ws2 = hasattr(self.lib, "proj_launch_ws2")
+        # DSV41_PROJ_N4_OPT (default ON since ar718 combo; env "0" disables): register-lean bit-identical kernel for the default split-K
+        # path (proj_launch_opt; same arithmetic, split schedule and combine as proj_launch,
+        # lower live register set and low-occupancy launch bounds).  _NS optionally restricts
+        # the n values (comma list, default all); _NT selects 64 or 128 columns per CTA
+        # (default NT=128, the same grid as proj_launch).  Not used on the WS/CB/TM paths.
+        self.n4_opt = os.environ.get("DSV41_PROJ_N4_OPT", "1") not in ("", "0")
+        _ons = os.environ.get("DSV41_PROJ_N4_OPT_NS", "").strip()
+        self.n4_opt_ns = set(int(v) for v in _ons.split(",") if v.strip()) if _ons else None
+        _ont = os.environ.get("DSV41_PROJ_N4_OPT_NT", "").strip()
+        self.n4_opt_nt = int(_ont) if _ont else NT
+        if self.n4_opt_nt not in (64, 128):
+            raise ValueError("DSV41_PROJ_N4_OPT_NT: expected 64 or 128")
         self.R, self.C = R, C
         if self.ws_tm:
             self.w16 = w_u8.detach().to("cpu", non_blocking=False).view(R // 128, 128, C // 16, 16) \
@@ -189,8 +204,14 @@ class ProjFp8:
                 rc = self.lib.proj_launch(q.data_ptr(), self.w16.data_ptr(), self.sp.data_ptr(), partial.data_ptr(),
                                           out.data_ptr(), n, S, self.R, self.C, NT, stream)
         else:
-            rc = self.lib.proj_launch(q.data_ptr(), self.w16.data_ptr(), self.sp.data_ptr(), partial.data_ptr(),
-                                      out.data_ptr(), n, S, self.R, self.C, NT, stream)
+            if (self.n4_opt and hasattr(self.lib, "proj_launch_opt")
+                    and (self.n4_opt_ns is None or n in self.n4_opt_ns)):
+                rc = self.lib.proj_launch_opt(q.data_ptr(), self.w16.data_ptr(), self.sp.data_ptr(),
+                                              partial.data_ptr(), out.data_ptr(), n, S, self.R, self.C,
+                                              self.n4_opt_nt, stream)
+            else:
+                rc = self.lib.proj_launch(q.data_ptr(), self.w16.data_ptr(), self.sp.data_ptr(), partial.data_ptr(),
+                                          out.data_ptr(), n, S, self.R, self.C, NT, stream)
         if rc != 0:
             raise RuntimeError("proj_fp8 launch failed: %d" % rc)
 
@@ -227,5 +248,27 @@ if __name__ == "__main__":
                 bad += int((out != q @ W.t()).sum().item())
                 print("MISMATCH input %d n=%d" % (ii, n), flush=True)
     print("inputs %d n=2..6 TOTAL_BAD %d" % (len(inputs), bad), flush=True)
-    print("rc=0" if bad == 0 else "rc=1", flush=True)
-    sys.exit(0 if bad == 0 else 1)
+    opt_bad = 0
+    if hasattr(P.lib, "proj_launch_opt"):
+        extra = [torch.randn((6, C), generator=torch.Generator().manual_seed(700 + i)).to(dev) * std * s
+                 for i, s in enumerate((0.5, 1.0, 4.0, 64.0, 1e-3, 1e3, 0.0, 1.0))]
+        for ii, x in enumerate(inputs + extra):
+            for n in range(1, 7):
+                q = x[:n].contiguous()
+                S = P.splits(n)
+                o0, o1 = torch.empty((n, R), device=dev), torch.empty((n, R), device=dev)
+                p0, p1 = torch.empty((S * n, R), device=dev), torch.empty((S * n, R), device=dev)
+                rc0 = P.lib.proj_launch(q.data_ptr(), P.w16.data_ptr(), P.sp.data_ptr(),
+                                        p0.data_ptr(), o0.data_ptr(), n, S, R, C, NT, stream)
+                rc1 = P.lib.proj_launch_opt(q.data_ptr(), P.w16.data_ptr(), P.sp.data_ptr(),
+                                            p1.data_ptr(), o1.data_ptr(), n, S, R, C,
+                                            P.n4_opt_nt, stream)
+                torch.cuda.synchronize()
+                if (rc0 != 0 or rc1 != 0
+                        or not torch.equal(o0.view(torch.int32), o1.view(torch.int32))
+                        or not torch.equal(p0.view(torch.int32), p1.view(torch.int32))):
+                    opt_bad += 1
+                    print("OLD/NEW MISMATCH input %d n=%d rc %d %d" % (ii, n, rc0, rc1), flush=True)
+        print("inputs %d n=1..6 old-vs-new partial+out bitwise bad %d" % (len(inputs) + len(extra), opt_bad), flush=True)
+    print("rc=0" if (bad == 0 and opt_bad == 0) else "rc=1", flush=True)
+    sys.exit(0 if (bad == 0 and opt_bad == 0) else 1)
