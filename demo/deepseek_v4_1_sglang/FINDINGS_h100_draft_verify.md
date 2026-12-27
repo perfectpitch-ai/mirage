@@ -1717,3 +1717,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - Three-run avg **972.29 tok/s**, median **4.577**, steady **4.5013** vs opt710-712 971.03 / 4.581 / 4.5067 (+1.26 tok/s; all 3 runs above prior peak 971.53) -> accepted and committed. Launch /home/zhiyuan.xu/h100run/launch_opt743.sh (cache r411). Best: 972.3 tok/s avg (peak 972.5), golden exact.
 - MoE balance agent (agents/moe-balance-next/NOTES.md): no safe single default-off change >=15-25us; realistic ceiling <10us/block (imbalance spread only 1.6-2.9us; issuer/loader SASS already optimal; tail tuned). No patch.
 - Indexer agent honest ceiling: reindex layers have no placement slack; full layers capped by 48 score tasks structurally behind indexer_q (ranked #2 -5..-8us would edit hot score code at REG 255/STACK 96).
+
+### Round 103: reuse-layer hc_coef->wo_b schedule hoist slower — rejected
+
+- indexer-latency-next patch `02_reuse_hc_wob_hoist.patch` (env DSV41_STATIC_PLAN_HC_WOB_HOIST=1, schedule-only on 29 plain reuse layers: move 6 wo_b tasks blocks 17-19 from behind hc_coef to slot1 of their sum_store SMs): modeled -1.1us/layer (~-32us/block), kernel bytes unchanged.
+- opt746 (opt743 env + HC_WOB_HOIST=1, fresh cache r412): golden exact 354/md5 3b6bf73e..., acc 269; 956.85 tok/s / median 4.653ms / steady 4.570ms vs opt743-745 972.29 / 4.577 / 4.5013 -> ~+65-70us SLOWER (~+2.2us/layer). Moving wo_b onto the sum_store SM serializes/pushes sparse sum_store slots instead of overlapping; model missed the slot-length/dependency shadow. Rejected; planner reverted to accepted HEAD 2c39e5e (prelude hoist kept). Best remains 972.29 tok/s avg (opt743-745).
+- Also indexer agent round-2 bound: 48 score tasks behind indexer_q are structurally invariant (max over slot bases/q_t independent of permutation; only ~0.25-0.5us/layer from chunk-18 placement); kernel-side prologue overlap (-5..-8us) requires REG 255 hot-code edits -> not attempted.
