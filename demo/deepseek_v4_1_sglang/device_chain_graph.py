@@ -195,7 +195,7 @@ class PreVerify:
 
 class PostVerify:
     def __init__(self, commit, drafts, writers, kv_buffers, w_proj, mn_w, eps, rows, width, qd6=None, sources=None,
-                 pinned=False, proj=None):
+                 pinned=False, proj=None, writer_overlap=False):
         dev = w_proj.device
         self.commit, self.drafts, self.writers, self.kv = commit, drafts, writers, kv_buffers
         self.w_proj, self.mn_w, self.eps, self.width = w_proj, mn_w, eps, width
@@ -251,6 +251,13 @@ class PostVerify:
         # input tensors, and the current stream waits the side stream before the writer runs, so the reset is
         # ordered before the writer launch and after the previous block's replay (same stream order).
         self.writer_reset_early = os.environ.get("DSV41_POST_WRITER_RESET_EARLY", "1") == "1"
+        # DSV41_POST_WRITERS_OVERLAP_HEAD (default off; set by e2e_decode.py only on the plain steady level-3
+        # path): the prefix-KV writer launches are NOT recorded in this post-verify graph. The epilogue's direct
+        # kv.xf/kv.pos writes (and the early writer reset on the side branch) stay in the graph; DraftStageGraph.run
+        # launches _launch_writers on a dedicated stream ordered after this graph's completion by a main-stream
+        # event, concurrently with the draft-head graph, and the main stream waits that writer's completion event
+        # before the draft tail graph. Same kernels, buffers and arithmetic; audit paths keep the writers here.
+        self.writer_overlap = bool(writer_overlap)
         # DSV41_FUSED_PV_TABLES (default on since 13.ar.613; 0 restores the torch path): the draft
         # pos/window tables and integer fills as one kernel, with the same values and the same place
         # in the graph before _commit_dev.
@@ -320,10 +327,19 @@ class PostVerify:
         self.hcnt += n
 
     def _run_writers(self):
-        dev = self.pos.device
         if not (self.pc_plan is not None and self.pc_plan.kv_copy):
             self.kv.xf.copy_(self.xf)
             self.kv.pos.copy_(self.pos)
+        if self.writer_overlap:
+            # DSV41_POST_WRITERS_OVERLAP_HEAD: the kv copies (when the epilogue did not write directly) stay in
+            # the graph; the writer launches move to DraftStageGraph.run's writer stream (_launch_writers).
+            return
+        self._launch_writers()
+
+    def _launch_writers(self):
+        """Launch the prefix-KV writers on the current stream: the original _run_writers tail (reset first
+        unless the side branch already reset them early), usable from the post graph or the overlap side stream."""
+        dev = self.pos.device
         stream = torch.cuda.current_stream(dev).cuda_stream
         _reset_done = self.writer_reset_early and self.side_on
         for w in self.writers:

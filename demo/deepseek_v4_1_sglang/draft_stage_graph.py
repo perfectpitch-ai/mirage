@@ -82,7 +82,8 @@ class DraftStageGraph:
             x=moe.w['x_out'];R=moe.w['streams_out'].view(moe.T,4,5120)
         return self.moes[-1].w['logits']
 
-    def run(self,x,R,prepared=False,tail=None,head=None,after_tail=None,reset_queued=False,wait=True):
+    def run(self,x,R,prepared=False,tail=None,head=None,after_tail=None,reset_queued=False,wait=True,
+            writers_overlap=None):
         # wait=False (DSV41_SPEC_EAGER3_EARLY_DRAFT): queue the head/tail and after_tail but do not
         # synchronize here; wait_draft() later waits for the draft graph alone (the same event).
         # reset_queued (DSV41_SPEC_EAGER_GRAPHS=3): the caller already put this block's reset fill and its
@@ -114,8 +115,31 @@ class DraftStageGraph:
             if _dh_side:
                 _sev = _hobj.side_copy()
                 torch.cuda.current_stream(self.device).wait_event(_sev)
-            self.head_graph.replay()
+            if writers_overlap is not None:
+                # DSV41_POST_WRITERS_OVERLAP_HEAD: the post-verify graph no longer launches the prefix-KV writers
+                # (PostVerify._run_writers returned after its kv copies). Run them here on a dedicated stream
+                # concurrently with the draft-head graph. The pre-event is recorded on the current stream after
+                # everything already queued there (the post-verify graph's kv.xf/kv.pos writes and early writer
+                # reset) and before the head graph replay, so the writer starts once the post graph ends while the
+                # head graph runs. The current stream waits the writer's completion event before the tail graph,
+                # so window_cache and the writer state are ordered exactly as when the writers were in post.
+                _cur=torch.cuda.current_stream(self.device)
+                if getattr(self,"_wo_stream",None) is None:
+                    self._wo_stream=torch.cuda.Stream(device=self.device)
+                    self._wo_pre=torch.cuda.Event()
+                    self._wo_done=torch.cuda.Event()
+                self._wo_pre.record(_cur)
+                self.head_graph.replay()
+                self._wo_stream.wait_event(self._wo_pre)
+                with torch.cuda.stream(self._wo_stream):
+                    writers_overlap()
+                    self._wo_done.record(self._wo_stream)
+                _cur.wait_event(self._wo_done)
+            else:
+                self.head_graph.replay()
             head=None
+        elif writers_overlap is not None:
+            raise RuntimeError("DSV41_POST_WRITERS_OVERLAP_HEAD: writers_overlap requires the head graph replay")
         _first=(tail is None and self.graph is None) or (tail is not None and getattr(self,"tail_graph",None) is None)
         if (not self.graph_reset or _first) and not reset_queued:
             self.reset()

@@ -30773,3 +30773,28 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 +0.90 tok/s (+0.07%), block -2.3 us, p90 -10.3 us, verify +2.1 us (mixed small; single B-only). Strict80 countdown 3 -> 2 (not due). Patch saved `/home/saboxu/runs/patches/device_post_ar714.patch`.
 
 **Note.** The earlier ar713 attempt fell back (`DevicePostDispatch: build failed rc=-100`) because `cudaGraphAddNode` conditional `phGraph_out` is an output pointer; fixed by passing NULL and reading the CUDA-owned body array, and removing per-block graph exec node param updates.
+
+### 13.ar.716 Draft KV writer/DraftHead overlap + qd_tail node77 decouple, B-only 1210.37 tok/s; correctness 560/424/130
+
+**What was measured.** `demo/deepseek_v4_1_sglang/e2e_decode.py`, `device_chain_graph.py`, `draft_stage_graph.py` (`DSV41_POST_WRITERS_OVERLAP_HEAD`, `DSV41_VERIFY_QD_DECOUPLE`; both defaults flipped 0 -> 1):
+- Prefix-KV writer launches move out of the post-verify graph onto a dedicated side stream that runs concurrently with the DraftHead graph (writer starts after post graph via main-stream event, completes before draft tail via event; hides ~11.3 us writer tail under DraftHead).
+- Captured verify graph retargets `_qv_qd_tail_kernel` from `layer79 -> qd_tail -> argmax_part` to `node77 -> qd_tail` (leaf) and `layer79 -> argmax_part`, hiding qd_tail under layers 38–39. Strict graph-shape validation fails capture on unexpected topology; audit/dump/diagnostic paths keep original ordering.
+
+**Correctness.** Full gate `e2e40_fmlalink_rzulw6q3.YWI5u4` (`kv_overlap_ar715`) rc=0: 560 IDs, serial prefix equal, 130 blocks, 424/650 accepted. Defaults flipped 0->1 after same-path env run; py_compile passed.
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar715 default | 1208.5906 | 3.507127 ms | 3.065636 ms | 3.535665 ms |
+| kv_overlap + qd_tail | 1210.3711 | 3.503540 ms | 3.065490 ms | 3.538020 ms |
+
++1.78 tok/s (+0.15%), block -3.6 us, verify -0.15 us, p90 +2.4 us. Strict80 countdown 2 -> 1 (not due). Patch saved `/home/saboxu/runs/patches/kv_overlap_ar715.patch`.
+
+**Pending positive (not included in this commit):** `fork_side_tail` (`DSV41_FORK_SIDE_RESET_BEFORE_TAIL=1`, crossrank_v2_ar715.patch) measured 1209.90 tok/s, block 3.50059 ms, p90 3.52951 ms, verify 3.06873 ms vs ar715 (tok +1.31, block -6.5 us, p90 -6.2 us, verify +3.1 us), correctness 560/424/130; patch conflicts with this commit in e2e_decode and will be rebased/tested next.
+
+**Pending negatives since 13.ar.715 (reverted/off):**
+- A1 Plan A 2-CTA/SM MoE: first run failed occupancy guard (`got 1`), diagnosed (tcgen05 API reports 1 block/SM; needs max shared carveout + analytic occupancy); after fix correctness 560/424/130 passed but B-only 1096.45 tok/s, block 3.86713, verify 3.39730, p90 3.89191 vs ar715: strongly negative (-112.14 tok/s, block +360.0 us). Fix attempt with 2CTA L2 prefetch + hc_post/act_quant spill fixes (moe1 stack 336->40 B, moe0 728->432 B, moe39 424->96 B) still 1094.42 tok/s, block 3.87024, verify 3.40028: -114.17 tok/s; A1 Plan A closed for now (ring depth 3 / bytes-in-flight + z_q cp overhead dominate).
+- Light barrier (`DSV41_LIGHT_BARRIER=1`, NVLS multicast replacing c10d P2P): correctness passed; 1206.91 tok/s, block 3.50530, verify 3.06745, p90 3.54527: negative/neutral (-1.68 tok/s, block -1.8 us, verify +1.8 us, p90 +9.6 us).
+- MoE front small (`STATIC_W13=1 + PDL_SAFE_FIRST=1 + PDL_HC_MIX_SAFE=1`): correctness passed; 1154.39 tok/s, block 3.67514, verify 3.22149, p90 3.69975: strongly negative (-54.20 tok/s, block +168.0 us).
+- I1 head direct-to-logits multicast (`DSV41_HEAD_MC_LOGITS=1`): correctness passed; 1205.71 tok/s, block 3.51527, verify 3.06756, p90 3.54597: negative (-2.89 tok/s, block +8.1 us, verify +1.9 us, p90 +10.3 us).
+- Fused verify-tail argmax, H2/K4/P3/G3/B1/B5/C2/schedule batch negatives recorded in ar714; disk full incident on board (root 100%) caused by old e2e40 run dumps — cleaned 259 obsolete dirs freeing 398 GB; moe_front small and light_barrier retries rerun after cleanup.

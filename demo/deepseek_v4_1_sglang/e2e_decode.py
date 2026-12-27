@@ -3290,6 +3290,122 @@ def _pdl_edges(g, *, cross_layer_edges=0, verify_argmax=False) -> None:
         log("[pdl] failed (%r)" % (e,))
 
 
+def _qd_tail_decouple_edges(g, layers: int) -> None:
+    """DSV41_VERIFY_QD_DECOUPLE (audit 06 Idea 3): retarget the captured verify graph's qd-tail dependency.
+
+    Before: last layer (moe[39]) -> qd_tail -> argmax_part -> ... (full-completion edges); qd_tail's sources are
+    only moe[36..38], so node 77 (moe[38]) is its true last producer. After: node77 -> qd_tail (leaf) and
+    last layer -> argmax_part. qd_tail runs during layer 39; its output _QD6_BUF is read only by PostVerify after
+    graph completion / host sync. Same kernel, inputs and buffers (bit-exact)."""
+    lib = ctypes.CDLL("libcuda.so.1")
+    if not hasattr(lib, "cuGraphAddDependencies_v2") or not hasattr(lib, "cuGraphRemoveDependencies_v2"):
+        raise RuntimeError("VERIFY_QD_DECOUPLE: driver has no cuGraphAdd/RemoveDependencies_v2")
+    h = ctypes.c_void_p(g.raw_cuda_graph())
+    n = ctypes.c_size_t(0)
+    if lib.cuGraphGetNodes(h, None, ctypes.byref(n)) != 0:
+        raise RuntimeError("VERIFY_QD_DECOUPLE: cuGraphGetNodes count failed")
+    nodes = (ctypes.c_void_p * n.value)()
+    if lib.cuGraphGetNodes(h, nodes, ctypes.byref(n)) != 0:
+        raise RuntimeError("VERIFY_QD_DECOUPLE: cuGraphGetNodes failed")
+    t = ctypes.c_int(0)
+    kind, name = {}, {}
+    for i in range(n.value):
+        lib.cuGraphNodeGetType(ctypes.c_void_p(nodes[i]), ctypes.byref(t))
+        kind[i] = t.value
+        name[i] = _graph_kernel_name(lib, nodes[i]) if t.value == 0 else ""
+    tally = {}
+    for i in range(n.value):
+        if name[i]:
+            tally[name[i]] = tally.get(name[i], 0) + 1
+    if not tally:
+        raise RuntimeError("VERIFY_QD_DECOUPLE: no named kernels")
+    mega = max(tally, key=lambda k: tally[k])
+    layer_nodes = sorted(i for i in range(n.value) if kind[i] == 0 and name[i] == mega)
+    if len(layer_nodes) != 2 * layers:
+        raise RuntimeError(f"VERIFY_QD_DECOUPLE: expected {2 * layers} layer nodes, found {len(layer_nodes)}")
+    qd = [i for i in range(n.value) if kind[i] == 0 and "qd_tail" in name[i]]
+    if len(qd) != 1:
+        raise RuntimeError(f"VERIFY_QD_DECOUPLE: expected one qd_tail node, found {len(qd)}")
+    qd = qd[0]
+
+    def _ptr(x):
+        if x is None:
+            return 0
+        if isinstance(x, int):
+            return x
+        v = getattr(x, "value", x)
+        return int(v or 0)
+
+    idx = {_ptr(nodes[i]): i for i in range(n.value)}
+
+    def _read_edges():
+        ne = ctypes.c_size_t(0)
+        if lib.cuGraphGetEdges_v2(h, None, None, None, ctypes.byref(ne)) != 0 or not ne.value:
+            raise RuntimeError("VERIFY_QD_DECOUPLE: cuGraphGetEdges_v2 count failed")
+        fr = (ctypes.c_void_p * ne.value)()
+        to = (ctypes.c_void_p * ne.value)()
+        ed = (_GraphEdgeData * ne.value)()
+        if lib.cuGraphGetEdges_v2(h, fr, to, ed, ctypes.byref(ne)) != 0:
+            raise RuntimeError("VERIFY_QD_DECOUPLE: cuGraphGetEdges_v2 failed")
+        out_e = []
+        for e in range(ne.value):
+            a, b = idx.get(_ptr(fr[e])), idx.get(_ptr(to[e]))
+            if a is not None and b is not None:
+                out_e.append((a, b, ed[e].from_port, ed[e].to_port, ed[e].type))
+        return out_e
+
+    edges = _read_edges()
+    inc = [e for e in edges if e[1] == qd]
+    out = [e for e in edges if e[0] == qd]
+    if len(inc) != 1 or len(out) != 1:
+        raise RuntimeError(f"VERIFY_QD_DECOUPLE: qd_tail node {qd} expected 1 in / 1 out edge, got {inc} / {out}")
+    (pred, _, pf, pt, pty), (_, succ, sf, stf, sty) = inc[0], out[0]
+    lset = set(layer_nodes)
+    lnext, lprev = {}, {}
+    for (a, b, _, _, _) in edges:
+        if a in lset and b in lset:
+            if a in lnext:
+                raise RuntimeError(f"VERIFY_QD_DECOUPLE: layer node {a} has two layer successors")
+            lnext[a] = b
+            lprev[b] = a
+    if pred not in lset or pred in lnext:
+        raise RuntimeError(f"VERIFY_QD_DECOUPLE: qd_tail's producer {pred} is not the last layer node of the chain")
+    # node 77 = moe[38], the last of moe[36..38] qd_tail reads: two layer-chain steps before the last layer
+    src77 = pred
+    for _ in range(2):
+        if src77 not in lprev:
+            raise RuntimeError(f"VERIFY_QD_DECOUPLE: layer chain shorter than 3 nodes before {pred}")
+        src77 = lprev[src77]
+    if (pf, pt, pty) != (0, 0, 0) or (sf, stf, sty) != (0, 0, 0):
+        raise RuntimeError(f"VERIFY_QD_DECOUPLE: qd_tail edges are not full-completion: {inc[0]} {out[0]}")
+
+    def _mk(a, b, fp, tp, ty):
+        return ((ctypes.c_void_p * 1)(_ptr(nodes[a])), (ctypes.c_void_p * 1)(_ptr(nodes[b])),
+                (_GraphEdgeData * 1)(_GraphEdgeData(fp, tp, ty, (ctypes.c_ubyte * 5)(0, 0, 0, 0, 0))),
+                ctypes.c_size_t(1))
+    for (a, b, fp, tp, ty) in ((pred, qd, pf, pt, pty), (qd, succ, sf, stf, sty)):
+        fa, ta, da, one = _mk(a, b, fp, tp, ty)
+        r = lib.cuGraphRemoveDependencies_v2(h, fa, ta, da, one)
+        if r != 0:
+            raise RuntimeError(f"VERIFY_QD_DECOUPLE: remove {a}->{b} failed: CUDA {r}")
+    for (a, b) in ((pred, succ), (src77, qd)):
+        fa, ta, da, one = _mk(a, b, 0, 0, 0)
+        r = lib.cuGraphAddDependencies_v2(h, fa, ta, da, one)
+        if r != 0:
+            raise RuntimeError(f"VERIFY_QD_DECOUPLE: add {a}->{b} failed: CUDA {r}")
+
+    # Static post-check of the mutated graph: qd_tail is a leaf fed only by node77, the last layer feeds argmax.
+    edges = _read_edges()
+    inc = [e for e in edges if e[1] == qd]
+    out = [e for e in edges if e[0] == qd]
+    if len(inc) != 1 or inc[0] != (src77, qd, 0, 0, 0) or out:
+        raise RuntimeError(f"VERIFY_QD_DECOUPLE: post-check qd_tail edges wrong: in={inc} out={out}")
+    if not any(e[0] == pred and e[1] == succ and e[2:] == (0, 0, 0) for e in edges):
+        raise RuntimeError(f"VERIFY_QD_DECOUPLE: post-check missing {pred}->{succ}")
+    if RANK == 0:
+        log(f"[qd-tail] decoupled: {pred}->{qd}, {qd}->{succ} -> {src77}->{qd} (leaf), {pred}->{succ}")
+
+
 def _p2p_barrier():
     """DSV41_P2P_BARRIER (default on since 13.ar.618; 0 restores dist.all_reduce): the process's symmetric-memory barrier handle (created once, outside capture)."""
     from target_commit_gpu import get_p2p_barrier
@@ -3561,6 +3677,15 @@ _VERIFY_TAIL_DECOUPLE = os.environ.get("DSV41_VERIFY_TAIL_DECOUPLE", "1") == "1"
 _VERIFY_TAIL_SPLIT = (_VERIFY_TAIL_DECOUPLE and _EAGER_GRAPHS == "3" and _EAGER_GRAPHS_ON
                       and _DEV_CHAIN_ON and _GEN_N > 0
                       and os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1") == "-1")
+# DSV41_VERIFY_QD_DECOUPLE=1 (default off; audit 06 Idea 3): after graph capture retarget the qd-tail node's
+# dependency from the last layer kernel (moe[39]) to node 77 (moe[38], its last streams source) and keep the argmax
+# tail dependent on the last layer directly; qd_tail then runs during layer 39 instead of after it. Requires the
+# Triton two-kernel argmax tail (DSV41_VERIFY_TAIL_FAST=1), the eager verify graph and its single 40-layer segment
+# (asserted per capture in capture_graph). Bit-exact: same nodes, inputs, buffers and arithmetic.
+_QD_TAIL_DECOUPLE = (os.environ.get("DSV41_VERIFY_QD_DECOUPLE", "1") == "1"
+                     and _VERIFY_TAIL_SPLIT
+                     and os.environ.get("DSV41_VERIFY_TAIL_FAST", "1") == "1"
+                     and os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") != "1")
 _EAGER_ARGMAX = None      # (device int64 [rows], pinned int64 [rows]): the verify graph's tail fills both
 _EAGER_ARGMAX_PLAN = None  # DSV41_VERIFY_TAIL_FAST: Triton argmax plan (target_commit_gpu.ArgmaxPlan)
 # "2" adds the two step resets with their rank rendezvous: the draft graph opens with its reset fill and
@@ -3626,6 +3751,17 @@ _BAR_STRUCT = os.environ.get("DSV41_BARRIER_STRUCT", "0") == "1"
 _DEVICE_DISPATCHED_POST = os.environ.get("DSV41_DEVICE_DISPATCHED_POST", "1") == "1"
 _DEV_DISPATCH = {"requested": _DEVICE_DISPATCHED_POST, "on": False, "built": False, "disabled": None,
                  "state": None, "event": None, "queued": False}
+# DSV41_POST_WRITERS_OVERLAP_HEAD=1 (default off; audit 06 Idea 4): the prefix-KV writer launches (the ~11 us
+# fused writer tail of the post-verify graph) leave PostVerify's graphs and run on a dedicated stream concurrently
+# with the DraftHead graph. The post graph's epilogue still writes kv.xf/kv.pos (and the early writer reset stays
+# on its side branch); DraftStageGraph.run records an event on the main stream before the head graph replay,
+# launches the writers on the side stream behind that event (so they start when the post graph ends, as the head
+# graph starts) and makes the main stream wait the writer completion event before the draft tail graph (so
+# window_cache and the writer state are ordered exactly as when the writers were in the post graph). Same kernels,
+# buffers and values. Eligible only on the plain steady VWH/eager3 device-chain side-reset path with the small-grid
+# six-row writer stand-ins (whose tables are disjoint from DraftHead's); off in audit/dump/temp/head-in-post modes.
+_POST_WRITERS_OVERLAP_HEAD = os.environ.get("DSV41_POST_WRITERS_OVERLAP_HEAD", "1") == "1"
+_POST_WRITERS_OVERLAP = {"requested": _POST_WRITERS_OVERLAP_HEAD, "on": False, "disabled": None}
 
 # DSV41_SPEC_MARKOV_KERNEL (default "3" in this driver since 15 December 2026: B-only 796.09 against 783.09 tok/s,
 # the gain in the draft span; outputs bit-identical). "3": each Markov step's product over the head is the kernel
@@ -3869,10 +4005,15 @@ def capture_graph() -> None:
         for k, (lo, hi) in enumerate(_SEGS):
             g = torch.cuda.CUDAGraph()
             _tail = _GRAPH_ARGMAX_REQUESTED and k == len(_SEGS) - 1
-            if GRAPH_PDL:
-                g.register_capture_end_hook(
-                    lambda graph, count=hi - lo, tail=_tail: _pdl_edges(graph, cross_layer_edges=count,
-                                                                       verify_argmax=tail))
+            _tail_dec = (_QD_TAIL_DECOUPLE and k == 0 and len(_SEGS) == 1
+                         and _SEGS[0] == (0, 39) and a.layers == 40)
+            if GRAPH_PDL or _tail_dec:
+                def _cap_end_hook(graph, count=hi - lo, tail=_tail, dec=_tail_dec):
+                    if GRAPH_PDL:
+                        _pdl_edges(graph, cross_layer_edges=count, verify_argmax=tail)
+                    if dec:
+                        _qd_tail_decouple_edges(graph, count + 1)
+                g.register_capture_end_hook(_cap_end_hook)
             if lo:
                 _refresh_entry(lo)   # (12.62.68) outside the graph: the entry's contents, not a copy op
             with torch.cuda.graph(g):
@@ -5681,8 +5822,13 @@ if _GEN_N > 0:
             _hk = globals().get("__DRAFT_HEAD")
             _dg = _draft_graph[0] if _draft_graph else None
             if _hk is None or _dg is None or getattr(_dg, "tail_graph", None) is None:
+                if _POST_WRITERS_OVERLAP.get("on"):
+                    raise RuntimeError("DSV41_POST_WRITERS_OVERLAP_HEAD: early draft launch unavailable; the "
+                                       "prefix-KV writers skipped by the post graph would never run")
                 return False
             if _HEAD_IN_POST["on"]:
+                if _POST_WRITERS_OVERLAP.get("on"):
+                    raise RuntimeError("DSV41_POST_WRITERS_OVERLAP_HEAD: incompatible with head-in-post")
                 return False   # the head is already the end of the post-verify graph
             _Pn = int(_P) + int(_k)
             _keep_len = None
@@ -5701,8 +5847,15 @@ if _GEN_N > 0:
             _hk.set_host(_Pn, int(_out[_k]), _hp, _keep_len)
             _hk.last_host = (_Pn, int(_out[_k]), _keep_len)
             _tail = _device_chain_prepare(_Pn + 1)
+            _pchain = globals().get("_DEV_CHAIN_OBJ")
+            _wov = (_pchain.post._launch_writers if _pchain is not None
+                    and getattr(_pchain.post, "writer_overlap", False) else None)
+            if _POST_WRITERS_OVERLAP.get("on") and _wov is None:
+                raise RuntimeError("DSV41_POST_WRITERS_OVERLAP_HEAD: post chain lacks the writer overlap callback; "
+                                   "the prefix-KV writers skipped by the post graph would never run")
             _dg.run(None, None, prepared=True, tail=_tail, head=_hk.launch,
-                    after_tail=_eager3_target_reset, reset_queued=_eager3_draft_reset_queued(), wait=False)
+                    after_tail=_eager3_target_reset, reset_queued=_eager3_draft_reset_queued(), wait=False,
+                    writers_overlap=_wov)
             _EARLY_DRAFT["armed"] = True
             return True
 
@@ -6331,7 +6484,8 @@ if _GEN_N > 0:
                                ([_FUSED_KV_WRITER] if _FUSED_KV_WRITER is not None else _DRAFT_KV_WRITERS),
                                _kv, W_PROJ, MN_W, cfg["norm_eps"],
                                T, _W_TAB, globals().get("_QD6_BUF"), _sources, pinned=_EAGER_GRAPHS_ON,
-                               proj=globals().get("PROJ_FP8"))
+                               proj=globals().get("PROJ_FP8"),
+                               writer_overlap=_POST_WRITERS_OVERLAP["on"])
             _c = SimpleNamespace(pre=_pre, post=_post)
             globals()["_DEV_CHAIN_OBJ"] = _c
             log("[device-chain] ready: precompute=%s" % (_DEV_CHAIN_ON,))
@@ -6708,6 +6862,26 @@ if _GEN_N > 0:
                     log("[device-dispatched-post] requested (DSV41_DEVICE_DISPATCHED_POST=1) but ignored: requires the "
                         "plain steady VWH/eager3 device-chain side-reset path (no audit/temp/dump/head-in-post/"
                         "barrier-struct modes)")
+        if _POST_WRITERS_OVERLAP_HEAD:
+            _pwo_ok = bool(
+                _VWH_ACTIVE and not _HEAD_IN_POST["on"]
+                and _EAGER3["on"] and not _EAGER3["audit"]
+                and _DEV_CHAIN and _DEV_CHAIN_ON and _EAGER_GRAPHS_DRAFT
+                and _SPEC_EARLY_DRAFT and _POST_SIDE_LATE
+                and _draft_kv_mode == "writer" and _draft_graph_mode
+                and bool(globals().get("DRAFT_SMALL_GRID"))
+                and globals().get("_DRAFT_KV_TABLES") is not globals().get("DRAFT")
+                and globals().get("_DEV_CHAIN_OBJ") is None)
+            _POST_WRITERS_OVERLAP["on"] = _pwo_ok
+            if not _pwo_ok:
+                _POST_WRITERS_OVERLAP["disabled"] = (
+                    "requires the plain steady VWH/eager3 device-chain side-reset path with the small-grid six-row "
+                    "writer stand-ins (disjoint tables, no audit/dump/temp/head-in-post mode, chain not yet built)")
+            if RANK == 0:
+                log("[post-writers-overlap] %s" % (
+                    "on: prefix-KV writers leave the post-verify graphs; launched on a side stream under the draft-head graph"
+                    if _pwo_ok else "requested (DSV41_POST_WRITERS_OVERLAP_HEAD=1) but ignored: %s"
+                    % _POST_WRITERS_OVERLAP["disabled"]))
 
         def _vwh_flush_pending():
             """DSV41_VERIFY_WAIT_HIDE: execute the pending block's deferred device-chain bookkeeping.
