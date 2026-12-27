@@ -11,6 +11,22 @@ from mirage.mpk import compiler, plan_gen
 from mirage.mpk.static_megakernel import StaticMegakernel
 
 
+def _sass3_writer_flags(flags):
+    """ar724 SASS3 audit (default OFF; DSV41_SASS3_DRAFT_WRITER_ELECT=1):
+    the draft six-row KV writers copy only -DSTATIC_* from the attention stage flags,
+    so they miss the gemm_fp8_tile lowering the attention kernels default to since
+    ar722/ar723. Append the same bit-exact gemm_fp8 flags to the writer build:
+    GATE_WARP_ISSUE (warp-wide elect issue/load), FP8_PREFETCH_LATE=2 (epilogue L2
+    prefetch), FP8_PREFETCH_ROLL / FP8_EPI_PREFETCH_SKIP (rolled prefetch loops).
+    Explicit flags already present win (no duplicate macro)."""
+    if os.environ.get("DSV41_SASS3_DRAFT_WRITER_ELECT", "1") not in ("", "0"):
+        for f in ("-DGATE_WARP_ISSUE=1", "-DFP8_PREFETCH_LATE=2",
+                  "-DFP8_PREFETCH_ROLL=1", "-DFP8_EPI_PREFETCH_SKIP=1"):
+            if not any(x.split("=", 1)[0] == f.split("=", 1)[0] for x in flags):
+                flags.append(f)
+    return flags
+
+
 class DraftKvWriter:
     def __init__(self, stage, out, device):
         self.w = {k:stage.w[k] for k in ('x','wkv_weight','wkv_scales','kv_norm_weight','positions','freqs_cis','window_cache','window_loc')}
@@ -43,6 +59,7 @@ class DraftKvWriter:
         plan = plan_gen.round_robin_plan(mpk,grids)
         paths,info = compiler.compile_plan(mpk,plan,str(Path(out)/'schedules'))
         flags = ['-DSTATIC_RESET_IN_KERNEL', '-DKVP_LOC_FROM_POS=0'] + [f for f in stage.flags if f.startswith('-DSTATIC_') and not f.startswith('-DSTATIC_EXCHANGE_') and not f.startswith('-DSTATIC_RESET_IN_KERNEL')]
+        flags = _sass3_writer_flags(flags)
         self.sk = mpk.compile_static(paths,gpu_tensors=[self.w],out_dir=str(Path(out)/'build'),extra_flags=flags,device=device.index)
         self.bufs = [{}]
         self.info = dict(info,mpk=mpk,plan=plan)
@@ -144,6 +161,7 @@ class FusedDraftKvWriter:
         _wpl = os.environ.get("DSV41_DRAFT_KV_WRITER_PREFETCH_LATE", "2").strip()
         if _wpl and _wpl != "0":
             flags.append("-DFP8_PREFETCH_LATE=%s" % _wpl)
+        flags = _sass3_writer_flags(flags)
         self.sk = mpk.compile_static(paths, gpu_tensors=[self.w], out_dir=str(Path(out) / "build"),
                                      extra_flags=flags, device=device.index)
         self.bufs = [{}]

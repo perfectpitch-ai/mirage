@@ -2567,9 +2567,18 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
   if (threadIdx.x == 0 && mk) mk[1] = gtime();   // x_q scale chunks landed
   fence_after();
   if (warp == 1 && lane == 0) {
+#if FRONT_CP_SF_DESC
+    // (ar724 FRONT_CP_SF_DESC) one descriptor, +32 low gdesc per 512-B chunk.
+    uint64_t desc = mkdesc_sf(base + OFF_ZQ_SF);
+    for (int kt = 0; kt < KT_LAT; kt++) {
+      cp_sf_desc(tb + TM_ZQ + 4 * kt, desc);
+      desc += 32ull;
+    }
+#else
     for (int kt = 0; kt < KT_LAT; kt++) {
       cp_sf(tb + TM_ZQ + 4 * kt, base + OFF_ZQ_SF + kt * SF_CHUNK);
     }
+#endif
     tc_commit(rt.misc0 + 16);
   }
 #if !SWIGLU_SWITCH_POLL_EARLY
@@ -2864,15 +2873,11 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
     if (threadIdx.x == 0) ring_reinit(false, RES::MEGA_GEMM2_PIPE ? 2 : 1);
     L.gl = L.gi0 = L.gi1 = 0;
     if (threadIdx.x == 0) {
-      if constexpr (XQ::counter >= 0) {
-        cnt_wait(g.cnt + XQ::counter, XQ::x * XQ::y * XQ::z);
-#ifdef WS_ON
-        WS_PAT(L.stage_stamps + 2, 0, true) // wait-split: x_q counted
-        #endif
-      }
-#if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
-      ph[1] = gtime(); // x_q ready
-#endif
+#if FRONT_PREFETCH_EARLY
+      // (ar724 FRONT_PREFETCH_EARLY) the tensor-map prefetches are pure hints
+      // (immutable descriptors): issue the same list before the x_q wait so
+      // the descriptor fetches overlap the producer wait; the acquire, proxy
+      // fence, expect and ZQ_SF TMA keep their original order.
       prefetch_tmap(&maps.m[RES::W13]);
       prefetch_tmap(&maps.m[RES::W13X2]);
 #if HOP_MOE_TRIM
@@ -2899,6 +2904,44 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
       prefetch_tmap(&maps.m[RES::HQ_SF2]);
       prefetch_tmap(&maps.m[RES::HQ_SF]);
       prefetch_tmap(&maps.m[RES::HQ_A8]);
+#endif
+      if constexpr (XQ::counter >= 0) {
+        cnt_wait(g.cnt + XQ::counter, XQ::x * XQ::y * XQ::z);
+#ifdef WS_ON
+        WS_PAT(L.stage_stamps + 2, 0, true) // wait-split: x_q counted
+        #endif
+      }
+#if defined(STATIC_SWIGLU_PHASE) && STATIC_SWIGLU_PHASE
+      ph[1] = gtime(); // x_q ready
+#endif
+#if !FRONT_PREFETCH_EARLY
+      prefetch_tmap(&maps.m[RES::W13]);
+      prefetch_tmap(&maps.m[RES::W13X2]);
+#if HOP_MOE_TRIM
+      prefetch_tmap(&maps.m[RES::W13T]);
+      prefetch_tmap(&maps.m[RES::W13TX2]);
+#endif
+      prefetch_tmap(&maps.m[RES::W13SF]);
+      prefetch_tmap(&maps.m[RES::W13SFX2]);
+      prefetch_tmap(&maps.m[RES::ZQ]);
+      prefetch_tmap(&maps.m[RES::ZQ_KT]);
+      prefetch_tmap(&maps.m[RES::ZQ_SF]);
+      prefetch_tmap(&maps.m[RES::W2]);
+      prefetch_tmap(&maps.m[RES::W2X2]);
+#if SWIGLU_W2_PAIR_BOX2
+      if constexpr (RES::W2P >= 0) prefetch_tmap(&maps.m[RES::W2P]);
+      if constexpr (RES::W2PSF >= 0) prefetch_tmap(&maps.m[RES::W2PSF]);
+#endif
+#if HOP_MOE_TRIM
+      prefetch_tmap(&maps.m[RES::W2T]);
+#endif
+      prefetch_tmap(&maps.m[RES::W2SF]);
+      prefetch_tmap(&maps.m[RES::W2SFX2]);
+      prefetch_tmap(&maps.m[RES::HQ_KT]);
+      prefetch_tmap(&maps.m[RES::HQ_SF2]);
+      prefetch_tmap(&maps.m[RES::HQ_SF]);
+      prefetch_tmap(&maps.m[RES::HQ_A8]);
+#endif
       asm volatile("fence.proxy.async.global;" ::: "memory");
       mbar_expect(rt.misc0, KT_LAT * SF_CHUNK);
       tma3(&maps.m[RES::ZQ_SF], rt.misc0, L.base + OFF_ZQ_SF, 0, 0, 0, EVICT_LAST);
@@ -2923,9 +2966,19 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
           fence_after();
           bool const one = issuer_lane<true>();
           if (one) {
+#if FRONT_CP_SF_DESC
+            // (ar724 FRONT_CP_SF_DESC) same 40 chunks/columns/order with one
+            // descriptor: low gdesc field += 512 B >> 4 = 32 each chunk.
+            uint64_t desc = mkdesc_sf(baseu + OFF_ZQ_SF);
+            for (int kt = 0; kt < KT_LAT; kt++) {
+              cp_sf_desc(tbu + swiglu_moe::TM_ZQ + 4 * kt, desc);
+              desc += 32ull;
+            }
+#else
             for (int kt = 0; kt < KT_LAT; kt++) {
               cp_sf(tbu + swiglu_moe::TM_ZQ + 4 * kt, baseu + OFF_ZQ_SF + kt * SF_CHUNK);
             }
+#endif
             tc_commit(rt.misc0 + 16);
           }
         }
@@ -3079,9 +3132,17 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
     }
     fence_after();
     if (warp == 1 && lane == 0) {
+#if FRONT_CP_SF_DESC
+      uint64_t desc = mkdesc_sf(L.base + OFF_ZQ_SF);
+      for (int kt = 0; kt < KT_LAT; kt++) {
+        cp_sf_desc(L.tb + swiglu_moe::TM_ZQ + 4 * kt, desc);
+        desc += 32ull;
+      }
+#else
       for (int kt = 0; kt < KT_LAT; kt++) {
         cp_sf(L.tb + swiglu_moe::TM_ZQ + 4 * kt, L.base + OFF_ZQ_SF + kt * SF_CHUNK);
       }
+#endif
       tc_commit(rt.misc0 + 16);
     }
     mbar_wait(rt.misc0 + 16, 0);

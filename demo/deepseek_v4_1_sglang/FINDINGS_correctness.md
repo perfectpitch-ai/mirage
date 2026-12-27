@@ -30978,3 +30978,27 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 
 **Negatives/neutral since 13.ar.722 (reverted/off):**
 - `SASS_PREFILL_ELECT` (activation-wait prefill warp-wide elect): 1266.46 tok/s (-2.65 vs dbbc1ab, block +15.3 us, verify +9.1 us, p90 +7.7 us) negative; `SASS_POLLED_ELECT` unused in current kernels.
+
+### 13.ar.724 Third SASS wave: draft KV writer elect flags + swiglu front cp_sf descriptor/prefetch early (3 defaults ON), B-only 1311.41 tok/s; correctness 560/424/130
+
+**What was measured.** Combined default-ON patch `/home/saboxu/runs/patches/positive_sass3_combo_ar724.patch` (4 files, +114) on ar723 base `13e8e3e`; 3 selected third-SASS-audit flags default ON (explicit env `0` disables):
+- **SASS3_DRAFT_WRITER_ELECT** (`draft_kv_writer.py`): DraftKvWriter/FusedDraftKvWriter only copied `-DSTATIC_*` from stage flags, so writer builds missed the gemm_fp8 warp-elect lowering; append `-DGATE_WARP_ISSUE=1 -DFP8_PREFETCH_LATE=2 -DFP8_PREFETCH_ROLL=1 -DFP8_EPI_PREFETCH_SKIP=1` when absent (removes writer 24-30 ELECT+R2UR.BROADCAST+BRA.U.ANY wrapper loops, stage0 30->~2). Individual `sass3_draft_writer_elect_ar724`: 1311.84 tok/s (+3.75), block 3.22668 ms, verify 2.83209 ms, p90 3.26051 ms.
+- **SASS3_FRONT_CP_SF_DESC** (swiglu front 40-chunk `cp_sf` loop: one `mkdesc_sf` + `+32` low gdesc per 512-B chunk instead of recomputing address/shift/mask per chunk; removes uniform spills `MOV.SPILL/R2UR.FILL`; 186-ins UTCCP block -> ~80-90). Individual `sass3_front_cp_sf_desc_ar724`: 1310.60 tok/s (+2.50), block 3.23386 ms, verify 2.83033 ms, p90 3.26323 ms.
+- **SASS3_FRONT_PREFETCH_EARLY** (front thread0 issues 18 `prefetch.tensormap` hints before `cnt_wait(x_q)`; hint-only, same acquire/fence/expect/TMA order). Individual `sass3_front_prefetch_early_ar724`: 1310.83 tok/s (+2.74), block 3.23096 ms, verify 2.82813 ms, p90 3.26159 ms.
+
+**Correctness.** Combined default-on queue timing gate `positive_sass3_combo_ar724` (run `e2e40_fmlalink_fjub7_3p.KtIH51`) rc=0: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650. Each selected flag individually passed correctness in its timing gate on `13e8e3e`. Strict80 countdown 4 -> 3 (not due; ar722 strict80 80/80 covers base).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar723 default (`13e8e3e`) | 1308.0949 | 3.231213 ms | 2.833769 ms | 3.269282 ms |
+| ar724 SASS3 combo | 1311.4078 | 3.228866 ms | 2.828155 ms | 3.263513 ms |
+
++3.31 tok/s (+0.25%), block -2.35 us, verify -5.61 us, p90 -5.77 us; sub-additive vs individual sum (+8.99 tok/s). Patch saved `/home/saboxu/runs/patches/positive_sass3_combo_ar724.patch`.
+
+**Negatives/neutral since 13.ar.723 (reverted/off):**
+- `SASS3_SA_STAGE_LOCAL` (sparse staging rows local `%tid.x`): 1307.92 tok/s (-0.17, block 3.23075 ms, verify 2.83290 ms, p90 3.25899 ms (-10.3 us)) mixed/neutral; not promoted.
+- `SASS3_RING_STEP` (incremental ring stage/parity in `issue_job`/`issue_fp8_job`): **correctness failure** (`fail_timing`, run `e2e40_fmlalink_nwhmvmrj.osUCrv`): IDs=565, emitted 564 tokens (vs 560), blocks=130, accepted=429/650 (vs 424/650), serial prefix equal=True, gate trace equality failed. C02 static debug: recurrence exact and ptxas generated correct code; blocks 0-112 bit-identical, first diff at block 113, only flag diff in all 72 attention `layer.cu.argv` => timing-sensitive latent race exposed by faster issuer loops; withdrawn (also an `#pragma unroll 1` separation warning), not promoted.
+- `SASS3_PROJ_QCOPY` (proj_fp8 q-chunk copy row-major loop): 1308.15 tok/s (+0.06, block 3.23705 ms +5.8 us, verify 2.83266 ms, p90 3.27170 ms +2.4 us) neutral/mixed.
+- `SASS3_KVW_GATE_WARP_ISSUE` alone: 1311.59 tok/s (+3.50, block 3.22735 ms, verify 2.82732 ms, p90 3.25519 ms); positive but subsumed by SASS3_DRAFT_WRITER_ELECT (which also enables FP8_PREFETCH_LATE=2/ROLL/EPI_SKIP), not separately enabled.
+- `SASS3_KVW_FP8_PREFETCH_ROLL` alone: 1309.12 tok/s (+1.03, block 3.23652 ms +5.3 us, verify 2.83079 ms, p90 3.26510 ms) mixed.

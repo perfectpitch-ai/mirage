@@ -44,6 +44,21 @@ namespace static_mk {
 #ifndef LOADER_ELECT
 #define LOADER_ELECT 0
 #endif
+// (ar724 C01 SASS3; default 0, StaticMoE injects -D<FLAG>=1 via DSV41_SASS3_*,
+// explicit -D wins).
+//   FRONT_CP_SF_DESC: swiglu front cp_sf loop builds one mkdesc_sf descriptor
+//                     and increments its low gdesc field by 32 (512 B >> 4)
+//                     per chunk instead of recomputing address/shift/mask per
+//                     of the KT_LAT chunks (same TMEM columns and descriptors;
+//                     shared addresses stay < 256 KiB so no 14-bit field wrap)
+//   FRONT_PREFETCH_EARLY: issue the front's prefetch.tensormap hints before
+//                     the x_q counter wait (hint-only; same TMA/order)
+#ifndef FRONT_CP_SF_DESC
+#define FRONT_CP_SF_DESC 0
+#endif
+#ifndef FRONT_PREFETCH_EARLY
+#define FRONT_PREFETCH_EARLY 0
+#endif
 
 // ---------------- 1. PTX helpers ----------------
 __device__ __forceinline__ uint32_t su32(void const *p) {
@@ -180,6 +195,15 @@ __device__ __forceinline__ void
                "l"(mkdesc_sf(smem))
                : "memory");
 }
+#if FRONT_CP_SF_DESC
+// (ar724 FRONT_CP_SF_DESC) issue one scale chunk with a precomputed descriptor;
+// consecutive 512-B chunks differ by 32 in the low gdesc field (>>> 4).
+__device__ __forceinline__ void cp_sf_desc(uint32_t tcol, uint64_t desc) {
+  asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;" ::"r"(tcol),
+               "l"(desc)
+               : "memory");
+}
+#endif
 template <int ROWS = 128> // the tile's weight rows = the MMA's M (128 or 64)
 __device__ __forceinline__ void
     mma_bf16(uint32_t d,

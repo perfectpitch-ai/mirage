@@ -1331,6 +1331,17 @@ class StaticMoE(MhcMixin):
         if os.environ.get("DSV41_SASS_FP8_EPI_PREFETCH_SKIP", "1") not in ("", "0") and not any(
                 f.split("=", 1)[0] == "-DFP8_EPI_PREFETCH_SKIP" for f in flags):
             flags.append("-DFP8_EPI_PREFETCH_SKIP=1")
+        # (C01 ar724 SASS3; default OFF, env DSV41_SASS3_* =1 enables, explicit -D wins):
+        #   FRONT_CP_SF_DESC:     swiglu front cp_sf loop: one mkdesc_sf descriptor, +32 low
+        #                         gdesc per 512-B chunk (same TMEM cols/order; removes address
+        #                         shift/mask and uniform spills for 40 chunks)
+        #   FRONT_PREFETCH_EARLY: issue the front's prefetch.tensormap hints before the x_q
+        #                         counter wait (hint-only; same acquire/fence/expect/TMA order)
+        for _env, _def in (("DSV41_SASS3_FRONT_CP_SF_DESC", "FRONT_CP_SF_DESC"),
+                           ("DSV41_SASS3_FRONT_PREFETCH_EARLY", "FRONT_PREFETCH_EARLY")):
+            if os.environ.get(_env, "1") not in ("", "0") and not any(
+                    f.split("=", 1)[0] == f"-D{_def}" for f in flags):
+                flags.append(f"-D{_def}=1")
         # (M3) DSV41_EG_GATE_DEDICATED=1 (default off): L0/L13 Engram gate runs on the 24 CTAs that serve no
         # routed-expert plan entry; the expert node serves the same entries over sms-24 CTAs (SWIGLU_CTA_CAP) and
         # those CTAs return from the task after counting it (SWIGLU_SKIP_UNSERVED_FRONT). Needs the matching
