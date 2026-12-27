@@ -1662,3 +1662,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 
 - attn-straggler-next agent patch `01_indexer_topk_sel_fuse.patch` (env DSV41_STATIC_IT_SEL_FUSE=1, fresh r404): fuses high-byte histogram into the topk fill and masks pass-1 atomics (bit-exact integer histograms). opt720: golden exact 354/md5 3b6bf73e..., acc 269, but 951.04 tok/s / median 4.671ms / steady 4.597ms (vs 971.03 / 4.581 / 4.5067) -> ~+90us slower; cuobjdump attn24 layer_kernel STACK 96->128 B (new spills) and atomics inside the pipelined fill serialize issue.
 - opt721 mask-only variant (original pass-0 scan + IT_SEL_MASK_ONLY=1 masked pass-1, fresh r405): golden exact, 954.27 / 4.671 / 4.588 -> still ~+80us slower; the patched select codegen/spills alone regress. Rejected; patch reverted. Lesson: indexer_topk is not worth touching in layer_kernel at REG=255; any extra state spills everywhere.
+
+### Round 96: wk_part 64-row split (DSV41_WK_SPLIT64=1) neutral/slower — rejected
+
+- opt722 (opt710 env + env-gated hand_grids wk_part grid (2,1,1) in demo.py, fresh cache r406): golden exact 354/md5 3b6bf73e..., acc 269; profile 972.29 tok/s, median 4.573ms, steady 4.501ms (first run looked +1.3 tok/s).
+- opt723 cached repeat: golden exact; 967.62 / 4.589 / 4.523.
+- opt724 cached repeat: golden exact; 967.22 / 4.620 / 4.527.
+- Three-run avg 969.04 / median 4.594 / steady 4.517 vs opt710-712 971.03 / 4.581 / 4.5067 -> neutral/slower (first run lucky); rejected, demo.py reverted. Lesson: larger run variance (±5 tok/s) on schedule-grid changes; require 3 runs.
