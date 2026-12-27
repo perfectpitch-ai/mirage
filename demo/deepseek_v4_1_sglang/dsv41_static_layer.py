@@ -879,6 +879,19 @@ class StaticAttn(MhcMixin):
             if os.environ.get(_env, "1") not in ("", "0") and not any(
                     f.split("=", 1)[0] == f"-D{_flag}" for f in flags):
                 flags.append(f"-D{_flag}=1")
+        # (ar723 SASS2 positive combo; default ON; env 0 or explicit -D... in the flags wins):
+        #   GATE_WARP_ISSUE:       existing warp-wide elect issue for gemm_tile + gemm_fp8_tile
+        #                          (already default ON in the MoE build since ar722)
+        #   IS_WARP_ISSUE:         indexer_score warp-0 elect tcgen05 scale-copy/MMA/commit block
+        #   FP8_EPI_PREFETCH_SKIP: roll the gemm_fp8 epilogue L2 prefetch loop
+        for _env, _flag in (
+            ("DSV41_SASS_ATTN_GATE_WARP_ISSUE", "GATE_WARP_ISSUE"),
+            ("DSV41_SASS_IS_WARP_ISSUE", "IS_WARP_ISSUE"),
+            ("DSV41_SASS_FP8_EPI_PREFETCH_SKIP", "FP8_EPI_PREFETCH_SKIP"),
+        ):
+            if os.environ.get(_env, "1") not in ("", "0") and not any(
+                    f.split("=", 1)[0] == f"-D{_flag}" for f in flags):
+                flags.append(f"-D{_flag}=1")
         # the node buffers are torch tensors the kernel writes to: they must stay referenced as long as the layer runs
         rk = dict(num_gpus=tp, rank=rank, exchange_pool=exchange_pool) if exchange_pool is not None else {}
         # C16 (11-18; default off): DSV41_SA_DRY_IDX=1 turns sparse_attn's dry pass on for the index layers (full_r2,
@@ -1312,6 +1325,12 @@ class StaticMoE(MhcMixin):
             if os.environ.get(_env, "1") not in ("", "0") and not any(
                     f.split("=", 1)[0] == f"-D{_def}" for f in flags):
                 flags.append(f"-D{_def}=1")
+        # (ar723 SASS2 positive combo; default ON; env 0 or explicit -D... in the flags wins):
+        #   FP8_EPI_PREFETCH_SKIP: roll the gemm_fp8 epilogue L2 prefetch loop (also covers MoE
+        #   builds that leave FP8_PREFETCH_ROLL=0; same prefetch boxes/order).
+        if os.environ.get("DSV41_SASS_FP8_EPI_PREFETCH_SKIP", "1") not in ("", "0") and not any(
+                f.split("=", 1)[0] == "-DFP8_EPI_PREFETCH_SKIP" for f in flags):
+            flags.append("-DFP8_EPI_PREFETCH_SKIP=1")
         # (M3) DSV41_EG_GATE_DEDICATED=1 (default off): L0/L13 Engram gate runs on the 24 CTAs that serve no
         # routed-expert plan entry; the expert node serves the same entries over sms-24 CTAs (SWIGLU_CTA_CAP) and
         # those CTAs return from the task after counting it (SWIGLU_SKIP_UNSERVED_FRONT). Needs the matching

@@ -69,6 +69,18 @@
 #error "indexer_score: SCORE_KDEFER requires IS_SCORE_FAST=1"
 #endif
 
+#ifndef IS_WARP_ISSUE
+// (ar723 SASS2 attention) IS_WARP_ISSUE: indexer_score_task5's tcgen05 scale
+// copy / MMA issue / commit block runs on warp 0 with issuer_lane<true>() and
+// warp_same base/tb/bar/nh, so ptxas keeps the tcgen05 operands in uniform
+// registers instead of emitting ELECT + R2UR.BROADCAST + BRA.U.ANY wrappers
+// around each UTCCP / UTCOMMA / UTCBAR (2+2+1 static wrapper loops in SASS).
+// Same operations, order, addresses, TMEM columns and mbarrier commits.
+// Macro default 0, StaticAttn injects -DIS_WARP_ISSUE=1 by default
+// (DSV41_SASS_IS_WARP_ISSUE=0 or -DIS_WARP_ISSUE=0 disables).
+#define IS_WARP_ISSUE 0
+#endif
+
 #ifndef IS_COPY_SPLIT
 // (ar722 SASS audit) IS_COPY_SPLIT: indexer_score's K-page cp.async loop copied
 // per page instead of one strided i=tid+256k loop over 2*nh*544 chunks: the 512
@@ -1316,6 +1328,40 @@ __device__ __forceinline__ void
         fence_before(); // the round before's TMEM reads, before these MMAs
         __syncthreads();
       }
+#if IS_WARP_ISSUE
+      if (w == 0) { // warp 0: tcgen05 issue with uniform operands (no wrappers)
+        bool const one = issuer_lane<true>();
+        uint32_t const baseu = (uint32_t)warp_same<true>((int)base);
+        uint32_t const tbu = warp_same<true>((int)tb);
+        uint32_t const baru = (uint32_t)warp_same<true>((int)bar);
+        int const nhu = warp_same<true>(nh);
+        if (tid == 0) {
+          IWS_AT(8 + (r & 3), true);
+        }
+        fence_after();
+        uint64_t const dq = is5_desc(baseu + is5_off_q(CH));
+        uint32_t const sfb = tbu + IS5_QSF;
+        if (r == 0 && one) {
+          cp_sf(sfb, baseu + is5_off_qsf(CH));
+        }
+        int const np = min(4, 2 * nhu - 4 * r); // the round's pages
+#pragma unroll 1
+        for (int g = 0; g < np; g++) {
+          uint32_t const sfa = tbu + IS5_KSF + 4 * g,
+                         acc = tbu + IS5_ACC + 32 * g;
+          uint64_t const dk = is5_desc(baseu + (4 * r + g) * IS5_PG);
+          if (one) {
+            cp_sf(sfa, baseu + is5_off_ksf(CH) + (4 * r + g) * SF_CHUNK);
+            is5_mma(acc, dk, dq, is5_idesc(0), 0u, sfa, sfb);
+            is5_mma(acc, dk + 2, dq + 2, is5_idesc(2), 1u, sfa, sfb); // + 32 B
+            tc_commit(baru + 8 * g);
+          }
+        }
+        if (tid == 0) {
+          IWS_AT(12 + (r & 3), true);
+        }
+      }
+#else
       if (tid == 0) { // the scale chunks -> TMEM, per page 2 MMAs, a commit
         IWS_AT(8 + (r & 3), true);
         fence_after();
@@ -1337,6 +1383,7 @@ __device__ __forceinline__ void
         }
         IWS_AT(12 + (r & 3), true);
       }
+#endif
       __syncwarp(); // warp 0 waits below as one
 #pragma unroll 1
       for (int hh = 0; hh < 2; hh++) { // a half: page hh 2 + w / 4, the row

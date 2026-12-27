@@ -118,6 +118,15 @@ __device__ __forceinline__ void
 // -DFP8_PREFETCH_ROLL=0 disables).
 #define FP8_PREFETCH_ROLL 0
 #endif
+#ifndef FP8_EPI_PREFETCH_SKIP
+// (ar723 SASS2) FP8_EPI_PREFETCH_SKIP: rolls the epilogue L2 prefetch loop
+// (#pragma unroll 1, ORed with FP8_PREFETCH_ROLL so it also covers MoE builds
+// that leave FP8_PREFETCH_ROLL=0). Same prefetch boxes/hint/order; bit-exact.
+// Macro default 0; StaticMoE and StaticAttn inject -DFP8_EPI_PREFETCH_SKIP=1
+// by default (DSV41_SASS_FP8_EPI_PREFETCH_SKIP=0 or -DFP8_EPI_PREFETCH_SKIP=0
+// disables).
+#define FP8_EPI_PREFETCH_SKIP 0
+#endif
 #ifndef FP8_POLL_NS // the loader's sleep between reads of x_q's counter
 #define FP8_POLL_NS STATIC_CNT_POLL_NS
 #endif
@@ -735,7 +744,7 @@ __device__ __noinline__ int
     // the same weight/scale boxes and cache hint as the loader's early loop, no change to loads/MMAs/values.
     if (lane == 0) {
       int const npre_ = j.nst < SMAX ? j.nst : SMAX;
-#if FP8_PREFETCH_ROLL
+#if FP8_PREFETCH_ROLL || FP8_EPI_PREFETCH_SKIP
 #pragma unroll 1
 #endif
       for (int s = npre_ + (warp - 2); s < j.nst; s += 4) {

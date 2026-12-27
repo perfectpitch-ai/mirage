@@ -30957,3 +30957,24 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 - `QD_TAIL_CTAS=180` on top of HCP 1243.03 (-0.30 mixed); `SWIGLU_WARP2_CNT_E` on top of HCP 1243.13 (-0.19 mixed).
 - SASS attention isolation: `SPILL_PACK` 1239.80 (-3.52, verify +10.8 us), `GT_PREFILL_ROLL` 1243.30 (-0.02 neutral), `CCTL_DEDUP` 1237.24 (-6.08, block +16.7 us), `FP8_PREFETCH_ROLL` promoted as small positive.
 - SASS MoE isolation: `RING_HOIST` 1242.07 (-1.25, block -10.2 us/verify -10.3 us mixed), `ACC_S_SHARED` 1241.99 (-1.34), `POLL_UMAX` 1243.29 (-0.04 neutral), `TOPK_TRAILBAR` 1240.78 (-2.55).
+
+### 13.ar.723 Attention/Indexer SASS elect issue + epilogue prefetch compact (3 defaults ON), B-only 1308.09 tok/s; correctness 560/424/130
+
+**What was measured.** Combined default-ON patch `/home/saboxu/runs/patches/positive_sass2_combo_ar723.patch` (3 files, +76/-1) on ar722 base `dbbc1ab`; 3 selected second-SASS-audit flags default ON (explicit env `0` / `-D...=0` disables):
+- **SASS_ATTN_GATE_WARP_ISSUE** (StaticAttn `GATE_WARP_ISSUE=1`): warp-wide elect TMA/tcgen05 issue for attention + draft-attention gemm_tile/gemm_fp8 issue loops; dbbc1ab SASS census had 80-196 ELECT+R2UR.BROADCAST+BRA.U.ANY wrapper loops per attention build (attn2/20 196, attn24 118, attn3/0 80, draft attn0_t5 113, draft writer 24/30) attributed to gemm_tile/gemm_fp8/indexer_score. Individual +39.70 tok/s, block -96.8 us, verify -88.5 us, p90 -94.9 us (1308.81 tok/s).
+- **SASS_IS_WARP_ISSUE** (`IS_WARP_ISSUE=1` in indexer_score): warp-wide elect for 2 UTCCP + 2 UTCOMMA + 1 UTCBAR wrapper loops; individual +2.89 tok/s, block -6.4 us, verify -5.0 us, p90 -9.5 us (1272.00 tok/s).
+- **SASS_FP8_EPI_PREFETCH_SKIP** (`FP8_EPI_PREFETCH_SKIP=1`): `#pragma unroll 1` epilogue L2 prefetch loop (58->2 wrappers, ~750 ins/kernel saved in MoE; also wired StaticAttn); individual +2.44 tok/s, block +2.9 us, verify -6.2 us, p90 -2.1 us (1271.55 tok/s).
+- First SASS round verification from fresh dbbc1ab SASS (C01): moe1 layer_kernel 12,440->10,944 ins, BRA.U.ANY 264->79, FENCE.VIEW.ASYNC.S 73->8, LDS 415->261, R2UR.BROADCAST 700->109, UTCHMMA 80->32, no hot-loop spills; attention/draft 0 stack/LDL/STL after all-flag builds? (draft attention/MoE/writer 0 stack/0 LDL/STL).
+
+**Correctness.** Combined default-on queue gate `e2e40_fmlalink_482o3iz5.qmkPgp` (`positive_sass2_combo_ar723`) rc=0: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650. Each selected flag individually passed correctness in its timing gate on `dbbc1ab`. Strict80 countdown 5 -> 4 (not due; ar722 strict80 80/80 covers base).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar722 default (`dbbc1ab`) | 1269.1129 | 3.331690 ms | 2.924850 ms | 3.368352 ms |
+| ar723 SASS2 combo | 1308.0949 | 3.231213 ms | 2.833769 ms | 3.269282 ms |
+
++38.98 tok/s (+3.07%), block -100.5 us, verify -91.1 us, p90 -99.1 us; dominated by ATTN_GATE_WARP_ISSUE. Patch saved `/home/saboxu/runs/patches/positive_sass2_combo_ar723.patch`.
+
+**Negatives/neutral since 13.ar.722 (reverted/off):**
+- `SASS_PREFILL_ELECT` (activation-wait prefill warp-wide elect): 1266.46 tok/s (-2.65 vs dbbc1ab, block +15.3 us, verify +9.1 us, p90 +7.7 us) negative; `SASS_POLLED_ELECT` unused in current kernels.
