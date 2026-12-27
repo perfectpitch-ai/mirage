@@ -1794,3 +1794,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt771 repeat 264: golden exact; 974.13 / 4.572 / 4.491 (run variance).
 - opt772 repeat 264: golden exact; 979.70 / 4.539 / 4.466.
 - Four-run avg 978.32 tok/s, median 4.545, steady 4.4725 vs opt763-765 977.81 / 4.5547 / 4.4757 (+0.51 tok/s avg; median -9.7us; steady -3.2us; 3/4 runs >=979.4, median-of-profile 979.56 vs 978.21) -> small repeatable gain, accepted as env change. Launch /home/zhiyuan.xu/h100run/launch_opt768.sh (cache r416, adds DSV41_MARKOV_INT8_BLOCKS=264). Best: 978.3 tok/s avg (peak 980.04), golden exact.
+
+### Round 115: tcache 2048, Markov PDL, TAIL_ENG_PACK=1 on blocks264 best — all neutral/slower, rejected
+
+- opt773 (DSV41_MARKOV_TCACHE_SLOTS=2048 + blocks264, r416): golden exact; 975.06 / 4.564 / 4.486 -> slower, tcache 1024 stays best.
+- opt774 (DSV41_MARKOV_PDL=1 + blocks264, r416): golden exact; 978.43 / 4.545 / 4.473 vs 264 avg 978.32 / 4.545 / 4.4725 -> tie, PDL still neutral.
+- opt775/776/777 (DSV41_TAIL_ENG_PACK=1 + blocks264, r416): golden exact all; 979.99 / 4.534 / 4.465; 977.91 / 4.549 / 4.475; 976.87 / 4.560 / 4.481. Three-run avg 978.26 / 4.5477 / 4.4737 vs blocks264+pack2 4-run 978.32 / 4.545 / 4.4725 -> tie/neutral; rejected, keep default pack2.
+- Best remains opt768-772: 978.32 tok/s avg (peak 980.04), median 4.545ms, steady 4.4725ms, golden exact; launch /home/zhiyuan.xu/h100run/launch_opt768.sh (cache r416).
