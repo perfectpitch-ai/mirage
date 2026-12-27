@@ -1765,3 +1765,11 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 ### Round 110: verify qd_tail early side-stream overlap slower — rejected
 
 - post-draft-next patch `04_verify_qd_tail_early.patch` (DSV41_VERIFY_QD_TAIL_EARLY=1, e2e_decode.py only: split verify capture after layer 38, fork _dev_chain_qd_tail on side stream overlapping layer39+head ~75us, join before graph exit): opt759 (opt754 best env, r413, no compile): golden exact 354/md5 3b6bf73e..., acc 269; 971.13 tok/s / median 4.584 / steady 4.506 vs opt754-757 ~976.7 / 4.557 / 4.483 -> slower (~+10us/block; qd side kernel/co-scheduling contends with layer39/head HBM-bound kernels more than the 3.5us saved). Rejected/reverted. Best remains opt754-757.
+
+### Round 111: head cross-kernel QIC (hx_q from L39 MoE post) neutral — rejected
+
+- head-kernel-next patch `04_head_qic.patch` (DSV41_L39_HEAD_QIC=1, Python-only: L39 MoE hc_post_combine writes hx_q via DHCP_WRITE_XQ, head act_quant ghost node, gemm_fp8_tile uses XQ_PREV path; removes ~3.5-5us head startup wait but adds hc_post quant tail and unshares L39 modules): log confirms `qic=hx_q_from_moe_post`.
+- opt760 fresh r415: golden exact 354/md5 3b6bf73e..., acc 269; 975.34 / median 4.556 / steady 4.488.
+- opt761 cached repeat: golden exact; 977.55 / 4.547 / 4.477.
+- opt762 cached repeat: golden exact; 975.17 / 4.562 / 4.489.
+- Three-run avg 976.02 / median 4.555 / steady 4.4847 vs opt754-757 976.01 / 4.557 / 4.483 -> neutral (quant tail cancels startup wait; median -2us within noise); rejected/reverted. Best remains opt754-757 (~976.7 central, peak 977.93).
