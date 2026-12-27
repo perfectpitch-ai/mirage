@@ -1822,3 +1822,6 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 
 ### Round 121: IT_NOINLINE compile flag mixed — rejected
 - opt790/791/792 (opt778 best env + -DIT_NOINLINE=1, fresh cache r417): golden exact all; 980.19/4.525/4.458, 975.68/4.535/4.484, 977.80/4.543/4.476; avg 977.89/4.534/4.473 vs opt778-781 979.97/4.545/4.466 -> mixed/slightly slower; rejected, keep no flag. arch-topk-split prototype patches (02_attn_topk_split + IT_SEL_FUSE) not GPU-tested (expected best -10us, high risk). Best unchanged opt778-781 979.97 avg (peak 980.41).
+
+### Round 122: attention topk split + IT_SEL_FUSE prototype — golden exact but much slower, rejected
+- opt793 (arch-topk-split patches 01_indexer_topk_sel_fuse + 02_attn_topk_split, env DSV41_STATIC_ATTN_SPLIT=topk DSV41_STATIC_IT_SEL_FUSE=1, fresh r418): compiled/ran golden exact 354/md5 3b6bf73e..., acc 269; 944.35 tok/s / median 4.717 / steady 4.633 vs 979.97 / 4.545 / 4.466 -> ~+125us/block slower (2 extra kernel launches per heavy layer + PDL/resume overhead + likely residual topk spills dominate the intended IT_SEL_FUSE gain). Rejected/reverted; best remains opt778-781 979.97 avg (peak 980.41).
