@@ -36,6 +36,32 @@
 #endif
 #endif
 
+#ifndef DSV41_POLL32EXT
+// (ar717 POLL32EXT, default off; -DDSV41_POLL32EXT=1 /
+// DSV41_STATIC_POLL32EXT=1) 32-B relaxed poll for the remaining 8-float poll
+// sites: indexer_q's 16 contiguous floats per K part as two 32-B loads (vs four
+// 16-B loads), and allreduce_send_slots_task's 8 floats per part as one 32-B
+// load (vs two 16-B loads). Same bytes, same validf4 halves check, same part
+// order and re-arm addresses; requires 8-float (32-B) aligned offsets.
+#define DSV41_POLL32EXT 0
+#endif
+#if DSV41_POLL32EXT
+__device__ __forceinline__ void iq_ld32(float const *p, float4 &a, float4 &b) {
+  unsigned long long r0, r1, r2, r3;
+  asm volatile("ld.relaxed.gpu.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+               : "=l"(r0), "=l"(r1), "=l"(r2), "=l"(r3)
+               : "l"(p));
+  a = make_float4(__uint_as_float((uint32_t)r0),
+                  __uint_as_float((uint32_t)(r0 >> 32)),
+                  __uint_as_float((uint32_t)r1),
+                  __uint_as_float((uint32_t)(r1 >> 32)));
+  b = make_float4(__uint_as_float((uint32_t)r2),
+                  __uint_as_float((uint32_t)(r2 >> 32)),
+                  __uint_as_float((uint32_t)r3),
+                  __uint_as_float((uint32_t)(r3 >> 32)));
+}
+#endif
+
 namespace static_mk {
 
 template <int H, int HD, int RD, int P>
@@ -86,10 +112,17 @@ __device__ __forceinline__ void indexer_q_task(float const *part,
 #pragma unroll
     for (int p = 0; p < P; p++) {
       if (!ok[p]) {
+#if DSV41_POLL32EXT
+        static_assert(N % 8 == 0 && HD % 8 == 0, "indexer_q (POLL32EXT): 8-float aligned rows");
+        float const *const pb = part + ((size_t)p * T + t) * N + col;
+        iq_ld32(pb, v[p][0], v[p][1]);
+        iq_ld32(pb + 8, v[p][2], v[p][3]);
+#else
 #pragma unroll
         for (int k = 0; k < 4; k++) {
           v[p][k] = ldf4_poll(part + ((size_t)p * T + t) * N + col + 4 * k);
         }
+#endif
       }
     }
 #pragma unroll

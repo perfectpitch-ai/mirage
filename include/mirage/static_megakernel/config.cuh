@@ -58,10 +58,26 @@ static_assert(ACC_STAGES >= 2 &&
 // columns hc_coef reads (the other 80 of N = 128 are never read): the gemm_tile
 // exchange epilogue multicasts only columns [0, 48) with a 48-float row stride,
 // hc_coef's gather copies those 48 columns into the unchanged [MIXN]-stride
-// local slots buffer, and static_megakernel.py sizes the exchange buffer to
+// local slots buffer (or the compact-48 local slots buffer with HC_MIX_LOCAL48),
+// and static_megakernel.py sizes the exchange buffer to
 // grid.y * T * 48 * 4. Mirrored by -DHC_MIX_COMPACT48=1 in DSV41_STATIC_FLAGS.
 #ifndef HC_MIX_COMPACT48
 #define HC_MIX_COMPACT48 1
+#endif
+// (LOCAL48, default off) extend J3's compact-48 to the local hc_mix slots buffer (the sharded gemm_tile
+// node's output, [grid y][T][N] fp32, 0xFF-filled: 98,304 B at grid y = 32, T = 6, N = 128): the
+// gemm_tile exchange epilogue stores only columns [0, 48) at a 48-float row stride, hc_coef's
+// hc_mix_tp_gather copies the 48 exchange columns into it at stride 48, and hc_coef_task reads the
+// rows at stride 48; static_megakernel.py sizes the local buffer to grid.y * T * 48 * 4 (36,864 B).
+// Columns [48, 128) are never read after J3 (the reader covers 2 * NMIX = 48 columns), so the same
+// values are computed and read; only the unread columns are not stored (bit-exact). Requires
+// HC_MIX_COMPACT48. Mirrored by Python _flag_int("HC_MIX_LOCAL48", 0); enable with
+// -DHC_MIX_LOCAL48=1 in DSV41_STATIC_FLAGS (DSV41_HC_MIX_LOCAL48=1 in e2e_decode.py).
+#ifndef HC_MIX_LOCAL48
+#define HC_MIX_LOCAL48 0
+#endif
+#if HC_MIX_LOCAL48 && !HC_MIX_COMPACT48
+#error "HC_MIX_LOCAL48 (compact local hc_mix slots) requires HC_MIX_COMPACT48 (compact 48-column exchange)"
 #endif
 // tick -> its columns' index and its round (the barriers' parity: round & 1)
 __host__ __device__ constexpr int acc_slot(int tick) {

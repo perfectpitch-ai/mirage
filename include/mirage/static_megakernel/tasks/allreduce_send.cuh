@@ -17,6 +17,30 @@
 #include "../core.cuh"
 #include "../dsa_common.cuh"
 
+#ifndef DSV41_POLL32EXT
+// (ar717 POLL32EXT, default off; -DDSV41_POLL32EXT=1 /
+// DSV41_STATIC_POLL32EXT=1) allreduce_send_slots_task polls each K part's
+// 8 contiguous floats with one 32-B relaxed load instead of two 16-B loads:
+// same bytes, same validf4 halves check, same part order and re-arm.
+#define DSV41_POLL32EXT 0
+#endif
+#if DSV41_POLL32EXT
+__device__ __forceinline__ void ar_ld32(float const *p, float4 &a, float4 &b) {
+  unsigned long long r0, r1, r2, r3;
+  asm volatile("ld.relaxed.gpu.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+               : "=l"(r0), "=l"(r1), "=l"(r2), "=l"(r3)
+               : "l"(p));
+  a = make_float4(__uint_as_float((uint32_t)r0),
+                  __uint_as_float((uint32_t)(r0 >> 32)),
+                  __uint_as_float((uint32_t)r1),
+                  __uint_as_float((uint32_t)(r1 >> 32)));
+  b = make_float4(__uint_as_float((uint32_t)r2),
+                  __uint_as_float((uint32_t)(r2 >> 32)),
+                  __uint_as_float((uint32_t)r3),
+                  __uint_as_float((uint32_t)(r3 >> 32)));
+}
+#endif
+
 namespace static_mk {
 
 // src = the producer's output, fp32 [T x GROUP][W], complete once its NDONE
@@ -178,8 +202,13 @@ __device__ __forceinline__ void
       for (int p = 0; p < NSPLIT; p++) {
         if (!ok[p]) {
           float const *s = src + ((size_t)p * T + t) * W + 8 * c;
+#if DSV41_POLL32EXT
+          static_assert(W % 8 == 0, "allreduce_send (POLL32EXT): 8-float aligned rows");
+          ar_ld32(s, xa[p], xb[p]);
+#else
           xa[p] = ldf4_poll(s);
           xb[p] = ldf4_poll(s + 4);
+#endif
         }
       }
 #pragma unroll

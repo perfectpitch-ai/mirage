@@ -347,6 +347,16 @@ class PostVerify:
                 w.sk.reset_state_mode(stream, 0)
             w.run(self.kv.xf, self.kv.pos)
 
+    def prime_writers(self):
+        """DSV41_DRAFT_TAIL_STRUCT: bind the writers' x / positions pointers without launching, so a later
+        CUDA graph capture of _launch_writers records the kernel arguments without rebinding inside capture."""
+        for w in self.writers:
+            for name, t in (("x", self.kv.xf), ("positions", self.kv.pos)):
+                ptr = t.data_ptr()
+                if w.binds.get(name) != ptr:
+                    w.sk.rebind(name, ptr)
+                    w.binds[name] = ptr
+
     def _launch(self, n):
         dev = self.pos.device
         if not self.side_on:

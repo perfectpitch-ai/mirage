@@ -30798,3 +30798,46 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 - MoE front small (`STATIC_W13=1 + PDL_SAFE_FIRST=1 + PDL_HC_MIX_SAFE=1`): correctness passed; 1154.39 tok/s, block 3.67514, verify 3.22149, p90 3.69975: strongly negative (-54.20 tok/s, block +168.0 us).
 - I1 head direct-to-logits multicast (`DSV41_HEAD_MC_LOGITS=1`): correctness passed; 1205.71 tok/s, block 3.51527, verify 3.06756, p90 3.54597: negative (-2.89 tok/s, block +8.1 us, verify +1.9 us, p90 +10.3 us).
 - Fused verify-tail argmax, H2/K4/P3/G3/B1/B5/C2/schedule batch negatives recorded in ar714; disk full incident on board (root 100%) caused by old e2e40 run dumps — cleaned 259 obsolete dirs freeing 398 GB; moe_front small and light_barrier retries rerun after cleanup.
+
+### 13.ar.717 Positive batch (14 defaults ON): candidate-packed reindex score + C3 key-fill + draft tail struct + W2 pair TMA boxes + index/MoE/connection bundle, B-only 1224.45 tok/s; correctness 560/424/130; strict80 80/80
+
+**What was measured.** Combined default-ON patch `/home/saboxu/runs/patches/positive_combo14_ar717.patch` (22 files, 3427 diff lines) on ar716 base `e61300c`; the 14 selected flags default ON (explicit `0` disables), all other flags from those patches remain default OFF:
+- **i3pk** (`IS_CAND_PACK`): candidate-packed reindex `indexer_score` (TOPB=2048, 8 packed pages vs 14 dense pages, exact scatter + `-inf` clear; individual +4.46 tok/s, block -13.3 us, verify -11.8 us, p90 -17.4 us).
+- **c3fill** (`IT_C3FILL`): 4-way batched C3 candidate top-k key-fill + vectorized 16-B mask scan (individual +3.62 tok/s, block -16.3 us, verify -14.1 us, p90 -15.5 us).
+- **draft_tail_struct** (`DRAFT_TAIL_STRUCT`): DraftHead graph replayed concurrently with post on side stream; prefix-KV writer captured as first node of draft tail graph (full-completion writer->stage0 edge; query rewrite) (individual +3.09 tok/s, block -11.3 us, verify -3.1 us, p90 -13.8 us).
+- **w2_pair_box2** (`SWIGLU_W2_PAIR_BOX2`): paired W2 output-tile 4-D tensor maps (2 TMAs instead of 4 per paired stage; 6->4 TMA issues/stage, bytes/arithmetic unchanged) (individual +1.28 tok/s, block -4.3 us, verify -3.8 us).
+- **sa_reindex_direct** (`DSV41_STATIC_SA_REINDEX_DIRECT`): D2 sparse split-tail direct partial publish enabled for reindex variant too (individual +1.10 tok/s, block -2.7 us, verify -3.2 us, p90 -8.0 us).
+- **sa_sparse32** (`DSV41_SA_SPARSE32`): 32-B relaxed vector load for sparse tail share partials (individual +0.91 tok/s, block -10.8 us, verify -1.1 us).
+- **eg_window_hc** (`DSV41_EG_WINDOW_HC`): L13 `eg_part` before `hc_coef` on SMs 108-113 (individual +0.95 tok/s, block -6.3 us, verify -2.5 us, p90 -6.4 us).
+- **index_prefix_move1** (`DSV41_INDEX_PREFIX_MOVE=1`): index layer prefix move-only to compressed z>0 single-SA SMs, no hoist (individual +0.92 tok/s, block -7.7 us, verify -5.4 us).
+- **eg_nx4** (`DSV41_EG_NX4`): split Engram NX RMSNorm/x_out/TEN rearm across the 4 `engram_gate` copies with identical q=0..7 fp32 sum order; fixed `params[11]` to store node slot-list position 8 (not raw scratch 25) (individual +0.92 tok/s, block -11.9 us, verify -5.4 us).
+- **neutral batch5 promoted as bundle** (`L39_FOLD_SKIP` + `PREQUEUE_VERIFY` + `MERGE_RESET_TAIL` + `PIN_DT_OUT_OF_GRAPH` + `EG_L0_FREE`): each was mixed/neutral individually; combined measured 1215.09 tok/s (+4.72), block -22.3 us, verify -24.9 us, p90 -24.8 us, correctness 560/424/130. Combined default-ON path composes `tail_reset_graph` (tail_struct writer/stages + reset body) with node-count assertion and fallback to `tail_graph_w` + separate reset.
+- Small positive not in combo14: `is_kpipe` (`DSV41_STATIC_IS_KPIPE`, grouped indexer-score K-page cp.async commit groups) measured 1210.88 tok/s (+0.51), block -4.3 us, verify -1.1 us, p90 -0.4 us; held for next commit/batch.
+- Held default-off candidates not yet individually timed (micro/pending): eg_epost, hcp_fold_coef, swiglu_pad_store_skip, swiglu_chq_spread, swiglu_fold_micro, writer_aq_fused, post_hcnt_preinc, writer_overlap_submit_first, pv_norm_alias, pv_engram_split2/4, markov_hash_fuse2, pin_dt_bridge, argmax_reduce_nuw4/nvcc, qd_tail_180/90, hc_mix_local48, eng_fill_nextgen, moe_front_micros, q32/poll32ext.
+
+**Correctness.** Combined default-on queue gate `e2e40_fmlalink_1q77vidx.fb77in` (`positive_combo14_ar717`) rc=0: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650. Each of the 14 arms individually passed correctness in its timing gate on `e61300c`. Strict80 (`DSV41_VERIFY_BRANCH_AUDIT=-3`) on combined default: **80/80 all-rank blocks pass** (`e2e40_fmlalink_x_af6m8z.jiHpfw` (strict80 rc=0)). Strict80 countdown 1 -> 5 (run 80/80).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar716 default | 1210.3711 | 3.503540 ms | 3.065490 ms | 3.538020 ms |
+| ar717 combo14 default | 1224.4528 | 3.462433 ms | 3.019479 ms | 3.489542 ms |
+
++14.08 tok/s (+1.16%), block -41.1 us, verify -46.0 us, p90 -48.5 us; individual deltas sum ~+14.7 tok/s (near-additive). Patch saved `/home/saboxu/runs/patches/positive_combo14_ar717.patch`.
+
+**Negatives/neutral since 13.ar.716 (all reverted/off unless noted):**
+- A1 Plan B (2-CTA + 1-K ring) evaluated not coherent; compressed staging ring (raw cp.async.bulk + on-chip ALIGN16B expansion) ruled out analytically: SMEM port floor 339-427 ns/stage >= measured 339 ns/stage.
+- Reindex 2-level exact top-k (`it_twolevel` 1068.96 tok/s, verify +463.5 us; fixed v2 `it_twolevel2` 1172.51, verify +116.0 us): load serialization fixed ~100 us but residual 24-worker+merge overhead still negative; direction closed.
+- W2RES (drop W2 K=288->384 zero-pad, 314.6 MB/block): initial build failed `fold_routed must be swiglu_moe_experts' routed rows` (w2_res wrongly appended to node operands; fixed as graph input via BUF_SLOTS[2]); v2 1192.35 tok/s, block +47.9 us, verify +51.6 us; salvage v3 (data-only atom0 fill, hoisted loads, skip zero-pad MMAs, L2 prefetch) 1201.16, block +21.5 us, verify +25.6 us; still negative, closed.
+- TAILPAIR (paired W13 tails/wblk64): 1206.10 tok/s, block +5.5 us, verify +2.2 us, p90 +4.0 us: negative.
+- MoE SM partition (123 expert CTAs + 25 dedicated shared/post): 1200.34 tok/s, verify +28.1 us; MODE3 prefill-safe/dedicated-first 1201.99, verify +21.9 us; expert capacity loss > shared-chain savings; closed.
+- PKG-A post-early no-ch1 pipeline: 1200.21 tok/s, block +23.0 us, p90 +60.1 us: negative.
+- Isolated STATIC_W13 first-claim: 1168.10 tok/s, block +125.2 us, verify +123.8 us: strongly negative.
+- Drop ch2 from graph38: 1202.35 tok/s, p90 +52.0 us: negative.
+- Schedule placement: hp_cmp_pre 1202.69 (verify +14.3 us), hp_spread_wob 1203.05 (p90 +38.0 us), hp_qnorm_reindex 1199.72 (p90 +54.7 us): all negative.
+- ASUMFOLD attention sum_store->hc_post fold: 1206.74, verify +5.3 us: negative.
+- FUSEDCNT wo_b counter poll: 1199.19, block +30.1 us, verify +39.4 us: negative.
+- Markov grid hit variants: 148 grid 1207.98, hit148 1207.90 (verify +3.2 us): negative.
+- v1 NX4 failed compile (`core.cuh:349 static_assert "node has fewer slots"` from params[11]=25 vs slot-list index 8; fixed, then +0.92 tok/s). W2_PAIR_BOX2 v1 failed compile (missing `>` in `SwigluSlotsOf` alias; fixed, then +1.28 tok/s).
+- Mixed/neutral recorded (batch6 4/9): flattencond (1209.74), chq_perk (1210.64), posdev_alias (1209.93), pv_hash_inline (1210.51).
+- Other single-arm negatives: moe_xq_prewait 1207.11 (verify +8.0 us); prequeue_verify, merge_reset_tail, l39_fold_skip, pin_dt_out_graph, eg_l0_free individually mixed/neutral but promoted in neutral batch5 combo (measured +4.72 tok/s).

@@ -19,6 +19,9 @@ _DH_FUSED_ENV = os.environ.get("DSV41_DRAFT_HEAD_FUSED", "1") == "1"
 # (draft_prep_kernel._dh_prep_kernel, grid na+1+T). Same values, same inputs, one fewer graph node.
 _DH_PREP_FUSED_ENV = os.environ.get("DSV41_DRAFT_HEAD_PREP_FUSED", "1") == "1"
 _VERIFY_GPU_EVENTS_ENV = os.environ.get("DSV41_VERIFY_GPU_EVENTS", "0") == "1"
+# DSV41_MERGE_RESET_TAIL (e2e_decode.py; default ON): keep the tail graph's raw cudaGraph_t so the combined
+# tail+reset graph's node count can be asserted against tail + reset (graph-node identity, no extra nodes).
+_MERGE_TAIL_ENV = os.environ.get("DSV41_MERGE_RESET_TAIL", "1") == "1"
 
 
 class DraftStageGraph:
@@ -41,6 +44,13 @@ class DraftStageGraph:
             from target_commit_gpu import ResetFillPlan
             self._reset_plan=ResetFillPlan(blob,device)
         self.reset_rendezvous=torch.zeros(1,dtype=torch.int32,device=device)
+        # DSV41_MERGE_RESET_TAIL (default off, e2e_decode.py): the tail callable of the last tail capture and
+        # the optional combined tail+reset graph captured once the steady reset body exists. When tail_reset_graph
+        # is set, run() replays it in place of tail_graph and records that the reset was already part of the replay.
+        self._tail_fn=None
+        self.tail_reset_graph=None
+        self._tail_reset_replayed=False
+        self._ts_writers=None
         torch.cuda.synchronize(device)
 
     def reset(self):
@@ -83,7 +93,14 @@ class DraftStageGraph:
         return self.moes[-1].w['logits']
 
     def run(self,x,R,prepared=False,tail=None,head=None,after_tail=None,reset_queued=False,wait=True,
-            writers_overlap=None):
+            writers_overlap=None, tail_struct=False, pin_dt_copy=None):
+        # DSV41_DRAFT_TAIL_STRUCT (default off): replay the DraftHead graph on a side stream concurrently
+        # with the post-verify graph and capture the prefix-KV writer launch as the first node of a second
+        # draft-tail graph (tail_graph_w), so the steady block has no raw writer launch and no writer
+        # events. The first (block-0) tail_graph stays writer-free; tail_graph_w is captured once at block 0
+        # (capture-only, nothing executed) and replayed from the first post-verify early draft on.
+        # pin_dt_copy=(pinned_tensor, dt_tensor) queues the 40 B draft-id D2H copy on a side stream behind
+        # the tail graph event (DSV41_PIN_DT_OUT_OF_GRAPH) instead of capturing it inside the graph.
         # wait=False (DSV41_SPEC_EAGER3_EARLY_DRAFT): queue the head/tail and after_tail but do not
         # synchronize here; wait_draft() later waits for the draft graph alone (the same event).
         # reset_queued (DSV41_SPEC_EAGER_GRAPHS=3): the caller already put this block's reset fill and its
@@ -104,6 +121,18 @@ class DraftStageGraph:
                         and _hobj is not None and hasattr(_hobj, "side_copy"))
         if not prepared:
             self.x.copy_(x);self.R.view_as(R).copy_(R)
+        _tail_was_none = getattr(self,"tail_graph",None) is None
+        _ts_post = getattr(writers_overlap, "__self__", None) if writers_overlap is not None else None
+        _ts_valid = bool(tail_struct and writers_overlap is not None and head is not None and tail is not None
+                         and not getattr(self,"_tail_struct_failed",False)
+                         and _ts_post is not None and hasattr(_ts_post,"prime_writers")
+                         and getattr(_ts_post,"writer_reset_early",False) and getattr(_ts_post,"side_on",False))
+        if _ts_valid and not _tail_was_none and getattr(self,"tail_graph_w",None) is None:
+            _ts_valid = False                            # capture failed at block 0: keep the old path
+        if _ts_valid:
+            # kept for the DSV41_MERGE_RESET_TAIL composition: the combined tail+reset graph capture in
+            # e2e_decode._eager3_target_reset replays this callback first (writer -> stages -> tail -> reset).
+            self._ts_writers = writers_overlap
         if head is not None:
             if getattr(self,"head_graph",None) is None:
                 from dsv41_static_layer import set_launch_stream
@@ -112,10 +141,31 @@ class DraftStageGraph:
                 with torch.cuda.graph(self.head_graph):
                     set_launch_stream();head()
                 torch.cuda.synchronize(self.device)
-            if _dh_side:
+            if _ts_valid:
+                # DSV41_DRAFT_TAIL_STRUCT: the head graph runs on its own stream, ordered only behind
+                # the head-input H2D copy, concurrently with the post-verify graph (whose output it does
+                # not read: the head writes the draft stages' tables/inputs and pre.prep.pos/anchor/plen;
+                # post writes the target commit, its own pos and the writer stand-ins). The main stream
+                # waits the head completion event before the draft tail graph.
+                _cur = torch.cuda.current_stream(self.device)
+                if getattr(self,"_hs_stream",None) is None:
+                    self._hs_stream = torch.cuda.Stream(device=self.device)
+                    self._head_done = torch.cuda.Event()
+                if _dh_side:
+                    _sev = _hobj.side_copy()
+                    self._hs_stream.wait_event(_sev)
+                else:
+                    _sev0 = torch.cuda.Event()
+                    _sev0.record(_cur)
+                    self._hs_stream.wait_event(_sev0)
+                with torch.cuda.stream(self._hs_stream):
+                    self.head_graph.replay()
+                    self._head_done.record(self._hs_stream)
+                _cur.wait_event(self._head_done)
+            elif _dh_side:
                 _sev = _hobj.side_copy()
                 torch.cuda.current_stream(self.device).wait_event(_sev)
-            if writers_overlap is not None:
+            if writers_overlap is not None and not _ts_valid:
                 # DSV41_POST_WRITERS_OVERLAP_HEAD: the post-verify graph no longer launches the prefix-KV writers
                 # (PostVerify._run_writers returned after its kv copies). Run them here on a dedicated stream
                 # concurrently with the draft-head graph. The pre-event is recorded on the current stream after
@@ -135,7 +185,7 @@ class DraftStageGraph:
                     writers_overlap()
                     self._wo_done.record(self._wo_stream)
                 _cur.wait_event(self._wo_done)
-            else:
+            elif not _ts_valid:
                 self.head_graph.replay()
             head=None
         elif writers_overlap is not None:
@@ -166,18 +216,72 @@ class DraftStageGraph:
         # pre-verify graph). It is captured after the six stage launches, so the
         # host does not synchronize between the draft and that work.
         if tail is not None:
+            self._tail_fn=tail
             if getattr(self,"tail_graph",None) is None:
                 from dsv41_static_layer import set_launch_stream
                 set_launch_stream();self._launch();tail();torch.cuda.synchronize(self.device)
                 self.reset()
-                self.tail_graph=torch.cuda.CUDAGraph()
+                self.tail_graph=torch.cuda.CUDAGraph(keep_graph=_MERGE_TAIL_ENV)
                 with torch.cuda.graph(self.tail_graph):
                     set_launch_stream()
                     if self.graph_reset:self.reset()
                     self._launch();tail()
                 torch.cuda.synchronize(self.device)
+                if _ts_valid and getattr(self,"tail_graph_w",None) is None:
+                    # Capture only (nothing runs): the prefix-KV writer launch first, then the six draft
+                    # stages and the pre-verify tail. Stage 0 is launched without the programmatic
+                    # dependency attribute so the graph edge writer -> stage 0 is full completion (the
+                    # writer's window_cache rows must be visible before attention reads them); the
+                    # remaining stage edges keep their programmatic PDL attributes. The writer's x /
+                    # positions pointers are bound before capture so nothing rebinds inside capture.
+                    try:
+                        _ts_post.prime_writers()
+                        from dsv41_static_layer import set_launch_stream as _sls_ts
+                        _att0 = self.atts[0]
+                        _pdl0 = getattr(_att0,"pdl",None)
+                        _tw = torch.cuda.CUDAGraph(keep_graph=_MERGE_TAIL_ENV)
+                        if _pdl0 is not None:
+                            _att0.pdl = False
+                        try:
+                            with torch.cuda.graph(_tw):
+                                _sls_ts()
+                                if self.graph_reset:self.reset()
+                                writers_overlap()
+                                self._launch()
+                                tail()
+                        finally:
+                            if _pdl0 is not None:
+                                _att0.pdl = _pdl0
+                        torch.cuda.synchronize(self.device)
+                        self.tail_graph_w = _tw
+                    except Exception as _e:                 # noqa: BLE001 (fall back to the old writer path)
+                        self._tail_struct_failed = True
+                        if not getattr(self,"_tail_struct_err_logged",False):
+                            self._tail_struct_err_logged = True
+                            print("[draft-tail-struct] writer-in-tail capture failed, keeping the side-stream "
+                                  "writer path: %r" % (_e,), flush=True)
                 self.reset()
-            self.tail_graph.replay()
+            # DSV41_MERGE_RESET_TAIL / DSV41_DRAFT_TAIL_STRUCT composition:
+            # - tail_reset_graph (merge_reset_tail) contains the draft tail (prefixed by the writer node when
+            #   tail_struct is active) followed by the steady reset body; preferred whenever it exists.
+            # - tail_graph_w (tail_struct) is the writer + draft tail graph, used before the combined graph is
+            #   captured or if the combined capture fell back.
+            # - tail_graph is the plain draft tail graph.
+            # _tail_reset_replayed tells _eager3_target_reset that the reset body was already in the replay.
+            _use_tail_w = bool(_ts_valid and not _tail_was_none and getattr(self,"tail_graph_w",None) is not None)
+            _mg=getattr(self,"tail_reset_graph",None)
+            if _mg is not None:
+                _mg.replay()
+                self._tail_reset_replayed=True
+            elif _use_tail_w:
+                self.tail_graph_w.replay()
+                self._tail_reset_replayed=False
+            else:
+                self.tail_graph.replay()
+                self._tail_reset_replayed=False
+            if pin_dt_copy is not None and getattr(self,"_pin_dt_out_stream",None) is None:
+                self._pin_dt_out_stream = torch.cuda.Stream(device=self.device)
+                self._pin_dt_out_done = torch.cuda.Event()
             if after_tail is None:
                 if wait:
                     torch.cuda.synchronize(self.device)
@@ -189,6 +293,12 @@ class DraftStageGraph:
                 if getattr(self,"_e3_ev",None) is None:
                     self._e3_ev=torch.cuda.Event()
                 self._e3_ev.record(torch.cuda.current_stream(self.device))
+                if pin_dt_copy is not None:
+                    _pin_t, _dt_t = pin_dt_copy
+                    self._pin_dt_out_stream.wait_event(self._e3_ev)
+                    with torch.cuda.stream(self._pin_dt_out_stream):
+                        _pin_t.copy_(_dt_t, non_blocking=True)
+                    self._pin_dt_out_done.record(self._pin_dt_out_stream)
                 after_tail()
                 if wait:
                     self._e3_ev.synchronize()

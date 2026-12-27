@@ -246,6 +246,17 @@ __device__ __forceinline__ void
 #ifndef IT_REG
 #define IT_REG 0
 #endif
+
+#ifndef IT_C3FILL
+// (ar717 C3FILL, default off; -DIT_C3FILL=1 / DSV41_STATIC_IT_C3FILL=1) the
+// C3 candidate-pruned reindex top-k's real key fill batches four candidate
+// blocks' ld16_poll loads in flight per iteration (the dense IT_FILL_PIPE
+// pattern; the unbatched loop runs 8 sequential L2 round trips per thread),
+// and the candidate mask scan loads one 16-B vector per thread instead of
+// strided byte loops. Same blocks, bpos order, keys, threshold, tie rule,
+// partial last block and dense fallback: bit-exact.
+#define IT_C3FILL 0
+#endif
 #ifndef DSV41_IT_KEY2_PRMT
 // (r23-sass-micro23, default off) it_key2 from a PRMT sign-extension + one LOP3:
 // prmt(w, w, 0xBB99) sign-extends byte 1 to bytes 0/1 and byte 3 to bytes 2/3
@@ -1125,25 +1136,59 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
     static_assert(!CSRC, "indexer_topk: CAND and CSRC are exclusive");
     int const nb = (n + 7) / 8;
     if (nb > TOPB) { // short context: the mask keeps every block, stay dense
-      int const per = (nb + 255) / 256;
-      int const lo = min(nb, tid * per), hi = min(nb, lo + per);
       unsigned char const *const cb = candin + (size_t)t * (CAP / 8);
-      int cnt = 0;
-      for (int b = lo; b < hi; b++) {
-        cnt += cb[b] != 0;
-      }
-      int off, unused;
-      it_scan2(cnt, 0, off, unused, red);
-      for (int b = lo, q = off; b < hi; b++) {
-        if (cb[b] != 0) {
-          bpos[q++] = (uint16_t)b;
+      if constexpr (IT_C3FILL) {
+        static_assert(CAP % 128 == 0, "indexer_topk (IT_C3FILL): whole 16-byte mask chunks");
+        constexpr int CB16 = (CAP / 8) / 16; // the mask's 16-B chunks per token row
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (tid < CB16) {
+          v = *reinterpret_cast<uint4 const *>(cb + 16 * tid);
         }
+        uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+        int cnt = 0;
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+          int const b = 16 * tid + j;
+          if (b < nb && ((wv[j >> 2] >> (8 * (j & 3))) & 0xFFu) != 0u) {
+            cnt++;
+          }
+        }
+        int off, unused;
+        it_scan2(cnt, 0, off, unused, red);
+        int q = off;
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+          int const b = 16 * tid + j;
+          if (b < nb && ((wv[j >> 2] >> (8 * (j & 3))) & 0xFFu) != 0u) {
+            bpos[q++] = (uint16_t)b;
+          }
+        }
+        __syncthreads(); // bpos emitted; the red warp totals are stable
+        int tot = 0;
+        for (int i = 0; i < 8; i++) {
+          tot += red[i];
+        }
+        nb_cand = tot;
+      } else {
+        int const per = (nb + 255) / 256;
+        int const lo = min(nb, tid * per), hi = min(nb, lo + per);
+        int cnt = 0;
+        for (int b = lo; b < hi; b++) {
+          cnt += cb[b] != 0;
+        }
+        int off, unused;
+        it_scan2(cnt, 0, off, unused, red);
+        for (int b = lo, q = off; b < hi; b++) {
+          if (cb[b] != 0) {
+            bpos[q++] = (uint16_t)b;
+          }
+        }
+        if (tid == 255) {
+          it_cand_n_s = off + cnt;
+        }
+        __syncthreads();
+        nb_cand = it_cand_n_s;
       }
-      if (tid == 255) {
-        it_cand_n_s = off + cnt;
-      }
-      __syncthreads();
-      nb_cand = it_cand_n_s;
       if (nb_cand > 0) {
         n_cand = nb_cand * 8;
         // only the last block can hold positions >= n; ascending order puts
@@ -1202,11 +1247,36 @@ __device__ __forceinline__ void indexer_topk_task(__nv_bfloat16 const *scores,
         unsigned char const *sb =
             reinterpret_cast<unsigned char const *>(scores + (size_t)t * CAP);
         if (real) {
-          for (int bi = tid; bi < nb_cand; bi += 256) {
-            uint4 const v = ld16_poll(sb + 2 * (size_t)(8 * bpos[bi]));
-            uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
-            *reinterpret_cast<uint4 *>(keys + 8 * bi) =
-                make_uint4(it_key2(wv[0]), it_key2(wv[1]), it_key2(wv[2]), it_key2(wv[3]));
+          if constexpr (IT_C3FILL) {
+            // four blocks' 16-B loads issued before any use (the IT_FILL_PIPE
+            // pattern); each key store is the same it_key2 of the same 8 bf16.
+            auto const put8 = [&](int bi, uint4 const &v) {
+              uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+              *reinterpret_cast<uint4 *>(keys + 8 * bi) =
+                  make_uint4(it_key2(wv[0]), it_key2(wv[1]), it_key2(wv[2]), it_key2(wv[3]));
+            };
+            int bi = tid;
+            for (; bi + 3 * 256 < nb_cand; bi += 4 * 256) {
+              uint4 const v0 = ld16_poll(sb + 2 * (size_t)(8 * bpos[bi]));
+              uint4 const v1 = ld16_poll(sb + 2 * (size_t)(8 * bpos[bi + 256]));
+              uint4 const v2 = ld16_poll(sb + 2 * (size_t)(8 * bpos[bi + 512]));
+              uint4 const v3 = ld16_poll(sb + 2 * (size_t)(8 * bpos[bi + 768]));
+              put8(bi, v0);
+              put8(bi + 256, v1);
+              put8(bi + 512, v2);
+              put8(bi + 768, v3);
+            }
+            for (; bi < nb_cand; bi += 256) {
+              uint4 const v = ld16_poll(sb + 2 * (size_t)(8 * bpos[bi]));
+              put8(bi, v);
+            }
+          } else {
+            for (int bi = tid; bi < nb_cand; bi += 256) {
+              uint4 const v = ld16_poll(sb + 2 * (size_t)(8 * bpos[bi]));
+              uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+              *reinterpret_cast<uint4 *>(keys + 8 * bi) =
+                  make_uint4(it_key2(wv[0]), it_key2(wv[1]), it_key2(wv[2]), it_key2(wv[3]));
+            }
           }
         } else {
           for (int bi = tid; bi < nb_cand && 8 * bi < nd; bi += 256) {

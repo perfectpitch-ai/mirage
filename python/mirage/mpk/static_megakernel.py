@@ -43,6 +43,25 @@ def _flag_int(name: str, default: int, env: str = "DSV41_STATIC_FLAGS") -> int:
     return default
 
 
+def _w2_pair_box2_enabled() -> bool:
+    """(SWIGLU_W2_PAIR_BOX2, default ON since ar.717 combo) True unless explicitly disabled: an explicit
+    -DSWIGLU_W2_PAIR_BOX2=<0|1> in DSV41_STATIC_FLAGS or DSV41_MOE_STATIC_FLAGS wins (MOE flags last), else
+    env DSV41_SWIGLU_W2_PAIR_BOX2=0 (or empty; alias DSV41_MOE_W2_PAIR_BOX2 /
+    DSV41_STATIC_SWIGLU_W2_PAIR_BOX2) disables; otherwise enabled. The build flags add
+    -DSWIGLU_W2_PAIR_BOX2=1 by default in dsv41_static_layer / moe demo so the C++ macro (default 0) agrees."""
+    explicit = None
+    for _env in ("DSV41_STATIC_FLAGS", "DSV41_MOE_STATIC_FLAGS"):
+        for _tok in os.environ.get(_env, "").split():
+            if _tok.startswith("-DSWIGLU_W2_PAIR_BOX2="):
+                explicit = int(_tok.split("=", 1)[1]) != 0
+    if explicit is not None:
+        return explicit
+    for _en in ("DSV41_SWIGLU_W2_PAIR_BOX2", "DSV41_MOE_W2_PAIR_BOX2", "DSV41_STATIC_SWIGLU_W2_PAIR_BOX2"):
+        if os.environ.get(_en, "1") in ("", "0"):
+            return False
+    return True
+
+
 def ring_stages(tokens: int) -> int:
     """The GEMM weight ring's stages (config.cuh SMAX) at T tokens: 5, 4 at T = 32, 3 at T = 64 (the activation's T x 256 B
     a stage). STATIC_RING_STAGES_T16 overrides the T <= 16 depth on the C++ side, so the mirror follows it here."""
@@ -442,13 +461,22 @@ class StaticMegakernel(PersistentKernel):
                                  f"{p.name if p else 'the graph inputs'}")
             assert combine == "slots", "polled: the K parts in slots"
         assert skip_seq is None or (combine == "add" and not input_polled), "skip_seq: an \"add\" GEMM, not polled"
+        # (LOCAL48, HC_MIX_LOCAL48, default off; C++ config.cuh) compact the sharded hc_mix's local slots
+        # buffer to the 2 * NMIX = 48 columns hc_coef reads, mirroring J3's compact exchange buffer:
+        # [K parts][T][48] fp32 (gemm_tile.cuh writes only cols < 48 at stride 48; hc_coef's gather copies
+        # 48 columns at stride 48; hc_coef_task reads stride 48). Columns 48 .. 127 are never read.
+        _local48 = bool(parts_split_over_gpus) and _flag_int("HC_MIX_LOCAL48", 0) == 1
+        if _local48:
+            assert _flag_int("HC_MIX_COMPACT48", 1) == 1 and N == 128 and combine == "slots", \
+                "HC_MIX_LOCAL48: compact local hc_mix slots need combine='slots', HC_MIX_COMPACT48 and N == 128"
+        _slots_cols = 48 if _local48 else N
         if exchange_bf16:   # [GPUS][T][N] bf16 in the exchange region, 0xFF (gather_f32 polls and re-arms it)
             out_buffer = lambda n: (GPUS * T * N * 2, 0xFF, True)
         elif combine == "slots" and input_polled and inverse_rope is None:   # this GPU's rows only: [K parts][T][N / GPUS] fp32 (gemm_tile.cuh, run_gemm_tile)
             assert rows_split_over_gpus and N % (128 * GPUS) == 0, "polled: the rows split over the GPUs, whole 128-row blocks"
             out_buffer = lambda n: (n.grid[1] * T * (N // GPUS) * 4, 0xFF, True)
-        elif combine == "slots":   # [K parts][T][N] fp32, 0xFF (the reader polls the slots and re-arms them)
-            out_buffer = lambda n: (n.grid[1] * T * N * 4, 0xFF, reader_rearms)
+        elif combine == "slots":   # [K parts][T][N] fp32 (HC_MIX_LOCAL48: [K parts][T][48]), 0xFF (the reader polls the slots and re-arms them)
+            out_buffer = lambda n, _cols=_slots_cols: (n.grid[1] * T * _cols * 4, 0xFF, reader_rearms)
         elif combine == "add":     # [T][N] int64 fixed point, 0 before each launch
             out_buffer = lambda n: (T * N * 8, 0, False)
         elif combine == "store_bf16":   # [T][N] bf16, every value written each launch
@@ -508,7 +536,8 @@ class StaticMegakernel(PersistentKernel):
             buf_slots += [self._tensor_slot(pos), self._tensor_slot(freqs)]
         if parts_split_over_gpus:
             # PARAMS[9] = 1 -> run_gemm_tile also multicasts each task's [T][N] fp32 tile of its K part (split y)
-            # into the exchange buffer in BUF_SLOTS[0] (the local slots buffer keeps its baseline layout/bits).
+            # into the exchange buffer in BUF_SLOTS[0] (the local slots buffer keeps its baseline layout/bits,
+            # or the compact-48 layout with HC_MIX_LOCAL48).
             assert len(params) == 4, "parts_split_over_gpus: slots GEMM with the default 4 params"
             params = params + [0] * 5 + [1]
         if exchange_bf16:
@@ -530,6 +559,8 @@ class StaticMegakernel(PersistentKernel):
             _mixcols = 48 if _flag_int("HC_MIX_COMPACT48", 1) else N   # (J3) hc_coef reads 2 * NMIX = 48 columns
             if _mixcols != N:
                 assert N == 128, "HC_MIX_COMPACT48: the sharded hc_mix GEMM is N = 128 (48 of 128 columns read)"
+            if _flag_int("HC_MIX_LOCAL48", 0) == 1:   # (LOCAL48) the local slots buffer is compact-48 too
+                assert _mixcols == 48, "HC_MIX_LOCAL48 needs HC_MIX_COMPACT48"
             exslot = self._new_buf({
                 "kind": "exchange", "node": idx, "name": "hc_mix_x",
                 "fill": lambda n, T=T, _mixcols=_mixcols: (n.grid[1] * T * _mixcols * 4, 0xFF, True)})
@@ -722,7 +753,7 @@ class StaticMegakernel(PersistentKernel):
         swiglu_limit: float = None,   # x = SwiGLU of a gemm_fp8_tile's gate | up K parts, clamped at this limit (below)
         poll: bool = False,   # (11-20) x a graph tensor 0xFF before the launch, written in it (engram_rows): polled, re-armed
         ghost: bool = False,  # (DSV41_STATIC_QUANT_IN_COMBINE) no task: the kernel before's hc_post_combine writes this buffer
-        prewait_warm: bool = False,  # (K3, DSV41_XQ_PREWAIT_WARM) graph-input x_q only: dry pass + its own deferred PDL wait
+        prewait_warm: bool = False,  # (K3, DSV41_XQ_PREWAIT_WARM / K3MOE, DSV41_MOE_XQ_PREWAIT_WARM) graph-input x_q only: dry pass + its own deferred PDL wait
     ):
         """Task (t, y) = token t, columns [y K / C, (y + 1) K / C) (default C = 1 for x a graph input, K / 2048 for a GEMM's K
         parts): DeepSeek-V4.1's act_quant of row t (per 32 columns a power-of-2 scale, e8m0), into the node's buffer
@@ -1476,11 +1507,13 @@ class StaticMegakernel(PersistentKernel):
         pages: DTensor = None,   # [T, CAP / 128] int32: the index K cache's page table (tasks/indexer_common.cuh)
         chunks: int = None,   # token t's tasks (default CAP / 256): chunk c = positions [CH c, CH c + CH), CH = 256 x
                               # ceil(CAP / 256 / chunks)
+        top_blocks: int = 2048,   # (IS_CAND_PACK) candidate blocks per token the mask producer keeps (topk TOPB)
         block_dim: tuple = (256, 1, 1),
     ):
         """Task (t, c): token t, chunk c of its positions: DeepSeek-V4.1's indexer scores (model.py Indexer.forward):
         bf16(sum over heads of bf16(relu(bf16(q_h . k)) x w_h)), w_h = bf16(weights_proj) x 2^-6. The node's counter t counts
-        token t's tasks. params = [H, HD, CAP, R, CAND]."""
+        token t's tasks. params = [H, HD, CAP, R, CAND] (+ [1, TOPB] with -DIS_CAND_PACK=1 and candidates:
+        candidate-packed score, tasks/indexer_score.cuh IS_CAND_PACK; exact dense-layout score row)."""
         from .compiler import graph_nodes, producer_of
         nodes = graph_nodes(self)
         pq, pw = producer_of(q, nodes), producer_of(weights, nodes)
@@ -1502,11 +1535,20 @@ class StaticMegakernel(PersistentKernel):
         if candidates is not None:
             self._dtypes("indexer_score_layer", candidates=(candidates, uint8))
             assert candidates.num_dims == 2 and (candidates.dim(0), candidates.dim(1)) == (T, CAP // 8)
+        # (IS_CAND_PACK) mirror of tasks/indexer_score.cuh IS_CAND_PACK: the
+        # candidate-packed score's extra params [PACK=1, TOPB]; the Python flag
+        # is the same -DIS_CAND_PACK=1 in DSV41_STATIC_FLAGS the C++ compile gets.
+        pack = candidates is not None and _flag_int("IS_CAND_PACK", 0) == 1
+        if pack:
+            assert int(top_blocks) > 0, "indexer_score_layer (IS_CAND_PACK): top_blocks must match the candidate producer"
+        params = [H, HD, CAP, ratio, int(candidates is not None)]
+        if pack:
+            params += [1, int(top_blocks)]
         # the output's map: token t's row (a task writes its chunk of it; chunks need not divide CAP)
         self._add_node("indexer_score", (T, chunks or CAP // 256, 1), block_dim,
                        [q, weights, index_k, positions] + cand + [output],
                        [(0, -1, -1), (0, -1, -1), (0, -1, -1), (0, -1, -1)] + [(0, -1, -1)] * len(cand) + [(0, -1, -1)],
-                       [H, HD, CAP, ratio, int(candidates is not None)],
+                       params,
                        out_buffer=lambda n: (T * CAP * 2, -1, False),
                        # (IS_SHARDS) the arrival counter split over S words (indexer_score.cuh): T * S counters, still
                        # one 128-B line while T * S <= 32, read by indexer_topk's cnt_wait_shards
@@ -1976,6 +2018,17 @@ class StaticMegakernel(PersistentKernel):
                  self._map("sf", ("b", xq.info["buf"], T * L), (KT_L, KT_L)),
                  self._map("act8kt", ("b", hq, 0), (IRP, hq_rows, 2)), self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 1)),
                  self._map("act8", ("b", hq, 0), (IRP, hq_rows)), self._map("sf", ("b", hsf, 0), (NSLOT * KT2, 2))]
+        # (SWIGLU_W2_PAIR_BOX2, default ON since ar.717 combo; explicit =0 in flags or
+        # DSV41_SWIGLU_W2_PAIR_BOX2=0 disables) two 4-D maps over the existing [E][OT2][KT2] piece / chunk
+        # order let load_w2_pair_job load a W2 tile pair's same-K weight pieces (and scale chunks) with
+        # one TMA each (boxes {128,128,1,2} / {128,4,1,2}); node map slots 15, 16 (C++ Slots W2P/W2PSF).
+        w2_box2 = _w2_pair_box2_enabled() and not mega_w2_pack
+        if w2_box2:
+            assert (L // 128) % 2 == 0, \
+                "swiglu_moe_experts_layer: SWIGLU_W2_PAIR_BOX2 pairs consecutive W2 output tiles (even L/128)"
+            ntiles = E * (L // 128)
+            maps += [self._map("w2pair", ("t", w2), (ntiles, KT2)),
+                     self._map("w2pairsf", ("t", w2_scales), (ntiles, KT2))]
         tensors = [x_q, pairs, w13, w2, output]
         # (DSV41_MOE_SLOT) the node's own launch: grid = the plan's entry upper bound, min(E, T K) experts x (MT13 + OT2)
         # entries -- a bound from the routing's shape, as Mega's max_ctas is, not from the SM count. Without the flag the
@@ -2688,6 +2741,7 @@ class StaticMegakernel(PersistentKernel):
         fold_part: DTensor = None,    # (DSV41_MOE_FOLD_SEND_HCP) the shared-down slots GEMM's output [T, H] fp32
         fold_routed: DTensor = None,  # (fold) swiglu_moe_experts' routed rows [T RK, H] fp32
         fold_rk: int = 0,             # (fold) RK (the routed rows per token)
+        per_token_cnt: bool = False,  # (DSV41_EG_EPOST, engram-host MoE): one counter word per token (params[7] = 1)
     ):
         """Task (q, t): columns of token t: the sums over the GPUs, R', and with x the next sublayer's input (tasks of a token
         exchange their sums of squares, so they run at the same time). Its counter counts its tasks. params = [H, HC, NORM,
@@ -2697,7 +2751,10 @@ class StaticMegakernel(PersistentKernel):
         sum_store node): the node owns the mailbox exchange buffer (`sent` a fresh tensor, named by the host as before),
         its inputs are [fold_part (SEND), coef (RES, unused: residual is BUF_SLOTS[0]), fold_routed (COEF)],
         and BUF_SLOTS gets 4 extra ints {fold_rk, coef slot, coef counter, coef need} after the normal
-        slots for the kernel template (tasks/hc_post_combine.cuh FOLD_BASE)."""
+        slots for the kernel template (tasks/hc_post_combine.cuh FOLD_BASE).
+        per_token_cnt (DSV41_EG_EPOST=1, Python default off): the node gets T counters, task (q, t) increments word
+        SELF::counter + t (params[7] = 1, hc_post_combine.cuh EPOST), so an Engram gate task (i, t) waits on its token's
+        post only; the non-cluster, non-one-task, post-only (not norm) build with parts > 1."""
         from .compiler import graph_nodes, producer_of
         nodes = graph_nodes(self)
         s, c = producer_of(sent, nodes), producer_of(coef, nodes)
@@ -2731,6 +2788,9 @@ class StaticMegakernel(PersistentKernel):
         # DSV41_HC_ONE_TASK=1 (default off): outside cluster mode one task per token (grid (1, T, 1)) does the four
         # parts' work in one CTA. The scratch keeps its size (the kernel's slot 4 must exist; it is not read).
         one_task = os.environ.get("DSV41_HC_ONE_TASK", "0") == "1" and not cluster
+        if per_token_cnt and (cluster or one_task or norm or parts <= 1 or xq is not None):
+            raise ValueError("hc_post_combine_layer: per_token_cnt needs the non-cluster, non-one-task, no-norm, no-xq "
+                             "four-part post (parts > 1)")
         data_ranks = int(os.environ.get("DSV41_HCP_DATA_RANKS", "4")) if cluster else 0
         if cluster and (data_ranks not in (4, 5) or H % (data_ranks * 8) or (data_ranks == 5 and H != 5120)):
             raise ValueError(f"hc_post_combine: unsupported partition of H={H} over {data_ranks} data ranks")
@@ -2759,6 +2819,10 @@ class StaticMegakernel(PersistentKernel):
         if xq is not None:
             assert not cluster, "hc_post_combine_layer: x_q from the fallback post (HCP_WRITE_XQ: no cluster mode)"
             params = params + [0, 0, 1]   # params[6] = 1: this post also writes the next kernel's x_q
+        if per_token_cnt:
+            # params[4..6] = 0 (no cluster width / data ranks / x_q), params[7] = 1 (hc_post_combine.cuh EPOST)
+            assert len(params) <= 7
+            params = params + [0] * (7 - len(params)) + [1]
         if (not fold and os.environ.get("DSV41_MOE_LAMPORT", "0") == "1" and s.name == "sum_store"
                 and len(s.params) > 1 and s.params[1] > 0 and sent.dtype == bfloat16
                 and s.info["out_buffer"](s)[1] != 0x8000):
@@ -2768,7 +2832,7 @@ class StaticMegakernel(PersistentKernel):
             self._add_node("hc_post_combine", (parts, T, 1), block_dim,
                            [fold_part, coef, fold_routed, output],
                            [(1, -1, -1), (-1, -1, -1), (1, -1, -1), (-1, -1, -1)], params,
-                           counters=1, concurrent_along_axis=0 if norm else None, buf_slots=slots,
+                           counters=T if per_token_cnt else 1, concurrent_along_axis=0 if norm else None, buf_slots=slots,
                            dry=True,   # the send half keeps sum_store's warm=false dry pass (static_schedule.nodry)
                            out_buffer=lambda n: (GPUS * T * H * 2, 0xFF, True), exchange=True)
             info = self._static_nodes[self.kn_graph.get_num_operators() - 1]
@@ -2781,7 +2845,7 @@ class StaticMegakernel(PersistentKernel):
                        [(-1 if cluster else 1, -1, -1), (-1, -1, -1), (-1, -1, -1), (-1, -1, -1)], params,
                        cluster_pair_params=cluster_params,
                        cluster_rank_axes=((0, 8),) if cluster else (),
-                       counters=1, concurrent_along_axis=0 if norm else None, buf_slots=slots,
+                       counters=T if per_token_cnt else 1, concurrent_along_axis=0 if norm else None, buf_slots=slots,
                        dry=os.environ.get("HC_DRY", "0") != "0")   # its first task on an SM runs once dry (the MoE gains, the attention loses)
 
     def engram_gate_layer(
@@ -2801,7 +2865,13 @@ class StaticMegakernel(PersistentKernel):
     ):
         """DeepSeek-V4.1's Engram gate (tasks/engram_gate.cuh), task (x, y) = copy x of token y: its stream in R' and the
         token's gathered row of kv (one key of H per copy, then the value) -> R'' = h + gate value. After all the producer's
-        tasks (its counter) and kv's vectors from every GPU (polled, re-armed). params = [H, HC, eps, clamp (fp32 bits)]."""
+        tasks (its counter) and kv's vectors from every GPU (polled, re-armed). params = [H, HC, eps, clamp (fp32 bits)]
+        [, TEN: 1, W][, NX: 1, norm_eps][, gen: 1, gen slot][, NX4: 1, nxsum slot, EPOST: 1].
+        DSV41_EG_NX4=1 (default ON since ar.717 combo, 0 disables; needs NX and HC == 4; C++ param default 0): split the NX RMSNorm/x_out across the 4 copies
+        (each owns the columns of original warps i and i+4 = 1280 columns; warp sums exchanged through a T*8 fp32 scratch
+        with a second per-token counter SELF::counter + T + y, summed in the exact q = 0..7 fp32 order);
+        DSV41_EG_EPOST=1 (default off; C++ default 0): waits on the post's per-token counters (producer hc_post_combine
+        with params[7] = 1 from DSV41_EG_EPOST, target Q) instead of all its tasks."""
         from .compiler import graph_nodes, producer_of
         nodes = graph_nodes(self)
         s, p = producer_of(kv, nodes), producer_of(streams, nodes)
@@ -2819,6 +2889,20 @@ class StaticMegakernel(PersistentKernel):
         # concurrent_along_axis below), not the tensor-kv path's. It still needs pre and gamma.
         nx = x is not None
         assert not nx or (pre is not None and gamma is not None), "the next input needs pre and gamma"
+        _nx4v = os.environ.get("DSV41_EG_NX4", "1")
+        if _nx4v not in ("", "0", "1"):
+            raise ValueError(f"engram_gate_layer: DSV41_EG_NX4={_nx4v!r} (0 or 1)")
+        nx4 = _nx4v == "1"   # (C++ param default 0; Python enables by default since ar.717 combo)
+        if nx4 and not nx:
+            raise ValueError("engram_gate_layer: DSV41_EG_NX4=1 needs the NX next input (pre, gamma, x)")
+        if nx4 and (HC != 4 or H % 8 != 0 or (H // 8) % HC != 0):
+            raise ValueError("engram_gate_layer: DSV41_EG_NX4 needs HC=4 copies and whole 8-column vectors per copy")
+        # (DSV41_EG_EPOST) the post producer's params[7] = 1 marks its per-token counters
+        epost = p is not None and p.name == "hc_post_combine" and len(p.params) > 7 and p.params[7] == 1
+        if epost:
+            _px, _py, _pz = p.grid
+            if _py != T or _pz != 1 or _px < 1:
+                raise ValueError("engram_gate_layer: DSV41_EG_EPOST post grid must be (Q, T, 1)")
         assert streams.dim(1) == HC * H and output.dim(1) == HC * H and (HC + 1) * H == GPUS * W and H % 8 == 0
         self._dtypes("engram_gate_layer", kv=(kv, bfloat16), streams=(streams, bfloat16), weight=(weight, float32),
                      output=(output, bfloat16))
@@ -2844,12 +2928,32 @@ class StaticMegakernel(PersistentKernel):
             else:
                 params += [1, len(slots)]
             slots += [self._tensor_slot(gen)]
+        # (DSV41_EG_NX4 / DSV41_EG_EPOST) fixed tail params[10..12]: the extra scratch slot comes
+        # after the gen slot so params[9] (the gen slot index) is unchanged.
+        # params[11] is the entry's POSITION in this node's StaticBufSlots list
+        # (slot_at<BUF_SLOTS, PARAMS::v[11]>() indexes that list, whose values are the
+        # G::buf slots), not the G::buf slot number returned by _scratch().
+        nx4_slot = -1
+        nx4_bufv = -1
+        if nx4:
+            nx4_bufv = len(slots)
+            nx4_slot = self._scratch(f"engram_gate.nx4_sum_{len(self._static_nodes)}", T * 8 * 4)
+            slots.append(nx4_slot)
+            assert slots[nx4_bufv] == nx4_slot and 0 <= nx4_bufv < len(slots)
+        if nx4 or epost:
+            if len(params) < 13:
+                params += [0] * (13 - len(params))
+            params[10] = 1 if nx4 else 0   # NX4 flag
+            params[11] = int(nx4_bufv)     # NX4 warp-sum scratch BUF_SLOTS position (-1: none)
+            params[12] = 1 if epost else 0  # EPOST flag
         self._add_node("engram_gate", (HC, T, 1), block_dim, [kv, streams, weight, output],
                        [(-1, -1, -1), (-1, -1, -1), (-1, -1, -1), (1, 0, -1)],
                        params, buf_slots=slots,
                        # (13.ar.36) the NX block needs a token's HC tasks at once whichever kv producer fed them, so
-                       # the counters and the concurrency come with nx, not with ten.
-                       counters=T if (ten or nx) else 0, concurrent_along_axis=0 if (ten or nx) else None,
+                       # the counters and the concurrency come with nx, not with ten. (NX4 adds a second per-token
+                       # counter at SELF::counter + T + y for the warp-sum exchange.)
+                       counters=(2 * T if nx4 else T) if (ten or nx) else 0,
+                       concurrent_along_axis=0 if (ten or nx) else None,
                        dry=True)   # its first task on an SM runs once dry (its code warm by the real pass)
 
     def engram_rows_layer(
@@ -2952,11 +3056,18 @@ class StaticMegakernel(PersistentKernel):
         # (DSV41_STATIC_QUANT_IN_COMBINE) the layer builder puts an "xq_out" tensor in w when the next kernel takes
         # its x_q from this post (dsv41_static_layer._xq_prepare): the post writes it besides x
         xq = a("xq_out") if (norm and torch.is_tensor(w.get("xq_out"))) else None
+        # (DSV41_EG_EPOST, default off) the Engram host MoE's post (no next-input norm; w carries the Engram tensors)
+        # publishes a per-token counter word, which its engram_gate task (i, t) waits on (target Q) instead of all
+        # T * Q post tasks. Bit-exact: each token's Q post tasks have stored all HC streams' columns of that token
+        # before word t reaches Q, the same release/acquire as before with a smaller wait target.
+        _epost = (os.environ.get("DSV41_EG_EPOST", "0") == "1" and not norm
+                  and ("eg_qk" in w or "eg_kv" in w))
         self.hc_post_combine_layer(sent=sent, residual=a("streams"), coef=coef, output=a("streams_out"),
                                    x=a("x_out") if norm else None, gamma=a("gamma_next") if norm else None,
                                    parts=8 if cluster and norm else int(os.environ.get("HC_PARTS", 4)),
                                    cluster=cluster, xq=xq,
-                                   fold_part=fold_part, fold_routed=fold_routed, fold_rk=fold_rk)
+                                   fold_part=fold_part, fold_routed=fold_routed, fold_rk=fold_rk,
+                                   per_token_cnt=_epost)
         self.max_bufs = len(self._bufs)
 
     def dsv41_mhc_stats_nodes(self, a, w: dict):

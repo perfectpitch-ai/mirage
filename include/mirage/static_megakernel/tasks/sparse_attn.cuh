@@ -154,6 +154,33 @@ constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
 #if DSV41_SA_TAIL_WARM && defined(SA_TIME_NOMERGE) && SA_TIME_NOMERGE
 #error "sparse_attn: DSV41_SA_TAIL_WARM replaces the tail that SA_TIME_NOMERGE skips; not together"
 #endif
+// (SPARSE32, DSV41_SA_SPARSE32, default off) sparse_attn's split tail polls each share partial's 8 floats
+// (two adjacent 16-B relaxed loads: ldf4_poll(src), ldf4_poll(src + 4)) with one 32-B relaxed vector load
+// (`ld.relaxed.gpu.global.v4.u64`, 32-B aligned): the same 8 floats, the same per-16-B validf4 halves
+// (`validf4(a0) && validf4(a1)`) and the same merge arithmetic and order (bit-exact; the load of
+// act_quant.cuh ACT_PARTS_LD32). The data-as-flag protocol is unchanged: the producer writes each 4-B word
+// once (float4/float2 stores into the 0xFF-prefilled sparse_attn_part buffer; 0xFFFFFFFF is never a value)
+// and each 16-B half is accepted only once none of its four words is 0xFFFFFFFF, so a 32-B load that races
+// a producer still waits for both halves; it is issued with the sum polls in flight (no memory clobber),
+// like the two 16-B ldf4_poll calls it replaces. The share partial buffer is the node's sparse_attn_part
+// slot (cudaMalloc / torch allocation, >= 256-B aligned) and the polled offset is a multiple of 8 floats
+// (src = po + 32 gq + 8 q4, s2 stride PART_ROWS * D; static_asserts below). Enable with
+// -DDSV41_SA_SPARSE32=1 in DSV41_STATIC_FLAGS (DSV41_SA_SPARSE32=1 in e2e_decode.py).
+#ifndef DSV41_SA_SPARSE32
+#define DSV41_SA_SPARSE32 0
+#endif
+#if DSV41_SA_SPARSE32
+__device__ __forceinline__ void sa_ld32_poll(float const *p, float4 &a, float4 &b) {
+  unsigned long long r0, r1, r2, r3;
+  asm volatile("ld.relaxed.gpu.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+               : "=l"(r0), "=l"(r1), "=l"(r2), "=l"(r3)
+               : "l"(p));
+  a = make_float4(__uint_as_float((uint32_t)r0), __uint_as_float((uint32_t)(r0 >> 32)),
+                  __uint_as_float((uint32_t)r1), __uint_as_float((uint32_t)(r1 >> 32)));
+  b = make_float4(__uint_as_float((uint32_t)r2), __uint_as_float((uint32_t)(r2 >> 32)),
+                  __uint_as_float((uint32_t)r3), __uint_as_float((uint32_t)(r3 >> 32)));
+}
+#endif
 // (I1C_SA + DSV41_SA_TAIL_WARM) compatible: the staged combine is carried inside sa_tail_split;
 // the dry/stand-in pass skips staging and leaves the K staging area untouched.
 // (D3, DSV41_SA_TAIL_FAC_OVERLAP, default on; 0 restores the old tail) publish a split's block sums
@@ -165,6 +192,17 @@ constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
 // publishes nothing and takes the same one-round loads + stand-in sv as before.
 #ifndef DSV41_SA_TAIL_FAC_OVERLAP
 #define DSV41_SA_TAIL_FAC_OVERLAP 1
+#endif
+#ifndef DSV41_SA_REINDEX_DIRECT
+// (D2-reindex, default off; C1-REPLAY) enable D2's SA_PART_DIRECT for the reindex index variant
+// (CNODE && !CCNODE) as well: the non-owned 128-column partial blocks go straight from the PV
+// accumulators to the same fp32 partial locations the tail's os -> po copy wrote, so that copy loop and its
+// barrier disappear (same values, same sum/merge order, bit-identical). ar711 excluded reindex because the
+// extra live state in the O epilogue raised attn24 ptxas spill stores 76 -> 80 B; D3 (FAC_OVL) later lowered
+// that same build to 72 B stores / 80 B loads / 136 B stack
+// (/home/saboxu/runs/d3_tail_overlap_compile/d3_attn24.ptxas.log), so re-enabling D2 is expected to land back
+// at <= 76 B stores; re-check the attn24 ptxas log before measuring.
+#define DSV41_SA_REINDEX_DIRECT 0
 #endif
 #ifndef SA_PROLOGUE_FAST
 #define SA_PROLOGUE_FAST 0
@@ -465,6 +503,33 @@ __device__ __forceinline__ void sa_v4_swapab_qk(
 }
 #endif
 
+#ifndef SA_Q32
+// (ar717 Q32, default off; -DSA_Q32=1 / DSV41_STATIC_SA_Q32=1) sa_q_parts
+// thread remap: 8 contiguous columns in one head per thread, one 32-B relaxed
+// load per K part (same bytes as two adjacent 16-B loads; same validf4 halves
+// test) and one 16-B store (vs two 16-B loads + two 8-B stores). For HL*D ==
+// 256*8 (all 4-head tasks at D=512); same part order, bf16 rounding, RoPE
+// pairs and qs bytes; re-arms the same 16-B chunks.
+#define SA_Q32 0
+#endif
+#if SA_Q32
+__device__ __forceinline__ void sa_ld32_poll(float const *p, float4 &a,
+                                             float4 &b) {
+  unsigned long long r0, r1, r2, r3;
+  asm volatile("ld.relaxed.gpu.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+               : "=l"(r0), "=l"(r1), "=l"(r2), "=l"(r3)
+               : "l"(p));
+  a = make_float4(__uint_as_float((uint32_t)r0),
+                  __uint_as_float((uint32_t)(r0 >> 32)),
+                  __uint_as_float((uint32_t)r1),
+                  __uint_as_float((uint32_t)(r1 >> 32)));
+  b = make_float4(__uint_as_float((uint32_t)r2),
+                  __uint_as_float((uint32_t)(r2 >> 32)),
+                  __uint_as_float((uint32_t)r3),
+                  __uint_as_float((uint32_t)(r3 >> 32)));
+}
+#endif
+
 // q for this task's 16 heads, from wq_b's QP K
 // parts in slots: polled (all loads in flight), added in part order -> bf16
 // (wq_b's output) -> RoPE of each head's last RD columns at position p (re =
@@ -484,6 +549,93 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
   constexpr size_t N = (size_t)H * D;
   constexpr int HL = SA_HL<H>; // this task's heads (the tile has SA_HPT rows)
   float const *src = part + (size_t)t * N + (size_t)g * HL * D;
+#if SA_Q32
+  static_assert(D % 8 == 0 && RD % 8 == 0, "sparse_attn (Q32): 8-float aligned q rows/freqs");
+#if defined(DSV41_SA_QPOLL_DEBUG)
+  constexpr bool SA_Q32_OK = false; // the debug poll prints the old mapping
+#else
+  constexpr bool SA_Q32_OK = (HL * D == 256 * 8);
+#endif
+  if constexpr (SA_Q32_OK) {
+    int const h_local = threadIdx.x >> 6; // 0..HL-1
+    int const c8 = 8 * (threadIdx.x & 63); // 0..D-8
+    float const *const my = src + (size_t)h_local * D + c8;
+    float4 va[QP], vb[QP];
+    bool ok[QP];
+#pragma unroll
+    for (int pp = 0; pp < QP; pp++) {
+      ok[pp] = false;
+    }
+    bool all;
+    do {
+      all = true;
+#pragma unroll
+      for (int pp = 0; pp < QP; pp++) {
+        if (!ok[pp]) {
+          sa_ld32_poll(my + (size_t)pp * T * N, va[pp], vb[pp]);
+        }
+      }
+#pragma unroll
+      for (int pp = 0; pp < QP; pp++) {
+        if (!ok[pp]) {
+          ok[pp] = validf4(va[pp]) && validf4(vb[pp]);
+        }
+        all = all && ok[pp];
+      }
+      if (!all && real) {
+        poll_pause(STATIC_POLL_NS);
+      }
+    } while (!all && real);
+    float x[8] = {va[0].x, va[0].y, va[0].z, va[0].w,
+                  vb[0].x, vb[0].y, vb[0].z, vb[0].w};
+#pragma unroll
+    for (int pp = 1; pp < QP; pp++) { // in part order
+      x[0] += va[pp].x;
+      x[1] += va[pp].y;
+      x[2] += va[pp].z;
+      x[3] += va[pp].w;
+      x[4] += vb[pp].x;
+      x[5] += vb[pp].y;
+      x[6] += vb[pp].z;
+      x[7] += vb[pp].w;
+    }
+#pragma unroll
+    for (int e = 0; e < 8; e++) {
+      x[e] = bf16r(x[e]); // wq_b's output
+    }
+    if (c8 >= D - RD) { // 4 RoPE pairs: (c8,c8+1) .. (c8+6,c8+7)
+      float4 const *const fp = reinterpret_cast<float4 const *>(
+          freqs + ((size_t)p * (RD / 2) + (c8 - (D - RD)) / 2) * 2);
+      float4 const f0 = fp[0], f1 = fp[1];
+      float const cr[4] = {f0.x, f0.z, f1.x, f1.z};
+      float const ci[4] = {f0.y, f0.w, f1.y, f1.w};
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        float const a = x[2 * k], b = x[2 * k + 1];
+        x[2 * k] = __fmaf_rn(a, cr[k], -__fmul_rn(b, ci[k]));
+        x[2 * k + 1] = __fmaf_rn(b, cr[k], __fmul_rn(a, ci[k]));
+      }
+    }
+    __nv_bfloat162 const h0 = __floats2bfloat162_rn(real ? x[0] : 0.f, real ? x[1] : 0.f),
+                         h1 = __floats2bfloat162_rn(real ? x[2] : 0.f, real ? x[3] : 0.f),
+                         h2 = __floats2bfloat162_rn(real ? x[4] : 0.f, real ? x[5] : 0.f),
+                         h3 = __floats2bfloat162_rn(real ? x[6] : 0.f, real ? x[7] : 0.f);
+    *reinterpret_cast<uint4 *>(qs + h_local * SA_QLD + c8) =
+        make_uint4(*reinterpret_cast<uint32_t const *>(&h0),
+                   *reinterpret_cast<uint32_t const *>(&h1),
+                   *reinterpret_cast<uint32_t const *>(&h2),
+                   *reinterpret_cast<uint32_t const *>(&h3));
+    if constexpr (REARM && RA) { // the one reader of these parts (config.cuh)
+      if (real) {
+#pragma unroll
+        for (int pp = 0; pp < QP; pp++) {
+          rearm16(my + (size_t)pp * T * N);
+          rearm16(my + (size_t)pp * T * N + 4);
+        }
+      }
+    }
+  } else {
+#endif
   // (live-k trim) only the head rows this task owns: 2 k-rows per k slot
   constexpr int KQ = (HL + 1) / 2;
   float4 v[QP][KQ];
@@ -587,6 +739,9 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
       }
     }
   }
+#if SA_Q32
+  }
+#endif
 }
 
 // timing build: the task's 2 stage stamps at step boundaries SA_STAMP0 and
@@ -705,6 +860,10 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
   constexpr int NB = SA_HPT * D / 128, PART_ROWS = SA_HPT;
 #endif
   constexpr bool OVL = FAC_OVL;
+#if DSV41_SA_SPARSE32
+  static_assert(D % 8 == 0 && (PART_ROWS * D) % 8 == 0,
+                "sparse_attn (DSV41_SA_SPARSE32): 32-B share partial polls need 8-float-aligned rows and strides");
+#endif
 #if SA_TAIL_COMPACT
   static_assert(!OVL || (TC && sa_tail_fac_ovl_v<D, NS, HL, TC>),
                 "sparse_attn (D3): fac-overlap needs the compact tail and a free warp 2");
@@ -917,8 +1076,13 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
 #pragma unroll
             for (int s2 = 0; s2 < NS; s2++) {
               if (!ok[s2]) {
-                float4 const a0 = ldf4_poll(src + (size_t)s2 * PART_ROWS * D),
-                             a1 = ldf4_poll(src + (size_t)s2 * PART_ROWS * D + 4);
+                float4 a0, a1;
+#if DSV41_SA_SPARSE32
+                sa_ld32_poll(src + (size_t)s2 * PART_ROWS * D, a0, a1);
+#else
+                a0 = ldf4_poll(src + (size_t)s2 * PART_ROWS * D);
+                a1 = ldf4_poll(src + (size_t)s2 * PART_ROWS * D + 4);
+#endif
                 if (validf4(a0) && validf4(a1)) {
                   stg[(2 * s2) * 256] = a0;
                   stg[(2 * s2 + 1) * 256] = a1;
@@ -963,8 +1127,12 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
               sv[s2] = ldf4_poll(pml + (s2 * SA_HPT + srh) * 4);
             }
             if (!ok[s2]) {
+#if DSV41_SA_SPARSE32
+              sa_ld32_poll(src + (size_t)s2 * PART_ROWS * D, v[s2][0], v[s2][1]);
+#else
               v[s2][0] = ldf4_poll(src + (size_t)s2 * PART_ROWS * D);
               v[s2][1] = ldf4_poll(src + (size_t)s2 * PART_ROWS * D + 4);
+#endif
             }
           }
           all = true;
@@ -1967,6 +2135,10 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   constexpr int HL = SA_HL<H>, G = H / HL, NBL = HL * D / 128;
   constexpr int NB = (WINDOW64 || COMPRESSED64 || COMPACT_PARTIALS) ? NBL : SA_HPT * D / 128;
   constexpr int PART_ROWS = COMPACT_PARTIALS ? HL : SA_HPT;
+#if DSV41_SA_SPARSE32
+  static_assert(D % 8 == 0 && (PART_ROWS * D) % 8 == 0,
+                "sparse_attn (DSV41_SA_SPARSE32): 32-B share partial polls need 8-float-aligned rows and strides");
+#endif
   static_assert(!WINDOW_CLUSTER || WINDOW64, "cluster merge requires two window splits");
   constexpr int CK = COMPRESSED64 ? 64 : 128;
 #if SA_FP4_RAW_PIPE
@@ -1995,13 +2167,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   // O epilogue (the same fp32 values the tail's os -> po copy stored), so the tail's copy loop and its
   // barrier disappear; owned blocks still go to os and the os barrier stays for the merge. Only the
   // DSV41_SA_TAIL_WARM default split tail is routed this way; the other split modes keep their copy.
-  // The reindex index variant (CNODE && !CCNODE) keeps its copy: the extra global address in the
-  // epilogue tips ptxas's allocation there (attn24 spill stores 76 -> 80 B), while reuse, full/I1C_SA,
-  // engram and SWA kernels are unchanged.
+  // The reindex index variant (CNODE && !CCNODE) keeps its copy unless DSV41_SA_REINDEX_DIRECT=1: the extra
+  // global address in the epilogue tips ptxas's allocation there (attn24 spill stores 76 -> 80 B at ar711;
+  // D3 FAC_OVL alone is 72 B, so the flag is expected at <= 76 B and must be ptxas-checked before measuring),
+  // while reuse, full/I1C_SA, engram and SWA kernels are unchanged.
 #if DSV41_SA_TAIL_WARM
   constexpr bool SA_PART_DIRECT =
       SPLIT && !WINDOW_CLUSTER && !LOCAL_SOFTMAX && !COMPRESSED64 && !COMPACT_PARTIALS &&
-      !TILE_SOFTMAX && !V4_TILE && !BF16K && DRAFT_TAIL == 0 && !(CNODE && !CCNODE)
+      !TILE_SOFTMAX && !V4_TILE && !BF16K && DRAFT_TAIL == 0 && (!(CNODE && !CCNODE) || DSV41_SA_REINDEX_DIRECT)
 #if defined(SA_TIME_NOMERGE) && SA_TIME_NOMERGE
       && false
 #endif
@@ -3668,8 +3841,13 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #pragma unroll
           for (int s2 = 0; s2 < NS; s2++) {
             if (!ok[s2]) {
-              float4 const a0 = ldf4_poll(src + (size_t)s2 * PART_ROWS * D),
-                           a1 = ldf4_poll(src + (size_t)s2 * PART_ROWS * D + 4);
+              float4 a0, a1;
+#if DSV41_SA_SPARSE32
+              sa_ld32_poll(src + (size_t)s2 * PART_ROWS * D, a0, a1);
+#else
+              a0 = ldf4_poll(src + (size_t)s2 * PART_ROWS * D);
+              a1 = ldf4_poll(src + (size_t)s2 * PART_ROWS * D + 4);
+#endif
               if (validf4(a0) && validf4(a1)) {
                 stg[(2 * s2) * 256] = a0;
                 stg[(2 * s2 + 1) * 256] = a1;
@@ -3761,8 +3939,12 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
               sv[s2] = ldf4_poll(pml + (s2 * SA_HPT + rh) * 4);
             }
             if (!ok[s2]) {
+#if DSV41_SA_SPARSE32
+              sa_ld32_poll(src + (size_t)s2 * PART_ROWS * D, v[s2][0], v[s2][1]);
+#else
               v[s2][0] = ldf4_poll(src + (size_t)s2 * PART_ROWS * D);
               v[s2][1] = ldf4_poll(src + (size_t)s2 * PART_ROWS * D + 4);
+#endif
             }
           }
           all = true;

@@ -31,6 +31,24 @@ from deepseek_v4_1_csa2 import weights as attn_weights    # noqa: E402
 from deepseek_v4_1_moe import weights as moe_weights      # noqa: E402
 
 
+def _w2_box2_on() -> bool:
+    """(SWIGLU_W2_PAIR_BOX2, default ON since ar.717 combo) mirrors static_megakernel._w2_pair_box2_enabled:
+    an explicit -DSWIGLU_W2_PAIR_BOX2=<0|1> in DSV41_STATIC_FLAGS / DSV41_MOE_STATIC_FLAGS wins (MOE last),
+    else env DSV41_SWIGLU_W2_PAIR_BOX2=0 (or empty; alias DSV41_MOE_W2_PAIR_BOX2 /
+    DSV41_STATIC_SWIGLU_W2_PAIR_BOX2) disables; otherwise enabled."""
+    explicit = None
+    for _env in ("DSV41_STATIC_FLAGS", "DSV41_MOE_STATIC_FLAGS"):
+        for _tok in os.environ.get(_env, "").split():
+            if _tok.startswith("-DSWIGLU_W2_PAIR_BOX2="):
+                explicit = int(_tok.split("=", 1)[1]) != 0
+    if explicit is not None:
+        return explicit
+    for _en in ("DSV41_SWIGLU_W2_PAIR_BOX2", "DSV41_MOE_W2_PAIR_BOX2", "DSV41_STATIC_SWIGLU_W2_PAIR_BOX2"):
+        if os.environ.get(_en, "1") in ("", "0"):
+            return False
+    return True
+
+
 def _load_copy(path: str, name: str, tokens: int):
     """(11-21) the module at path as sys.modules[name], executed with STATIC_TOKENS = tokens: the demos' and this module's T is
     a module constant, so a process with layers of several T (DSV41_STATIC_T) has one copy of each per T > 8"""
@@ -1187,6 +1205,11 @@ class StaticMoE(MhcMixin):
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split() + os.environ.get("DSV41_MOE_STATIC_FLAGS", "").split()
         if balanced_ep is False:   # (13.ar.333) the draft stages: the plain TP8 MoE, no top-6 EP kernel
             flags = [f for f in flags if f.split("=", 1)[0] != "-DDSV41_MOE_BALANCED_EP"]
+        # (SWIGLU_W2_PAIR_BOX2, default ON since ar.717 combo): MoE builds include -DSWIGLU_W2_PAIR_BOX2=1
+        # unless disabled (explicit -D...=0 in the flags, or DSV41_SWIGLU_W2_PAIR_BOX2=0); an explicit =1 in
+        # the flags is already present and not duplicated.
+        if _w2_box2_on() and not any(f.startswith("-DSWIGLU_W2_PAIR_BOX2=") for f in flags):
+            flags.append("-DSWIGLU_W2_PAIR_BOX2=1")
         # (native_expert_tail) DSV41_STATIC_EXPERT_TWO_RANGE=1: the expert node's W2 entries cut evenly over every CTA
         # (tasks/swiglu_moe_experts.cuh SWIGLU_EXPERT_TWO_RANGE, default off). This build only: the MoE kernels read
         # the header, the attention builds do not get the flag.

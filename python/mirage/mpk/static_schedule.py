@@ -373,14 +373,26 @@ def smem_code(nodes: Dict[str, dict], name="STATIC_SMEM_BYTES", *, helper=True) 
 
 
 def xq_prewait_dry(node: dict) -> bool:
-    """(K3, DSV41_XQ_PREWAIT_WARM) x_q's graph-input act_quant node (act_quant_layer prewait_warm): its
-    first task on an SM runs the no-load stand-in pass before the deferred PDL wait, then the real pass
-    (tasks/act_quant.cuh ACT_XQ_PREWAIT; its task body calls pdl_wait_task itself)."""
+    """(K3, DSV41_XQ_PREWAIT_WARM / K3MOE, DSV41_MOE_XQ_PREWAIT_WARM) x_q's graph-input act_quant node
+    (act_quant_layer prewait_warm): its first task on an SM runs the no-load stand-in pass before the
+    deferred PDL wait, then the real pass (tasks/act_quant.cuh ACT_XQ_PREWAIT; its task body calls
+    pdl_wait_task itself)."""
     return (node["name"] == "act_quant" and bool(node.get("dry"))
             and len(node.get("params") or []) == 1
             and (node.get("inputs") or [None])[0] is None
             and os.environ.get("DSV41_DEFER_PDL_WAIT", "1") not in ("", "0")
             and "-DSTATIC_X_FLAG" not in os.environ.get("DSV41_STATIC_FLAGS", "").split())
+
+
+def is_hc_mix(node: dict) -> bool:
+    """(ar.717 sched2) the mHC mix GEMM (gemm_tile K=20480, N=128, grid x=1, non-polled):
+    params len 4 in old graphs or len 10 after G4/J3 ([0, 20480, 128, 0, 0, 0, 0, 0, 0, 1]).
+    Explicitly never PDL-prewait-safe: prewaiting hc_mix was closed negative (ar.680/685)."""
+    if node.get("name") != "gemm_tile":
+        return False
+    p = node.get("params") or []
+    grid = node.get("grid") or [1, 1, 1]
+    return len(p) >= 4 and p[0] == 0 and p[1] == 20480 and p[3] == 0 and grid[0] == 1
 
 
 def pdl_prewait_safe(node: dict) -> bool:
@@ -389,6 +401,8 @@ def pdl_prewait_safe(node: dict) -> bool:
     and then calls pdl_wait_task() before the first activation, counter, or
     cross-kernel read. Only non-fused gemm_fp8_tile mode 0 and non-polled
     gemm_tile mode 0 are covered; everything else waits before the task."""
+    if is_hc_mix(node):
+        return False   # (ar.717 sched2) keep hc_mix waiting: never PDL-prewait-safe
     name = node["name"]
     p = node.get("params") or []
     ins = node.get("inputs") or []
@@ -409,7 +423,7 @@ def pdl_prewait_safe(node: dict) -> bool:
     return False
 
 
-def _pdl_first_rank(node: dict, keep_hs_q: bool = False) -> tuple:
+def _pdl_first_rank(node: dict, keep_hs_q: bool = False, demote_hc_mix: bool = False) -> tuple:
     """(moe-overlap, DSV41_PDL_ORDER) dispatch priority of a list whose first task is `node` when the kernel is
     launched through PDL: the hardware dispatches the downstream CTAs in blockIdx order as the previous grid's SMs
     free, so blockIdx 0 gets the longest prefill window. Keep the scheduler's order for every prefilling or critical
@@ -430,8 +444,12 @@ def _pdl_first_rank(node: dict, keep_hs_q: bool = False) -> tuple:
         if keep_hs_q:
             return (0, 0)
         return (1, 0)   # hs_q (the len-1 act_quant is x_q, on the t=0 path)
-    if name == "gemm_tile" and len(p) == 4 and p[0] == 0 and p[3] == 0 and grid[0] == 1 and p[1] == 20480:
-        return (1, 0)   # hc_mix (hc_fn_w K=20480); gate has grid[0] > 1, weights_proj K=5120
+    if is_hc_mix(node):
+        # (ar.717 sched2; DSV41_PDL_HC_MIX_DEMOTE=1, default off) J3 made hc_mix params len 10,
+        # so the old len-4 test missed it; preserve the old len-4 behavior and demote the
+        # len-10 sharded mix only when asked (MoE hc_mix-first lists; demotion-only, never prewait).
+        if len(p) == 4 or demote_hc_mix:
+            return (1, 0)
     return (0, 0)
 
 
@@ -450,8 +468,26 @@ def pdl_order_schedules(schedules: List[dict]) -> None:
         # hs_q lists at their base blockIdx so the 24 non-serving routed-expert CTAs are the gate SM lists.
         keep_hs_q = (os.environ.get("DSV41_EG_GATE_DEDICATED", "1") not in ("", "0")
                      and any(nd.get("name") == "engram_gate" for nd in nodes.values()))
-        order = sorted(range(nlist), key=lambda sm: (
-            _pdl_first_rank(nodes[str(tasks[queues[sm][0]]["node"])], keep_hs_q) if queues[sm] else (9, 0), sm))
+        demote_hc_mix = os.environ.get("DSV41_PDL_HC_MIX_DEMOTE", "0") not in ("", "0")
+        demote_sa = os.environ.get("DSV41_PDL_DEMOTE_SA", "0") not in ("", "0")
+        has_indexer = any(nd.get("name") == "indexer_score" for nd in nodes.values())
+
+        def _list_rank(sm):
+            q = queues[sm]
+            if not q:
+                return (9, 0)
+            nd = nodes[str(tasks[q[0]]["node"])]
+            r = _pdl_first_rank(nd, keep_hs_q, demote_hc_mix)
+            # (ar.717 sched2; DSV41_PDL_DEMOTE_SA=1, default off) on index layers demote only
+            # single sparse_attn lists whose split is compressed (z > 0, runtime waits topk);
+            # keep window z=0 (no topk wait), score/indexer_q/indexer_topk lists early.
+            if (demote_sa and has_indexer and nd.get("name") == "sparse_attn"
+                    and len(q) == 1):
+                pos = tasks[q[0]].get("pos") or []
+                if len(pos) > 2 and pos[2] > 0:
+                    return (1, 0)
+            return r
+        order = sorted(range(nlist), key=lambda sm: (_list_rank(sm), sm))
         new_queues = [queues[sm] for sm in order]
         for new_sm, sm in enumerate(order):
             for ti in queues[sm]:

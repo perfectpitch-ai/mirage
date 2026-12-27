@@ -180,11 +180,46 @@ for _name, _flag in (("DSV41_STATIC_FP8_ACT_LD32", "-DFP8_ACT_LD32=1"),):
 #                          and its first task per SM runs a no-load stand-in pass before the deferred PDL wait
 #                          (tasks/act_quant.cuh ACT_XQ_PREWAIT; static_schedule.xq_prewait_dry). Default off; no nvcc flag
 #                          (the generated layer defines the macro from the node's dry flag).
+#   DSV41_MOE_XQ_PREWAIT_WARM  (K3MOE, default off) demo/deepseek_v4_1_moe/demo.py build_graph: the same K3 prewait
+#                          warm stand-in pass for the MoE x_q act_quant node (node 8, 6 tasks); same dry flag mechanism.
+#   DSV41_L39_FOLD_SKIP    (L39FOLD, default off) demo/deepseek_v4_1_moe/demo.py build_graph: the head layer (L39)
+#                          keeps the pre-F1 sum_store node + unfolded hc_post_combine; other MoE layers keep F1.
+#   DSV41_STATIC_SA_REINDEX_DIRECT  (D2-reindex, default ON since ar.717 combo; 0 disables) sparse_attn.cuh: D2 direct
+#                          partial publish on the reindex index variant too (CNODE && !CCNODE); compile flag
+#                          -DDSV41_SA_REINDEX_DIRECT=1 (an explicit -D...=0 in DSV41_STATIC_FLAGS also disables).
+for _name, _flag in (("DSV41_STATIC_SA_REINDEX_DIRECT", "-DDSV41_SA_REINDEX_DIRECT=1"),):
+    _mac = _flag[2:].split("=", 1)[0]
+    if (os.environ.get(_name, "1") not in ("", "0")
+            and not any(t.startswith("-D" + _mac + "=") for t in os.environ.get("DSV41_STATIC_FLAGS", "").split())):
+        os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
 #   DSV41_STATIC_ACT_PARTS_LD32  act_quant.cuh add_parts8: q_norm/kv_post/act_quant-parts poll each K part's 8 floats
 #                          with one 32-byte relaxed vector load instead of two 16-byte loads (13-6.3 K5; default off,
 #                          0 turns it off). Same bytes, same validf4 halves, same values. Compile flag -DACT_PARTS_LD32=1.
 for _name, _flag in (("DSV41_STATIC_ACT_PARTS_LD32", "-DACT_PARTS_LD32=1"),):
     if os.environ.get(_name, "1") not in ("", "0") and _flag not in os.environ.get("DSV41_STATIC_FLAGS", "").split():
+        os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
+
+#   ar717 positive combo flags: selected defaults ON (env "0" disables; an explicit -D<name>=0 in
+#   DSV41_STATIC_FLAGS also disables and is not overridden):
+#     DSV41_SA_SPARSE32=1 -> -DDSV41_SA_SPARSE32=1    sparse_attn.cuh split tail 32-B relaxed share partial poll
+#     DSV41_STATIC_IT_C3FILL=1 -> -DIT_C3FILL=1       indexer_topk.cuh C3 candidate key-fill 4-way batch +
+#                                                     vectorized 16-B mask scan (bit-exact, no layout change)
+#     DSV41_STATIC_IS_CAND_PACK=1 -> -DIS_CAND_PACK=1 indexer_score.cuh candidate-packed reindex score; the Python
+#                                                     indexer_score_layer mirror appends params [1, TOPB] (same
+#                                                     DSV41_STATIC_FLAGS) and writes the exact dense-layout row
+#   Other flags from these patches stay default OFF:
+#     DSV41_HC_MIX_LOCAL48=1 -> -DHC_MIX_LOCAL48=1    compact local hc_mix slots
+#     DSV41_STATIC_SA_Q32=1 -> -DSA_Q32=1             sparse_attn.cuh sa_q_parts 8-col/thread 32-B q poll
+#     DSV41_STATIC_POLL32EXT=1 -> -DDSV41_POLL32EXT=1 indexer_q.cuh + allreduce_send.cuh slots 32-B polls
+for _name, _flag, _def in (("DSV41_SA_SPARSE32", "-DDSV41_SA_SPARSE32=1", "1"),
+                           ("DSV41_HC_MIX_LOCAL48", "-DHC_MIX_LOCAL48=1", "0"),
+                           ("DSV41_STATIC_IT_C3FILL", "-DIT_C3FILL=1", "1"),
+                           ("DSV41_STATIC_IS_CAND_PACK", "-DIS_CAND_PACK=1", "1"),
+                           ("DSV41_STATIC_SA_Q32", "-DSA_Q32=1", "0"),
+                           ("DSV41_STATIC_POLL32EXT", "-DDSV41_POLL32EXT=1", "0")):
+    _mac = _flag[2:].split("=", 1)[0]
+    if (os.environ.get(_name, _def) not in ("", "0")
+            and not any(t.startswith("-D" + _mac + "=") for t in os.environ.get("DSV41_STATIC_FLAGS", "").split())):
         os.environ["DSV41_STATIC_FLAGS"] = (os.environ.get("DSV41_STATIC_FLAGS", "") + " " + _flag).strip()
 
 #   DSV41_STATIC_EXPERT_FRONT_NAMED=1 (E3, default off)  StaticMoE adds -DSWIGLU_FRONT_NAMED=1 (with the default-on
@@ -1785,9 +1820,20 @@ for L in range(a.layers):
             _tail = _device_chain_prepare(int(_P) + 1)
             # DSV41_SPEC_EAGER_GRAPHS=3: in the steady state the next step's bump and reset go on the stream
             # behind the draft graph, before run() waits for it (_eager3_target_reset)
+            _pchain_ts0 = globals().get("_DEV_CHAIN_OBJ")
+            _ts_on0 = bool(_DRAFT_TAIL_STRUCT["on"])
+            _wov_ts0 = (_pchain_ts0.post._launch_writers if (_ts_on0 and _pchain_ts0 is not None
+                        and getattr(_pchain_ts0.post, "writer_overlap", False)) else None)
+            _pin_pair0 = None
+            if _PIN_DT_OUT_ON and _DEV_CHAIN:
+                _pc_ts0 = globals().get("_DEV_CHAIN_OBJ")
+                if _pc_ts0 is not None and _pc_ts0.pre.pin_dt is not None:
+                    _pin_pair0 = (_pc_ts0.pre.pin_dt, _pc_ts0.pre.dt)
             _r = _draft_graph[0].run(None, None, prepared=True, tail=_tail, head=_head,
                                      after_tail=(_eager3_target_reset if _EAGER3["on"] else None),
-                                     reset_queued=_eager3_draft_reset_queued())
+                                     reset_queued=_eager3_draft_reset_queued(),
+                                     writers_overlap=_wov_ts0, tail_struct=_ts_on0,
+                                     pin_dt_copy=_pin_pair0)
             if globals().get("_SMALL_GRID_REF") is not None and not _SMALL_GRID_REF[0]:
                 # DSV41_SPEC_DRAFT_SMALL_GRID_REF: once, the six-row stages eagerly on this block's draft graph inputs
                 from draft_small_grid import compare_with_six
@@ -3762,6 +3808,44 @@ _DEV_DISPATCH = {"requested": _DEVICE_DISPATCHED_POST, "on": False, "built": Fal
 # six-row writer stand-ins (whose tables are disjoint from DraftHead's); off in audit/dump/temp/head-in-post modes.
 _POST_WRITERS_OVERLAP_HEAD = os.environ.get("DSV41_POST_WRITERS_OVERLAP_HEAD", "1") == "1"
 _POST_WRITERS_OVERLAP = {"requested": _POST_WRITERS_OVERLAP_HEAD, "on": False, "disabled": None}
+# DSV41_PIN_DT_OUT_OF_GRAPH=1 (default ON; audit 04 draft candidate PDTOUT/MK4; 0 disables): the 40-byte draft-id
+# D2H copy (pre.pin_dt) is NOT recorded inside the draft tail graph. It is queued on a side stream
+# behind the tail graph's completion event (DraftStageGraph.run pin_dt_copy) and the host waits its
+# event before reading pin_dt after the next verify graph. This removes the only outgoing cross-stream
+# event fork after Markov step 4 (the +4.4 us step-4 anomaly) and the memcpy node from the draft tail
+# graph; same 40 B values, same host read ordering. Eligible only on the steady VWH/eager3 device-chain
+# path; audits/dumps/head-in-post keep the old in-graph copy.
+_PIN_DT_OUT_OF_GRAPH = os.environ.get("DSV41_PIN_DT_OUT_OF_GRAPH", "1") == "1"
+_PIN_DT_OUT_ON = False
+# DSV41_DRAFT_TAIL_STRUCT=1 (default ON; audit 04 draft candidate TAILSTRUCT; 0 disables): replay the DraftHead graph
+# on a side stream concurrently with the post-verify graph and capture the prefix-KV writer launch as the
+# first node of a second draft-tail graph (tail_graph_w, captured once at block 0 without executing).
+# Replaces the host-serial head replay + raw writer cudaLaunchKernelExC + wo_stream pre/done events.
+# Requires the small-grid writer stand-ins and DSV41_POST_WRITERS_OVERLAP_HEAD on; audits/dumps keep the
+# original path.
+_DRAFT_TAIL_STRUCT = {"requested": os.environ.get("DSV41_DRAFT_TAIL_STRUCT", "1") == "1",
+                      "on": False, "disabled": None}
+# DSV41_PREQUEUE_VERIFY=1 (default ON; ar713 audit 05 T4a; 0 disables): in the steady plain VWH/eager3 side-reset
+# path, queue the next block's verify graph replay on the main stream right behind the reset graph inside
+# after_tail, instead of waiting for the host draft-event wake, loop bookkeeping and _eager3_verify_replay launch.
+# On the main stream the next GPU operation after the reset graph is already that replay (nothing is enqueued there
+# in between) and its inputs were written by this block's draft tail graph ahead of the reset graph's barrier3
+# rendezvous, so the stream order and every value are the original ones: same graph, same order, only the host
+# submission moves earlier. _eager3_verify_replay still runs its host bookkeeping and skips the duplicate
+# replay. Strictly gated to the plain steady VWH path (off in audit/dump/temp/head-in-post/barrier-struct/
+# moe-ready-send modes); the last block does not pre-queue (the loop ends after it).
+_PREQUEUE_VERIFY = os.environ.get("DSV41_PREQUEUE_VERIFY", "1") == "1"
+_PREQ_VERIFY = {"requested": _PREQUEUE_VERIFY, "on": False, "armed": False, "block": -1, "logged": False,
+                "disabled": None}
+# DSV41_MERGE_RESET_TAIL=1 (default ON; ar713 audit 05 T4b; requires DSV41_PREQUEUE_VERIFY=1; 0 disables): capture the
+# steady reset body (draft->target barrier 2, generation bump, Engram KV reset fill, target->verify barrier 3)
+# directly behind the draft tail graph as one graph, and replay that instead of tail_graph + reset graph. The
+# separate reset graph is still captured as the fallback; the first steady block keeps the original sequence.
+# With the verify replay pre-queued (required: the host then wakes at the end of the combined graph, while the
+# verify graph is already queued on the stream), this removes the tail->reset graph-boundary hand-off and one
+# launch. Same nodes, same order, same stream, bit-exact.
+_MERGE_RESET_TAIL = os.environ.get("DSV41_MERGE_RESET_TAIL", "1") == "1"
+_MERGE_TAIL = {"requested": _MERGE_RESET_TAIL, "on": False, "disabled": None}
 
 # DSV41_SPEC_MARKOV_KERNEL (default "3" in this driver since 15 December 2026: B-only 796.09 against 783.09 tok/s,
 # the gain in the draft span; outputs bit-identical). "3": each Markov step's product over the head is the kernel
@@ -5713,6 +5797,44 @@ if _GEN_N > 0:
                         "fill stays after ch2")
             return True
 
+        def _preq_verify_queue():
+            """DSV41_PREQUEUE_VERIFY: queue the next block's verify graph replay on the main stream right
+            behind the reset work inside after_tail. The main stream's next GPU operation would be exactly this
+            replay (nothing else is enqueued on the main stream between the reset graph and
+            _eager3_verify_replay), and the verify graph's inputs were written by this block's draft tail graph
+            before the reset graph's barrier3 rendezvous, so the stream order and values are unchanged; only
+            the host wake/loop/launch latency is removed. _eager3_verify_replay consumes the armed flag, does
+            its host bookkeeping and skips the duplicate replay."""
+            if not _PREQ_VERIFY.get("on") or _PREQ_VERIFY.get("armed"):
+                return False
+            _snow = globals().get("_s")
+            if _snow is None or not (int(_snow) + 1 < _SPEC_N):
+                return False
+            if _GEN_PENDING[0] or _POS_ADV or not (TABLES is None or _gpu_verify_tables is not None):
+                return False
+            _gs = _G
+            if not _gs:
+                return False
+            _ms = globals().get("_HOST_TRIM_MAIN_STREAM")
+            _cur = torch.cuda.current_stream(dev)
+            if _ms is None:
+                _ms = _cur
+                globals()["_HOST_TRIM_MAIN_STREAM"] = _ms
+            if _cur.cuda_stream != _ms.cuda_stream:
+                with torch.cuda.stream(_ms):
+                    for _g in _gs:
+                        _g.replay()
+            else:
+                for _g in _gs:
+                    _g.replay()
+            _PREQ_VERIFY["armed"] = True
+            _PREQ_VERIFY["block"] = int(_snow) + 1
+            if RANK == 0 and not _PREQ_VERIFY.get("logged"):
+                _PREQ_VERIFY["logged"] = True
+                log("[prequeue-verify] on: next block's verify graph replay is queued behind the reset graph inside "
+                    "after_tail; _eager3_verify_replay skips the duplicate launch")
+            return True
+
         def _eager3_target_reset():
             """DSV41_SPEC_EAGER_GRAPHS=3: step()'s generation bump, its step reset and the reset's rank
             rendezvous, on the stream right behind the draft graph (DraftStageGraph.run calls this before it
@@ -5732,6 +5854,18 @@ if _GEN_N > 0:
                 # on the same stream). The first use still performs the eager reset (rendezvous included) and
                 # captures the body; steady blocks replay one graph instead of four host launches. The
                 # POST_SIDE_LATE event waits in _eager3_post_verify are untouched.
+                if (globals().get("_draft_graph") and _draft_graph[0] is not None
+                        and getattr(_draft_graph[0], "_tail_reset_replayed", False)
+                        and _MERGE_TAIL.get("on")):
+                    # DSV41_MERGE_RESET_TAIL: the graph replayed in DraftStageGraph.run already contained the
+                    # steady reset body right behind the draft tail; only the flags and the pre-queued verify
+                    # replay remain for this block.
+                    _draft_graph[0]._tail_reset_replayed = False
+                    globals()["_EAGER3_GEN_DONE"] = True
+                    globals()["_EAGER3_RESET_DONE"] = True
+                    globals()["_EAGER3_DRAFT_RDV_DONE"] = True
+                    _preq_verify_queue()
+                    return
                 _gkey = "_EAGER3_RESET_GRAPH_SIDE_COMBINED"
                 _g = globals().get(_gkey)
                 if _g is None:
@@ -5750,16 +5884,93 @@ if _GEN_N > 0:
                         STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
                     _EAGER3["reset_fn"](rendezvous=True, target_fill=False)   # target fill is on the side stream
                     torch.cuda.synchronize(dev)
-                    _g = torch.cuda.CUDAGraph()
+                    _g = torch.cuda.CUDAGraph(keep_graph=bool(_MERGE_TAIL.get("on")))
                     with torch.cuda.graph(_g):
                         _trim_reset_body()
                     torch.cuda.synchronize(dev)
                     globals()[_gkey] = _g
+                    if _MERGE_TAIL.get("on"):
+                        # DSV41_MERGE_RESET_TAIL: the steady reset body is captured once more directly behind
+                        # the draft tail (the same launches tail_graph holds, then _trim_reset_body), after the
+                        # first-use eager reset above created the barrier handles and the sync drained the
+                        # queued block-1 tail graph. One-time (block 0's post, outside the timing window).
+                        # DSV41_DRAFT_TAIL_STRUCT composition: when tail_struct is active the tail prefix is
+                        # the writer-in-tail graph tail_graph_w (writer -> stage0 full completion, PDL off on
+                        # att0) and the combined graph captures that exact sequence followed by the reset body;
+                        # if that capture or its node-count assertion fails the merge is disabled and the
+                        # writer-in-tail tail_graph_w + separate reset graph path is kept.
+                        _dg_m = _draft_graph[0] if _draft_graph else None
+                        _ts_on_m = bool(_DRAFT_TAIL_STRUCT.get("on"))
+                        if (_dg_m is not None and getattr(_dg_m, "_tail_fn", None) is not None
+                                and getattr(_dg_m, "tail_reset_graph", None) is None):
+                            try:
+                                from dsv41_static_layer import set_launch_stream as _set_ls_m
+                                from preverify_fused import graph_node_count as _gnc_m
+                                _tg = torch.cuda.CUDAGraph(keep_graph=True)
+                                if _ts_on_m:
+                                    _wov_m = getattr(_dg_m, "_ts_writers", None)
+                                    _ts_post_m = getattr(_wov_m, "__self__", None) if _wov_m is not None else None
+                                    if (_wov_m is None or _ts_post_m is None
+                                            or not hasattr(_ts_post_m, "prime_writers")
+                                            or getattr(_dg_m, "tail_graph_w", None) is None):
+                                        raise RuntimeError("MERGE_RESET_TAIL: DSV41_DRAFT_TAIL_STRUCT writer/tail_graph_w "
+                                                           "unavailable for combined tail+reset capture")
+                                    _ts_post_m.prime_writers()
+                                    _att0_m = _dg_m.atts[0]
+                                    _pdl0_m = getattr(_att0_m, "pdl", None)
+                                    if _pdl0_m is not None:
+                                        _att0_m.pdl = False
+                                    try:
+                                        with torch.cuda.graph(_tg):
+                                            _set_ls_m()
+                                            if _dg_m.graph_reset:
+                                                _dg_m.reset()
+                                            _wov_m()
+                                            _dg_m._launch()
+                                            _dg_m._tail_fn()
+                                            _trim_reset_body()
+                                    finally:
+                                        if _pdl0_m is not None:
+                                            _att0_m.pdl = _pdl0_m
+                                else:
+                                    if getattr(_dg_m, "tail_graph", None) is None:
+                                        raise RuntimeError("MERGE_RESET_TAIL: tail_graph unavailable")
+                                    with torch.cuda.graph(_tg):
+                                        _set_ls_m()
+                                        _dg_m._launch()
+                                        _dg_m._tail_fn()
+                                        _trim_reset_body()
+                                _set_ls_m()   # restore the cached launch stream to the main stream after capture
+                                torch.cuda.synchronize(dev)
+                                # Graph-shape assertion: the combined capture must be the draft tail graph's
+                                # nodes followed by the standalone reset graph's nodes (same launches, same
+                                # order, one graph), and nothing else.
+                                _n_tail = _gnc_m(_dg_m.tail_graph_w if _ts_on_m else _dg_m.tail_graph)
+                                _n_reset = _gnc_m(_g)
+                                _n_comb = _gnc_m(_tg)
+                                if not (_n_tail > 0 and _n_reset > 0 and _n_comb == _n_tail + _n_reset):
+                                    raise RuntimeError(
+                                        "MERGE_RESET_TAIL: combined graph shape tail=%d reset=%d combined=%d "
+                                        "(expected combined == tail + reset)" % (_n_tail, _n_reset, _n_comb))
+                                _dg_m.tail_reset_graph = _tg
+                                if RANK == 0:
+                                    log("[merge-reset-tail] on: %s + steady reset body (barrier2, gen bump, "
+                                        "Engram fill, barrier3) captured as one graph (%d = %d tail + %d reset "
+                                        "nodes); steady blocks replay it instead of the tail graph + reset graph"
+                                        % ("writer-in-tail (DSV41_DRAFT_TAIL_STRUCT) + draft tail" if _ts_on_m
+                                           else "draft tail", _n_comb, _n_tail, _n_reset))
+                            except Exception as _e:
+                                _MERGE_TAIL["on"] = False
+                                _MERGE_TAIL["disabled"] = repr(_e)
+                                if RANK == 0:
+                                    log("[merge-reset-tail] capture failed, staying on the separate reset graph: %r"
+                                        % (_e,))
                 else:
                     _g.replay()
                 globals()["_EAGER3_GEN_DONE"] = True
                 globals()["_EAGER3_RESET_DONE"] = True
                 globals()["_EAGER3_DRAFT_RDV_DONE"] = True
+                _preq_verify_queue()
                 return
             if _BAR_STRUCT:
                 _side_rst = bool(globals().get("_RESET_SIDE_ACTIVE"))
@@ -5853,9 +6064,14 @@ if _GEN_N > 0:
             if _POST_WRITERS_OVERLAP.get("on") and _wov is None:
                 raise RuntimeError("DSV41_POST_WRITERS_OVERLAP_HEAD: post chain lacks the writer overlap callback; "
                                    "the prefix-KV writers skipped by the post graph would never run")
+            _pin_pair = None
+            if _PIN_DT_OUT_ON:
+                _pc_ts = globals().get("_DEV_CHAIN_OBJ")
+                if _pc_ts is not None and _pc_ts.pre.pin_dt is not None:
+                    _pin_pair = (_pc_ts.pre.pin_dt, _pc_ts.pre.dt)
             _dg.run(None, None, prepared=True, tail=_tail, head=_hk.launch,
                     after_tail=_eager3_target_reset, reset_queued=_eager3_draft_reset_queued(), wait=False,
-                    writers_overlap=_wov)
+                    writers_overlap=_wov, tail_struct=_DRAFT_TAIL_STRUCT["on"], pin_dt_copy=_pin_pair)
             _EARLY_DRAFT["armed"] = True
             return True
 
@@ -6006,8 +6222,16 @@ if _GEN_N > 0:
                 Lm.set_launch_stream()
                 _fe0, _fe1 = torch.cuda.Event(True), torch.cuda.Event(True)
             _reset_active_begin_verify()
-            for _g in _G:
-                _g.replay()
+            if _PREQ_VERIFY.get("armed"):
+                # DSV41_PREQUEUE_VERIFY: the verify graph replay was already queued on this stream behind the
+                # reset graph inside after_tail; only the host bookkeeping above/below runs here.
+                _PREQ_VERIFY["armed"] = False
+                if globals().get("_s") != _PREQ_VERIFY.get("block"):
+                    raise RuntimeError("PREQUEUE_VERIFY: prequeued verify graph is for block %s, not %s"
+                                       % (_PREQ_VERIFY.get("block"), globals().get("_s")))
+            else:
+                for _g in _G:
+                    _g.replay()
             _reset_active_advance()
 
         def _block_launch(_toks, _P):
@@ -6015,6 +6239,12 @@ if _GEN_N > 0:
             _pre_t = time.perf_counter()
             assert _toks is None or len(_toks) == _NB
             assert _P + T <= attn[0].w["freqs_cis"].shape[0], "RoPE capacity exhausted before verify block"
+            if _PREQ_VERIFY.get("armed") and not (
+                    _EAGER3["on"] and globals().get("_EAGER3_RESET_DONE")
+                    and not _GEN_PENDING[0] and not _POS_ADV
+                    and (TABLES is None or _gpu_verify_tables is not None)):
+                raise RuntimeError("PREQUEUE_VERIFY: the verify graph was pre-queued but this block left the "
+                                   "eager3 launch path")
             if (_EAGER3["on"] and globals().get("_EAGER3_RESET_DONE")
                     and not _GEN_PENDING[0] and not _POS_ADV
                     and (TABLES is None or _gpu_verify_tables is not None)):
@@ -6515,7 +6745,8 @@ if _GEN_N > 0:
             _f = globals().get("__PV_FUSED")
             if _f is None:
                 from preverify_fused import PreVerifyFused
-                _f = PreVerifyFused(_c.pre, rest_fused=_SPEC_PREVERIFY_FUSED, markov_kernel=_SPEC_MARKOV_KERNEL)
+                _f = PreVerifyFused(_c.pre, rest_fused=_SPEC_PREVERIFY_FUSED, markov_kernel=_SPEC_MARKOV_KERNEL,
+                                    pin_dt_out_of_graph=_PIN_DT_OUT_ON)
                 globals()["__PV_FUSED"] = _f
                 log("[preverify-fused] markov kernel %s; rest fused %s: the tail graph's pre-verify work is %s"
                     % (("on (DSV41_SPEC_MARKOV_KERNEL=%d), torch.mv's order: the product by mk_pair, then one kernel "
@@ -6831,6 +7062,33 @@ if _GEN_N > 0:
                 if RANK == 0:
                     log("[verify-wait-hide] on: previous-block device-chain bookkeeping runs inside the verify "
                         "GPU wait window (after replay launch, before synchronize); trace/topk deferred")
+        if _PREQUEUE_VERIFY:
+            _preq_ok = bool(
+                _VWH_ACTIVE and _EAGER3["on"] and not _EAGER3["audit"] and _EARLY_DRAFT_TRIM
+                and _VERIFY_TAIL_SPLIT and _DEV_CHAIN and _POST_SIDE_LATE
+                and not _HEAD_IN_POST["on"] and not _MOE_READY_SEND and not _BAR_STRUCT
+                and (TABLES is None or _gpu_verify_tables is not None))
+            _PREQ_VERIFY["on"] = _preq_ok
+            if not _preq_ok:
+                _PREQ_VERIFY["disabled"] = ("requires the plain steady VWH/eager3 device-chain side-reset path "
+                                            "(no audit/temp/dump/head-in-post/barrier-struct/moe-ready-send mode)")
+            if RANK == 0:
+                log("[prequeue-verify] %s" % (
+                    "on: next block's verify graph replay is queued inside after_tail behind the reset graph"
+                    if _preq_ok else "requested (DSV41_PREQUEUE_VERIFY=1) but ignored: %s" % _PREQ_VERIFY["disabled"]))
+        if _MERGE_RESET_TAIL:
+            _mt_ok = bool(
+                _MERGE_TAIL.get("requested") and _PREQ_VERIFY["on"] and _EARLY_DRAFT_TRIM
+                and not _BAR_STRUCT and os.environ.get("DSV41_P2P_BARRIER", "1") == "1"
+                and _DEV_CHAIN and _EAGER3["on"] and not _EAGER3["audit"] and _VWH_ACTIVE)
+            _MERGE_TAIL["on"] = _mt_ok
+            if not _mt_ok:
+                _MERGE_TAIL["disabled"] = ("requires DSV41_PREQUEUE_VERIFY=1 and the plain steady VWH/eager3 "
+                                           "side-reset path with the P2P barrier")
+            if RANK == 0:
+                log("[merge-reset-tail] %s" % (
+                    "on: steady draft tail + reset body captured as one graph (fallback: separate reset graph)"
+                    if _mt_ok else "requested (DSV41_MERGE_RESET_TAIL=1) but ignored: %s" % _MERGE_TAIL["disabled"]))
         if _DEVICE_DISPATCHED_POST:
             _dd_ok = bool(
                 _VWH_ACTIVE and _POST_SIDE_LATE and not _BAR_STRUCT
@@ -6882,6 +7140,49 @@ if _GEN_N > 0:
                     "on: prefix-KV writers leave the post-verify graphs; launched on a side stream under the draft-head graph"
                     if _pwo_ok else "requested (DSV41_POST_WRITERS_OVERLAP_HEAD=1) but ignored: %s"
                     % _POST_WRITERS_OVERLAP["disabled"]))
+        _PIN_DT_OUT_ON = bool(
+            _PIN_DT_OUT_OF_GRAPH and _VWH_ACTIVE and _POST_SIDE_LATE
+            and _EAGER3["on"] and not _EAGER3["audit"]
+            and _DEV_CHAIN and _DEV_CHAIN_ON and _EAGER_GRAPHS_DRAFT
+            and _SPEC_EARLY_DRAFT and _draft_graph_mode
+            and (_SPEC_PREVERIFY_FUSED or _SPEC_MARKOV_KERNEL != "0")
+            and not _HEAD_IN_POST["on"]
+            and os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") != "1"
+            and not os.environ.get("DSV41_E2E_DUMPS")
+            and not os.environ.get("DSV41_E2E_DLDUMP")
+            and not os.environ.get("DSV41_SPEC_DRAFT_RANK")
+            and not os.environ.get("DSV41_SPEC_LOGIT_AUDIT")
+            and float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0")) == 0)
+        if _PIN_DT_OUT_OF_GRAPH and RANK == 0:
+            log("[pin-dt-out-of-graph] %s" % (
+                "on: the 40 B draft-id D2H copy leaves the draft tail graph (side-stream copy behind the "
+                "tail event; host waits its event before reading pin_dt after verify)"
+                if _PIN_DT_OUT_ON else
+                "requested (DSV41_PIN_DT_OUT_OF_GRAPH=1) but ignored: requires the plain steady "
+                "VWH/eager3 device-chain side-reset path (no audit/dump/temp/head-in-post)"))
+        if _DRAFT_TAIL_STRUCT["requested"]:
+            _ts_ok = bool(
+                _POST_WRITERS_OVERLAP["on"] and _VWH_ACTIVE and not _HEAD_IN_POST["on"]
+                and _EAGER3["on"] and not _EAGER3["audit"]
+                and _DEV_CHAIN and _DEV_CHAIN_ON and _EAGER_GRAPHS_DRAFT
+                and _SPEC_EARLY_DRAFT and _POST_SIDE_LATE
+                and not _EAGER_GRAPHS_2
+                and _draft_kv_mode == "writer" and _draft_graph_mode
+                and bool(globals().get("DRAFT_SMALL_GRID"))
+                and globals().get("_DRAFT_KV_TABLES") is not globals().get("DRAFT")
+                and globals().get("_DEV_CHAIN_OBJ") is None)
+            _DRAFT_TAIL_STRUCT["on"] = _ts_ok
+            if not _ts_ok:
+                _DRAFT_TAIL_STRUCT["disabled"] = (
+                    "requires the plain steady VWH/eager3 device-chain side-reset path with "
+                    "DSV41_POST_WRITERS_OVERLAP_HEAD on and the small-grid six-row writer stand-ins "
+                    "(disjoint tables, no audit/dump/temp/head-in-post mode, chain not yet built)")
+            if RANK == 0:
+                log("[draft-tail-struct] %s" % (
+                    "on: DraftHead graph runs on a side stream under the post-verify graph; the prefix-KV "
+                    "writer launch is captured as the first node of the draft tail graph"
+                    if _ts_ok else "requested (DSV41_DRAFT_TAIL_STRUCT=1) but ignored: %s"
+                    % _DRAFT_TAIL_STRUCT["disabled"]))
 
         def _vwh_flush_pending():
             """DSV41_VERIFY_WAIT_HIDE: execute the pending block's deferred device-chain bookkeeping.
@@ -7348,6 +7649,11 @@ if _GEN_N > 0:
                     _branch_input_snapshot = {"positions": positions.detach().cpu()}
                     _branch_input_snapshot["compressor_state0"] = {str(_li): _sa.w["cmp_state"][0].detach().cpu() for _li,_sa in enumerate(attn) if "cmp_state" in _sa.w}
                 _out = _block_launch(None if _DEV_CHAIN else _bt, _P)
+                if _PIN_DT_OUT_ON and _DEV_CHAIN:
+                    _dg_p = _draft_graph[0] if _draft_graph else None
+                    _pdev = getattr(_dg_p, "_pin_dt_out_done", None) if _dg_p is not None else None
+                    if _pdev is not None:
+                        _pdev.synchronize()
                 # Snapshot this block before early-draft can overwrite the shared
                 # pinned IDs with the next block. Acceptance and trace own this list.
                 if _POST_SIDE_LATE and _DEV_CHAIN and _EAGER_GRAPHS_DRAFT:

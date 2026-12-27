@@ -15,7 +15,8 @@
 //          norm (hc_pre.cuh)
 // The coefficients are hc_coef's (its counter: a thread waits, then they stay in
 // shared memory); R and gamma are loaded before the waits. Then the node's
-// counter += 1.
+// counter += 1 (EPOST, DSV41_EG_EPOST=1: its per-token word SELF::counter + t,
+// params[7] = 1; non-cluster grid (Q, T, 1), Q > 1, used by engram_gate).
 // DSV41_HC_ONE_TASK (Python: hc_post_combine_layer; default off): the fallback's grid
 // (1, T, 1) -- ONE task per token does the four parts' work in order inside one CTA
 // (hc_post_combine_one_task, below), with the same outputs.
@@ -1429,6 +1430,11 @@ __device__ __forceinline__ void run_hc_post_combine(
   // A non-fold hc_post_combine has exactly `base` buffer slots (the trailing -1 sentinel is
   // not reached), so slot_or returns 0 and every existing path is unchanged.
   constexpr int XQ = param_or0<PARAMS, 6>() != 0;
+  // (DSV41_EG_EPOST=1, engram-host MoE only) params[7] = 1: the node's
+  // counters are per token -- task (q, t) increments word SELF::counter + t,
+  // so the Engram gate task (i, t) waits only for its token's Q post tasks
+  // (engram_gate.cuh EPOST). The release/acquire ordering is unchanged.
+  constexpr bool EPOST = param_or0<PARAMS, 7>() != 0;
   constexpr int FOLD_BASE = 2 + (NORM ? 3 : 0) + (XQ ? 1 : 0);
   constexpr int FOLD_RK = slot_or<BUF_SLOTS, FOLD_BASE, 0>();
   constexpr bool FOLD = FOLD_RK > 0;
@@ -1490,6 +1496,8 @@ __device__ __forceinline__ void run_hc_post_combine(
   // (hc_post_combine_one_task); every other grid: the four-task code, as before.
   constexpr bool ONE_TASK = CLUSTER_WIDTH == 0 && SELF::x == 1;
   static_assert(!FOLD || !ONE_TASK, "hc_post_combine fold: not with DSV41_HC_ONE_TASK");
+  static_assert(!EPOST || (CLUSTER_WIDTH == 0 && SELF::x > 1 && SELF::y == T && SELF::counter >= 0),
+                "hc_post_combine EPOST: per-token counters need a non-cluster (Q, T, 1) grid, Q > 1");
   float const *fold_part = nullptr;
   float const *fold_rows = nullptr;
   uint32_t const *fold_rows_cnt = nullptr;
@@ -1501,6 +1509,9 @@ __device__ __forceinline__ void run_hc_post_combine(
     fold_rows_target = (uint32_t)(COEF::x * COEF::y * COEF::z);
   }
   constexpr size_t SOFF = exchange_offset[MAILBOX_SLOT < 0 ? 0 : MAILBOX_SLOT];
+  // (EPOST) task (q, t) publishes its token's word SELF::counter + t; all
+  // other builds use the node's single counter word (offset 0).
+  uint32_t *const self_cnt = cnt_now(g) + SELF::counter + (EPOST ? tk.y : 0);
   if constexpr (ONE_TASK) {
     hc_post_combine_one_task<exchange_offset[SEND::buf], H, HC, NORM, GEMM_PUBLISH,
                              FP32_MAILBOX, LAMPORT, XQ>(
@@ -1513,7 +1524,7 @@ __device__ __forceinline__ void run_hc_post_combine(
         gamma,
         x,
         xq,
-        cnt_now(g) + SELF::counter,
+        self_cnt,
         tk.y,
         __int_as_float(PARAMS::v[3]));
   } else {
@@ -1531,7 +1542,7 @@ __device__ __forceinline__ void run_hc_post_combine(
       ssq,
       xq,
       L.sm,
-      cnt_now(g) + SELF::counter,
+      self_cnt,
       tk.x,
       tk.y,
       __int_as_float(PARAMS::v[3]),

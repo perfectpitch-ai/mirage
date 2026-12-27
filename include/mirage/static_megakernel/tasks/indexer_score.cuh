@@ -52,6 +52,17 @@
 #define IS_SCORE_FAST 1
 #endif
 
+// (ar717 IS_CAND_PACK, default off; -DIS_CAND_PACK=1 / DSV41_STATIC_IS_CAND_PACK=1)
+// candidate-packed reindex indexer_score: CAND=1 layers gather only the mask-set
+// 8-position blocks into packed 128-position MMA pages (TOPB*8 packed capacity),
+// compute the same per-position mxf4 dot/head-sum/bf16 rounding, and write the
+// exact dense-layout score row (candidate scores at original positions, -inf for
+// every non-candidate position < n). Same bytes per position < n, same counters,
+// same topk/C3 inputs; needs IS_TCGEN05 and KNODE=false (reindex graph input).
+#ifndef IS_CAND_PACK
+#define IS_CAND_PACK 0
+#endif
+
 // (H100 prep) IS_EPI_BF16X2 (default 1): the bf16 path's head-sum epilogue pairs positions
 // e=0/1 per head group with cvt.rn.relu.bf16x2.f32 + mul.rn.bf16x2 (sm_90), extracts the
 // two bf16 terms to fp32 with SHL/AND (add.rn.f32.bf16 is sm_100-only, not used here),
@@ -491,6 +502,23 @@ __host__ __device__ constexpr int is5_off_qsf(int ch) {
 __host__ __device__ constexpr int is5_off_w(int ch) {
   return is5_off_qsf(ch) + SF_CHUNK;
 }
+template <bool PACK, int CAP, int TOPB>
+__host__ __device__ constexpr int is5_pack_cap() {
+  if constexpr (!PACK) {
+    return CAP;
+  } else {
+    return (TOPB > 0 && TOPB * 8 < CAP) ? TOPB * 8 : CAP;
+  }
+}
+__host__ __device__ constexpr int is5_off_bpos(int cap, int ch) {
+  return is5_off_w(ch) + 32 * 4;
+}
+__host__ __device__ constexpr int is5_bpos_bytes(int cap) {
+  return ((cap / 8) * 2 + 15) / 16 * 16;
+}
+__host__ __device__ constexpr int is5_off_red(int cap, int ch) {
+  return is5_off_bpos(cap, ch) + is5_bpos_bytes(cap);
+}
 __shared__ __align__(8) uint64_t is5_bars[4]; // a page's MMAs are done
 
 // kind::mxf4: e2m1 x e2m1 -> fp32, ue8m0 scales, both K-major, M 128, N 32;
@@ -569,7 +597,9 @@ template <int H,
           int WP,
           int WN,
           bool KNODE,
-          int NCH>
+          int NCH,
+          bool PACK = false,
+          int TOPB = 0>
 __device__ __forceinline__ void
     indexer_score_task5(__nv_bfloat16 const *q,
                         float const *wpart,
@@ -586,10 +616,17 @@ __device__ __forceinline__ void
                         char *sm,
                         uint32_t base,
                         uint32_t tb STAGE_STAMP_PARAM IWS_PARAM) {
-  constexpr int CH = is_ch(CAP, NCH);
+  constexpr int PACK_CAP = is5_pack_cap<PACK, CAP, TOPB>();
+  constexpr int CH = is_ch(PACK_CAP, NCH);
   static_assert(H == 32 && HD == IX_HD && CAP % 256 == 0 &&
-                    (CAP / 256 + CH / 256 - 1) / (CH / 256) == NCH,
+                    CH % 256 == 0 && CH / 256 > 0 &&
+                    (PACK ? ((PACK_CAP / 256 + CH / 256 - 1) / (CH / 256) <= NCH)
+                          : ((CAP / 256 + CH / 256 - 1) / (CH / 256) == NCH)),
                 "indexer_score: 32 heads of 128 columns, whole halves");
+  static_assert(!PACK || (CAND && !KNODE && TOPB > 0 && CAP % 128 == 0 &&
+                          PACK_CAP % 256 == 0 &&
+                          PACK_CAP <= NCH * CH),
+                "indexer_score (IS_CAND_PACK): candidate-packed chunking");
   static_assert(IX_PAGE == 128 && SF_CHUNK == 4 * IX_PAGE,
                 "indexer_score (tcgen05): a page = the MMA's M, its scale "
                 "words one scale chunk");
@@ -597,7 +634,89 @@ __device__ __forceinline__ void
   int const p = pos[t], n = (p + 1) / R, k0 = c * CH;
   uint32_t const bar = su32(is5_bars);
   __syncthreads(); // the shared memory may be the ring's of a GEMM before
-  if (k0 < n) {
+  int nb_cand = 0, n_cand = 0;
+  uint16_t *bpos = nullptr;
+  if constexpr (PACK) {
+    int const n_cl = min(n, CAP); // positions past CAP are outside the score row/mask
+    int const nb = (n_cl + 7) / 8;
+    unsigned char const *const cb = cand + (size_t)t * (CAP / 8);
+    bpos = reinterpret_cast<uint16_t *>(sm + is5_off_bpos(CAP, CH));
+    int *const red = reinterpret_cast<int *>(sm + is5_off_red(CAP, CH));
+    static_assert(CAP % 128 == 0, "indexer_score (IS_CAND_PACK): whole 16-B mask chunks");
+    constexpr int CB16 = (CAP / 8) / 16;
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (tid < CB16) {
+      v = *reinterpret_cast<uint4 const *>(cb + 16 * tid);
+    }
+    uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+    int cnt = 0;
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+      int const b = 16 * tid + j;
+      if (b < nb && ((wv[j >> 2] >> (8 * (j & 3))) & 0xFFu) != 0u) {
+        cnt++;
+      }
+    }
+    int x = cnt;
+    for (int d = 1; d < 32; d <<= 1) {
+      int const y = __shfl_up_sync(0xffffffffu, x, d);
+      if (l >= d) {
+        x += y;
+      }
+    }
+    if (l == 31) {
+      red[w] = x;
+    }
+    __syncthreads();
+    int pre = 0;
+    for (int i = 0; i < w; i++) {
+      pre += red[i];
+    }
+    int tot = 0;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      tot += red[i];
+    }
+    int q = pre + (x - cnt);
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+      int const b = 16 * tid + j;
+      if (b < nb && ((wv[j >> 2] >> (8 * (j & 3))) & 0xFFu) != 0u) {
+        bpos[q++] = (uint16_t)b;
+      }
+    }
+    __syncthreads(); // bpos visible to every thread
+    nb_cand = tot;
+    if (nb_cand > 0) {
+      n_cand = nb_cand * 8;
+      if (bpos[nb_cand - 1] == nb - 1) {
+        n_cand = (nb_cand - 1) * 8 + (n_cl - 8 * (nb - 1));
+      }
+    }
+    // -inf for this task's slice of non-candidate blocks < nb (positions < n);
+    // hidden under the q wait, and disjoint from the candidate stores below.
+    int const per = (nb + NCH - 1) / NCH;
+    int const blo = min(nb, c * per), bhi = min(nb, blo + per);
+    for (int b = blo + tid; b < bhi; b += 256) {
+      if (cb[b] == 0) {
+        size_t const o = (size_t)t * CAP + 8 * b;
+        int const extra = (n_cl < CAP && (n_cl & 1)) ? 1 : 0;
+        int const cnt = min(8, n_cl - 8 * b + extra);
+        if (cnt == 8) {
+          *reinterpret_cast<uint4 *>(out + o) = make_uint4(
+              0xFF80FF80u, 0xFF80FF80u, 0xFF80FF80u, 0xFF80FF80u);
+        } else {
+          for (int j = 0; j < cnt; j++) {
+            out[o + j] = __float2bfloat16_rn(-INFINITY);
+          }
+        }
+      }
+    }
+  }
+  int const n_eff = PACK ? n_cand : n;
+  int const n_lim = PACK ? PACK_CAP : CAP;
+  bool const active = (k0 < n_eff);
+  if (active) {
     float *const ws = reinterpret_cast<float *>(sm + is5_off_w(CH));
 #if IS_SCORE_FAST
     // w: warp 1 polls the weights_proj K parts while thread 0 waits for the
@@ -638,7 +757,7 @@ __device__ __forceinline__ void
 #endif
 #if IS_SCORE_FAST
     int const nh =
-        CH == 256 ? 1 : min(CH, min((n + 255) / 256 * 256, CAP) - k0) / 256;
+        CH == 256 ? 1 : min(CH, min((n_eff + 255) / 256 * 256, n_lim) - k0) / 256;
     if constexpr (KNODE) { // wait only for tokens whose write lands in a page this chunk loads
       uint64_t kmask = 0;
       if ((tid & 31) == 0) {
@@ -698,24 +817,66 @@ __device__ __forceinline__ void
     // + o / 4 (swizzled), the 32 scale chunks as they are
 #if !IS_SCORE_FAST
     int const nh =
-        CH == 256 ? 1 : min(CH, min((n + 255) / 256 * 256, CAP) - k0) / 256;
+        CH == 256 ? 1 : min(CH, min((n_eff + 255) / 256 * 256, n_lim) - k0) / 256;
 #endif
     {
       constexpr int PG16 = IX_PAGE * IX_ROW / 16, // a page's 16-B chunks
           KV16 = IS5_PG / 16;                     // of them, the e2m1 bytes'
-      int const *const pt = pages + (size_t)t * (CAP / IX_PAGE) + k0 / IX_PAGE;
-      for (int i = tid; i < nh * 2 * PG16; i += 256) {
-        int const g = i / PG16, j = i % PG16, o = j >> 2,
-                  rw = 32 * (o & 3) + (o >> 2);
-        unsigned char const *src =
-            kc + (size_t)pt[g] * IX_PAGE * IX_ROW + 16 * j;
-        uint32_t const dst =
-            j < KV16 ? base + g * IS5_PG + rw * 64 +
-                           (((j & 3) ^ ((rw >> 1) & 3)) << 4)
-                     : base + is5_off_ksf(CH) + g * SF_CHUNK + 16 * (j - KV16);
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst),
-                     "l"(src)
-                     : "memory");
+      if constexpr (PACK) {
+        // Gather the packed page's 16 candidate blocks from the index K cache:
+        // a block's 8 e2m1 rows are one contiguous 512-B run, its 8 scale rows
+        // one contiguous 32-B run (16-B aligned), so the chunk count/page stays
+        // PG16=544. Missing blocks past nb_cand use cp.async src-size 0.
+        int const *const ptab = pages + (size_t)t * (CAP / IX_PAGE);
+        int const page_base = k0 / IX_PAGE;
+        for (int i = tid; i < nh * 2 * PG16; i += 256) {
+          int const g = i / PG16, j = i % PG16;
+          bool okb;
+          unsigned char const *src;
+          uint32_t dst;
+          if (j < KV16) {
+            int const op = j >> 2, c4 = j & 3, blk = op >> 3;
+            int const bi = 16 * (page_base + g) + blk;
+            okb = bi < nb_cand;
+            int const b = okb ? (int)bpos[bi] : 0;
+            int const phys = ptab[b >> 4];
+            int const os = (b & 15) * 8 + (op & 7);
+            src = kc + (size_t)phys * IX_PAGE * IX_ROW
+                     + (size_t)os * (IX_HD / 2) + 16 * c4;
+            int const rw = 32 * (op & 3) + (op >> 2);
+            dst = base + g * IS5_PG + rw * 64 +
+                  (((c4) ^ ((rw >> 1) & 3)) << 4);
+          } else {
+            int const qs = j - KV16; // 0..31: 4 packed positions' scales each
+            int const blk = qs >> 1;
+            int const bi = 16 * (page_base + g) + blk;
+            okb = bi < nb_cand;
+            int const b = okb ? (int)bpos[bi] : 0;
+            int const phys = ptab[b >> 4];
+            src = kc + (size_t)phys * IX_PAGE * IX_ROW
+                     + IX_PAGE * (IX_HD / 2) + (b & 15) * 32 + (qs & 1) * 16;
+            dst = base + is5_off_ksf(CH) + g * SF_CHUNK + 16 * qs;
+          }
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst),
+                       "l"(src),
+                       "r"(okb ? 16 : 0)
+                       : "memory");
+        }
+      } else {
+        int const *const pt = pages + (size_t)t * (CAP / IX_PAGE) + k0 / IX_PAGE;
+        for (int i = tid; i < nh * 2 * PG16; i += 256) {
+          int const g = i / PG16, j = i % PG16, o = j >> 2,
+                    rw = 32 * (o & 3) + (o >> 2);
+          unsigned char const *src =
+              kc + (size_t)pt[g] * IX_PAGE * IX_ROW + 16 * j;
+          uint32_t const dst =
+              j < KV16 ? base + g * IS5_PG + rw * 64 +
+                             (((j & 3) ^ ((rw >> 1) & 3)) << 4)
+                       : base + is5_off_ksf(CH) + g * SF_CHUNK + 16 * (j - KV16);
+          asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst),
+                       "l"(src)
+                       : "memory");
+        }
       }
       asm volatile("cp.async.commit_group;" ::: "memory");
     }
@@ -867,10 +1028,21 @@ __device__ __forceinline__ void
         int const g = 2 * hh + (w >> 2),
                   kk = k0 + 256 * h + 128 * (w >> 2) + 4 * l + (w & 3);
         // the bf16 path stores the positions in pairs, a pair when its even
-        // position is below n
-        bool const st = (kk & ~1) < n;
+        // position is below n; packed positions map back to their original
+        // positions and use the same pair rule (incl. the odd-n last pair).
+        bool st = (kk & ~1) < n;
+        int orig = kk;
+        if constexpr (PACK) {
+          int const bi = kk >> 3;
+          if (bi < nb_cand) {
+            orig = (int)bpos[bi] * 8 + (kk & 7);
+            st = (orig & ~1) < n;
+          } else {
+            st = false;
+          }
+        }
         bool in = true; // its block of 8 is a candidate (loaded ahead)
-        if constexpr (CAND) {
+        if constexpr (CAND && !PACK) {
           if (st) {
             in = cand[(size_t)t * (CAP / 8) + kk / 8] != 0;
           }
@@ -931,7 +1103,11 @@ __device__ __forceinline__ void
             __fadd_rn(__fadd_rn(__fadd_rn(u[0], u[1]), __fadd_rn(u[2], u[3])),
                       __fadd_rn(__fadd_rn(u[4], u[5]), __fadd_rn(u[6], u[7])));
         if (st) {
-          out[(size_t)t * CAP + kk] = __float2bfloat16_rn(in ? sum : -INFINITY);
+          if constexpr (PACK) {
+            out[(size_t)t * CAP + orig] = __float2bfloat16_rn(sum);
+          } else {
+            out[(size_t)t * CAP + kk] = __float2bfloat16_rn(in ? sum : -INFINITY);
+          }
         }
       }
       IWS_AT(16 + (r & 3), threadIdx.x == 0);
@@ -942,7 +1118,7 @@ __device__ __forceinline__ void
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   }
   __syncthreads();
-  if (k0 < n) {
+  if (active) {
     IWS_AT(7, threadIdx.x == 0);
     IS_MARK(3)
   }
@@ -1067,6 +1243,8 @@ __device__ __forceinline__ void run_indexer_score(Maps const &,
   constexpr int H = PARAMS::v[0], HD = PARAMS::v[1], CAP = PARAMS::v[2],
                 R = PARAMS::v[3];
   constexpr bool CAND = PARAMS::v[4] != 0, KNODE = KC::counter >= 0;
+  constexpr bool PACK = IS_CAND_PACK && CAND && param_or<PARAMS, 5, 0>() != 0;
+  constexpr int TOPB = param_or<PARAMS, 6, 0>();
   static_assert(SELF::x == T && SELF::z == 1,
                 "indexer_score: grid (T, chunks of 256 x halves)");
   static_assert(SELF::buf >= 0 && SELF::counter >= 0,
@@ -1084,8 +1262,9 @@ __device__ __forceinline__ void run_indexer_score(Maps const &,
   if constexpr (CAND) {
     cand = buf_at<unsigned char const>(g, slot_at<BUF_SLOTS, 3>());
   }
+  static_assert(!(PACK && IS_FUSED_TOPK), "indexer_score: IS_CAND_PACK params collide with IS_FUSED_TOPK");
 #ifdef IS_TCGEN05
-  indexer_score_task5<H, HD, CAP, R, CAND, WP::y, WP::v[2], KNODE, SELF::y>(
+  indexer_score_task5<H, HD, CAP, R, CAND, WP::y, WP::v[2], KNODE, SELF::y, PACK, TOPB>(
       buf_at<__nv_bfloat16 const>(g, QI::buf),
       buf_at<float const>(g, WP::buf),
       buf_at<unsigned char const>(g, slot_at<BUF_SLOTS, 0>()),
@@ -1102,6 +1281,7 @@ __device__ __forceinline__ void run_indexer_score(Maps const &,
       L.base,
       L.tb STAGE_STAMP_ARG(L.stage_stamps) IWS_ARG(L.stage_stamps + 2));
 #else
+  static_assert(!PACK, "indexer_score: IS_CAND_PACK requires IS_TCGEN05");
   indexer_score_task<H, HD, CAP, R, CAND, WP::y, WP::v[2], KNODE, SELF::y>(
       buf_at<__nv_bfloat16 const>(g, QI::buf),
       buf_at<float const>(g, WP::buf),
@@ -1142,20 +1322,27 @@ template <class SELF,
           class MAP_SLOTS,
           class... IN>
 constexpr int smem_indexer_score() {
-#if IS_FUSED_TOPK
 #ifdef IS_TCGEN05
-  constexpr int score = is5_off_w(is_ch(PARAMS::v[2], SELF::y)) + 32 * 4;
+  constexpr int CAP = PARAMS::v[2];
+  constexpr bool CAND = PARAMS::v[4] != 0;
+  constexpr bool PACK = IS_CAND_PACK && CAND && param_or<PARAMS, 5, 0>() != 0;
+  constexpr int TOPB = param_or<PARAMS, 6, 0>();
+  constexpr int PACK_CAP = is5_pack_cap<PACK, CAP, TOPB>();
+  constexpr int CH = is_ch(PACK_CAP, SELF::y);
+  constexpr int score = PACK ? (is5_off_red(CAP, CH) + 8 * 4)
+                             : (is5_off_w(CH) + 32 * 4);
 #else
+  static_assert(!(IS_CAND_PACK && PARAMS::v[4] != 0 && param_or<PARAMS, 5, 0>() != 0),
+                "indexer_score: IS_CAND_PACK requires IS_TCGEN05");
   constexpr int score = is_off_w(is_ch(PARAMS::v[2], SELF::y)) + 32 * 4;
 #endif
+#if IS_FUSED_TOPK
+  static_assert(!(IS_CAND_PACK && PARAMS::v[4] != 0 && param_or<PARAMS, 5, 0>() != 0),
+                "indexer_score: IS_CAND_PACK is incompatible with IS_FUSED_TOPK");
   constexpr int topk = it_smem(PARAMS::v[2], PARAMS::v[5]);
   return score > topk ? score : topk;
 #else
-#ifdef IS_TCGEN05
-  return is5_off_w(is_ch(PARAMS::v[2], SELF::y)) + 32 * 4;
-#else
-  return is_off_w(is_ch(PARAMS::v[2], SELF::y)) + 32 * 4;
-#endif
+  return score;
 #endif
 }
 

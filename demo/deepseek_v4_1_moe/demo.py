@@ -62,7 +62,7 @@ import torch
 from mirage.core import bfloat16, float32, int64, uint8
 from mirage.mpk import compiler
 from mirage.mpk.static_harness import Harness
-from mirage.mpk.static_megakernel import StaticMegakernel, _flag_int
+from mirage.mpk.static_megakernel import StaticMegakernel, _flag_int, _w2_pair_box2_enabled
 
 try:
     from .weights import (checkpoint_reader, download_layer, layer_tensors, model_config, routed_tensors, unpack_pieces,
@@ -76,6 +76,12 @@ HID, E, K, INTER = 5120, 384, 6, 2304   # dim, routed experts, experts per token
 ROUTE_SCALE, SWIGLU_LIMIT = 1.5, 10.0          # model.py Gate.forward's route_scale; Expert's clamp
 ROUTER_PARTS = 8   # the router's K parts: 5 K tiles of 128 each, a task's K fits the ring's 5 stages
 HQ, HQ_SF = "swiglu_moe_experts.h_q", "swiglu_moe_experts.h_q_scales"   # the expert node's scratch (given: the check reads h_q)
+# (K3MOE, DSV41_MOE_XQ_PREWAIT_WARM=1; default off) extend K3's x_q prewait warm stand-in pass to the MoE x_q
+# act_quant node (graph input [T, 5120], 6 tasks): dry=True makes static_schedule.xq_prewait_dry true, so the node is
+# PDL prewait-safe and its generated case calls run_act_quant_prewait (tasks/act_quant.cuh ACT_XQ_PREWAIT): the first
+# task per SM runs a no-load stand-in pass before the deferred griddepcontrol.wait, then the real pass. Same bytes,
+# stores and arithmetic; read at graph build so the schedule carries the node's dry flag.
+XQ_PREWAIT_WARM_MOE = os.environ.get("DSV41_MOE_XQ_PREWAIT_WARM", "0") not in ("", "0")
 
 
 def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=None, mhc: bool = True,
@@ -86,6 +92,11 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     bind, mhc (fusing an attention and this MoE into one kernel, FINDINGS 12.49): bind(k, w[k]) -> a DTensor (the tensor is
     a graph tensor, e.g. this layer's x produced by that attention's post; None falls back to attach_input), and mhc=False
     leaves the residual's post to the caller (the fused graph has one mHC post per layer, not one per sublayer)."""
+    if _w2_pair_box2_enabled():
+        # (SWIGLU_W2_PAIR_BOX2, default ON since ar.717 combo; explicit -D...=0 or
+        # DSV41_SWIGLU_W2_PAIR_BOX2=0 disables) the two extra W2 tile-pair maps (node map slots 15, 16) push
+        # moe39's graph from 31 to 33 map slots, past config.cuh's default 32.
+        mpk.max_maps = max(getattr(mpk, "max_maps", 32), 36)
     t = {}
     def a(k):   # one tensor per name: writers and readers
         if k in t:
@@ -112,7 +123,12 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     mpk.topk_route_layer(input=logit_part, bias=a("gate_bias"), output=pairs, routed_scaling_factor=ROUTE_SCALE,
                          score_func="sqrtsoftplus", valid_rows=rows, idle_row0=rows is not None)   # top 6, sorted by id
     x_q = nt((T, HID), uint8, "x_q")
-    mpk.act_quant_layer(input=a("x"), output=x_q, ghost=bool(w.pop("xq_ghost", False)))   # x -> e4m3, per 32 (popped: w becomes the kernel's tensors; xq_ghost: the kernel before's post wrote it)
+    _xq_ghost = bool(w.pop("xq_ghost", False))
+    # (K3MOE, DSV41_MOE_XQ_PREWAIT_WARM, default off) prewait_warm only on the standalone main-shape MoE's graph-input
+    # x_q (not a ghost, not a fused bound x, T6/E384): the attention-layer K3 path's pre-PDL stand-in pass, applied
+    # to MoE node 8's 6 tasks (act_quant_layer asserts prewait_warm needs the graph-input act_quant).
+    mpk.act_quant_layer(input=a("x"), output=x_q, ghost=_xq_ghost,   # x -> e4m3, per 32 (popped: w becomes the kernel's tensors; xq_ghost: the kernel before's post wrote it)
+                        prewait_warm=XQ_PREWAIT_WARM_MOE and not _xq_ghost and bind is None and T == 6 and E_ == 384)
     sgu_part = nt((T, 2 * I), float32, "sgu_part")
     mpk.gemm_fp8_tile_layer(input=x_q, weight=a("sgu_weight"), weight_scales=a("sgu_scales"), output=sgu_part)
     shared_fold = os.environ.get("DSV41_MOE_MEGA_SHARED_FOLD", "0") == "1"
@@ -150,15 +166,22 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
         # kernel (the next Engram layer's attention runs it on the hop's streams/x) and only the kv stays here.
         if os.environ.get("DSV41_NO_MOE_POST", "0") == "0":
             fp32_mailbox = os.environ.get("DSV41_MOE_FP32_MAILBOX", "0") == "1"
-            # (DSV41_MOE_FOLD_SEND_HCP, default off) fold the MoE sum_store send half into hc_post_combine: the
+            # (DSV41_MOE_FOLD_SEND_HCP, default on) fold the MoE sum_store send half into hc_post_combine: the
             # shared-down and routed-row reads, the ordered fp32 add, bf16 pack and the 16-B multicast into the same
             # mailbox slot become the first phase of each hc_post_combine task (tasks/hc_post_combine.cuh), and the
             # separate sum_store node is not added. Only the standalone T6 TP8 H5120 HC4 main-shape MoE build (not a
             # draft/different shape, no fused bind, no hop, no fp32/Lamport mailbox, no rows-poll/ready-send/MoE-slot);
             # every other build keeps the existing sum_store node unchanged.
+            # (L39FOLD / H-1, audit ar713 03 sec.3/5.3; DSV41_L39_FOLD_SKIP default ON, 0 disables) skip the fold on the
+            # head layer (L39, "head_w" in w) only: restore the pre-F1 40-task sum_store node (SMs 0-39) and the
+            # unfolded hc_post_combine (SMs 40-63), so L39's last head_part tiles (x=124-126) no longer queue behind
+            # the folded hc_post on SMs 40-42. The other 39 layers keep F1. Same mailbox bytes, fp32 sum order, bf16
+            # pack and post arithmetic (the pre-F1 paths, bit-identical to ar706).
+            l39_fold_skip = os.environ.get("DSV41_L39_FOLD_SKIP", "1") not in ("", "0") and "head_w" in w
             fold_send = (os.environ.get("DSV41_MOE_FOLD_SEND_HCP", "1") == "1" and bind is None
                          and T == 6 and mpk.num_gpus == 8 and E_ == 384 and K_ == 6
                          and "streams" in w and "h_comb" not in w
+                         and not l39_fold_skip
                          and not fp32_mailbox
                          and os.environ.get("DSV41_MOE_LAMPORT", "0") != "1"
                          and not getattr(mpk, "moe_rows_poll", False)
@@ -377,7 +400,8 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
     ys = tasks("y_sent" if mpk.num_gpus > 1 else "y")
     # (DSV41_MOE_FOLD_SEND_HCP) with the sum_store node folded into hc_post_combine there are no y_sent tasks: keep the
     # post tasks on the SMs they had (after the 40 SMs sum_store used to occupy) and keep busy's old value for the
-    # Engram / head placement below.
+    # Engram / head placement below. (L39FOLD, DSV41_L39_FOLD_SKIP=1) the head layer keeps sum_store, so its 40
+    # y_sent tasks return y_pos to 40 and restore the pre-F1 head placement (sum_store SMs 0-39, hc_post 40-63).
     y_pos = len(ys) if ys else min(HID // 128, sms)
     lists = [([order[sm]] if sm < len(order) else []) for sm in range(sms)]
     for i, tk in enumerate(order[sms:]):
@@ -570,9 +594,15 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
         for slot, name in zip(ex.info["buf_slots"], (HQ, HQ_SF)):   # zeros, as the host allocates them (h_q's padding stays 0)
             bg[name] = torch.zeros(mpk._bufs[slot]["fill"](ex)[0], dtype=torch.uint8, device=d)
         bufs.append(bg)
+    # (SWIGLU_W2_PAIR_BOX2, default ON since ar.717 combo): include -DSWIGLU_W2_PAIR_BOX2=1 in this layer's build
+    # flags unless the CLI flags already name it (e.g. =0) or the env/flag default is disabled.
+    _compile_flags = list(extra_flags or [])
+    if (_w2_pair_box2_enabled()
+            and not any(f.startswith("-DSWIGLU_W2_PAIR_BOX2=") for f in _compile_flags)):
+        _compile_flags.append("-DSWIGLU_W2_PAIR_BOX2=1")
     try:
         sk = mpk.compile_static(paths, gpu_tensors=[{**wg, **bg} for wg, bg in zip(ws, bufs)], out_dir=os.path.join(out, "build"),
-                                extra_flags=extra_flags, profile=profile, device=device,
+                                extra_flags=_compile_flags, profile=profile, device=device,
                                 **({} if rank is None else {"rank": rank, "exchange": exchange_pool.take(mpk.exchange_region_bytes())}))
     finally:   # (head_nodes' alias holds for this graph only: guids are per process, other graphs must not see it)
         compiler.PRODUCER_ALIAS.clear()

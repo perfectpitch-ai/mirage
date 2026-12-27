@@ -22,8 +22,9 @@
 // (K3, default off) x_q's graph-input act_quant: its first task on an SM (warm false) runs a no-load
 // stand-in pass before the deferred griddepcontrol.wait (instruction-cache warm), then the real pass
 // after it. static_schedule.header_code defines ACT_XQ_PREWAIT 1 when the x_q node is marked dry
-// (DSV41_XQ_PREWAIT_WARM=1 in demo/deepseek_v4_1_csa2/demo.py, act_quant_layer prewait_warm); the
-// generated loop then skips pdl_wait_cta for it and the task waits itself.
+// (DSV41_XQ_PREWAIT_WARM=1 in demo/deepseek_v4_1_csa2/demo.py, or DSV41_MOE_XQ_PREWAIT_WARM=1 in
+// demo/deepseek_v4_1_moe/demo.py, act_quant_layer prewait_warm); the generated loop then skips
+// pdl_wait_cta for it and the task waits itself.
 #define ACT_XQ_PREWAIT 0
 #endif
 #if ACT_XQ_PREWAIT && !defined(STATIC_DEFER_PDL_WAIT)

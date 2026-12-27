@@ -338,7 +338,8 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
         // (TP hc_mix shard) tiles of K part `split` go to the local slots buffer (below) AND are multicast
         // into the exchange buffer [parts][T][N] fp32 (BUF_SLOTS[0]; push16 adds the launch generation set).
         // (J3, HC_MIX_COMPACT48) the exchange buffer holds only the 2 * NMIX = 48 columns hc_coef reads: row stride
-        // 48 floats and stores past column 47 are skipped; the local slots buffer keeps its [N] stride and values.
+        // 48 floats and stores past column 47 are skipped; the local slots buffer keeps its [N] stride and values
+        // (HC_MIX_LOCAL48 compacts it to those same 48 columns at stride 48, below).
         int const l4 = threadIdx.x & 31;
         int const col = row0 + row;
         int const excols = HC_MIX_COMPACT48 ? 48 : N;
@@ -384,6 +385,17 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
         }
       }
       if (exch != 2 && (ROWS == 128 || row >= 0)) {
+        if (HC_MIX_LOCAL48 && exch == 1) {
+          // (LOCAL48) the sharded hc_mix local slots buffer is compact-48 like its exchange buffer: the same
+          // computed values are stored, only columns [0, 48) at a 48-float row stride (layout [split][T][48]);
+          // hc_coef_task reads only columns 0 .. 2 * NMIX - 1 = 47 (hc_coef.cuh). Columns 48 .. 127 are never read.
+          int const lc = row0 + row;
+          if (row >= 0 && lc < 48) {
+            for (int t = 0; t < T; ++t) {
+              reinterpret_cast<float *>(out)[((size_t)split * T + t) * 48 + lc] = v[t];
+            }
+          }
+        } else
         switch (mode) {
           case COMBINE_SLOTS:
             tile_epilogue<COMBINE_SLOTS>(out, N, row0, split, row, v);
@@ -510,6 +522,8 @@ __device__ __forceinline__ void run_gemm_tile(
                               (size_t)SELF::y * T * (HC_MIX_COMPACT48 ? 48 : N) * 4 &&
                           (!HC_MIX_COMPACT48 || N == 128)),
                 "exchange epilogue: BUF_SLOTS[0] is the [grid y][T][N] fp32 exchange buffer");
+  static_assert(!HC_MIX_LOCAL48 || (HC_MIX_COMPACT48 && (!EXCH || N == 128)),
+                "HC_MIX_LOCAL48: compact-48 local hc_mix slots need HC_MIX_COMPACT48 and N == 128");
   static_assert(!EXCH_BF16 || (mode == COMBINE_SLOTS && !POLLED && !MX && SELF::counter < 0 &&
                                SELF::buf >= 0 && SELF::y == 1 &&
                                exchange_bytes[SELF::buf] == (size_t)GPUS * T * N * 2),

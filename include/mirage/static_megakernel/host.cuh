@@ -16,7 +16,7 @@
 //       tensor name) or b:<buffer slot>+<byte offset>.
 //     kind and dims: bf16 <rows> <K> <box rows> | wblk <pieces> <box pieces> |
 //       wblk8 <pieces> <box pieces> | mega_w2 <experts> <rows> <K> <box pieces> |
-//       sf <chunks> <box chunks> |
+//       sf <chunks> <box chunks> | w2pair <tiles> <KT2> | w2pairsf <tiles> <KT2> |
 //       act8 <K bytes> <rows> | act8kt <K bytes> <rows> <K tiles> |
 //       w8kt <K bytes> <rows> <K tiles>
 // The node output buffers are allocated first, then the scratch buffers, then
@@ -247,6 +247,51 @@ static void
   MKS_CU(cuTensorMapEncodeTiled(m,
                                 CU_TENSOR_MAP_DATA_TYPE_UINT8,
                                 3,
+                                base,
+                                gd,
+                                gs,
+                                bd,
+                                es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_NONE,
+                                CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
+// (SWIGLU_W2_PAIR_BOX2) paired W2 output tiles of one expert: the existing
+// piece order [E][OT2][KT2] of 8 KB pieces [128 rows][64 B] seen as 4-D
+// {128 K nibbles, 128 rows, KT2, E*OT2 tiles} with strides {64, 8192,
+// KT2 * 8192}: box {128, 128, 1, 2} loads tile ot and ot+1 at K tile c2
+// (piece indices p0+c2 and p0+KT2+c2) with ONE TMA; the two 16 KB expanded
+// matrices land at SMEM +0 / +16384, as the two single-piece map_wblk TMAs do.
+static void
+    map_w2_pair(CUtensorMap *m, void *base, uint64_t ntiles, uint64_t kt2) {
+  cuuint64_t gd[4] = {128, 128, kt2, ntiles};
+  cuuint64_t gs[3] = {64, 8192, kt2 * 8192};
+  cuuint32_t bd[4] = {128, 128, 1, 2}, es[4] = {1, 1, 1, 1};
+  MKS_CU(cuTensorMapEncodeTiled(m,
+                                CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
+                                4,
+                                base,
+                                gd,
+                                gs,
+                                bd,
+                                es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_128B,
+                                CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
+// (SWIGLU_W2_PAIR_BOX2) the same pair box over the 512-B scale chunks
+// [E][OT2][KT2][128][4 B]: {128, 4, KT2, E*OT2}, strides {128, 512,
+// KT2 * 512}, box {128, 4, 1, 2} -> both tiles' chunk c2 at +0 / +512.
+static void
+    map_sf_pair(CUtensorMap *m, void *base, uint64_t ntiles, uint64_t kt2) {
+  cuuint64_t gd[4] = {128, 4, kt2, ntiles};
+  cuuint64_t gs[3] = {128, 512, kt2 * 512};
+  cuuint32_t bd[4] = {128, 4, 1, 2}, es[4] = {1, 1, 1, 1};
+  MKS_CU(cuTensorMapEncodeTiled(m,
+                                CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                4,
                                 base,
                                 gd,
                                 gs,
@@ -622,6 +667,10 @@ static void build_map(Maps &maps,
     map_wblk(&maps.m[i], p, u(2), (uint32_t)u(3), true);
   } else if (kind == "mega_w2" && m.size() == 6) {
     map_mega_w2(&maps.m[i], p, u(2), u(3), u(4), (uint32_t)u(5));
+  } else if (kind == "w2pair" && m.size() == 4) {
+    map_w2_pair(&maps.m[i], p, u(2), u(3));
+  } else if (kind == "w2pairsf" && m.size() == 4) {
+    map_sf_pair(&maps.m[i], p, u(2), u(3));
   } else if (kind == "sf" && m.size() == 4) {
     map_sf(&maps.m[i], p, u(2), (uint32_t)u(3));
   } else if (kind == "act8" && m.size() == 4) {

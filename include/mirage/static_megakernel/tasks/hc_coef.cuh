@@ -66,7 +66,9 @@ namespace static_mk {
 #endif
 #endif
 
-template <int KS, int HC, int H, int NMIX, int ITERS>
+// MIXSTRIDE: mix's row stride in floats: N (the gemm_tile node's row length, 128) normally; 48 with
+// HC_MIX_LOCAL48 on a sharded hc_mix (the compact-48 local slots buffer, hc_mix_tp_gather).
+template <int KS, int HC, int H, int NMIX, int ITERS, int MIXSTRIDE>
 __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
                                              __nv_bfloat16 const *res,
                                              float const *hc_small,
@@ -90,6 +92,8 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
   static_assert(KS * Q <= 256 && NMIX % 4 == 0 && (HC * H) % 2048 == 0,
                 "hc_coef: a thread per (K part, float4 of the mixes)");
   static_assert(32 % Q == 0, "hc_coef: a warp holds whole rows of the mixes");
+  static_assert(MIXSTRIDE % 4 == 0 && MIXSTRIDE >= 2 * NMIX,
+                "hc_coef (HC_MIX_LOCAL48): the mix row stride holds the 2 * NMIX read columns, whole float4s");
   float *mix_s = reinterpret_cast<float *>(scratch); // [8][HC_MIX_STRIDE]
   float *coef_s = mix_s + 8 * HC_MIX_STRIDE;         // [HC_COEF]
   int const lane = threadIdx.x & 31;
@@ -163,7 +167,7 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
   {
     int const pp = threadIdx.x / Q, q = threadIdx.x % Q;
     if (pp < KS && 4 * q < NMIX) {
-      float const *const row = mix + ((size_t)pp * T + t) * 128;
+      float const *const row = mix + ((size_t)pp * T + t) * MIXSTRIDE;
       float const *const m0 = row + 4 * q, *const m1 = row + NMIX + 4 * q;
       float4 v0 = ldf4_poll(m0), v1 = ldf4_poll(m1);
       while (!validf4(v0)) {
@@ -189,7 +193,7 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
   {
     int const pp2 = threadIdx.x / Q, q2 = threadIdx.x % Q;
     if (pp2 < KS) {
-      float const *const r2 = mix + ((size_t)pp2 * T + t) * 128 + 4 * q2;
+      float const *const r2 = mix + ((size_t)pp2 * T + t) * MIXSTRIDE + 4 * q2;
       float4 v = ldf4_poll(r2);
       while (!validf4(v)) {
         v = ldf4_poll(r2);
@@ -256,14 +260,21 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
 // (TP hc_mix shard) gather all KS K parts of token t from the exchange buffer into the local slots buffer.
 // (HC_MIX_COMPACT48, J3) the exchange buffer holds only the 2 * NMIX = 48 columns hc_coef reads (row stride 48
 // floats); the local slots buffer keeps its [MIXN] row stride, so the gather copies the 48 columns into it.
+// (HC_MIX_LOCAL48) the local slots buffer is compact-48 too: layout [KS][T][48], row stride 48 floats, so the
+// gather copies the 48 exchange columns straight into the same 48-float rows (bit-exact; hc_coef_task reads them
+// with MIXSTRIDE = 48).
 template <int KS, int MIXN>
 __device__ __forceinline__ void hc_mix_tp_gather(G const &g, float *mix, size_t exoff, int t) {
   static_assert(GPUS > 1 && MIXN % 4 == 0 && MIXN > 0, "hc_mix_tp_gather: GPUS > 1, whole 16-B vectors");
+  static_assert(!HC_MIX_LOCAL48 || (HC_MIX_COMPACT48 && MIXN == 128),
+                "hc_mix_tp_gather (HC_MIX_LOCAL48): compact-48 local slots need HC_MIX_COMPACT48 and MIXN == 128");
   constexpr int EXCOLS = HC_MIX_COMPACT48 ? 48 : MIXN;
   static_assert(EXCOLS % 4 == 0 && EXCOLS <= MIXN, "hc_mix_tp_gather: whole 16-B exchange vectors");
+  constexpr int LOCALCOLS = HC_MIX_LOCAL48 ? 48 : MIXN;
+  static_assert(LOCALCOLS % 4 == 0 && EXCOLS <= LOCALCOLS, "hc_mix_tp_gather: whole 16-B local vectors");
   constexpr int VECS = EXCOLS / 4;
   constexpr size_t EX_ROW_BYTES = (size_t)EXCOLS * 4;
-  constexpr size_t MIX_ROW_BYTES = (size_t)MIXN * 4;
+  constexpr size_t MIX_ROW_BYTES = (size_t)LOCALCOLS * 4;
   unsigned char const *const ex = g.rv + exoff + rg_set();
   unsigned char *const dst = reinterpret_cast<unsigned char *>(mix);
   int const nall = KS * VECS;
@@ -334,7 +345,8 @@ __device__ __forceinline__ void run_hc_coef(
                                             StaticTask const &tk) {
   constexpr int HC = 4, K = MIX::v[1], NMIXA = HC * HC + 2 * HC;
   // The input is a gemm_tile node's K parts in slots, laid out [split][T][N] (the epilogue's stride is N, the
-  // weight's row count). This reader covers columns [0, 2 * NMIX) of a row: mix + (split * T + t) * 128 + [0, 2*NMIX).
+  // weight's row count; HC_MIX_LOCAL48: [split][T][48], stride 48). This reader covers columns [0, 2 * NMIX) of a
+  // row: mix + (split * T + t) * stride + [0, 2*NMIX), stride = MIXSTRIDE below.
   // A row split (x) is therefore free as long as one task still writes all of those columns -- ROWS = N / x >= 2 *
   // NMIX -- because that task writes its own rows whole, so the 0xFF poll of the 16 B blocks it re-arms still says
   // "the producer is past this". x == 1 is the special case ROWS == N; x = 2 (ROWS 64, twice the CTAs) is a
@@ -346,6 +358,9 @@ __device__ __forceinline__ void run_hc_coef(
   static_assert(SELF::x == T && SELF::buf >= 0 && SELF::counter >= 0,
                 "hc_coef: a task per token, its buffer and counter");
   constexpr int SHARD = param_or<PARAMS, 4, 0>();
+  static_assert(!HC_MIX_LOCAL48 || SHARD == 0 ||
+                    (HC_MIX_COMPACT48 && MIX::v[2] == 128 && 2 * NMIXA <= 48),
+                "hc_coef (HC_MIX_LOCAL48): a sharded hc_mix needs HC_MIX_COMPACT48, N == 128 and 48 read columns");
   float *h_post = nullptr, *h_comb = nullptr; // (slots -1: not exported)
   if constexpr (slot_at<BUF_SLOTS, 3>() >= 0) {
     h_post = buf_at<float>(g, slot_at<BUF_SLOTS, 3>());
@@ -361,7 +376,8 @@ __device__ __forceinline__ void run_hc_coef(
     constexpr size_t EXOFF = exchange_offset[EXSLOT];
     hc_mix_tp_gather<MIX::y, MIX::v[2]>(g, buf_at<float>(g, MIX::buf), EXOFF, tk.x);
   }
-  hc_coef_task<MIX::y, HC, K / HC, HC * HC + 2 * HC, PARAMS::v[3]>(
+  hc_coef_task<MIX::y, HC, K / HC, HC * HC + 2 * HC, PARAMS::v[3],
+               (HC_MIX_LOCAL48 && SHARD != 0) ? 48 : MIX::v[2]>(
       buf_at<float const>(g, MIX::buf),
       buf_at<__nv_bfloat16 const>(g, slot_at<BUF_SLOTS, 2>()),
       buf_at<float const>(g, slot_at<BUF_SLOTS, 0>()),

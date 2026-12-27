@@ -907,12 +907,18 @@ __global__ __launch_bounds__(512) void pv_norm_v2(
 constexpr int MKBF_SLAB = 64, MKBF_NBUF = 2, MKBF_T = 128, MKBF_U = 4;
 constexpr int MKBF_K4B = 32, MKBF_SB = (MKBF_K4B + 1) * 16;      // padded BF16 row bytes 528
 constexpr int MKBF_SMEM = MKBF_NBUF * MKBF_SLAB * MKBF_SB + 1024;
+// DSV41_MARKOV_GRID (default off): hit_blocks > 0 lets a cache hit use only the first hit_blocks
+// blocks of the grid (the remaining blocks exit right after the shared hit flag is published), so
+// the hit path's atomicMax/atomicAdd traffic on the single key/ticket words is halved while a miss
+// keeps the full grid and its streaming bandwidth. Rows are split evenly over the active blocks;
+// all blocks agree on sh_hit (tags are stable during the launch), and the last active block resets
+// key/ticket exactly as before.
 __global__ void __launch_bounds__(MKBF_T) mk_tile_fused_bf16(
     const __nv_bfloat16* __restrict__ A, const float* __restrict__ MW1, const int64_t* __restrict__ idx_ptr,
     const void* __restrict__ lg, float* __restrict__ slog, int64_t* __restrict__ dt,
     float* __restrict__ mv, unsigned long long* __restrict__ key, int* __restrict__ ticket,
     float* __restrict__ cache, int* __restrict__ tags, int nslots,
-    int V, int K, int lg_f32) {
+    int V, int K, int lg_f32, int hit_blocks) {
   extern __shared__ __align__(16) unsigned char smem[];
   __shared__ float sv[4];
   __shared__ int si[4];
@@ -928,10 +934,6 @@ __global__ void __launch_bounds__(MKBF_T) mk_tile_fused_bf16(
     for (int i = tid; i < K4; i += MKBF_T) reinterpret_cast<float4*>(xs)[i] = reinterpret_cast<const float4*>(x)[i];
   }
   __syncthreads();
-  const int per = (V + (int)gridDim.x - 1) / (int)gridDim.x;
-  const int r_lo = min(V, (int)blockIdx.x * per), r_hi = min(V, r_lo + per);
-  const int nslab = (r_hi - r_lo + MKBF_SLAB - 1) / MKBF_SLAB;
-  const unsigned char* sbase = smem;
   // MARKOV_TCACHE: a direct-mapped cache of y = W2 * W1[tok] keyed by the input token.
   // All blocks of a launch see the same tag (the previous launch publishes it only after
   // every block has finished), so they agree on hit/miss; the hit path reads the cached
@@ -943,6 +945,13 @@ __global__ void __launch_bounds__(MKBF_T) mk_tile_fused_bf16(
     sh_hit = (nslots > 0 && cache != nullptr && tags != nullptr && tags[sh_slot] == sh_tok) ? 1 : 0;
   }
   __syncthreads();
+  const int nb_active = (hit_blocks > 0 && sh_hit && hit_blocks < (int)gridDim.x)
+                        ? hit_blocks : (int)gridDim.x;
+  if ((int)blockIdx.x >= nb_active) return;
+  const int per = (V + nb_active - 1) / nb_active;
+  const int r_lo = min(V, (int)blockIdx.x * per), r_hi = min(V, r_lo + per);
+  const int nslab = (r_hi - r_lo + MKBF_SLAB - 1) / MKBF_SLAB;
+  const unsigned char* sbase = smem;
   auto issue = [&](int s) {
     const int buf = s % MKBF_NBUF;
     const int r0 = r_lo + s * MKBF_SLAB, rows = min(MKBF_SLAB, r_hi - r0);
@@ -1060,7 +1069,7 @@ __global__ void __launch_bounds__(MKBF_T) mk_tile_fused_bf16(
   }
   if (tid == 0) {
     __threadfence();
-    slast = atomicAdd(ticket, 1) == (int)gridDim.x - 1;
+    slast = atomicAdd(ticket, 1) == nb_active - 1;
   }
   __syncthreads();
   if (!slast) return;
@@ -1105,7 +1114,18 @@ int mk_tile_fused_bf16_launch(const void* A, const void* MW1, const void* idx, c
   mk_tile_fused_bf16<<<blocks, MKBF_T, (size_t)MKBF_SMEM, (cudaStream_t)stream>>>(
       (const __nv_bfloat16*)A, (const float*)MW1, (const int64_t*)idx, lg, (float*)slog, (int64_t*)dt,
       (float*)mv, (unsigned long long*)key, (int*)ticket, (float*)cache, (int*)tags, nslots,
-      V, K, lg_f32);
+      V, K, lg_f32, 0);
+  return (int)cudaGetLastError();
+}
+
+int mk_tile_fused_bf16_hit_launch(const void* A, const void* MW1, const void* idx, const void* lg,
+                                  void* slog, void* dt, void* mv, void* key, void* ticket,
+                                  void* cache, void* tags, int nslots,
+                                  int V, int K, int blocks, int lg_f32, int hit_blocks, const void* stream) {
+  mk_tile_fused_bf16<<<blocks, MKBF_T, (size_t)MKBF_SMEM, (cudaStream_t)stream>>>(
+      (const __nv_bfloat16*)A, (const float*)MW1, (const int64_t*)idx, lg, (float*)slog, (int64_t*)dt,
+      (float*)mv, (unsigned long long*)key, (int*)ticket, (float*)cache, (int*)tags, nslots,
+      V, K, lg_f32, hit_blocks);
   return (int)cudaGetLastError();
 }
 
@@ -1321,6 +1341,8 @@ def build(verbose=False):
     lib.mk_tile_fused_bf16_init.restype = i
     lib.mk_tile_fused_bf16_launch.argtypes = [v] * 11 + [i] * 5 + [v]
     lib.mk_tile_fused_bf16_launch.restype = i
+    lib.mk_tile_fused_bf16_hit_launch.argtypes = [v] * 11 + [i] * 6 + [v]
+    lib.mk_tile_fused_bf16_hit_launch.restype = i
     if lib.mk_tile_init() != 0:
         raise RuntimeError("preverify_fused: mk_tile_init failed")
     if lib.mk_tile_fused_init() != 0:
@@ -1342,8 +1364,13 @@ class PreVerifyFused:
     rows from four kernels plus the sglang lookups. Otherwise that part is the default path's own statements
     (PreVerify._launch after its Markov loop, copied statement for statement)."""
 
-    def __init__(self, pre, rest_fused=True, markov_kernel=False):
+    def __init__(self, pre, rest_fused=True, markov_kernel=False, pin_dt_out_of_graph=None):
         self.pre = pre
+        if pin_dt_out_of_graph is None:
+            pin_dt_out_of_graph = os.environ.get("DSV41_PIN_DT_OUT_OF_GRAPH", "1") == "1"
+        self.pin_dt_out_of_graph = bool(pin_dt_out_of_graph)
+        self.pin_dt_copy_enqueued = False
+        self.mk_bf_hit_blocks = 0
         self.markov_kernel = int(markov_kernel)
         assert self.markov_kernel in (0, 1, 2, 3), "DSV41_SPEC_MARKOV_KERNEL: 0, 1 or 3 (exact), 2 (fast order)"
         self.rest_fused = bool(rest_fused)
@@ -1405,8 +1432,25 @@ class PreVerifyFused:
                             _exact = torch.equal(_wb.float().view(torch.int32), pre.mw2.view(torch.int32))
                             if _exact:
                                 self.mw2_bf = _wb.contiguous()
-                                self.mk_blocks_bf16 = max(1, min(-(-self.V // 128),
-                                                                 2 * torch.cuda.get_device_properties(dev).multi_processor_count))
+                                _sm = int(torch.cuda.get_device_properties(dev).multi_processor_count)
+                                _v128 = max(1, -(-self.V // 128))
+                                _def_blocks = max(1, min(_v128, 2 * _sm))
+                                self.mk_blocks_bf16 = _def_blocks
+                                # DSV41_MARKOV_GRID (default off): "N" sets the Markov BF16 grid to N
+                                # blocks; "hitN" keeps the default grid for misses and lets a cache hit
+                                # run on only the first N blocks (fewer key/ticket atomics).
+                                _grid_env = os.environ.get("DSV41_MARKOV_GRID", "").strip()
+                                if _grid_env:
+                                    try:
+                                        if _grid_env.startswith("hit"):
+                                            _hb = int(_grid_env[3:].strip() or str(_sm))
+                                            self.mk_bf_hit_blocks = max(1, min(_hb, _def_blocks))
+                                        else:
+                                            _nb = int(_grid_env)
+                                            self.mk_blocks_bf16 = max(1, min(_nb, max(1, min(self.V, 4 * _sm))))
+                                    except ValueError:
+                                        raise ValueError("DSV41_MARKOV_GRID: expected a block count or hit<N> "
+                                                         "(e.g. 148, hit148), got %r" % (_grid_env,))
                                 self.markov_bf16 = True
                                 _slots = int(os.environ.get("DSV41_MARKOV_TCACHE_SLOTS", "1024"))
                                 self.mk_bf_slots = _slots if _slots > 1 and (_slots & (_slots - 1)) == 0 else 0
@@ -1417,6 +1461,13 @@ class PreVerifyFused:
                                 print("[preverify-fused] markov bf16 exact: head stored bf16, grid %d "
                                       "(DSV41_SPEC_MARKOV_BF16=1), token cache slots %d" %
                                       (self.mk_blocks_bf16, self.mk_bf_slots), flush=True)
+                                if self.mk_bf_hit_blocks:
+                                    print("[preverify-fused] markov bf16 hit-grid: %d of %d blocks active on cache hits "
+                                          "(DSV41_MARKOV_GRID=%s)" %
+                                          (self.mk_bf_hit_blocks, self.mk_blocks_bf16, _grid_env), flush=True)
+                                elif _grid_env:
+                                    print("[preverify-fused] markov bf16 grid override: %d blocks (DSV41_MARKOV_GRID=%s)" %
+                                          (self.mk_blocks_bf16, _grid_env), flush=True)
                             else:
                                 print("[preverify-fused] markov bf16 exact: head is not bf16-exact; keeping fp32",
                                       flush=True)
@@ -1525,13 +1576,23 @@ class PreVerifyFused:
         for j in range(n_draft):
             if self.markov_fused:
                 if self.markov_bf16:
-                    _check(lib.mk_tile_fused_bf16_launch(
-                        self._p(self.mw2_bf), self._p(pre.mw1), self._p(idx), self._p(logits[j]),
-                        self._p(pre.slog[j]), self._p(pre.dt[j:j + 1]), ctypes.c_void_p(0),
-                        self._p(self.mkey[j:j + 1]), self._p(self.mticket[j:j + 1]),
-                        self._p(self.mk_bf_cache) if self.mk_bf_slots else ctypes.c_void_p(0),
-                        self._p(self.mk_bf_tags) if self.mk_bf_slots else ctypes.c_void_p(0),
-                        self.mk_bf_slots, V, K, self.mk_blocks_bf16, self.lg_f32, stream), "markov fused bf16")
+                    if self.mk_bf_hit_blocks:
+                        _check(lib.mk_tile_fused_bf16_hit_launch(
+                            self._p(self.mw2_bf), self._p(pre.mw1), self._p(idx), self._p(logits[j]),
+                            self._p(pre.slog[j]), self._p(pre.dt[j:j + 1]), ctypes.c_void_p(0),
+                            self._p(self.mkey[j:j + 1]), self._p(self.mticket[j:j + 1]),
+                            self._p(self.mk_bf_cache) if self.mk_bf_slots else ctypes.c_void_p(0),
+                            self._p(self.mk_bf_tags) if self.mk_bf_slots else ctypes.c_void_p(0),
+                            self.mk_bf_slots, V, K, self.mk_blocks_bf16, self.lg_f32,
+                            self.mk_bf_hit_blocks, stream), "markov fused bf16 hit-grid")
+                    else:
+                        _check(lib.mk_tile_fused_bf16_launch(
+                            self._p(self.mw2_bf), self._p(pre.mw1), self._p(idx), self._p(logits[j]),
+                            self._p(pre.slog[j]), self._p(pre.dt[j:j + 1]), ctypes.c_void_p(0),
+                            self._p(self.mkey[j:j + 1]), self._p(self.mticket[j:j + 1]),
+                            self._p(self.mk_bf_cache) if self.mk_bf_slots else ctypes.c_void_p(0),
+                            self._p(self.mk_bf_tags) if self.mk_bf_slots else ctypes.c_void_p(0),
+                            self.mk_bf_slots, V, K, self.mk_blocks_bf16, self.lg_f32, stream), "markov fused bf16")
                 else:
                     _check(lib.mk_tile_fused_launch(
                         self._p(pre.mw2), self._p(pre.mw1), self._p(idx), self._p(logits[j]), self._p(pre.slog[j]),
@@ -1610,8 +1671,9 @@ class PreVerifyFused:
                     pre.spec_eg.tables[layer].lookup(hashes[:, i].contiguous()).reshape(count, -1))
         pre.prep.pos.copy_(pre.pos_dev)
         pre.prep._launch()
-        if pre.pin_dt is not None:
+        if pre.pin_dt is not None and not self.pin_dt_out_of_graph:
             pre.pin_dt.copy_(pre.dt, non_blocking=True)
+            self.pin_dt_copy_enqueued = True
 
     def _rest_fused(self):
         """DSV41_SPEC_PREVERIFY_FUSED: the rows and hash ids, the lookups into the Engram rows, the six input
@@ -1636,8 +1698,9 @@ class PreVerifyFused:
             self._p(self.aR) if self.aR is not None else ctypes.c_void_p(0), self.N, self.HC, self.count,
             stream), "norm")
         pre.prep.tables.run_dev(pre.pos_dev)
-        if pre.pin_dt is not None:
+        if pre.pin_dt is not None and not self.pin_dt_out_of_graph:
             pre.pin_dt.copy_(pre.dt, non_blocking=True)
+            self.pin_dt_copy_enqueued = True
 
     def _rest_fused_fast(self):
         """DSV41_SPEC_PREVERIFY_FAST: the same values as _rest_fused, with the independent work overlapped.
@@ -1651,7 +1714,7 @@ class PreVerifyFused:
         s1, s2 = self.side1, self.side2
         s3 = self.side3 if self.fast2 else None
         used2 = used3 = False
-        if pre.pin_dt is not None:                     # dt is complete after the Markov chain on cur
+        if pre.pin_dt is not None and not self.pin_dt_out_of_graph:   # dt is complete after the Markov chain on cur
             side = s3 if s3 is not None else s2
             side.wait_stream(cur)
             with torch.cuda.stream(side):
@@ -1660,6 +1723,7 @@ class PreVerifyFused:
                 used3 = True
             else:
                 used2 = True
+            self.pin_dt_copy_enqueued = True
         h = pre.spec_eg.hasher
         _check(lib.pv_rows_hash_launch(
             self._p(pre.anchor), self._p(pre.dt), self._p(pre.prefix), self._p(pre.plen), self._p(h.token_map),
@@ -1729,6 +1793,8 @@ class PreVerifyFused:
                 self._rest_fused()
         else:
             self._rest_torch()
+        if self.pin_dt_out_of_graph and self.pin_dt_copy_enqueued:
+            raise RuntimeError("DSV41_PIN_DT_OUT_OF_GRAPH: the in-graph draft-id copy was queued")
         self.launches += 1
 
 
@@ -1832,6 +1898,7 @@ def _selftest():
     bad += _selftest_markov_exact(lib)
     bad += _selftest_markov_fused(lib)
     bad += _selftest_markov_bf16(lib)
+    bad += _selftest_markov_hitgrid(lib)
     return bad
 
 
@@ -2051,6 +2118,50 @@ def _selftest_hash(lib):
         if not ok:
             print("hash mismatch", trial)
     print("rows/hash: %d of 50 cases differ" % bad)
+    return bad
+
+
+def _selftest_markov_hitgrid(lib):
+    """DSV41_MARKOV_GRID=hitN path: mk_tile_fused_bf16_hit_launch with hit_blocks < grid gives the same
+    slog/dt/key/ticket (and cache/tags) as the default launch on a cache hit and on a miss."""
+    P = lambda t: ctypes.c_void_p(t)
+    torch.manual_seed(23)
+    dev = torch.device("cuda")
+    V, K, M, nslots, blocks = 4096, 256, 128, 64, 32
+    hit_blocks = blocks // 2
+    A = torch.randn(V, K, device=dev).bfloat16().contiguous()
+    MW1 = torch.randn(M, K, device=dev).contiguous()
+    s = torch.cuda.current_stream().cuda_stream
+    bad = 0
+    for trial in range(8):
+        tok = int(torch.randint(0, M, (1,)).item())
+        idx = torch.tensor([tok], dtype=torch.int64, device=dev)
+        lg = (torch.randn(V, device=dev) * 3).bfloat16().contiguous()
+        slot = tok & (nslots - 1)
+        cache0 = torch.randn(nslots, V, device=dev) if trial % 2 else torch.zeros(nslots, V, device=dev)
+        tags0 = torch.full((nslots,), -1, dtype=torch.int32, device=dev)
+        if trial % 2:
+            tags0[slot] = tok
+        res = []
+        for hb in (0, hit_blocks):
+            cache = cache0.clone(); tags = tags0.clone()
+            slog = torch.empty(V, device=dev)
+            dt = torch.zeros(1, dtype=torch.int64, device=dev)
+            key = torch.zeros(1, dtype=torch.uint64, device=dev)
+            ticket = torch.zeros(1, dtype=torch.int32, device=dev)
+            _check(lib.mk_tile_fused_bf16_hit_launch(
+                P(A.data_ptr()), P(MW1.data_ptr()), P(idx.data_ptr()), P(lg.data_ptr()), P(slog.data_ptr()),
+                P(dt.data_ptr()), P(0), P(key.data_ptr()), P(ticket.data_ptr()), P(cache.data_ptr()),
+                P(tags.data_ptr()), nslots, V, K, blocks, 0, hb, P(s)), "mk_bf16 hit-grid", sync=True)
+            res.append((slog, dt, key, ticket, cache, tags))
+        ok = (torch.equal(res[0][0], res[1][0]) and torch.equal(res[0][1], res[1][1])
+              and int(res[0][2]) == 0 and int(res[1][2]) == 0
+              and int(res[0][3]) == 0 and int(res[1][3]) == 0
+              and torch.equal(res[0][4], res[1][4]) and torch.equal(res[0][5], res[1][5]))
+        bad += not ok
+        if not ok:
+            print("markov hit-grid mismatch", trial, "hit" if trial % 2 else "miss")
+    print("markov hit-grid kernel (hit_blocks=%d of %d): %d of 8 cases differ" % (hit_blocks, blocks, bad))
     return bad
 
 

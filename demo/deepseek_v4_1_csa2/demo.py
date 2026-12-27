@@ -293,15 +293,20 @@ def build_graph(mpk: StaticMegakernel, w: dict, variant: str, ratio: int, csrc: 
         mpk.gemm_tile_layer(input=a("x"), weight=a("wproj"), output=wp_part)
         scores = nt((T, w["index_k"].shape[1]), bfloat16, "scores")
         sms = mpk._num_sms()
+        # the mask producer's candidate blocks per token (indexer_topk_layer
+        # top_blocks); the candidate-packed score (IS_CAND_PACK) packs at most
+        # this many 8-position blocks per token and must use the same bound.
+        top_blocks = 2048
         mpk.indexer_score_layer(q=q_idx, weights=wp_part, index_k=a("index_k"), positions=pos, output=scores, ratio=ratio,
                                 candidates=a("candidates") if reindex else None, pages=a("compress_pages"),
-                                chunks=score_chunks(heads, w["index_k"].shape[1], sms))
+                                chunks=score_chunks(heads, w["index_k"].shape[1], sms), top_blocks=top_blocks)
         # (C3) DSV41_IT_CAND=1: Reindex layers pass the same candidate mask
         # indexer_score read to the top-k, which prunes the -inf positions
         # (candidate-pruned bit-exact top-k; flags default off).
         mpk.indexer_topk_layer(scores=scores, positions=pos, output=a("compress_idx"), ratio=ratio,
                                candidates_out=a("candidates") if csrc else None,
-                               candidates=a("candidates") if (reindex and os.environ.get("DSV41_IT_CAND", "1") == "1") else None)
+                               candidates=a("candidates") if (reindex and os.environ.get("DSV41_IT_CAND", "1") == "1") else None,
+                               top_blocks=top_blocks)
     if compressed:
         cx = {"compress_cache": a("compress_cache"), "compress_idx": a("compress_idx"), "compress_pages": a(kv_pages)}
     # DSV41_SA_FLASHMLA=1: stop before sparse_attn. Host runs FlashMLA + mega fused_rope_wo_a
@@ -842,6 +847,13 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
     # (H1, 13-2) DSV41_EG_PLACE=window: L13 reuse (n == m == 60, 148 SMs, T == 6) windowed Engram-kv
     # placement, done after the after-chain is placed (see below); other shapes keep the existing modes.
     eg_window = (eg_mode == "window" and egt and m == n and n == 60 and sms == 148 and T == 6)
+    # (ar.717 sched2; DSV41_EG_L0_FREE=1, default ON; 0 disables) L0 swa+Engram (n == m == 12, T == 6,
+    # 148 SMs, no indexer): use the 32 free high SMs 116..147 (only sum_store) and the early
+    # x_q/wq_a/wkv fronts for the Engram kv chain instead of the round-robin that puts 21
+    # eg_part behind q_norm/kv_post/wq_b and all eg_kv behind wq_b (SMs 93..115).  Schedule
+    # only: same tasks, grids, params, deps and arithmetic.
+    eg_l0_free = (os.environ.get("DSV41_EG_L0_FREE", "1") == "1" and eg_mode == "window"
+                  and egt and m == n and n == 12 and sms == 148 and T == 6 and not rows)
     if eg_mode in ("sparse", "hybrid") and egt and m == n and n >= 32:
         # H100 EG placement: Engram's kv chain reads only graph tensors; run it at
         # the head of the sparse_attn SMs (which poll wq_b), instead of behind the
@@ -861,7 +873,7 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
         if eg_mode == "sparse":
             for i, tk in enumerate(egk):
                 lists[i % n].append(tk)
-    elif not eg_window:
+    elif not eg_window and not eg_l0_free:
         for i, tk in enumerate(egq if eg_wob else egt):
             lists[m + i % (sms - m)].append(tk)
     for i, tk in enumerate(rows):   # (DSV41_EG_ROWS=1) the lookup first on its SMs: it waits for nothing, the act_quant polls
@@ -962,6 +974,16 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
         egk = [tk for tk in egt if names[tk[0]] == "eg_kv"]
         egp = [tk for tk in egt if names[tk[0]] == "eg_part"]
         after_nodes = {idx for idx, _ in after}
+        # (ar.717 sched2; DSV41_EG_WINDOW_HC default ON, 0 disables) DSV41_EG_WINDOW_HC=1: insert eg_part before hc_coef
+        # (SMs 108..113) instead of after it; deliberately NOT before hc_mix, because on
+        # ranks whose hc_mix sits on SMs 80..85 eg_q is behind hc_mix and eg_part before
+        # mix would precede its dependency eg_q (a list cycle).  DSV41_EG_WINDOW_KV=1 (default off):
+        # move the 13 eg_kv sends appended behind wo_a (SMs 60..72) to sparse SMs 13..25,
+        # after sparse_attn and before sum_store (those lists are [SA, sum_store]).
+        eg_hc = os.environ.get("DSV41_EG_WINDOW_HC", "1") == "1"
+        eg_kv_mv = os.environ.get("DSV41_EG_WINDOW_KV", "0") == "1"
+        coef_nodes = {tk[0] for tk in coef}
+        egp_hide = (after_nodes | coef_nodes) if eg_hc else after_nodes
         wob = next((idx for idx, name in names.items() if idx in publishers or name == "wo_b_part"), None)
         ok = (_hp_ok and len(egq) == 6 and len(egp) == 75 and len(egk) == 25 and wob is not None)
         # validate the whole layout before mutating any list, then place all tasks
@@ -969,6 +991,9 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
             ok = all(any(t[0] == wob for t in lists[80 + i]) for i in range(6))
         if ok:
             ok = all(any(t[0] in after_nodes for t in lists[72 + i]) for i in range(75))
+        kvok = ok and (not eg_kv_mv or all(
+            lists[sm] and lists[sm][0][0] == sa and any(t[0] in after_nodes for t in lists[sm])
+            for sm in range(13, 26)))
         if ok:
             for i, tk in enumerate(egq):
                 sm = 80 + i
@@ -976,14 +1001,56 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
                 lists[sm].insert(j, tk)
             for i, tk in enumerate(egp):
                 sm = 72 + i   # 72..146 (75 SMs)
-                j = next(k for k, t in enumerate(lists[sm]) if t[0] in after_nodes)
+                j = next(k for k, t in enumerate(lists[sm]) if t[0] in egp_hide)
                 lists[sm].insert(j, tk)
             for i, tk in enumerate(egk):
-                sm = (48 + i) if i < 12 else (60 + (i - 12))   # 48..59 (12), 60..72 (13)
-                lists[sm].append(tk)
+                if eg_kv_mv and kvok and i >= 12:
+                    sm = 13 + (i - 12)   # 13..25: [SA, eg_kv, sum_store]
+                    j = next(k for k, t in enumerate(lists[sm]) if t[0] in after_nodes)
+                    lists[sm].insert(j, tk)
+                else:
+                    sm = (48 + i) if i < 12 else (60 + (i - 12))   # 48..59 (12), 60..72 (13)
+                    lists[sm].append(tk)
         else:
             # unexpected list shape: leave every task on the old non-sparse round-robin
             for i, tk in enumerate(egt):
+                lists[m + i % (sms - m)].append(tk)
+    if egt and eg_l0_free:
+        # (ar.717 sched2; DSV41_EG_L0_FREE=1, default off) L0 swa+Engram window placement.
+        # Only the SM lists change: the same 106 Engram tasks, grids, deps and arithmetic.
+        # 32 free high SMs 116..147 (only sum_store at this point on all 8 ranks) get:
+        #   eg_q 6 at pos0 on 116..121; eg_part 75 keep 54 on 18..71 (after x_q/wq_a/wkv)
+        #   plus 21 on 116..136; eg_kv 25 on 116..140 (after local eg_part where present),
+        #   all inserted before the SM's first hide/after-chain task (sum_store/hc_mix/coef).
+        # SMs 72..92 lose eg_part and 93..115 lose eg_kv; the sparse SMs 0..11, mix 34..65,
+        # hc_coef 66..71, hc_post 18..41 and sum_store lists otherwise stay unchanged.
+        # Falls back to the old round-robin if the expected L0 layout is not present.
+        egk = [tk for tk in egt if names[tk[0]] == "eg_kv"]
+        egp = [tk for tk in egt if names[tk[0]] == "eg_part"]
+        after_nodes = {idx for idx, _ in after}
+        mix_nodes = {tk[0] for tk in mix}
+        coef_nodes = {tk[0] for tk in coef}
+        ss = next((idx for idx, nm in names.items() if nm == "y_sent"), None)
+        hide = after_nodes | mix_nodes | coef_nodes
+        ok = (len(egq) == 6 and len(egp) == 75 and len(egk) == 25 and ss is not None
+              and _after_counts == [16, 6, 80, 40, 24])
+        if ok:
+            ok = all(len(lists[sm]) == 1 and lists[sm][0][0] == ss for sm in range(116, 148))
+        if ok:
+            ok = all(any(t[0] in hide for t in lists[18 + i]) for i in range(54))
+        if ok:
+            def _ins_before_hide(tk, sm):
+                j = next(k for k, t in enumerate(lists[sm]) if t[0] in hide)
+                lists[sm].insert(j, tk)
+            for i, tk in enumerate(egq):
+                _ins_before_hide(tk, 116 + i)              # 116..121, before sum_store
+            for i, tk in enumerate(egp):
+                sm = (18 + i) if i < 54 else (116 + (i - 54))   # 18..71, 116..136
+                _ins_before_hide(tk, sm)
+            for i, tk in enumerate(egk):
+                _ins_before_hide(tk, 116 + i)              # 116..140
+        else:
+            for i, tk in enumerate(egq if eg_wob else egt):
                 lists[m + i % (sms - m)].append(tk)
     if egt and eg_mode == "hybrid" and m == n and n >= 32:
         egk = [tk for tk in egt if names[tk[0]] == "eg_kv"]
@@ -1112,6 +1179,79 @@ def hand_plan(mpk: StaticMegakernel, heads: int, cap: int, cmp_rows: int, sms: i
                         move = [t for t in before if t[0] not in anc and t[0] != score]
                         cur = keep + [tk] + move + cur[k + 1:]
                     lists[sm] = cur
+    # (ar.717 sched2; DSV41_HC_MIX_RANK_SYMMETRIC=1, default off) Index layers: the 32 hc_mix
+    # shard tasks are placed cyclically on 4 compressed z>0 single-sparse SMs at list pos0,
+    # so after parts_split_over_gpus every rank's 4 tasks land one per SM on the same 4 SMs
+    # (hc_coef polls all 32 exchange parts with ld16_poll; previously rank r's mix sat on
+    # SMs 76+4r..79+4r behind different front chains, e.g. compressor/index_k_post on r4/r7).
+    # SA of a compressed split waits topk, so hc_mix at pos0 does not delay SA.  Run before
+    # the prefix move so the two flags compose; same tasks, grids, params, deps, arithmetic.
+    if (os.environ.get("DSV41_HC_MIX_RANK_SYMMETRIC", "0") == "1" and T == 6 and n == 60
+            and sa is not None and any(nd.name == "indexer_score" for nd in nodes)):
+        _mixset = set(mix)
+        _free4 = [sm for sm in range(n) if len(lists[sm]) == 1 and lists[sm][0][0] == sa
+                  and len(lists[sm][0][1]) > 2 and lists[sm][0][1][2] > 0]
+        if len(_free4) >= 4 and len(mix) == 32:
+            _base = _free4[:4]
+            for lst in lists:
+                if any(t in _mixset for t in lst):
+                    lst[:] = [t for t in lst if t not in _mixset]
+            for i, tk in enumerate(mix):
+                lists[_base[i % 4]].insert(0, tk)
+    # (ar.717 sched2; DSV41_INDEX_PREFIX_MOVE=1|2, default 1; explicit "0" disables) Index full layers: move
+    # the blocked compressor prefix tasks off their front SMs to list pos0 of compressed
+    # z>0 single-sparse SMs (len==1, first sparse_attn, z>0); window z=0 SMs, score/
+    # indexer_q/indexer_topk lists and all C1 ordering stay untouched.  No hoist loop on
+    # the remaining tasks; if fewer free SMs than blocked tasks, the rest stay in place.
+    # Priority: cmp_part, compressor, wk, index_k_post, ckv_post; =2 skips ckv_post.
+    # Same tasks, grids, params, deps and arithmetic; compile_plan still checks deadlock.
+    _pfe = os.environ.get("DSV41_INDEX_PREFIX_MOVE", "1")
+    if _pfe not in ("", "0") and T == 6 and n == 60 and sa is not None:
+        _mode = int(_pfe)
+        _by = {nd.graph_idx: nd for nd in nodes}
+        _prod = {t.guid: nd.graph_idx for nd in nodes for t in nd.outputs}
+        _anc = {}
+        def _ancestors(g):
+            if g not in _anc:
+                a, st = set(), [_prod[t.guid] for t in _by[g].inputs if t.guid in _prod]
+                while st:
+                    q = st.pop()
+                    if q in a or q == g:
+                        continue
+                    a.add(q)
+                    st.extend(_prod[t.guid] for t in _by[q].inputs if t.guid in _prod)
+                _anc[g] = a
+            return _anc[g]
+        _pref_prio = {}
+        for nd in nodes:
+            nm = names.get(nd.graph_idx)
+            if nd.name == "compressor":
+                _pref_prio[nd.graph_idx] = 1
+            elif nd.name == "ckv_post":
+                _pref_prio[nd.graph_idx] = 4
+            elif nd.name == "index_k_post":
+                _pref_prio[nd.graph_idx] = 3
+            elif nd.name == "gemm_tile" and nm in ("cmp_part", "wk_part"):
+                _pref_prio[nd.graph_idx] = 0 if nm == "cmp_part" else 2
+        if _pref_prio and any(nd.name == "indexer_score" for nd in nodes):
+            _blocked = []
+            for sm, lst in enumerate(lists):
+                for j, tk in enumerate(lst):
+                    if tk[0] not in _pref_prio:
+                        continue
+                    if _mode == 2 and _pref_prio[tk[0]] == 4:
+                        continue
+                    a = _ancestors(tk[0])
+                    if any(t[0] != tk[0] and t[0] not in a for t in lst[:j]):
+                        _blocked.append((_pref_prio[tk[0]], tk[0], tk[1], sm, tk))
+            _free = [sm for sm in range(n)
+                     if len(lists[sm]) == 1 and lists[sm][0][0] == sa
+                     and len(lists[sm][0][1]) > 2 and lists[sm][0][1][2] > 0]
+            _blocked.sort(key=lambda x: (x[0], x[1], x[2]))
+            for sm, item in zip(_free, _blocked):
+                _, _, _, src, tk = item
+                lists[src].remove(tk)
+                lists[sm].insert(0, tk)
     # parts_split_over_gpus nodes: each GPU's lists keep only its owned grid-y positions.
     split_nodes = {n.graph_idx for n in nodes if n.info.get("parts_split_over_gpus")}
     lists_gpu = [copy.deepcopy(lists) for _ in range(mpk.num_gpus)]
