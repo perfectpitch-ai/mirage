@@ -1813,3 +1813,6 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 
 ### Round 118: TAIL_PREFETCH off on best — slightly slower, rejected
 - opt783 (opt778 best env + DSV41_TAIL_PREFETCH=0, r416): golden exact 354/md5 3b6bf73e..., acc 269; 978.10 / median 4.546 / steady 4.474 vs opt778-781 979.97 / 4.545 / 4.466 -> prefetch still helps slightly; rejected. Best unchanged: opt778-781 avg 979.97 (peak 980.41), golden exact.
+
+### Round 119: draft fast launch on current best — neutral, rejected
+- current-trace-next patch `01_draft_fast_launch.patch` (DSV41_DRAFT_FAST_LAUNCH=1, Python-only raw draft graph replay launch; fresh trace suggested exposed writer_end->draft_start gap 17.45us): opt785 979.18 / median 4.534 / steady 4.467; opt786 977.27 / 4.550 / 4.477; both golden exact. Two-run avg 978.23 / 4.542 / 4.472 vs opt778-781 979.97 / 4.545 / 4.466 -> neutral; rejected/reverted. Fresh nsys analysis (agents/current-trace-next/NOTES.md) confirms no kernel regression, all 14536 verify boundaries PDL-covered, verify attn ~1975us latency-bound + MoE ~2055us near HBM bound; no clean >=20us patch found.
