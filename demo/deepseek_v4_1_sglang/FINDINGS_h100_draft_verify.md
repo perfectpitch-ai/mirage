@@ -1677,3 +1677,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt727 cached repeat: golden exact; 971.60 / 4.581 / 4.505.
 - Two-run avg 971.28 / median 4.581 / steady 4.506 vs opt710-712 971.03 / 4.581 / 4.507 -> neutral (tie within noise; +0.25 tok/s). Recorded neutral; patch left applied temporarily for follow-up head patches, keep in pending neutral batch.
 - Also opt725 (DSV41_HEAD_REFINE_K=3, cache r402): golden exact, 966.91 / 4.594 / 4.527 -> slower (K=2 best); rejected.
+
+### Round 98: head epilogue publish slower; head no-gather neutral (no confirmed gain) — rejected, head patches reverted
+
+- opt728 (head patch 03 `03_head_epilogue_publish.patch`, DSV41_L39_HEAD_EPI_PUBLISH=1 on top of ring6+tick1, fresh r408): golden exact 354/md5 3b6bf73e..., acc 269; 964.47 tok/s / median 4.610 / steady 4.539 vs ring6 971.28/4.581/4.506 -> ~+30us slower (publish tail placement on GEMM SMs hurts); rejected/reverted.
+- opt729 (head patch 02 `02_head_skip_gather_logits.patch`, DSV41_L39_HEAD_NO_GATHER=1 + ALLOW_DUMP override of its --dump guard, ring6+tick1, fresh r409): golden exact (354/md5/acc269); 971.61 / 4.579 / 4.503.
+- opt730 cached repeat: golden exact; 970.98 / 4.585 / 4.509.
+- Two-run avg 971.30 / median 4.582 / steady 4.506 vs opt710-712 971.03 / 4.581 / 4.5067 -> neutral (logits tensor stale, needs guard bypass); not accepted. All head patches (01/02/03) reverted; remote tree clean at best opt710 env / cache r402.
