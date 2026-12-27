@@ -539,3 +539,236 @@ extern "C" int proj_launch_ws2(const float *q, const uint8_t *w16, const float *
   proj_combine_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, M, S, R);
   return (int)cudaGetLastError();
 }
+
+// ---------------------------------------------------------------------------
+// DSV41_PROJ_FP8_MMA: tensor-core post-verify projection (Hopper mma.sync).
+//
+// Each warp handles one 32-row output-column group (jgroup = blockIdx.x) and one
+// K split (blockIdx.y): two 16-row weight tiles that share one fp32 block scale
+// sp[jgroup][k32] (the checkpoint's 32x32 scale blocks).  One k32 chunk is two
+// m16n8k16 f16 tensor-core MMAs (A = e4m3 weight bytes converted exactly to f16:
+// bytes 0,1 of each 4-byte word for the first MMA, bytes 2,3 for the second;
+// B = up to 6 q tokens padded to the MMA's 8 columns - cols >= M are zero),
+// accumulated in fp32 and scaled by the block scale.  q is carried as a
+// two-term f16 split (hi + lo: ~2^-22 relative error, ~fp32 fidelity) with a
+// fixed 2^-2 exponent pre-scale folded into the weight scale (exact power of
+// two), so no per-token q scales are needed.  Partials have the same
+// [S][M][R] layout and the same proj_combine_kernel as the scalar kernels.
+//
+// Weight layout wm (built by proj_fp8.py when DSV41_PROJ_FP8_MMA=1):
+//   [j16 = R/16][k32 = C/32][lane = 32][16 bytes]
+//   lane l = 4*gid + tig; the 4 words a0,a1,a2,a3 (bytes ascending in k):
+//     a0 = W[16*j16 + gid,     32*k32 + 4*tig + 0..3]
+//     a1 = W[16*j16 + 8 + gid, 32*k32 + 4*tig + 0..3]
+//     a2 = W[16*j16 + gid,     32*k32 + 16 + 4*tig + 0..3]
+//     a3 = W[16*j16 + 8 + gid, 32*k32 + 16 + 4*tig + 0..3]
+// (the mma.sync e4m3 m16n8k32 A-fragment byte order of hop_mx_gemm /
+// gemm_fp8_tile.cuh; each (j16, k32) block is 512 contiguous bytes).
+#define PROJ_MMA_QPRE 0.25f      // q exponent pre-scale 2^-2 (exact; folded into ws as *4)
+#define PROJ_MMA_QPOST 4.0f
+#define PROJ_MMA_QCLAMP 200000.f // |q| * QPRE <= 50000 < 65504 (f16 max)
+
+__device__ __forceinline__ uint4 proj_mma_ldw(const uint8_t *p) {
+  uint4 v;
+  asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+
+// One 32-bit word (4 e4m3 bytes, low byte first) -> its two f16x2 halves: the
+// same conversion mma.sync.m16n8k32.e4m3 emits (F2FP.F16.E4M3.UNPACK_B / .H1).
+__device__ __forceinline__ void proj_mma_cvt_e4m3x4(uint32_t w, uint32_t &lo,
+                                                     uint32_t &hi) {
+  asm("{\n.reg .b16 bl, bh;\nmov.b32 {bl, bh}, %2;\n"
+      "cvt.rn.f16x2.e4m3x2 %0, bl;\ncvt.rn.f16x2.e4m3x2 %1, bh;\n}"
+      : "=r"(lo), "=r"(hi)
+      : "r"(w));
+}
+
+template <bool ACC>
+__device__ __forceinline__ void proj_mma_f16(float (&c)[4], uint32_t const a0,
+                                             uint32_t const a1, uint32_t const a2,
+                                             uint32_t const a3, uint32_t const b0,
+                                             uint32_t const b1) {
+  if (!ACC) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+        : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(0.f));
+  } else {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+  }
+}
+
+__device__ __forceinline__ float proj_mma_qscale(float x) {
+  x = x > PROJ_MMA_QCLAMP ? PROJ_MMA_QCLAMP : x;
+  x = x < -PROJ_MMA_QCLAMP ? -PROJ_MMA_QCLAMP : x;
+  return x * PROJ_MMA_QPRE;
+}
+
+// q value pair (fp32) -> hi/lo f16x2 words (pre-scaled by QPRE, clamped).
+__device__ __forceinline__ void proj_mma_qpair(float a, float b, uint32_t &hi,
+                                               uint32_t &lo) {
+  a = proj_mma_qscale(a);
+  b = proj_mma_qscale(b);
+  __half2 const h = __floats2half2_rn(a, b);
+  float2 const hf = __half22float2(h);
+  __half2 const l = __floats2half2_rn(a - hf.x, b - hf.y);
+  hi = *reinterpret_cast<uint32_t const *>(&h);
+  lo = *reinterpret_cast<uint32_t const *>(&l);
+}
+
+// q fragment for one k32 chunk: q0 = k 4*tig + 0..3, q1 = k 16+4*tig + 0..3 of
+// this lane's token column gid.  B-fragment registers for the two f16 MMAs
+// (first MMA: q bytes 0,1; second MMA: q bytes 2,3), hi and lo terms.
+__device__ __forceinline__ void proj_mma_qfrag(
+    float4 const q0, float4 const q1, uint32_t &bh_lo0, uint32_t &bh_lo1,
+    uint32_t &bh_hi0, uint32_t &bh_hi1, uint32_t &bl_lo0, uint32_t &bl_lo1,
+    uint32_t &bl_hi0, uint32_t &bl_hi1) {
+  proj_mma_qpair(q0.x, q0.y, bh_lo0, bl_lo0); // k 4*tig + {0,1}  -> B reg0, 1st MMA
+  proj_mma_qpair(q1.x, q1.y, bh_lo1, bl_lo1); // k 16+4*tig+{0,1} -> B reg1, 1st MMA
+  proj_mma_qpair(q0.z, q0.w, bh_hi0, bl_hi0); // k 4*tig + {2,3}  -> B reg0, 2nd MMA
+  proj_mma_qpair(q1.z, q1.w, bh_hi1, bl_hi1); // k 16+4*tig+{2,3} -> B reg1, 2nd MMA
+}
+
+// One 16-row weight tile x one k32 chunk: d = W8 * (q_hi + q_lo) over the 32 k
+// (two f16 MMA pairs), then acc += d * ws.  C layout per lane:
+// acc[0]=(r0,c0), acc[1]=(r0,c1), acc[2]=(r1,c0), acc[3]=(r1,c1) with
+// r0 = jbase+gid, r1 = r0+8, c0 = 2*tig, c1 = 2*tig+1 (token columns).
+__device__ __forceinline__ void proj_mma_tile(
+    float (&acc)[4], uint4 const w, float const ws, uint32_t const bh_lo0,
+    uint32_t const bh_lo1, uint32_t const bh_hi0, uint32_t const bh_hi1,
+    uint32_t const bl_lo0, uint32_t const bl_lo1, uint32_t const bl_hi0,
+    uint32_t const bl_hi1) {
+  uint32_t alo[4], ahi[4];
+  proj_mma_cvt_e4m3x4(w.x, alo[0], ahi[0]);
+  proj_mma_cvt_e4m3x4(w.y, alo[1], ahi[1]);
+  proj_mma_cvt_e4m3x4(w.z, alo[2], ahi[2]);
+  proj_mma_cvt_e4m3x4(w.w, alo[3], ahi[3]);
+  float dh[4], dl[4];
+  proj_mma_f16<false>(dh, alo[0], alo[1], alo[2], alo[3], bh_lo0, bh_lo1);
+  proj_mma_f16<true>(dh, ahi[0], ahi[1], ahi[2], ahi[3], bh_hi0, bh_hi1);
+  proj_mma_f16<false>(dl, alo[0], alo[1], alo[2], alo[3], bl_lo0, bl_lo1);
+  proj_mma_f16<true>(dl, ahi[0], ahi[1], ahi[2], ahi[3], bl_hi0, bl_hi1);
+  acc[0] = __fmaf_rn(dh[0] + dl[0], ws, acc[0]);
+  acc[1] = __fmaf_rn(dh[1] + dl[1], ws, acc[1]);
+  acc[2] = __fmaf_rn(dh[2] + dl[2], ws, acc[2]);
+  acc[3] = __fmaf_rn(dh[3] + dl[3], ws, acc[3]);
+}
+
+__device__ __forceinline__ void proj_mma_load(
+    int const kk, uint8_t const *__restrict__ wb0, uint8_t const *__restrict__ wb1,
+    float const *__restrict__ qrow, float const *__restrict__ sprow,
+    int const gid, int const M, int const tig, uint4 &w0, uint4 &w1,
+    float4 &q0, float4 &q1, float &ws) {
+  size_t const off = (size_t)kk * 512u;
+  w0 = proj_mma_ldw(wb0 + off);
+  w1 = proj_mma_ldw(wb1 + off);
+  float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 b = a;
+  if (gid < M) {
+    float const *const p = qrow + (size_t)kk * 32u + 4 * tig;
+    a = *reinterpret_cast<float4 const *>(p);
+    b = *reinterpret_cast<float4 const *>(p + 16);
+  }
+  q0 = a;
+  q1 = b;
+  ws = sprow[kk] * PROJ_MMA_QPOST;
+}
+
+template <int M>
+__global__ void __launch_bounds__(32, 16) proj_mma_kernel(
+    const float *__restrict__ q, const uint8_t *__restrict__ wm,
+    const float *__restrict__ sp, float *__restrict__ partial,
+    int R, int C, int S) {
+  int const lane = (int)threadIdx.x & 31;
+  int const gid = lane >> 2, tig = lane & 3;
+  int const jg = (int)blockIdx.x;
+  int const split = (int)blockIdx.y;
+  int const K32 = C >> 5;
+  int const nkt = K32 / S;                // even, >= 2 (checked by launcher)
+  int const k32_0 = split * nkt;
+  uint8_t const *const wb0 =
+      wm + ((size_t)(2 * jg) * K32 + k32_0) * 512u + (size_t)lane * 16u;
+  uint8_t const *const wb1 = wb0 + (size_t)K32 * 512u;
+  float const *const qrow =
+      (gid < M) ? (q + (size_t)gid * C + (size_t)k32_0 * 32u) : q;
+  float const *const sprow = sp + (size_t)jg * K32 + k32_0;
+  float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+  uint4 w0a, w1a, w0b, w1b;
+  float4 q0a, q1a, q0b, q1b;
+  float wsa, wsb;
+  proj_mma_load(0, wb0, wb1, qrow, sprow, gid, M, tig, w0a, w1a, q0a, q1a, wsa);
+  proj_mma_load(1, wb0, wb1, qrow, sprow, gid, M, tig, w0b, w1b, q0b, q1b, wsb);
+#pragma unroll 1
+  for (int kk = 0; kk < nkt; kk += 2) {
+    {
+      uint32_t bhl0, bhl1, bhh0, bhh1, bll0, bll1, blh0, blh1;
+      proj_mma_qfrag(q0a, q1a, bhl0, bhl1, bhh0, bhh1, bll0, bll1, blh0, blh1);
+      proj_mma_tile(acc0, w0a, wsa, bhl0, bhl1, bhh0, bhh1, bll0, bll1, blh0, blh1);
+      proj_mma_tile(acc1, w1a, wsa, bhl0, bhl1, bhh0, bhh1, bll0, bll1, blh0, blh1);
+    }
+    if (kk + 2 < nkt)
+      proj_mma_load(kk + 2, wb0, wb1, qrow, sprow, gid, M, tig, w0a, w1a, q0a, q1a, wsa);
+    {
+      uint32_t bhl0, bhl1, bhh0, bhh1, bll0, bll1, blh0, blh1;
+      proj_mma_qfrag(q0b, q1b, bhl0, bhl1, bhh0, bhh1, bll0, bll1, blh0, blh1);
+      proj_mma_tile(acc0, w0b, wsb, bhl0, bhl1, bhh0, bhh1, bll0, bll1, blh0, blh1);
+      proj_mma_tile(acc1, w1b, wsb, bhl0, bhl1, bhh0, bhh1, bll0, bll1, blh0, blh1);
+    }
+    if (kk + 3 < nkt)
+      proj_mma_load(kk + 3, wb0, wb1, qrow, sprow, gid, M, tig, w0b, w1b, q0b, q1b, wsb);
+  }
+  int const jbase = jg * 32;
+  int const c0 = 2 * tig, c1 = c0 + 1;
+  if (c0 < M) {
+    float *const row = partial + ((size_t)split * M + c0) * R;
+    row[jbase + gid] = acc0[0];
+    row[jbase + gid + 8] = acc0[2];
+    row[jbase + 16 + gid] = acc1[0];
+    row[jbase + 24 + gid] = acc1[2];
+  }
+  if (c1 < M) {
+    float *const row = partial + ((size_t)split * M + c1) * R;
+    row[jbase + gid] = acc0[1];
+    row[jbase + gid + 8] = acc0[3];
+    row[jbase + 16 + gid] = acc1[1];
+    row[jbase + 24 + gid] = acc1[3];
+  }
+}
+
+// proj_launch_mma: q fp32 [>=M][C]; wm packed weight (layout above); sp
+// [R/32][C/32] fp32; partial [>=S*M][R]; out [>=M][R].  Returns 0 on success,
+// -2 bad shape, -4 ineligible split count.  nt is unused (API parity with the
+// proj_launch family).
+extern "C" int proj_launch_mma(const float *q, const uint8_t *wm, const float *sp,
+                               float *partial, float *out, int M, int S, int R,
+                               int C, int nt, void *stream) {
+  (void)nt;
+  if (M < 1 || M > 6) return -2;
+  if (R <= 0 || (R & 31) != 0 || C <= 0 || (C & 31) != 0) return -2;
+  int const K32 = C >> 5;
+  if (S < 1 || (K32 % S) != 0) return -4;
+  int const nkt = K32 / S;
+  if (nkt < 2 || (nkt & 1) != 0) return -4;
+  cudaStream_t const st = (cudaStream_t)stream;
+  dim3 const grid(R >> 5, S);
+  switch (M) {
+    case 1: proj_mma_kernel<1><<<grid, 32, 0, st>>>(q, wm, sp, partial, R, C, S); break;
+    case 2: proj_mma_kernel<2><<<grid, 32, 0, st>>>(q, wm, sp, partial, R, C, S); break;
+    case 3: proj_mma_kernel<3><<<grid, 32, 0, st>>>(q, wm, sp, partial, R, C, S); break;
+    case 4: proj_mma_kernel<4><<<grid, 32, 0, st>>>(q, wm, sp, partial, R, C, S); break;
+    case 5: proj_mma_kernel<5><<<grid, 32, 0, st>>>(q, wm, sp, partial, R, C, S); break;
+    default: proj_mma_kernel<6><<<grid, 32, 0, st>>>(q, wm, sp, partial, R, C, S); break;
+  }
+  int const total = M * R;
+  proj_combine_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, M, S, R);
+  return (int)cudaGetLastError();
+}

@@ -93,7 +93,7 @@ def load():
     lib = ctypes.CDLL(path)
     lib.proj_launch.restype = ctypes.c_int
     lib.proj_launch.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
-    for _fn in ("proj_launch_ws", "proj_launch_ws64", "proj_launch_ws160"):
+    for _fn in ("proj_launch_ws", "proj_launch_ws64", "proj_launch_ws160", "proj_launch_mma"):
         if hasattr(lib, _fn):
             getattr(lib, _fn).restype = ctypes.c_int
             getattr(lib, _fn).argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
@@ -144,8 +144,21 @@ class ProjFp8:
         # every CB, so CB per-n gating still works with one layout).
         self.ws_tm = os.environ.get("DSV41_PROJ_FP8_TM", "0") == "1"
         self.ws2 = hasattr(self.lib, "proj_launch_ws2")
+        # DSV41_PROJ_FP8_MMA=1: tensor-core (mma.sync.m16n8k16 f16 pair) projection on the
+        # checkpoint's e4m3 weight and per-32x32 fp32 scales.  q stays fp32 in memory and is
+        # carried through a two-term f16 split (hi + lo, ~2^-22 relative) with an exact 2^-2
+        # power-of-two pre-scale; accuracy is fp32-order noise (~1e-6 relative), not bit-exact.
+        # Needs its own packed weight layout (built below) and only touches proj_fp8.so.
+        self.use_mma = (os.environ.get("DSV41_PROJ_FP8_MMA", "0") == "1"
+                        and hasattr(self.lib, "proj_launch_mma"))
         self.R, self.C = R, C
-        if self.ws_tm:
+        self.wm = None
+        if self.use_mma:
+            # mma A-fragment layout [j16=R/16][k32=C/32][lane=32][16 B]: lane = 4*gid + tig,
+            # words a0..a3 = W[16*j16 + {gid, gid+8}, 32*k32 + {0, 16} + 4*tig + 0..3] (see proj_fp8.cu)
+            self.wm = w_u8.detach().to("cpu", non_blocking=False).view(R // 16, 2, 8, C // 32, 2, 4, 4) \
+                .permute(0, 3, 2, 5, 4, 1, 6).contiguous().view(-1).to(dev)
+        elif self.ws_tm:
             self.w16 = w_u8.detach().to("cpu", non_blocking=False).view(R // 128, 128, C // 16, 16) \
                 .permute(0, 2, 1, 3).contiguous().view(-1).to(dev)   # w16TM[((tile*KT+kt)*128+col)*16+k16]
         else:
@@ -163,8 +176,15 @@ class ProjFp8:
         if q.stride(-1) != 1 or q.stride(0) != self.C or partial.stride(-1) != 1 or out.stride(-1) != 1:
             raise ValueError("proj_fp8: bad layout q %s partial %s out %s" %
                              (q.stride(), partial.stride(), out.stride()))
-        use_ws = self.use_ws and (self.ws_ns is None or n in self.ws_ns)
         S = self.splits(n)
+        if self.use_mma:
+            rc = self.lib.proj_launch_mma(q.data_ptr(), self.wm.data_ptr(), self.sp.data_ptr(),
+                                          partial.data_ptr(), out.data_ptr(), n, S, self.R, self.C,
+                                          NT, stream)
+            if rc != 0:
+                raise RuntimeError("proj_fp8 mma launch failed: %d" % rc)
+            return
+        use_ws = self.use_ws and (self.ws_ns is None or n in self.ws_ns)
         _cb_n = (self.ws_cb if (self.ws_cb_ns is None or n in self.ws_cb_ns) else 1)
         use_cb = self.ws2 and (self.ws_tm or _cb_n != 1)
         if use_cb:
@@ -216,16 +236,32 @@ if __name__ == "__main__":
     inputs = [real] + [(torch.randn((6, C), generator=torch.Generator().manual_seed(100 + i)).to(dev) * std *
                         (0.1 if i % 4 == 0 else 3.0 if i % 4 == 1 else 1.0)) for i in range(24)]
     stream = torch.cuda.current_stream(dev).cuda_stream
+    # DSV41_PROJ_FP8_MMA=1: the tensor-core path is ~fp32-accurate, not bit-exact: check a
+    # relative tolerance on n = 1..6 (the default path keeps its bit-exact n = 2..6 gate).
+    mma = os.environ.get("DSV41_PROJ_FP8_MMA", "0") == "1"
+    ns = range(1, 7) if mma else range(2, 7)
     bad = 0
+    worst_rel = worst_mrel = 0.0
     for ii, x in enumerate(inputs):
-        for n in range(2, 7):
+        for n in ns:
             q = x[:n].contiguous()
             out, part = torch.empty((n, R), device=dev), torch.empty((P.splits(n) * n, R), device=dev)
             P.run(q, n, part, out, stream)
             torch.cuda.synchronize()
-            if not torch.equal(out, q @ W.t()):
-                bad += int((out != q @ W.t()).sum().item())
+            ref = q @ W.t()
+            if mma:
+                d = (out - ref).float()
+                rel = (d.norm() / ref.norm().clamp_min(1e-30)).item()
+                mrel = (d.abs().max() / ref.abs().max().clamp_min(1e-30)).item()
+                worst_rel, worst_mrel = max(worst_rel, rel), max(worst_mrel, mrel)
+                if not (rel < 1e-4 and mrel < 5e-4):
+                    bad += 1
+                    print("MMA MISMATCH input %d n=%d rel_l2 %.3e max_rel %.3e" % (ii, n, rel, mrel), flush=True)
+            elif not torch.equal(out, ref):
+                bad += int((out != ref).sum().item())
                 print("MISMATCH input %d n=%d" % (ii, n), flush=True)
-    print("inputs %d n=2..6 TOTAL_BAD %d" % (len(inputs), bad), flush=True)
+    if mma:
+        print("mma worst rel_l2 %.3e max_rel %.3e" % (worst_rel, worst_mrel), flush=True)
+    print("inputs %d n=%s TOTAL_BAD %d" % (len(inputs), "1..6" if mma else "2..6", bad), flush=True)
     print("rc=0" if bad == 0 else "rc=1", flush=True)
     sys.exit(0 if bad == 0 else 1)
