@@ -1773,3 +1773,11 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt761 cached repeat: golden exact; 977.55 / 4.547 / 4.477.
 - opt762 cached repeat: golden exact; 975.17 / 4.562 / 4.489.
 - Three-run avg 976.02 / median 4.555 / steady 4.4847 vs opt754-757 976.01 / 4.557 / 4.483 -> neutral (quant tail cancels startup wait; median -2us within noise); rejected/reverted. Best remains opt754-757 (~976.7 central, peak 977.93).
+
+### Round 112: L0/L13 engram hoist schedule pass ACCEPTED — NEW BEST 977.8 tok/s avg (peak 978.72)
+
+- indexer-latency-next patch `05_l0_engram_hoist.patch` (env DSV41_STATIC_PLAN_L0_HOIST=1, Python planner pass): L0 swa+engram moves 12 delayed wo_a onto 12 [sparse_attn, wo_b, hc_post] slot1 lists; 4 hc_mix onto former wo_a source lists slot1 (wq_a->hc_mix->eg_q); 6 eg_q onto 6 [wq_b64, allreduce_send, wo_b] slot1 lists so hc_coef finishes ~26-27us instead of ~48us. L13 moves 25 allreduce_send off behind sparse_attn to immediately before trailing wo_b (sparse/wq_b64/kv_post SM/slot unchanged). Log confirms `engram hoist: L0 12 wo_a -> sparse lists, 4 hc_mix -> wq_a->eg_q slot1, 6 eg_q -> allreduce lists slot1` and `L13 25 allreduce_send -> before wo_b`; other 38 attn + all MoE/draft/head no-ops.
+- opt763 (opt754 best env + L0_HOIST=1, fresh r416): golden exact 354/md5 3b6bf73e..., acc 269; **978.72 tok/s**, median 4.550ms, steady 4.471ms.
+- opt764 cached repeat: golden exact; 976.51 / 4.559 / 4.481.
+- opt765 cached repeat: golden exact; 978.21 / 4.555 / 4.475.
+- Three-run avg **977.81 tok/s**, median **4.5547**, steady **4.4757** vs opt754-757 4-run avg 976.01 / 4.557 / 4.483 (+1.8 tok/s, -2.3us median, -7.3us steady; all runs > old median 976.65) -> accepted and committed. Launch /home/zhiyuan.xu/h100run/launch_opt763.sh (cache r416). Best: 977.8 tok/s avg (peak 978.7), golden exact.
