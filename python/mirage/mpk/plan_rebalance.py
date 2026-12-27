@@ -761,3 +761,227 @@ def moe_sd_stack(tasks, nodes, lists, num_sms, groups):
     print(f"[plan] moe sd stack: {len(sd_t)} sd tasks -> {len(targets)} sgu/hs_q lists "
           f"({len(sd_t) - len(targets)} doubled)", flush=True)
     return out
+
+# ---------------------------------------------------------------------------
+# (draft-schedule-next) Draft MoE T=5 shared-down (`sd`) stack, env
+# DSV41_STATIC_PLAN_DRAFT_STACK=1.
+#
+# The six-stage DSpark draft chain builds its MoE stages (moe0/moe1/moe2) from
+# the T=5 module copy.  Their graph is a verify MoE layer with T=5 row grids
+# (act_quant x_q / act_hs grids (5,1,1)), E=128 top-3 routing, and the draft
+# head nodes appended to moe2.  Layout before pdl_order_schedules:
+#   sgu   25 gemm_fp8_tile (5,5,1)  [0,5120,640,1]   slot0, list [sgu, swiglu, ...]
+#   sd    40 gemm_fp8_tile (40,1,1) [0,512,5120,1]   slot0, list [sd, swiglu, ...]
+#   hs_q   5 act_quant (5,1,1) [512,320,eps]         slot0, list [act_hs, swiglu, sum_store, ...]
+#   swiglu_moe_experts 132 tasks, one per SM (one_task_per_sm, pos[0] = plan SM)
+# (sd lists: 36 [sd, swiglu] + 4 [sd, swiglu, hc_post] in moe0/moe1; moe2 has
+#  the head_gemm/head_send/head_gather tasks after the swiglu/post entries.)
+#
+# sd waits all 5 hs_q tasks, which wait all 25 sgu tasks and end ~9.8 us; the 40
+# sd tasks finish ~12.3 us and gate their swiglu, while the 25 sgu SMs start
+# ~5.8 us, the 5 hs_q SMs ~9.8 us and the topk/act_x/router lists at the route
+# gate ~3.8 us.  The 132-CTA ticket-based swiglu stage is near HBM roofline, so
+# this pass stacks every sd task off its slot-0 SM onto an SM already delayed
+# by the shared-expert chain (sgu or hs_q list), inserting it just before that
+# list's swiglu task (ordered by pos):
+#   [sd, swiglu, ...]          -> [swiglu, ...]                        (40 freed SMs)
+#   [sgu, swiglu, ...]         -> [sgu, sd, swiglu, ...]               (25 SMs)
+#   [hs_q, swiglu, sum, ...]   -> [hs_q, sd, swiglu, sum, ...]         (5 SMs)
+# 40 sd tasks over 30 target lists (25 sgu + 5 hs_q): round-robin over sorted
+# sgu plan SM indices then sorted hs_q plan SM indices (10 sgu lists get a
+# second sd).
+#
+# Placement/order only: same tasks, same SM sets, same arithmetic/counters,
+# same kernel bytes.  Guards preserve:
+#   * PDL dispatch order: the first-node rank class of every SM list is
+#     unchanged (sd/sgu/swiglu rank 0 -> swiglu/sgu rank 0; hs_q act_quant
+#     len(params)!=1 rank 1), so pdl_order_schedules produces the identical
+#     list permutation and swiglu pos[0]=new_sm updates;
+#   * one_task_per_sm: every swiglu task stays in its own plan SM list with
+#     pos[0] == sm;
+#   * concurrent groups stay on distinct SMs; exact task multiset; max list
+#     length stays far below MAX_TASKS_PER_SM (<= 8);
+#   * _task_deadlock_free passes; any structural guard failure prints a skip
+#     line and returns the original lists.  Attention/head layers (no
+#     swiglu_moe_experts) and verify T=6 MoE layers (hs_q grid (6,1,1), count
+#     6, handled by moe_sd_stack) are silent no-ops.
+#
+# Caveat (the same trade moe_sd_stack tested on verify layers, opt747-749
+# +3.14 tok/s / 40 layers): the moved sd tasks leave slot 0, so their
+# gemm_fp8_tile PDL weight prefill (pdl_prewait_safe) no longer runs during the
+# previous draft stage's tail; the 10 doubled sgu lists also pay a second sd
+# serial time.  Honest model range for the three draft MoE stages:
+# -0.7..-1.1 us per stage in the capacity model, of which the verify layer
+# realization (~30 %) suggests ~-0.2..-0.4 us per stage (~-0.6..-1.2 us/block).
+# ---------------------------------------------------------------------------
+DRAFT_STACK_ENV = "DSV41_STATIC_PLAN_DRAFT_STACK"
+
+
+def draft_moe_sd_stack(tasks, nodes, lists, num_sms, groups):
+    """(DSV41_STATIC_PLAN_DRAFT_STACK=1) Draft T=5 MoE sd-stack pass; see above."""
+    sw_nodes = [n for n in nodes if getattr(n, "name", "") == "swiglu_moe_experts"]
+    if not sw_nodes:
+        return lists          # attention / head layer: silent no-op
+
+    def grid(n):
+        try:
+            return tuple(int(x) for x in (n.grid or []))
+        except (TypeError, ValueError):
+            return ()
+
+    def par(n, k=8):
+        try:
+            return [int(x) for x in (n.params or [])[:k]]
+        except (TypeError, ValueError):
+            return []
+
+    def pick(name, g, pfx, plen=None):
+        out = [n for n in nodes if getattr(n, "name", "") == name and grid(n) == g]
+        out = [n for n in out if (plen is None or len(getattr(n, "params", None) or []) == plen)
+               and par(n, len(pfx)) == pfx]
+        return out
+
+    sgu_nodes = pick("gemm_fp8_tile", (5, 5, 1), [0, 5120, 640, 1])
+    sd_nodes = pick("gemm_fp8_tile", (40, 1, 1), [0, 512, 5120, 1])
+    hsq_nodes = pick("act_quant", (5, 1, 1), [512, 320], plen=3)
+    if len(sgu_nodes) != 1 or len(sd_nodes) != 1 or len(hsq_nodes) != 1:
+        # verify T=6 MoE (hs_q grid (6,1,1), count 6) or another MoE shape:
+        # not this pass (moe_sd_stack handles the verify shape); silent no-op.
+        return lists
+    if len(sw_nodes) != 1 or grid(sw_nodes[0]) != (num_sms, 1, 1):
+        print("[plan] draft moe sd stack skipped (unexpected MoE graph shape)", flush=True)
+        return lists
+    sw_n, sgu_n, sd_n, hsq_n = sw_nodes[0], sgu_nodes[0], sd_nodes[0], hsq_nodes[0]
+
+    def tids_of(n):
+        return [t.id for t in tasks if t.node == n.graph_idx]
+
+    sd_t, sgu_t, hsq_t, sw_t = (tids_of(sd_n), tids_of(sgu_n), tids_of(hsq_n), tids_of(sw_n))
+    if len(sd_t) != 40 or len(sgu_t) != 25 or len(hsq_t) != 5 or len(sw_t) != num_sms:
+        print("[plan] draft moe sd stack skipped (unexpected task counts)", flush=True)
+        return lists
+
+    sm_of, slot_of = {}, {}
+    for sm, q in enumerate(lists):
+        for k, t in enumerate(q):
+            if t in sm_of:
+                print("[plan] draft moe sd stack skipped (task listed twice)", flush=True)
+                return lists
+            sm_of[t] = sm
+            slot_of[t] = k
+    if len(sm_of) != len(tasks):
+        print("[plan] draft moe sd stack skipped (task missing from lists)", flush=True)
+        return lists
+    sw_set = set(sw_t)
+    for t in sw_t:
+        sm = sm_of[t]
+        if tasks[t].pos[0] != sm or sum(1 for x in lists[sm] if x in sw_set) != 1:
+            print("[plan] draft moe sd stack skipped (swiglu one_task_per_sm layout)", flush=True)
+            return lists
+
+    def first_sms(tids, node):
+        sms = []
+        for t in tids:
+            sm = sm_of[t]
+            if slot_of[t] != 0 or tasks[lists[sm][0]].node != node.graph_idx:
+                return None
+            sms.append(sm)
+        return sms if len(set(sms)) == len(tids) else None
+
+    sd_sms, sgu_sms, hsq_sms = first_sms(sd_t, sd_n), first_sms(sgu_t, sgu_n), first_sms(hsq_t, hsq_n)
+    if sd_sms is None or sgu_sms is None or hsq_sms is None:
+        print("[plan] draft moe sd stack skipped (expected slot-0 sgu/sd/hs_q lists)", flush=True)
+        return lists
+    sd_set = set(sd_t)
+    for t in sd_t:
+        q = lists[sm_of[t]]
+        if len(q) < 2 or q[0] != t or tasks[q[1]].node != sw_n.graph_idx:
+            print("[plan] draft moe sd stack skipped (sd list is not [sd, swiglu, ...])", flush=True)
+            return lists
+    targets = sorted(sgu_sms) + sorted(hsq_sms)
+    if len(set(targets)) != 30 or (set(targets) & set(sd_sms)):
+        print("[plan] draft moe sd stack skipped (unexpected target SM sets)", flush=True)
+        return lists
+    for sm in targets:
+        q = lists[sm]
+        if (len(q) < 2 or sum(1 for x in q if x in sw_set) != 1
+                or any(x in sd_set for x in q) or tasks[q[1]].node != sw_n.graph_idx):
+            print("[plan] draft moe sd stack skipped (target list layout)", flush=True)
+            return lists
+
+    # keep every runtime concurrent group on distinct SMs
+    grp_of = collections.defaultdict(set)
+    for gi, g in enumerate(groups):
+        for t in g:
+            grp_of[t].add(gi)
+    used_groups = {}
+    for sm, q in enumerate(lists):
+        s = set()
+        for t in q:
+            s |= grp_of.get(t, set())
+        used_groups[sm] = s
+    assign = collections.defaultdict(list)
+    for k, t in enumerate(sorted(sd_t, key=lambda i: (tuple(tasks[i].pos), i))):
+        sm = targets[k % len(targets)]
+        gt = grp_of.get(t, set())
+        if gt & used_groups[sm]:
+            print("[plan] draft moe sd stack skipped (concurrent group would share an SM)", flush=True)
+            return lists
+        used_groups[sm] |= gt
+        assign[sm].append(t)
+
+    out = [[t for t in q if t not in sd_set] for q in lists]
+    for sm, ts in assign.items():
+        q = out[sm]
+        idx = next(i for i, t in enumerate(q) if t in sw_set)
+        q[idx:idx] = sorted(ts, key=lambda i: (tuple(tasks[i].pos), i))
+
+    cnt = collections.Counter(t for q in out for t in q)
+    if any(cnt[i] != 1 for i in range(len(tasks))):
+        print("[plan] draft moe sd stack skipped (task multiset changed)", flush=True)
+        return lists
+    out_sm = {}
+    for sm, q in enumerate(out):
+        for t in q:
+            if t in out_sm:
+                print("[plan] draft moe sd stack skipped (task listed twice after move)", flush=True)
+                return lists
+            out_sm[t] = sm
+            if t in sw_set and tasks[t].pos[0] != sm:
+                print("[plan] draft moe sd stack skipped (swiglu SM invariant)", flush=True)
+                return lists
+    for g in groups:
+        gs = [t for t in g if t in out_sm]
+        if len({out_sm[t] for t in gs}) != len(gs):
+            print("[plan] draft moe sd stack skipped (concurrent group would share an SM)", flush=True)
+            return lists
+
+    # PDL dispatch order depends only on the first node of each SM list; keep
+    # every list's first-node rank class identical so pdl_order_schedules
+    # produces the exact same permutation (and swiglu pos[0] updates).
+    by_idx = {n.graph_idx: n for n in nodes}
+
+    def first_rank_class(tid):
+        n = by_idx[tasks[tid].node]
+        nm = getattr(n, "name", "")
+        p = par(n, 8)
+        g = grid(n)
+        if nm == "q_norm":
+            return 1
+        if nm == "act_quant" and len(getattr(n, "params", None) or []) != 1:
+            return 1
+        if nm == "gemm_tile" and len(p) == 4 and p[0] == 0 and p[3] == 0 and g[:1] == (1,) and p[1] == 20480:
+            return 1
+        return 0
+
+    before = [first_rank_class(q[0]) if q else 9 for q in lists]
+    after = [first_rank_class(q[0]) if q else 9 for q in out]
+    if before != after:
+        print("[plan] draft moe sd stack skipped (PDL first-task order would change)", flush=True)
+        return lists
+    if not _task_deadlock_free(tasks, out, groups):
+        print("[plan] draft moe sd stack skipped (deadlock check)", flush=True)
+        return lists
+    print(f"[plan] draft moe sd stack: {len(sd_t)} sd tasks -> {len(targets)} sgu/act_hs lists "
+          f"({len(sd_t) - len(targets)} doubled)", flush=True)
+    return out
