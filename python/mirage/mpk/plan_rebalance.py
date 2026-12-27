@@ -985,3 +985,372 @@ def draft_moe_sd_stack(tasks, nodes, lists, num_sms, groups):
     print(f"[plan] draft moe sd stack: {len(sd_t)} sd tasks -> {len(targets)} sgu/act_hs lists "
           f"({len(sd_t) - len(targets)} doubled)", flush=True)
     return out
+
+
+# ---------------------------------------------------------------------------
+# (indexer-latency-next, round 7) L0 engram conservative hoist + L13
+# allreduce_send relocation, env DSV41_STATIC_PLAN_L0_HOIST=1.
+#
+# L0 (engram+swa, 17 nodes / 454 tasks; exact opt754 schedule):
+#   timing444 must be aligned with pdl_order_schedules for L0: the six
+#   rank-1 q_norm-first lists move from pre indices 80..85 to post blockIdx
+#   126..131.  The 8 GPU schedules have slightly different hc_mix/hc_post
+#   embeddings (GPU0-2: hc_mix on 4 [wq_a,eg_q,hc_mix,sum_store]; GPU3:
+#   2 wq_a + 2 wkv; GPU4-6: 4 wkv; GPU7: 2 wkv + 2 q_norm; GPU7 hc_coef
+#   lists are 3-entry [q_norm/kv_post,eg_q,hc_coef] without trailing
+#   hc_post).  The pass matches all of these structurally.  After
+#   alignment the critical tail is:
+#     hc_mix (4 tasks, graph inputs, no deps) sits at slot 2 on
+#       [wq_a/wkv/q_norm, eg_q, hc_mix, sum_store] (SM 50..53 on GPU0),
+#       starts after eg_q and ends 37.3-37.6;
+#     hc_coef (6 tasks) waits all hc_mix (its only input), sits at slot 2
+#       behind eg_q on [q_norm/kv_post, eg_q, hc_coef(, hc_post)], and runs
+#       32.4-33.9 -> 48.0-48.4 (own ~10.4-10.8 us after hc_mix ready);
+#     hc_post_combine waits all 6 hc_coef and its sum_store deps and ends
+#       54.7-54.9 (max task end of the layer).
+#   Also 12 wo_a tasks on [wq_a, eg_q, wo_a, sum_store] (SM 36..47) are
+#   serialization-delayed 7.0-9.2 us behind eg_q (wo_a dep sparse ready
+#   24.4, prev eg_q end 31.4-33.6, wo_a end 35.4-37.6 vs 31.8-33.2 on the
+#   other 20); their max gates actq1024 (ends 38.6-38.8) -> wo_b (also
+#   behind allreduce_send up to 34.9) -> sum_store (42.1-42.9) -> hc_post.
+#
+#   Conservative moves (no task on the sparse/wq_b64/kv_post readiness
+#   chain is displaced):
+#   (a) Move the 12 delayed wo_a tasks from [wq_a,eg_q,wo_a,sum_store] to
+#       slot 1 of the 12 [sparse_attn, wo_b, hc_post_combine] lists:
+#         [sparse, wo_b, hc_post] -> [sparse, wo_a, wo_b, hc_post]
+#       (sources become [wq_a,eg_q,sum_store]).  sparse_attn itself keeps
+#       its slot/SM; wo_a depends all 12 sparse tasks (dep ready 24.4),
+#       runs after sparse (~24.4 + 7.4-8.8 -> 31.8-33.2); wo_b waits
+#       actq1024 (new ~34-35) which is later than local wo_a, so wo_b is
+#       unchanged/earlier; hc_post waits sum_store/hc_coef.
+#   (b) Move the 4 hc_mix tasks from [wq_a,eg_q,hc_mix,sum_store] to slot 1
+#       of four of the (a) source lists (SM 36..39), after wq_a and before
+#       eg_q:
+#         [wq_a, eg_q, sum_store] -> [wq_a, hc_mix, eg_q, sum_store]
+#       wq_a ends ~11.6; hc_mix (no deps) runs ~11.6 -> ~15.8; eg_q waits
+#       actq6144 (ready 22.7-22.9), so eg_q start/end is unchanged (15.8 <
+#       22.8); hc_mix ready ~15.8-16.2 instead of ~37.6.
+#   (c) Move the 6 eg_q tasks that sit at slot 1 on the hc_coef lists
+#       [q_norm/kv_post, eg_q, hc_coef, hc_post] to slot 1 of six
+#       [wq_b64, allreduce_send, wo_b] lists (SM 93..98):
+#         [wq_b64, allreduce_send, wo_b]
+#              -> [wq_b64, eg_q, allreduce_send, wo_b]
+#       (sources become [q_norm/kv_post, hc_coef, hc_post]).  eg_q is
+#       inserted AFTER wq_b64 (not into the sparse/wq_b64/kv_post chain;
+#       wq_b64 keeps slot 0 and its PDL prefetch); eg_q waits actq6144
+#       (22.8) and ends ~33.1-34.2 (same as the other eg_q tasks), so the
+#       max eg_q and allreduce_send (which waits all 75 eg_q; end 32.4-
+#       34.9) are unchanged; pushed allreduce_send/wo_b do not delay wo_b
+#       because wo_b waits actq1024 and local prev allreduce <=34.9.
+#       This frees hc_coef to start after q_norm/kv_post (15.0-15.4),
+#       wait hc_mix (ready ~15.8-16.2), and finish at ~26.2-27.0 instead
+#       of 48.0-48.4.
+#   Result (conservative model): hc_coef max ~27; wo_a max ~33; actq1024
+#   ~34.5-35; wo_b ~37.8; sum_store max ~39.0-39.2; hc_post = max(sum,
+#   hc_coef) + ~6.4 = ~45.4-45.6 vs baseline 54.7-54.9 -> ~-9.4 us on L0
+#   (range -8.5..-9.5 us, single layer).  We do NOT move hc_mix ahead of
+#   wq_b64 on the sparse chain (rejected aggressive variant).
+#
+# L13 (engram+reuse, 16 nodes / 496 tasks; identity PDL alignment):
+#   25 allreduce_send tasks sit at slot 2 on
+#     [eg_q, sparse_attn, allreduce_send, sum_store] (19),
+#     [actq6144, sparse_attn, allreduce_send, wo_b] (5),
+#     [actq6144, sparse_attn, allreduce_send, sum_store] (1).
+#   They wait all 75 eg_q (dep ready 26.7) but are serialized behind the
+#   local sparse_attn (ends 28.8-30.5), ending 30.7-32.4.  Move all 25 to
+#   slot before wo_b on 25 of the lists whose last task is wo_b and whose
+#   predecessor before wo_b is an early eg_q/hc_mix/wq_b64/actq/kv_post
+#   (shapes [wq_a,wq_b64,eg_q,wo_b] 7, [wq_a,wq_b64,hc_mix,wo_b] 4,
+#   [wkv,wq_b64,wo_b] 9, [actq,kv_post,eg_q,wo_b] 6,
+#   [actq,wq_b64,eg_q,wo_b] 4, [actq,q_norm,eg_q,wo_b] 2,
+#   [q_norm,wq_b64,eg_q,wo_b] 2; 34 available):
+#     [..., wo_b] -> [..., allreduce_send, wo_b]
+#   allreduce_send now waits all eg_q (26.7) and runs ~1.4-1.9 us ->
+#   ends ~28.1-28.6 (vs 30.7-32.4).  It is NOT on L13's exposed tail
+#   (hc_post 50.4, sum 43.7, wo_b 42.7, hc_coef 35.5); its output feeds the
+#   next MoE engram gate, so the modeled gain is cross-layer overlap only
+#   (0..-3.8 us on one layer).  Sources lose allreduce_send; sparse_attn,
+#   wq_b64 and kv_post slots/SMs are unchanged; target wo_b is pushed one
+#   slot but waits all wo_a (ready 37.2) > new allreduce end (~28.6), so
+#   wo_b/sum_store are unchanged.  No sparse/wq_b64/kv_post displacement.
+#
+# Placement/order only: same tasks/arithmetic/counters, no kernel edits.
+# Guards: exact node/task/pattern counts; source/target list shapes;
+# moved task counts and node identity; new target SMs distinct and not
+# already holding a task of that node; first-node name and PDL rank of
+# every list unchanged (so pdl_order_schedules produces the identical
+# permutation/blockIdx assignment, including L0's non-identity order);
+# concurrent groups remain on distinct SMs; exact task multiset; max list
+# length stays <= 5 (L0) / 5 (L13); _task_deadlock_free passes.  All
+# other layers are silent no-ops.
+# ---------------------------------------------------------------------------
+L0_HOIST_ENV = "DSV41_STATIC_PLAN_L0_HOIST"
+
+
+def engram_hoist(tasks, nodes, lists, num_sms, groups):
+    """(DSV41_STATIC_PLAN_L0_HOIST=1) See the block comment above."""
+    def grid(n):
+        try:
+            return tuple(int(x) for x in (n.grid or []))
+        except (TypeError, ValueError):
+            return ()
+
+    def par(n, k=12):
+        try:
+            return [int(x) for x in (n.params or [])[:k]]
+        except (TypeError, ValueError):
+            return []
+
+    by_idx = {n.graph_idx: n for n in nodes}
+
+    def find(name, g=None, pfx=None, plen=None):
+        out = []
+        for n in nodes:
+            if getattr(n, "name", "") != name:
+                continue
+            if g is not None and grid(n) != g:
+                continue
+            if plen is not None and len(getattr(n, "params", None) or []) != plen:
+                continue
+            if pfx is not None and par(n, len(pfx)) != pfx:
+                continue
+            out.append(n)
+        return out
+
+    def tids_of(n):
+        return [t.id for t in tasks if t.node == n.graph_idx]
+
+    def skip(msg):
+        print(f"[plan] engram hoist skipped ({msg})", flush=True)
+        return lists
+
+    # ---------------- L0 engram+swa ----------------
+    if len(nodes) == 17 and len(tasks) == 454:
+        req = {
+            "wq_a": find("gemm_fp8_tile", (10, 4, 1), [0, 5120, 1280, 1], 4),
+            "wq_b64": find("gemm_fp8_tile", (64, 1, 1), [0, 1280, 4096, 1, 1], 5),
+            "wkv": find("gemm_fp8_tile", (8, 2, 1), [0, 5120, 512, 1], 4),
+            "wo_a": find("gemm_fp8_tile", (16, 2, 1), [0, 4096, 1024, 1], 4),
+            "wo_b": find("gemm_fp8_tile", (40, 2, 1), [0, 1024, 5120, 1], 4),
+            "eg_q": find("gemm_fp8_tile", (25, 3, 1), [0, 6144, 3200, 1], 4),
+            "q_norm": find("q_norm", (6, 1, 1)),
+            "kv_post": find("kv_post", (6, 1, 1)),
+            "sparse": find("sparse_attn", (6, 2, 1)),
+            "hc_mix": [n for n in find("gemm_tile", (1, 32, 1), None, 10)
+                       if par(n, 2) == [0, 20480]],
+            "sum_store": find("sum_store", (40, 1, 1)),
+            "hc_coef": find("hc_coef", (6, 1, 1)),
+            "hc_post": find("hc_post_combine", (4, 6, 1)),
+            "allreduce": find("allreduce_send", (25, 1, 1)),
+            "actq": find("act_quant", (6, 2, 1), [5120], 1),
+            "actq1024": find("act_quant", (6, 1, 1), [1024], 1),
+            "actq6144": find("act_quant", (6, 1, 1), [6144], 1),
+        }
+        if any(len(v) != 1 for v in req.values()):
+            return skip("unexpected L0 graph nodes")
+        N = {k: v[0].graph_idx for k, v in req.items()}
+        if N["actq"] == N["actq1024"] or N["actq"] == N["actq6144"]:
+            return skip("act_quant node identity")
+
+        def sig(q):
+            return [tasks[t].node for t in q]
+
+        wo_src, sparse_tgt, mix_src, qn_coef, kv_coef, ar_tgt = [], [], [], [], [], []
+        for sm, q in enumerate(lists):
+            s = sig(q)
+            if len(q) == 4 and s == [N["wq_a"], N["eg_q"], N["wo_a"], N["sum_store"]]:
+                wo_src.append(sm)
+            elif len(q) == 3 and s == [N["sparse"], N["wo_b"], N["hc_post"]]:
+                sparse_tgt.append(sm)
+            elif (len(q) == 4 and s[1] == N["eg_q"] and s[2] == N["hc_mix"]
+                  and s[3] == N["sum_store"]
+                  and s[0] in (N["wq_a"], N["wkv"], N["q_norm"], N["kv_post"])):
+                mix_src.append(sm)
+            elif (len(q) in (3, 4) and s[0] == N["q_norm"] and s[1] == N["eg_q"]
+                  and s[2] == N["hc_coef"]
+                  and (len(q) == 3 or s[3] == N["hc_post"])):
+                qn_coef.append(sm)
+            elif (len(q) in (3, 4) and s[0] == N["kv_post"] and s[1] == N["eg_q"]
+                  and s[2] == N["hc_coef"]
+                  and (len(q) == 3 or s[3] == N["hc_post"])):
+                kv_coef.append(sm)
+            elif len(q) == 3 and s == [N["wq_b64"], N["allreduce"], N["wo_b"]]:
+                ar_tgt.append(sm)
+        if (len(wo_src) != 12 or len(sparse_tgt) != 12 or len(mix_src) != 4
+                or len(qn_coef) != 4 or len(kv_coef) != 2 or len(ar_tgt) < 6):
+            return skip("unexpected L0 list patterns")
+        egq_src = qn_coef + kv_coef
+
+        wo_moved = [lists[sm][2] for sm in wo_src]
+        mix_moved = [lists[sm][2] for sm in mix_src]
+        egq_moved = [lists[sm][1] for sm in egq_src]
+        if (len(set(wo_moved)) != 12 or len(set(mix_moved)) != 4
+                or len(set(egq_moved)) != 6):
+            return skip("L0 moved task duplicates")
+        if any(tasks[t].node != N["wo_a"] for t in wo_moved) \
+                or any(tasks[t].node != N["hc_mix"] for t in mix_moved) \
+                or any(tasks[t].node != N["eg_q"] for t in egq_moved):
+            return skip("L0 moved task node mismatch")
+        if len(set(sparse_tgt)) != 12 or len(set(wo_src)) != 12:
+            return skip("L0 target duplicates")
+        mix_targets = sorted(wo_src)[:4]
+        ar_targets = sorted(ar_tgt)[:6]
+        if set(mix_targets) & set(sparse_tgt) or set(ar_targets) & set(sparse_tgt):
+            return skip("L0 target overlap")
+        # mix_targets are four of the wo_a source lists (their wo_a is being
+        # moved out); they must not hold any other moved task.  ar_targets
+        # must not hold any moved task at all.
+        mix_set, egq_set = set(mix_moved), set(egq_moved)
+        if any(t in mix_set or t in egq_set for sm in mix_targets for t in lists[sm]):
+            return skip("L0 mix target already holds a moved task")
+        if any(t in set(wo_moved + mix_moved + egq_moved) for sm in ar_targets for t in lists[sm]):
+            return skip("L0 allreduce target already holds a moved task")
+
+        # moved tasks -> distinct targets; no unrelated task is moved
+        out = [[t for t in q if t not in set(wo_moved + mix_moved + egq_moved)]
+               for q in lists]
+        wo_assign = sorted(wo_moved, key=lambda i: (tuple(tasks[i].pos), i))
+        for t, sm in zip(wo_assign, sorted(sparse_tgt)):
+            out[sm][1:1] = [t]                      # after sparse, before wo_b
+        mix_assign = sorted(mix_moved, key=lambda i: (tuple(tasks[i].pos), i))
+        for t, sm in zip(mix_assign, mix_targets):
+            out[sm][1:1] = [t]                      # after wq_a, before eg_q
+        egq_assign = sorted(egq_moved, key=lambda i: (tuple(tasks[i].pos), i))
+        for t, sm in zip(egq_assign, ar_targets):
+            out[sm][1:1] = [t]                      # after wq_b64, before allreduce
+
+        # first-node class must be unchanged on every list (L0 PDL order is
+        # non-identity, so this is essential)
+        fb = [by_idx[tasks[q[0]].node].name if q else None for q in lists]
+        fa = [by_idx[tasks[q[0]].node].name if q else None for q in out]
+        if fb != fa:
+            return skip("L0 PDL first-node class changed")
+
+    # ---------------- L13 engram+reuse ----------------
+    elif len(nodes) == 16 and len(tasks) == 496:
+        req = {
+            "wq_a": find("gemm_fp8_tile", (10, 4, 1), [0, 5120, 1280, 1], 4),
+            "wq_b64": find("gemm_fp8_tile", (64, 1, 1), [0, 1280, 4096, 1, 1], 5),
+            "wkv": find("gemm_fp8_tile", (8, 2, 1), [0, 5120, 512, 1], 4),
+            "wo_a": find("gemm_fp8_tile", (16, 2, 1), [0, 4096, 1024, 1], 4),
+            "wo_b": find("gemm_fp8_tile", (40, 2, 1), [0, 1024, 5120, 1, 0, 1], 6),
+            "eg_q": find("gemm_fp8_tile", (25, 3, 1), [0, 6144, 3200, 1], 4),
+            "q_norm": find("q_norm", (6, 1, 1)),
+            "kv_post": find("kv_post", (6, 1, 1)),
+            "sparse": find("sparse_attn", (6, 2, 5)),
+            "hc_mix": [n for n in find("gemm_tile", (1, 32, 1), None, 10)
+                       if par(n, 2) == [0, 20480]],
+            "sum_store": find("sum_store", (40, 1, 1)),
+            "hc_coef": find("hc_coef", (6, 1, 1)),
+            "hc_post": find("hc_post_combine", (4, 6, 1)),
+            "allreduce": find("allreduce_send", (25, 1, 1)),
+            "actq": find("act_quant", (6, 2, 1), [5120], 1),
+            "actq6144": find("act_quant", (6, 1, 1), [6144], 1),
+        }
+        if any(len(v) != 1 for v in req.values()):
+            return skip("unexpected L13 graph nodes")
+        N = {k: v[0].graph_idx for k, v in req.items()}
+
+        def sig(q):
+            return [tasks[t].node for t in q]
+
+        ar_src = []
+        ar_moved = []
+        targets = []
+        allowed_tgt = [
+            [N["wq_a"], N["wq_b64"], N["eg_q"], N["wo_b"]],
+            [N["wq_a"], N["wq_b64"], N["hc_mix"], N["wo_b"]],
+            [N["wkv"], N["wq_b64"], N["hc_mix"], N["wo_b"]],
+            [N["wkv"], N["wq_b64"], N["wo_b"]],
+            [N["wq_a"], N["wq_b64"], N["wo_b"]],
+            [N["actq"], N["kv_post"], N["eg_q"], N["wo_b"]],
+            [N["actq"], N["wq_b64"], N["eg_q"], N["wo_b"]],
+            [N["actq"], N["q_norm"], N["eg_q"], N["wo_b"]],
+            [N["q_norm"], N["wq_b64"], N["eg_q"], N["wo_b"]],
+        ]
+        cnt_src = collections.Counter()
+        for sm, q in enumerate(lists):
+            s = sig(q)
+            if len(q) == 4 and s[2] == N["allreduce"]:
+                if s[0] == N["eg_q"] and s[1] == N["sparse"] and s[3] == N["sum_store"]:
+                    cnt_src["egq_sparse_sum"] += 1
+                elif s[0] == N["actq6144"] and s[1] == N["sparse"] and s[3] == N["wo_b"]:
+                    cnt_src["actq_sparse_wob"] += 1
+                elif s[0] == N["actq6144"] and s[1] == N["sparse"] and s[3] == N["sum_store"]:
+                    cnt_src["actq_sparse_sum"] += 1
+                else:
+                    return skip("L13 unexpected allreduce source list")
+                ar_src.append(sm)
+                ar_moved.append(q[2])
+            elif s in allowed_tgt and N["allreduce"] not in s:
+                targets.append(sm)
+        if (cnt_src != collections.Counter({"egq_sparse_sum": 19,
+                                            "actq_sparse_wob": 5,
+                                            "actq_sparse_sum": 1})
+                or len(ar_src) != 25 or len(targets) < 25):
+            return skip("L13 unexpected allreduce/target patterns")
+        if len(set(ar_moved)) != 25 or any(tasks[t].node != N["allreduce"] for t in ar_moved):
+            return skip("L13 allreduce task mismatch")
+        targets = sorted(targets)[:25]
+        if len(set(targets)) != 25:
+            return skip("L13 target duplicates")
+        moved_set = set(ar_moved)
+        if any(t in moved_set for sm in targets for t in lists[sm]):
+            return skip("L13 target already has allreduce")
+
+        out = [[t for t in q if t not in moved_set] for q in lists]
+        ar_assign = sorted(ar_moved, key=lambda i: (tuple(tasks[i].pos), i))
+        for t, sm in zip(ar_assign, targets):
+            out[sm][len(out[sm]) - 1:len(out[sm]) - 1] = [t]  # before trailing wo_b
+        fb = [by_idx[tasks[q[0]].node].name if q else None for q in lists]
+        fa = [by_idx[tasks[q[0]].node].name if q else None for q in out]
+        if fb != fa:
+            return skip("L13 PDL first-node class changed")
+
+    else:
+        return lists          # other attention / MoE / draft / head: silent no-op
+
+    # ---------------- shared invariants ----------------
+    # concurrent groups: no shared SM after the moves
+    grp_of = collections.defaultdict(set)
+    for gi, g in enumerate(groups):
+        for t in g:
+            grp_of[t].add(gi)
+    for g in groups:
+        gs = [t for t in g]
+        # derive SM after move
+        sm_map = {}
+        for sm, q in enumerate(out):
+            for t in q:
+                sm_map[t] = sm
+        if len({sm_map.get(t, -1) for t in gs}) != len(gs) or any(t not in sm_map for t in gs):
+            return skip("concurrent group would share an SM")
+
+    cnt = collections.Counter(t for q in out for t in q)
+    if any(cnt[i] != 1 for i in range(len(tasks))):
+        return skip("task multiset changed")
+    sm_of = {}
+    for sm, q in enumerate(out):
+        for t in q:
+            if t in sm_of:
+                return skip("task listed twice after move")
+            sm_of[t] = sm
+    # one_task_per_sm guard: no moved task has pos[0] == target SM
+    moved_all = set(wo_moved + mix_moved + egq_moved) if len(nodes) == 17 else moved_set
+    for t in moved_all:
+        if tasks[t].pos[0] == sm_of[t]:
+            return skip("one_task_per_sm position altered")
+    maxlen = max(len(q) for q in out)
+    if maxlen > 5:
+        return skip("max list length")
+    if not _task_deadlock_free(tasks, out, groups):
+        return skip("deadlock check")
+    if len(nodes) == 17:
+        print(f"[plan] engram hoist: L0 {len(wo_moved)} wo_a -> sparse lists, "
+              f"{len(mix_moved)} hc_mix -> wq_a->eg_q slot1, "
+              f"{len(egq_moved)} eg_q -> allreduce lists slot1", flush=True)
+    else:
+        print(f"[plan] engram hoist: L13 {len(ar_moved)} allreduce_send -> before wo_b",
+              flush=True)
+    return out
