@@ -1744,3 +1744,7 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
   - opt750 (`DSV41_STATIC_PLAN_MOE_HCMIX_STACK=1`: move 32 hc_mix gemm_tile to slot0 of freed [swiglu] SMs 91-122): golden exact 354/md5 3b6bf73e..., acc 269; 975.07 tok/s / median 4.575 / steady 4.488 vs opt747-749 975.43 / 4.5577 / 4.4863 -> neutral/slightly slower (median +17us); rejected.
   - opt751 (`DSV41_STATIC_PLAN_MOE_SD_STACK2=1`: stack all 40 sd onto last 8 sgu lists, 5 each): golden exact; 969.44 / 4.579 / 4.515 -> slower (~-6 tok/s, delays 8 sgu chains); rejected.
 - Reverted; best remains opt747-749 975.43 tok/s avg (peak 976.32), median 4.5577ms, steady 4.4863ms, golden exact; launch launch_opt747.sh cache r413, remote HEAD 57503c7 clean.
+
+### Round 107: reuse-layer hc_mix hoist neutral — rejected
+
+- indexer-latency-next patch `03_reuse_hc_mix_hoist.patch` (DSV41_STATIC_PLAN_HC_MIX_HOIST=1: move 4 hc_mix tasks to slot1 of 4 [actq,kv_post,wo_a,sum_store] lists on 29 plain reuse layers; modeled 0..-3.9us/layer central -1.1us): opt752 fresh r414 golden exact 354/md5 3b6bf73e..., acc 269; 974.48 / median 4.566 / steady 4.491. opt753 repeat: 976.19 / 4.566 / 4.481. Two-run avg 975.34 / median 4.566 / steady 4.486 vs opt747-749 975.43 / 4.5577 / 4.4863 -> neutral/slightly worse (median consistently +8us); rejected/reverted. Best remains opt747-749 975.43 tok/s avg.
