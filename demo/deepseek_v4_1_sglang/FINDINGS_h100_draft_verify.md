@@ -1757,3 +1757,7 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt756 cached repeat: golden exact; 976.92 / 4.557 / 4.480.
 - opt757 cached repeat: golden exact; 976.61 / 4.562 / 4.481.
 - 4-run avg 976.01 tok/s, median 4.557, steady 4.483 vs opt747-749 975.43 / 4.5577 / 4.4863; median-of-profile-tokens 976.77 vs 975.18; 3/4 runs >=976.6 -> small repeatable gain; accepted and committed. Launch /home/zhiyuan.xu/h100run/launch_opt754.sh (cache r413; includes PRELUDE_HOIST + MOE_SD_STACK + DRAFT_STACK + tcache1024/refineK2). Best: ~976.7 tok/s central (peak 977.93), golden exact.
+
+### Round 109: attention q_norm stack slower — rejected
+
+- indexer-latency-next patch `04_attn_qnorm_stack.patch` (DSV41_STATIC_PLAN_ATTN_STACK=1: move 4 slot0 q_norm tasks on 30 reuse-class layers to slot1 of 4 actq->kv_post lists SM62-65, freeing SMs128-131 for slot0 wq_b64 prefill; modeled ~-1.2us/layer x29 + -1.5 L13 = ~-36us/block): opt758 (opt754 best env + ATTN_STACK=1, r413) golden exact 354/md5 3b6bf73e..., acc 269; 966.18 tok/s / median 4.584 / steady 4.529 vs opt754-757 ~976.7 / 4.557 / 4.483 -> ~-10 tok/s SLOWER (~+30us/block). Real schedule/PDL/wakeup interaction differs from the static model (kv_post pushed ~3us later and/or PDL dispatch order change loses prefill). Rejected; planner reverted. Best remains opt754-757 (~976.7 tok/s central, peak 977.93).
