@@ -1651,3 +1651,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt716 (opt710 env + DSV41_MOE_STATIC_FLAGS=-DSWIGLU_MOE_ZQ_CACHE=1, fresh r403): golden exact 354/md5 3b6bf73e..., acc 269; profile 970.88 tok/s, median 4.578ms, steady 4.508ms.
 - opt717 cached repeat (r403): golden exact; 970.78 / 4.586 / 4.509.
 - Two-run avg 970.83 / median 4.582 / steady 4.5085 vs opt710-712 971.03 / 4.581 / 4.5067 -> neutral/slightly slower; rejected, patch reverted. Lesson: MoE streaming window is not TMA-box-byte bound (sync/issue/HBM latency dominated); further activation box-traffic cuts (h_q cache) unlikely to pay.
+
+### Round 94: tail Markov optimizations (hit-fast / fused5) neutral-to-slower — rejected
+
+- tail-draft-next agent delivered two preverify_fused.py-only patches on the Markov chain (54us/block in nsys: 5 steps, 67.5% int8-token-cache hits at 6.3us, warm miss 14.2us, cold miss 24.3us).
+- opt718 (`01_markov_hit_fast.patch`, DSV41_MARKOV_HIT_FAST=1: 8-row-in-flight hit loop, bit-exact, est -10..-16us): golden exact 354/md5 3b6bf73e..., acc 269; profile 970.68 tok/s, median 4.600ms, steady 4.507ms vs opt710-712 971.03 / 4.581 / 4.5067 -> no gain (median worse); rejected/reverted.
+- opt719 (`02_markov_fused5_smem.patch`, DSV41_MARKOV_FUSED5=1: 5 steps in one persistent 128-block x 512-thread kernel, int8 head resident in 229,376B smem+regs, grid barrier after mk_jacobi protocol; log confirms fused5 on, regs=118, no spill): golden exact; profile 969.56 / median 4.605 / steady 4.514 -> slower (always pays the 31.6MB single load even on hit-heavy blocks); rejected/reverted. Lesson: Markov hit/miss mix favors the tcache 5-launch path; a block with mostly hits is already ~30us.
