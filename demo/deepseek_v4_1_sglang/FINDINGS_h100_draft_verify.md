@@ -1761,3 +1761,7 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 ### Round 109: attention q_norm stack slower — rejected
 
 - indexer-latency-next patch `04_attn_qnorm_stack.patch` (DSV41_STATIC_PLAN_ATTN_STACK=1: move 4 slot0 q_norm tasks on 30 reuse-class layers to slot1 of 4 actq->kv_post lists SM62-65, freeing SMs128-131 for slot0 wq_b64 prefill; modeled ~-1.2us/layer x29 + -1.5 L13 = ~-36us/block): opt758 (opt754 best env + ATTN_STACK=1, r413) golden exact 354/md5 3b6bf73e..., acc 269; 966.18 tok/s / median 4.584 / steady 4.529 vs opt754-757 ~976.7 / 4.557 / 4.483 -> ~-10 tok/s SLOWER (~+30us/block). Real schedule/PDL/wakeup interaction differs from the static model (kv_post pushed ~3us later and/or PDL dispatch order change loses prefill). Rejected; planner reverted. Best remains opt754-757 (~976.7 tok/s central, peak 977.93).
+
+### Round 110: verify qd_tail early side-stream overlap slower — rejected
+
+- post-draft-next patch `04_verify_qd_tail_early.patch` (DSV41_VERIFY_QD_TAIL_EARLY=1, e2e_decode.py only: split verify capture after layer 38, fork _dev_chain_qd_tail on side stream overlapping layer39+head ~75us, join before graph exit): opt759 (opt754 best env, r413, no compile): golden exact 354/md5 3b6bf73e..., acc 269; 971.13 tok/s / median 4.584 / steady 4.506 vs opt754-757 ~976.7 / 4.557 / 4.483 -> slower (~+10us/block; qd side kernel/co-scheduling contends with layer39/head HBM-bound kernels more than the 3.5us saved). Rejected/reverted. Best remains opt754-757.
