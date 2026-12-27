@@ -30932,3 +30932,28 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 **Negatives/neutral since 13.ar.720 (reverted/off):**
 - WO_B_LEADER_QUANT 1202.24 (-22.2, verify +62.0 us); XREADY_FRONT 1176.10 (-48.4, block +140 us); MOE_SD_LATE 1189.88 (-34.6, verify +96.6 us); W13_HALF 1212.68 (-26.6, verify +76.6 us); IT_TOPWIDE 1216.60 (-25.7, verify +70.8 us); PREFETCH-FRONT 1222.88 (-19.4, verify +46.8 us); IT_CLUSTER2 width-2 1230.77 (-11.5, after fixing missing high-byte hist; v1 illegal memory access); markov_w2_persist64 1232.64 (-9.6, verify +16.4 us); proj_opt2 1234.11 (-8.1); micro3_combo_ar720 1234.11 (-8.1, 16-flag combo); draftport_combo 1238.92 (-3.3); posttail_fuse2 1238.63 (-3.6); post_start_decouple 1239.65 (-2.6); pdl_topk_mid73 1239.88 (-2.4); nsplit_wp_wk 1239.84 (-2.4); iq_direct 1239.63 (-2.6); sa_idx_wprep 1239.98 (-2.3); pv_hash_inline 1219.77 on ar718 (-4.7); draft_attn_quant_fuse2 1239.40 (-2.9); argmax_fused_nvcc 1240.45 (-1.8); argmax_reduce_nvcc2 1241.06 (-1.2); topk4 IT_SELMATCH+EMIT_OPT 1240.35 (-1.9); micro_combo_b6_3 1219.42 (-5.0); draft4_combo 1221.55 (-2.9); eg_kv_fill_early 1221.31 (-3.1); w13_pad_tma 1240.97 (-1.3; bit-exact OOB skip but overhead > 222.8MB saving); it_twolevel2 1172.51 (-37.9); splitk_woa4 / splitk_wkv4 relaxed fp32 reassociation failed accuracy gate (block 22/10 greedy token mismatch);
 - XPRED dynamic 868.80 (-373, verify +1.48 ms) and oracle 1229.14 (-13.1, verify +34 us); draft_head_prefetch64 1241.26 (-1.0); devpost_m6 1242.10 (-0.15 neutral); l39_fold 1241.61 (-0.6); eg_m3_latesd 1240.94 (-1.3); l39_gq148 invalid (129280 not divisible by 24); host2 1242.62 (+0.38 mixed); merge_verify 1241.72 (-0.5 neutral); topk4/two-level/IT_CLUSTER2 closed; individual isolation: pv_norm_alias -0.19, pv_engram_split2 +0.15 mixed, writer_aq_fused -0.81, post_hcnt_preinc +0.39 mixed, hcp_skip_own_mail -10.10, swiglu_pad_drain_skip -1.12, swiglu_pad_bar64 -0.10, swiglu_entry_bar_skip -0.40, flattencond +0.18 mixed, argmax_reduce_nuw4 -0.58.
+
+### 13.ar.722 SASS-driven elect issue + score/compressor micro-optimizations (6 defaults ON), B-only 1269.11 tok/s; correctness 560/424/130; strict80 80/80
+
+**What was measured.** Combined default-ON patch `/home/saboxu/runs/patches/positive_sass_combo_ar722.patch` (7 files) on ar721 base `0b319b1`; 6 selected SASS-audit flags default ON (explicit env `0` / `-D...=0` disables), other SASS flags OFF:
+- **SASS_GATE_WARP_ISSUE** (gemm_tile + gemm_fp8 warp-wide elect TMA/tcgen05 issue; replaces ptxas ELECT+R2UR.BROADCAST+BRA.U.ANY wrapper loops from lane==0 branches; individual +18.98 tok/s, block -59.5 us, verify -52.8 us, p90 -45.7 us).
+- **SASS_FRONT_CPSF_ELECT** (warp-wide elect 40 cp_sf + ring_reinit split/hoist; individual +1.79 tok/s, block -6.4 us, verify -5.9 us).
+- **SASS_LOADER_ELECT** (warp-wide TMA in swiglu loaders; individual +1.63 tok/s, block -5.1 us, verify -8.9 us, p90 -8.7 us).
+- **CMP_GQDIV** (compressor reciprocal+Markstein divide with `__fdiv_rn` fallback below 2^-80; bitwise oracle over 2^23 sums + 30M random; individual +1.34 tok/s, block -5.5 us, verify -5.1 us).
+- **IS_COPY_SPLIT** (score page-copy loop split; chunk bijection oracle; individual +0.69 tok/s, block -5.9 us, verify -6.0 us).
+- **FP8_PREFETCH_ROLL** (prefill prefetch unroll-1; individual +0.38 tok/s, block -4.1 us, verify -2.8 us).
+
+**Correctness.** Combined default-on queue gate `e2e40_fmlalink_462cixgg.BKcMza` (`positive_sass_combo_ar722`) rc=0: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650. Each selected flag individually passed correctness in its timing gate on `0b319b1`. Strict80 (`DSV41_VERIFY_BRANCH_AUDIT=-3`) on combined default: **80/80 all-rank blocks pass** (`e2e40_fmlalink_lahomaom.zn8WCf` (strict80 rc=0)). Strict80 countdown 1 -> 5 (run 80/80).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar721 default (`0b319b1`) | 1243.3240 | 3.407473 ms | 2.990244 ms | 3.434640 ms |
+| ar722 SASS combo | 1269.1129 | 3.331690 ms | 2.924850 ms | 3.368352 ms |
+
++25.79 tok/s (+2.07%), block -75.8 us, verify -65.4 us, p90 -66.3 us; individual deltas sum ~+25.0 tok/s (super-additive). Patch saved `/home/saboxu/runs/patches/positive_sass_combo_ar722.patch`.
+
+**Negatives/neutral since 13.ar.721 (reverted/off):**
+- `QD_TAIL_CTAS=180` on top of HCP 1243.03 (-0.30 mixed); `SWIGLU_WARP2_CNT_E` on top of HCP 1243.13 (-0.19 mixed).
+- SASS attention isolation: `SPILL_PACK` 1239.80 (-3.52, verify +10.8 us), `GT_PREFILL_ROLL` 1243.30 (-0.02 neutral), `CCTL_DEDUP` 1237.24 (-6.08, block +16.7 us), `FP8_PREFETCH_ROLL` promoted as small positive.
+- SASS MoE isolation: `RING_HOIST` 1242.07 (-1.25, block -10.2 us/verify -10.3 us mixed), `ACC_S_SHARED` 1241.99 (-1.34), `POLL_UMAX` 1243.29 (-0.04 neutral), `TOPK_TRAILBAR` 1240.78 (-2.55).

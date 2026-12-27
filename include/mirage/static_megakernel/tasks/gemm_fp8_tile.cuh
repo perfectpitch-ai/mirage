@@ -109,6 +109,15 @@ __device__ __forceinline__ void
 #ifndef FP8_PREFETCH_LATE
 #define FP8_PREFETCH_LATE 0
 #endif
+#ifndef FP8_PREFETCH_ROLL
+// (ar722 SASS audit) FP8_PREFETCH_ROLL: #pragma unroll 1 on the later-stage L2
+// prefetch loops (ptxas otherwise unrolls the epilogue warps' <=1-iteration
+// loop into a ~917-ins / 58-UTMAPF ladder in shared gemm_fp8_task); same
+// prefetch boxes/order. Macro default 0, StaticAttn injects
+// -DFP8_PREFETCH_ROLL=1 by default (DSV41_STATIC_FP8_PREFETCH_ROLL=0 or
+// -DFP8_PREFETCH_ROLL=0 disables).
+#define FP8_PREFETCH_ROLL 0
+#endif
 #ifndef FP8_POLL_NS // the loader's sleep between reads of x_q's counter
 #define FP8_POLL_NS STATIC_CNT_POLL_NS
 #endif
@@ -170,16 +179,31 @@ __device__ __forceinline__ void
 #ifdef WS_ON
   WS_AT(12, true) // wait-split: the loader entered (nothing armed yet)
 #endif
+#if GATE_WARP_ISSUE
+  bool const one = issuer_lane<true>();
+#endif
   int const npre = j.nst < SMAX ? j.nst : SMAX;
 #if FP8_PREFETCH_LATE != 2
 #if FP8_LOADER_ORDER // (13.ar.556) stage npre's prefetch follows the first weight stage, below
+#if FP8_PREFETCH_ROLL
+#pragma unroll 1
+#endif
   for (int s = npre + (npre > 0 ? 1 : 0); s < j.nst; s++) {
 #else
+#if FP8_PREFETCH_ROLL
+#pragma unroll 1
+#endif
   for (int s = npre; s < j.nst; s++) {
 #endif
     int const kt = j.kt0 + 2 * s;
+#if GATE_WARP_ISSUE
+    if (one) {
+#endif
     tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);
     tma3_l2(j.wsf, 0, 0, j.rb * j.ktall + kt, EVICT_LAST);
+#if GATE_WARP_ISSUE
+    }
+#endif
   }
 #ifdef WS_ON
   WS_AT(13, true) // wait-split: the later stages' L2 prefetches issued (the weights_after poll begins)
@@ -217,6 +241,9 @@ __device__ __forceinline__ void
   auto weights = [&](int s, int st_) {
     uint32_t const full = rt.full0 + 8 * st_;
     int const kt = j.kt0 + 2 * s;
+#if GATE_WARP_ISSUE
+    if (one) {
+#endif
     tma3(j.wmap, full, base + st_ * FSTAGE, 0, j.rb * 128, kt, EVICT_FIRST);
     tma3(j.wsf,
          full,
@@ -225,6 +252,9 @@ __device__ __forceinline__ void
          0,
          j.rb * j.ktall + kt,
          EVICT_FIRST);
+#if GATE_WARP_ISSUE
+    }
+#endif
   };
   auto activations = [&](int s, int st_) {
     if constexpr (MX_TILES > 0) {
@@ -246,6 +276,9 @@ __device__ __forceinline__ void
     }
     uint32_t const full = rt.full0 + 8 * st_;
     int const kt = j.kt0 + 2 * s;
+#if GATE_WARP_ISSUE
+    if (one) {
+#endif
     tma3(j.amap,
          full,
          base + st_ * FSTAGE + W_STAGE,
@@ -260,6 +293,9 @@ __device__ __forceinline__ void
          0,
          j.akt + kt,
          EVICT_LAST);
+#if GATE_WARP_ISSUE
+    }
+#endif
   };
 #if DSV41_FP8_LOADER_ROLL
 #pragma unroll 1
@@ -268,8 +304,13 @@ __device__ __forceinline__ void
     if (g >= SMAX) {
       mbar_wait(rt.empty0 + 8 * st, ph);
     }
+#if GATE_WARP_ISSUE
+    if (one) { STAGE_STAMP(FP8_STAMP == 1 && s == 0) }
+    if (one) mbar_expect(rt.full0 + 8 * st, tx);
+#else
     STAGE_STAMP(FP8_STAMP == 1 && s == 0)
     mbar_expect(rt.full0 + 8 * st, tx);
+#endif
     weights(s, st);
 #ifdef WS_ON
     WS_AT(14, s == 0) // wait-split: stage 0's weight tile and scale chunk issued
@@ -277,8 +318,14 @@ __device__ __forceinline__ void
 #if FP8_LOADER_ORDER && FP8_PREFETCH_LATE != 2
     if (s == 0 && npre > 0 && npre < j.nst) { // (13.ar.556) the first stage's load is out: now its successor's L2 prefetch
       int const kt = j.kt0 + 2 * npre;
+#if GATE_WARP_ISSUE
+      if (one) {
+#endif
       tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);
       tma3_l2(j.wsf, 0, 0, j.rb * j.ktall + kt, EVICT_LAST);
+#if GATE_WARP_ISSUE
+      }
+#endif
     }
 #endif
     if (++st == SMAX) {
@@ -322,7 +369,11 @@ __device__ __forceinline__ void
 #ifdef WS_ON
       WS_AT(2, true) // wait-split: x_q's count seen
 #endif
+#if GATE_WARP_ISSUE
+      if (one) { STAGE_STAMP(FP8_STAMP == 2) }
+#else
       STAGE_STAMP(FP8_STAMP == 2)
+#endif
       asm volatile("fence.proxy.async.global;" ::: "memory");
     }
 #if DSV41_FP8_LOADER_ROLL
@@ -342,8 +393,13 @@ __device__ __forceinline__ void
     if (g >= SMAX) {
       mbar_wait(rt.empty0 + 8 * st, ph);
     }
+#if GATE_WARP_ISSUE
+    if (one) { STAGE_STAMP(FP8_STAMP == 1 && s == 0) }
+    if (one) mbar_expect(rt.full0 + 8 * st, tx);
+#else
     STAGE_STAMP(FP8_STAMP == 1 && s == 0)
     mbar_expect(rt.full0 + 8 * st, tx);
+#endif
     weights(s, st);
     if (act_cnt || XQ_PREV) {
       activations(s, st);
@@ -355,6 +411,9 @@ __device__ __forceinline__ void
   }
 #ifdef WS_ON
   WS_AT(3, true) // wait-split: every stage of the job issued
+#endif
+#if GATE_WARP_ISSUE
+  __syncwarp();
 #endif
 }
 
@@ -371,6 +430,9 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
   uint32_t const acc =
       tb + fp8_acc_col(a, iss); // (F8: TW a + ACC_STAGES TW iss; J1: 2 TW a + TW iss)
   bool first = true;
+#if GATE_WARP_ISSUE
+  bool const one = issuer_lane<true>();
+#endif
   for (int s = 0; s < j.nst; s++, g++) {
     int const st = g % SMAX;
     mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
@@ -378,28 +440,58 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
     { int const wss = s >> 1; // wait-split: stage s landed (this issuer's wait returned)
       WS_AT(iss == 0 ? 16 + 2 * (wss < 4 ? wss : 3) : 28 + 2 * (wss < 2 ? wss : 1), iss == 0 ? wss < 4 : wss < 2) }
 #endif
+#if GATE_WARP_ISSUE
+    if (one) { STAGE_STAMP(FP8_STAMP == 1 ? s == 0 : s == j.nst - 1) }
+#else
     STAGE_STAMP(FP8_STAMP == 1 ? s == 0 : s == j.nst - 1)
+#endif
 #ifdef WS_ON
     WS_AT(4, s == 0)            // wait-split: the first stage landed
     WS_AT(5, s == j.nst - 1)    // wait-split: the last stage landed
 #endif
     if ((s & 1) != iss) { // seen: the loader re-arms the slot only after both
                           // issuers passed it
+#if GATE_WARP_ISSUE
+      if (one) {
+        mbar_arrive(rt.empty0 + 8 * st);
+      }
+#else
       mbar_arrive(rt.empty0 + 8 * st);
+#endif
       continue;
     }
     fence_after(); // (batch20) only an owning issuer reads the stage via tcgen05
     for (int at = 0; at < 2; at++) {
       int const c = 2 * st + at;
       uint32_t const sfa = tb + TM_WSF + 4 * c, sfb = tb + TM_XSF + 4 * c;
+#if GATE_WARP_ISSUE
+      if (one) {
+        cp_sf(sfa, base + OFF_WSF + c * SF_CHUNK);
+        cp_sf(sfb, base + OFF_XSF + c * SF_CHUNK);
+      }
+#else
       cp_sf(sfa, base + OFF_WSF + c * SF_CHUNK);
       cp_sf(sfb, base + OFF_XSF + c * SF_CHUNK);
+#endif
 #ifdef WS_ON
       WS_AT(24 + 2 * at, iss == 0 && s == 0) // wait-split: stage 0, K tile `at`: both scale chunks copied
 #endif
       uint64_t const dw = mkdesc(base + st * FSTAGE + at * 16384),
                      dx =
                          mkdesc(base + st * FSTAGE + W_STAGE + at * (TW * 128));
+#if GATE_WARP_ISSUE
+      if (one) {
+        for (int k = 0; k < 4; k++) {
+          mma_mx(acc,
+                 dw + 2 * k,
+                 dx + 2 * k,
+                 idesc_mx8(k),
+                 (first && k == 0) ? 0u : 1u,
+                 sfa,
+                 sfb);
+        }
+      }
+#else
       for (int k = 0; k < 4; k++) {
         mma_mx(acc,
                dw + 2 * k,
@@ -409,13 +501,20 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
                sfa,
                sfb);
       }
+#endif
 #ifdef WS_ON
       WS_AT(25 + 2 * at, iss == 0 && s == 0) // wait-split: stage 0, K tile `at`: its four MMAs issued
 #endif
       first = false;
     }
+#if GATE_WARP_ISSUE
+    if (one) {
+      tc_commit(rt.empty0 + 8 * st);
+    }
+#else
     tc_commit(rt.empty0 + 8 * st); // `empty` count 2: these MMAs done + the
                                    // other issuer's arrive
+#endif
 #ifdef WS_ON
     { int const wss = s >> 1; // wait-split: this issuer's stage s committed
       WS_AT(iss == 0 ? 17 + 2 * (wss < 4 ? wss : 3) : 29 + 2 * (wss < 2 ? wss : 1), iss == 0 ? wss < 4 : wss < 2) }
@@ -424,8 +523,16 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
 #ifdef WS_ON
   WS_AT(6, true) // wait-split: the last MMA issued
 #endif
+#if GATE_WARP_ISSUE
+  if (one) {
+    tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: both issuers own a
+                                     // stage (nst >= 2)
+  }
+  __syncwarp();
+#else
   tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: both issuers own a
                                    // stage (nst >= 2)
+#endif
   return g;
 }
 
@@ -565,12 +672,44 @@ __device__ __noinline__ int
   int const a = ACC_STAGES == 4 ? (wt & 3) : acc_slot(wt),
             par = (ACC_STAGES == 4 ? (wt >> 2) : acc_round(wt)) & 1;
   if (warp == 0) {
+#if GATE_WARP_ISSUE
+    // (ar722 GATE_WARP_ISSUE) warp-wide load: elect.sync TMA issue, same stages/order/bytes
+    int rg_u = warp_same<true>(rg);
+    uint32_t const baseu = (uint32_t)warp_same<true>((int)base);
+    load_fp8_job<STAGE_READY, MX_TILES, XQ_PREV>(
+        j, baseu, rg_u, act_cnt, act_target, wait0 STAGE_STAMP_ARG(stamp)
+            WS_ARG(stamp ? stamp + 2 : nullptr));
+    rg = rg_u;
+#else
     if (lane == 0) {
       load_fp8_job<STAGE_READY, MX_TILES, XQ_PREV>(
           j, base, rg, act_cnt, act_target, wait0 STAGE_STAMP_ARG(stamp)
               WS_ARG(stamp ? stamp + 2 : nullptr));
     }
+#endif
   } else if (warp == 1 || warp == 6) {
+#if GATE_WARP_ISSUE
+    // (ar722 GATE_WARP_ISSUE) warp-wide issue: elect.sync, same MMAs/order/commits
+    int const iss = warp_same<true>((warp == 1) ? 0 : 1);
+    uint32_t const baseu = (uint32_t)warp_same<true>((int)base);
+    uint32_t const tbu = (uint32_t)warp_same<true>((int)tb);
+    int const au = warp_same<true>(a);
+    if (wt >= ACC_STAGES) {
+      mbar_wait(rt.acc_empty0 + 8 * au,
+                ((ACC_STAGES == 4 ? (wt >> 2) : acc_round(wt)) - 1) &
+                    1); // the stage's previous tile is drained
+    }
+    int const rg_u = warp_same<true>(rg);
+    rg =
+        issue_fp8_job(j,
+                      baseu,
+                      tbu,
+                      iss,
+                      rg_u,
+                      au STAGE_STAMP_ARG((warp == 1 && stamp)
+                                             ? stamp + (FP8_STAMP <= 2 ? 1 : 0)
+                                             : nullptr) WS_ARG(warp == 1 && stamp ? stamp + 2 : nullptr));
+#else
     if (lane == 0) {
       if (wt >= ACC_STAGES) {
         mbar_wait(rt.acc_empty0 + 8 * a,
@@ -587,6 +726,7 @@ __device__ __noinline__ int
                                               ? stamp + (FP8_STAMP <= 2 ? 1 : 0)
                                               : nullptr) WS_ARG(warp == 1 && stamp ? stamp + 2 : nullptr));
     }
+#endif
   } else if (warp >= 2 && warp <= 5) {
 #if FP8_PREFETCH_LATE == 2
     // (FP8_PREFETCH_LATE=2) the later stages' L2 prefetches run on the epilogue warps (2..5), not the loader
@@ -595,6 +735,9 @@ __device__ __noinline__ int
     // the same weight/scale boxes and cache hint as the loader's early loop, no change to loads/MMAs/values.
     if (lane == 0) {
       int const npre_ = j.nst < SMAX ? j.nst : SMAX;
+#if FP8_PREFETCH_ROLL
+#pragma unroll 1
+#endif
       for (int s = npre_ + (warp - 2); s < j.nst; s += 4) {
         int const kt = j.kt0 + 2 * s;
         tma3_l2(j.wmap, 0, j.rb * 128, kt, EVICT_LAST);

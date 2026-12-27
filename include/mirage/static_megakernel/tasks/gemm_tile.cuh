@@ -286,6 +286,22 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
   }
   if (warp == 0) {
     if constexpr (!POLLED) {
+#if GATE_WARP_ISSUE
+      // (ar722 GATE_WARP_ISSUE) warp-wide load: elect.sync TMA issue, same stages/order/bytes
+      int gl_u = warp_same<true>(gl);
+      uint32_t const baseu = (uint32_t)warp_same<true>((int)base);
+      int const s0u = warp_same<true>(s0);
+      load_job<ROWS, 8192, true, false, true>(
+          j,
+          baseu,
+          gl_u,
+          -1,
+          s0u,
+          1 << 20 STAGE_STAMP_ARG(
+              s0u ? nullptr
+                  : stamp)); // timing build: stamp[0] first load issued
+      gl = gl_u;
+#else
       if (lane == 0) { // from stage s0 (the activation-wait prefill issued the
                        // ones before: run_gemm_tile); its stamp then marks
                        // the activation's readiness, not a load
@@ -299,8 +315,31 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
                 s0 ? nullptr
                    : stamp)); // timing build: stamp[0] first load issued
       }
+#endif
     }
   } else if (warp == 1 || warp == 6) {
+#if GATE_WARP_ISSUE
+    // (ar722 GATE_WARP_ISSUE) warp-wide issue: elect.sync, same MMAs/order/commits
+    int const iss = warp_same<true>((warp == 1) ? 0 : 1);
+    int &gi = (warp == 1) ? gi0 : gi1;
+    uint32_t const baseu = (uint32_t)warp_same<true>((int)base);
+    uint32_t const tbu = (uint32_t)warp_same<true>((int)tb);
+    int const au = warp_same<true>(a);
+    if (wt >= ACC_STAGES) {
+      mbar_wait(rt.acc_empty0 + 8 * au,
+                (acc_round(wt) - 1) & 1); // the stage's previous tile is drained
+    }
+    int gi_u = warp_same<true>(gi);
+    issue_job<ROWS>(j,
+                    baseu,
+                    tbu,
+                    iss,
+                    gi_u,
+                    au STAGE_STAMP_ARG((warp == 1 && stamp)
+                                           ? stamp + 1
+                                           : nullptr)); // stamp[1] landed
+    gi = gi_u;
+#else
     if (lane == 0) {
       int &gi = (warp == 1) ? gi0 : gi1;
       if (wt >= ACC_STAGES) {
@@ -317,6 +356,7 @@ __device__ __forceinline__ void gemm_tile_task(TileJob const &j,
                                             ? stamp + 1
                                             : nullptr)); // stamp[1] landed
     }
+#endif
   } else if (warp >= 2 && warp <= 5) {
     float v[TW];
     int const row = drain_acc<ROWS>(tb, a, par, v);

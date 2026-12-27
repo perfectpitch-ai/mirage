@@ -866,6 +866,19 @@ class StaticAttn(MhcMixin):
             flags.append("-DI1C_HCP")
             if i1c == "2" and self.variant in ("full_r2", "full_r1"):
                 flags.append("-DI1C_SA")
+        # (ar722 SASS audit positive combo; default ON; env 0 or explicit -D<flag>=... wins): three
+        # bit-exact attention tweaks from agent_reports/sass_audit/05_impl_pos_sass_combo.md.
+        #   IS_COPY_SPLIT:      indexer_score per-page K-page cp.async copy split
+        #   CMP_GQDIV:          compressor R=2 pooling quotients via one rcp + Markstein gq_div
+        #   FP8_PREFETCH_ROLL:  #pragma unroll 1 on the later-stage L2 prefetch loops
+        for _env, _flag in (
+            ("DSV41_STATIC_IS_COPY_SPLIT", "IS_COPY_SPLIT"),
+            ("DSV41_STATIC_CMP_GQDIV", "CMP_GQDIV"),
+            ("DSV41_STATIC_FP8_PREFETCH_ROLL", "FP8_PREFETCH_ROLL"),
+        ):
+            if os.environ.get(_env, "1") not in ("", "0") and not any(
+                    f.split("=", 1)[0] == f"-D{_flag}" for f in flags):
+                flags.append(f"-D{_flag}=1")
         # the node buffers are torch tensors the kernel writes to: they must stay referenced as long as the layer runs
         rk = dict(num_gpus=tp, rank=rank, exchange_pool=exchange_pool) if exchange_pool is not None else {}
         # C16 (11-18; default off): DSV41_SA_DRY_IDX=1 turns sparse_attn's dry pass on for the index layers (full_r2,
@@ -1288,6 +1301,17 @@ class StaticMoE(MhcMixin):
         if (os.environ.get("DSV41_HCP_FOLD_LD32_ROWS", "1") not in ("", "0")
                 and not any(f.startswith("-DHCP_FOLD_LD32_ROWS=") for f in flags)):
             flags.append("-DHCP_FOLD_LD32_ROWS=1")
+        # (C01 ar722 SASS audit positive combo; default ON; env 0 or explicit -D... in the flags wins).
+        # Each is a bit-exact SASS-level change (agent_reports/sass_audit/05_impl_pos_sass_combo.md):
+        #   FRONT_CPSF_ELECT: swiglu front warp-wide elect 40 cp_sf + ring_reinit split/hoist
+        #   GATE_WARP_ISSUE:  warp-wide elect issue/load in gemm_tile (gate64/hc_mix) + gemm_fp8 (sgu/sd)
+        #   LOADER_ELECT:     warp-wide elect TMA issue in the swiglu loaders (warp 0 queue loop + warp 7)
+        for _env, _def in (("DSV41_SASS_FRONT_CPSF_ELECT", "FRONT_CPSF_ELECT"),
+                           ("DSV41_SASS_GATE_WARP_ISSUE", "GATE_WARP_ISSUE"),
+                           ("DSV41_SASS_LOADER_ELECT", "LOADER_ELECT")):
+            if os.environ.get(_env, "1") not in ("", "0") and not any(
+                    f.split("=", 1)[0] == f"-D{_def}" for f in flags):
+                flags.append(f"-D{_def}=1")
         # (M3) DSV41_EG_GATE_DEDICATED=1 (default off): L0/L13 Engram gate runs on the 24 CTAs that serve no
         # routed-expert plan entry; the expert node serves the same entries over sms-24 CTAs (SWIGLU_CTA_CAP) and
         # those CTAs return from the task after counting it (SWIGLU_SKIP_UNSERVED_FRONT). Needs the matching

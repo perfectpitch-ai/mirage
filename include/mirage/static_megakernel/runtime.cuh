@@ -27,6 +27,23 @@ namespace static_mk {
 #ifndef STATIC_BF16_W_HINT
 #define STATIC_BF16_W_HINT 0
 #endif
+// (ar722 SASS audit combo; default ON via the builders env injection, explicit
+// env 0 or -D<FLAG>=0 disables; headers default 0 so a bare build keeps the
+// baseline source path). See agent_reports/sass_audit/05_impl_pos_sass_combo.md.
+//   FRONT_CPSF_ELECT: swiglu front x_q-scale copy (40 cp_sf) issued warp-wide
+//                     with issuer_lane<true>(); ring_reinit split/hoisted
+//   GATE_WARP_ISSUE:  gemm_tile + gemm_fp8_tile issue/load paths warp-wide
+//                     with issuer_lane<true>()
+//   LOADER_ELECT:     warp-wide elect TMA issue in swiglu loaders
+#ifndef FRONT_CPSF_ELECT
+#define FRONT_CPSF_ELECT 0
+#endif
+#ifndef GATE_WARP_ISSUE
+#define GATE_WARP_ISSUE 0
+#endif
+#ifndef LOADER_ELECT
+#define LOADER_ELECT 0
+#endif
 
 // ---------------- 1. PTX helpers ----------------
 __device__ __forceinline__ uint32_t su32(void const *p) {
@@ -800,6 +817,40 @@ __device__ __forceinline__ void tmem_dealloc_512(uint32_t tb) {
 // (the phase switch, shared down, a polled gemm_tile); the caller resets its
 // stage counters
 __device__ __forceinline__ void ring_reinit(bool acc_too, int full_arrivals = 1) {
+#if FRONT_CPSF_ELECT
+  // (ar722) hoist the barrier bases out of the loops and keep all invalidations
+  // before the inits (each barrier still invalidated before its own init; the
+  // barriers are independent). Same barriers, counts and closing proxy fence.
+  uint32_t const f0 = rt.full0, e0 = rt.empty0;
+  for (int st = 0; st < SMAX; st++) {
+    mbar_inval(f0 + 8 * st);
+  }
+  for (int st = 0; st < SMAX; st++) {
+    mbar_init(f0 + 8 * st, full_arrivals);
+  }
+  for (int st = 0; st < SMAX; st++) {
+    mbar_inval(e0 + 8 * st);
+  }
+  for (int st = 0; st < SMAX; st++) {
+    mbar_init(e0 + 8 * st, 2);
+  }
+  if (acc_too) {
+    uint32_t const af0 = rt.acc_full0, ae0 = rt.acc_empty0;
+    for (int s_ = 0; s_ < 4; s_++) {
+      mbar_inval(af0 + 8 * s_);
+    }
+    for (int s_ = 0; s_ < 4; s_++) {
+      mbar_init(af0 + 8 * s_, 2);
+    }
+    for (int s_ = 0; s_ < 4; s_++) {
+      mbar_inval(ae0 + 8 * s_);
+    }
+    for (int s_ = 0; s_ < 4; s_++) {
+      mbar_init(ae0 + 8 * s_, 128);
+    }
+  }
+  asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#else
   for (int st = 0; st < SMAX; st++) {
     mbar_inval(rt.full0 + 8 * st);
     mbar_init(rt.full0 + 8 * st, full_arrivals);
@@ -815,6 +866,7 @@ __device__ __forceinline__ void ring_reinit(bool acc_too, int full_arrivals = 1)
     }
   }
   asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
 }
 
 // Warp-wide MMA issue (moe_experts, WARP = true): the issuer loop runs on all
@@ -958,7 +1010,7 @@ struct TileJob {
 // chunk of each piece (false: the epilogue applies the weight scales,
 // scale_promotion.cuh)
 template <int ROWS = 128, int PIECE_BYTES = 8192, bool WSF = true,
-          bool DOUBLE_ARRIVE = false>
+          bool DOUBLE_ARRIVE = false, bool WARP_LOAD = false>
 __device__ __forceinline__ void load_job(TileJob const &j,
                                          uint32_t base,
                                          int &g,
@@ -969,6 +1021,10 @@ __device__ __forceinline__ void load_job(TileJob const &j,
   uint32_t ph = ((g / SMAX) - 1) &
                 1; // stage slot and its `empty` parity, advanced as g advances
   int const send = j.nst < s1 ? j.nst : s1;
+  bool one = true;
+  if constexpr (WARP_LOAD) {
+    one = issuer_lane<true>();
+  }
   // (batch17) keep the stage loop rolled: the full unroll was ~16 KB of code
 #pragma unroll 1
   for (int s = s0; s < send; s++, g++) {
@@ -983,49 +1039,54 @@ __device__ __forceinline__ void load_job(TileJob const &j,
     if (g >= SMAX) {
       mbar_wait(rt.empty0 + 8 * st, ph);
     }
-    STAGE_STAMP(s == s0)
-    uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
-    if constexpr (DOUBLE_ARRIVE) {
-      // MoE GEMM1 uses one producer per stage even in the two-arrival ring.
-      mbar_arrive(full);
-    }
-    if (j.kind == 0) {
-      if (j.amap) {
-        mbar_expect(full, ROWS * 256 + A_STAGE); // ROWS x K 128 bf16 = ROWS x
-                                                 // 256 B (128 rows: W_STAGE)
-        tma3(j.wmap, full, dst, 0, j.row0, (j.k0 + s) * 2, EVICT_FIRST);
-        tma3(j.amap, full, dst + W_STAGE, 0, 0, (j.k0 + s) * 2, EVICT_LAST);
-      } else { // the activation tile is written into the stage by this SM
-               // (gemm_tile_task, polled)
-        mbar_expect(full, ROWS * 256);
-        tma3(j.wmap, full, dst, 0, j.row0, (j.k0 + s) * 2, EVICT_FIRST);
+    if (one) {
+      STAGE_STAMP(s == s0)
+      uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
+      if constexpr (DOUBLE_ARRIVE) {
+        // MoE GEMM1 uses one producer per stage even in the two-arrival ring.
+        mbar_arrive(full);
       }
-    } else {
-      int const na = (j.natoms - 2 * s < 2) ? j.natoms - 2 * s
-                                            : 2; // weight pieces in this stage
-      mbar_expect(full, na * (PIECE_BYTES + (WSF ? SF_CHUNK : 0) + TW * 128));
-      uint32_t const sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK;
-      if (na == 2) {
-        tma3(j.wmap2, full, dst, 0, 0, j.tile0 + 2 * s, EVICT_FIRST);
-        if constexpr (WSF) {
-          tma3(j.sfmap2, full, sf_dst, 0, 0, j.chunk0 + 2 * s, EVICT_FIRST);
+      if (j.kind == 0) {
+        if (j.amap) {
+          mbar_expect(full, ROWS * 256 + A_STAGE); // ROWS x K 128 bf16 = ROWS x
+                                                   // 256 B (128 rows: W_STAGE)
+          tma3(j.wmap, full, dst, 0, j.row0, (j.k0 + s) * 2, EVICT_FIRST);
+          tma3(j.amap, full, dst + W_STAGE, 0, 0, (j.k0 + s) * 2, EVICT_LAST);
+        } else { // the activation tile is written into the stage by this SM
+                 // (gemm_tile_task, polled)
+          mbar_expect(full, ROWS * 256);
+          tma3(j.wmap, full, dst, 0, j.row0, (j.k0 + s) * 2, EVICT_FIRST);
         }
       } else {
-        tma3(j.wmap, full, dst, 0, 0, j.tile0 + 2 * s, EVICT_FIRST);
-        if constexpr (WSF) {
-          tma3(j.sfmap, full, sf_dst, 0, 0, j.chunk0 + 2 * s, EVICT_FIRST);
+        int const na = (j.natoms - 2 * s < 2) ? j.natoms - 2 * s
+                                              : 2; // weight pieces in this stage
+        mbar_expect(full, na * (PIECE_BYTES + (WSF ? SF_CHUNK : 0) + TW * 128));
+        uint32_t const sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK;
+        if (na == 2) {
+          tma3(j.wmap2, full, dst, 0, 0, j.tile0 + 2 * s, EVICT_FIRST);
+          if constexpr (WSF) {
+            tma3(j.sfmap2, full, sf_dst, 0, 0, j.chunk0 + 2 * s, EVICT_FIRST);
+          }
+        } else {
+          tma3(j.wmap, full, dst, 0, 0, j.tile0 + 2 * s, EVICT_FIRST);
+          if constexpr (WSF) {
+            tma3(j.sfmap, full, sf_dst, 0, 0, j.chunk0 + 2 * s, EVICT_FIRST);
+          }
         }
-      }
-      if (na == 2) {
-        tma3(j.amap2, full, dst + W_STAGE, 0, 0, j.k0 + 2 * s, EVICT_LAST);
-      } else {
-        tma2(j.amap, full, dst + W_STAGE, (j.k0 + 2 * s) * 128, 0, EVICT_LAST);
+        if (na == 2) {
+          tma3(j.amap2, full, dst + W_STAGE, 0, 0, j.k0 + 2 * s, EVICT_LAST);
+        } else {
+          tma2(j.amap, full, dst + W_STAGE, (j.k0 + 2 * s) * 128, 0, EVICT_LAST);
+        }
       }
     }
     if (++st == SMAX) {
       st = 0;
       ph ^= 1u;
     }
+  }
+  if constexpr (WARP_LOAD) {
+    __syncwarp();
   }
 }
 
@@ -1129,18 +1190,27 @@ __device__ __forceinline__ void issue_job(TileJob const &j,
                                           int a STAGE_STAMP_PARAM) {
   uint32_t const acc = tb + TW * a + ACC_STAGES * TW * iss;
   bool first = true;
+#if GATE_WARP_ISSUE
+  bool const one = issuer_lane<true>();
+#else
+  constexpr bool one = true;
+#endif
   for (int s = 0; s < j.nst; s++, g++) {
     bool const mine = (s & 1) == iss;
     int const st = g % SMAX;
     mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
     fence_after();
-    STAGE_STAMP(s == 0)
+    if (one) {
+      STAGE_STAMP(s == 0)
+    }
     // the issuer that does not own this stage arrives on `empty` once it has
     // seen the fill: the loader re-arms the slot only after BOTH issuers passed
     // it (otherwise an issuer 5+ stages behind waits for a `full` phase that
     // already completed twice: deadlock)
     if (!mine) {
-      mbar_arrive(rt.empty0 + 8 * st);
+      if (one) {
+        mbar_arrive(rt.empty0 + 8 * st);
+      }
       continue;
     }
     uint32_t const wst = base + st * FSTAGE, ast = base + st * FSTAGE + W_STAGE;
@@ -1149,17 +1219,26 @@ __device__ __forceinline__ void issue_job(TileJob const &j,
                                      // activation), 4 MMAs of K 16 each
       uint64_t const dw = mkdesc(wst + at * ROWS * 128),
                      dx = mkdesc(ast + at * (TW * 128));
-      for (int k = 0; k < 4; k++) {
-        mma_bf16<ROWS>(
-            acc, dw + 2 * k, dx + 2 * k, (first && k == 0) ? 0u : 1u);
+      if (one) {
+        for (int k = 0; k < 4; k++) {
+          mma_bf16<ROWS>(
+              acc, dw + 2 * k, dx + 2 * k, (first && k == 0) ? 0u : 1u);
+        }
       }
       first = false;
     }
-    tc_commit(rt.empty0 + 8 * st); // `empty` count 2: the owning issuer's MMAs
-                                   // done + the other issuer's arrive
+    if (one) {
+      tc_commit(rt.empty0 + 8 * st); // `empty` count 2: the owning issuer's MMAs
+                                     // done + the other issuer's arrive
+    }
   }
-  tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: every job gives both
-                                   // issuers at least one stage / piece
+  if (one) {
+    tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: every job gives both
+                                     // issuers at least one stage / piece
+  }
+#if GATE_WARP_ISSUE
+  __syncwarp();
+#endif
 }
 
 // the TMEM column of issue_job_warp's first weight-scale slot: 232, between the

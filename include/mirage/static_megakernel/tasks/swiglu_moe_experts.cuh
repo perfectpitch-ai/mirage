@@ -640,7 +640,7 @@ __device__ __forceinline__ void build_route_record(int group) {
 // Both pipe producers turn over the same ring slots and each contributes
 // its own transaction bytes and arrival to the stage's full barrier.
 // chk caches the activation producer's last completed W13 slot.
-template <class RES, int LOADER>
+template <class RES, int LOADER, bool WARP_LOAD = false>
 __device__ __forceinline__ void load_w2_job(Maps const &maps,
                                             G const &g,
                                             uint32_t base,
@@ -656,6 +656,10 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
   int st = gq % SMAX;
   uint32_t ph = ((gq / SMAX) - 1) & 1;
   int const p0 = ex * (RES::OT2 * KT2) + ot * KT2;
+  bool one = true;
+  if constexpr (WARP_LOAD) {
+    one = issuer_lane<true>();
+  }
 #if SWIGLU_W2_CHQ_PREFETCH
   if constexpr (!PIPE && !RES::MEGA_W2_PACK) {
     int const gq0 = gq;
@@ -688,12 +692,14 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
       }
       int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2;
       uint32_t const full = rt.full0 + 8 * sts, dst = base + sts * FSTAGE;
-      mbar_expect(full, na * (W_BYTES + H_BYTES));
-      uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
-      auto const *wmap = &maps.m[na == 2 ? RES::W2X2 : RES::W2];
-      tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
-      tma3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF],
-           full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+      if (one) {
+        mbar_expect(full, na * (W_BYTES + H_BYTES));
+        uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
+        auto const *wmap = &maps.m[na == 2 ? RES::W2X2 : RES::W2];
+        tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+        tma3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF],
+             full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+      }
       pf_mask |= 1u << s;
     }
     if (slot != chk) {
@@ -726,25 +732,32 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
           WS_SET(1, true, __ws[1] + gtime() - ws_t_)
 #endif
         }
-        mbar_expect(full, na * (W_BYTES + H_BYTES));
-        uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
-        auto const *wmap = &maps.m[na == 2 ? RES::W2X2 : RES::W2];
-        tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
-        tma3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF],
-             full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+        if (one) {
+          mbar_expect(full, na * (W_BYTES + H_BYTES));
+          uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
+          auto const *wmap = &maps.m[na == 2 ? RES::W2X2 : RES::W2];
+          tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+          tma3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF],
+               full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+        }
       }
       uint32_t const hsf_dst = base + Smem<RES>::OFF_HSF + sts * 2 * SF_CHUNK;
-      if (na == 2) {
-        tma3(&maps.m[RES::HQ_KT], full, dst + W_STAGE,
-             0, slot * TW, 2 * s, EVICT_LAST);
-      } else {
-        tma2(&maps.m[RES::HQ_A8], full, dst + W_STAGE,
-             2 * s * 128, slot * TW, EVICT_LAST);
+      if (one) {
+        if (na == 2) {
+          tma3(&maps.m[RES::HQ_KT], full, dst + W_STAGE,
+               0, slot * TW, 2 * s, EVICT_LAST);
+        } else {
+          tma2(&maps.m[RES::HQ_A8], full, dst + W_STAGE,
+               2 * s * 128, slot * TW, EVICT_LAST);
+        }
+        tma3(&maps.m[na == 2 ? RES::HQ_SF2 : RES::HQ_SF],
+             full, hsf_dst, 0, 0, slot * KT2 + 2 * s, EVICT_LAST);
       }
-      tma3(&maps.m[na == 2 ? RES::HQ_SF2 : RES::HQ_SF],
-           full, hsf_dst, 0, 0, slot * KT2 + 2 * s, EVICT_LAST);
     }
     gq = gq0 + NST;
+    if constexpr (WARP_LOAD) {
+      __syncwarp();
+    }
     return;
   }
 #endif
@@ -765,18 +778,22 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
       constexpr int H_BYTES = TW * 128 + SF_CHUNK;
       // The paired arrivals also prevent completion if either producer is
       // delayed, even when the other's TMA transactions have all landed.
-      mbar_expect(full, na * ((WEIGHTS ? W_BYTES : 0) + (ACTS ? H_BYTES : 0)));
+      if (one) {
+        mbar_expect(full, na * ((WEIGHTS ? W_BYTES : 0) + (ACTS ? H_BYTES : 0)));
+      }
       if constexpr (WEIGHTS) {
         uint32_t const sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK;
         auto const *wmap = &maps.m[na == 2 ? RES::W2X2 : RES::W2];
-        if constexpr (RES::MEGA_W2_PACK) {
-          tma4(wmap, full, dst, 0, ot * 128, 2 * s, ex, EVICT_FIRST);
-        } else {
-          tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+        if (one) {
+          if constexpr (RES::MEGA_W2_PACK) {
+            tma4(wmap, full, dst, 0, ot * 128, 2 * s, ex, EVICT_FIRST);
+          } else {
+            tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+          }
+          // W2 scales keep the flat piece coordinate with either weight layout.
+          tma3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF],
+               full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
         }
-        // W2 scales keep the flat piece coordinate with either weight layout.
-        tma3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF],
-             full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
       }
       if constexpr (ACTS) {
         if (slot != chk) {
@@ -791,21 +808,26 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
           chk = slot;
         }
         uint32_t const hsf_dst = base + Smem<RES>::OFF_HSF + st * 2 * SF_CHUNK;
-        if (na == 2) {
-          tma3(&maps.m[RES::HQ_KT], full, dst + W_STAGE,
-               0, slot * TW, 2 * s, EVICT_LAST);
-        } else {
-          tma2(&maps.m[RES::HQ_A8], full, dst + W_STAGE,
-               2 * s * 128, slot * TW, EVICT_LAST);
+        if (one) {
+          if (na == 2) {
+            tma3(&maps.m[RES::HQ_KT], full, dst + W_STAGE,
+                 0, slot * TW, 2 * s, EVICT_LAST);
+          } else {
+            tma2(&maps.m[RES::HQ_A8], full, dst + W_STAGE,
+                 2 * s * 128, slot * TW, EVICT_LAST);
+          }
+          tma3(&maps.m[na == 2 ? RES::HQ_SF2 : RES::HQ_SF],
+               full, hsf_dst, 0, 0, slot * KT2 + 2 * s, EVICT_LAST);
         }
-        tma3(&maps.m[na == 2 ? RES::HQ_SF2 : RES::HQ_SF],
-             full, hsf_dst, 0, 0, slot * KT2 + 2 * s, EVICT_LAST);
       }
     }
     if (++st == SMAX) {
       st = 0;
       ph ^= 1u;
     }
+  }
+  if constexpr (WARP_LOAD) {
+    __syncwarp();
   }
 }
 
@@ -847,7 +869,7 @@ __device__ __forceinline__ void tma_w2_pair_weights(Maps const &maps,
 // the activation K tile and its h_q scale chunk are loaded once and
 // shared by both atoms of the stage. Loader parity keeps the stage split
 // ((s & 1) == LOADER); the CHQ prefetch two-phase issue is the unpaired one.
-template <class RES, int LOADER>
+template <class RES, int LOADER, bool WARP_LOAD = false>
 __device__ __forceinline__ void load_w2_pair_job(Maps const &maps,
                                                  G const &g,
                                                  uint32_t base,
@@ -860,6 +882,10 @@ __device__ __forceinline__ void load_w2_pair_job(Maps const &maps,
   constexpr int W_BYTES = 8192 + SF_CHUNK, // one tile's weight piece + scale chunk (tx bytes)
                 H_BYTES = TW * 128 + SF_CHUNK, // one shared activation K tile + h_q scale chunk
                 M_BYTES = 2 * W_BYTES + H_BYTES;
+  bool one = true;
+  if constexpr (WARP_LOAD) {
+    one = issuer_lane<true>();
+  }
 #if SWIGLU_W2_CHQ_PREFETCH
   {
     int const gq0 = gq;
@@ -887,9 +913,11 @@ __device__ __forceinline__ void load_w2_pair_job(Maps const &maps,
 #endif
       }
       uint32_t const full = rt.full0 + 8 * sts, dst = base + sts * FSTAGE;
-      mbar_expect(full, M_BYTES);
-      uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
-      tma_w2_pair_weights<RES>(maps, full, dst, sf_dst, ex, ot, s);
+      if (one) {
+        mbar_expect(full, M_BYTES);
+        uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
+        tma_w2_pair_weights<RES>(maps, full, dst, sf_dst, ex, ot, s);
+      }
       pf_mask |= 1u << s;
     }
     if (slot != chk) {
@@ -922,15 +950,22 @@ __device__ __forceinline__ void load_w2_pair_job(Maps const &maps,
           WS_SET(1, true, __ws[1] + gtime() - ws_t_)
 #endif
         }
-        mbar_expect(full, M_BYTES);
-        uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
-        tma_w2_pair_weights<RES>(maps, full, dst, sf_dst, ex, ot, s);
+        if (one) {
+          mbar_expect(full, M_BYTES);
+          uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
+          tma_w2_pair_weights<RES>(maps, full, dst, sf_dst, ex, ot, s);
+        }
       }
       uint32_t const hsf_dst = base + Smem<RES>::OFF_HSF + sts * 2 * SF_CHUNK;
-      tma2(&maps.m[RES::HQ_A8], full, dst + W_STAGE, s * 128, slot * TW, EVICT_LAST);
-      tma3(&maps.m[RES::HQ_SF], full, hsf_dst, 0, 0, slot * KT2 + s, EVICT_LAST);
+      if (one) {
+        tma2(&maps.m[RES::HQ_A8], full, dst + W_STAGE, s * 128, slot * TW, EVICT_LAST);
+        tma3(&maps.m[RES::HQ_SF], full, hsf_dst, 0, 0, slot * KT2 + s, EVICT_LAST);
+      }
     }
     gq = gq0 + KT2;
+    if constexpr (WARP_LOAD) {
+      __syncwarp();
+    }
     return;
   }
 #else
@@ -947,9 +982,11 @@ __device__ __forceinline__ void load_w2_pair_job(Maps const &maps,
 #endif
     }
     uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
-    mbar_expect(full, M_BYTES);
-    uint32_t const sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK;
-    tma_w2_pair_weights<RES>(maps, full, dst, sf_dst, ex, ot, s);
+    if (one) {
+      mbar_expect(full, M_BYTES);
+      uint32_t const sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK;
+      tma_w2_pair_weights<RES>(maps, full, dst, sf_dst, ex, ot, s);
+    }
     if (slot != chk) {
 #ifdef WS_ON
       unsigned long long const ws_t_ = __ws ? gtime() : 0;
@@ -962,10 +999,15 @@ __device__ __forceinline__ void load_w2_pair_job(Maps const &maps,
       chk = slot;
     }
     uint32_t const hsf_dst = base + Smem<RES>::OFF_HSF + st * 2 * SF_CHUNK;
-    tma2(&maps.m[RES::HQ_A8], full, dst + W_STAGE, s * 128, slot * TW, EVICT_LAST);
-    tma3(&maps.m[RES::HQ_SF], full, hsf_dst, 0, 0, slot * KT2 + s, EVICT_LAST);
+    if (one) {
+      tma2(&maps.m[RES::HQ_A8], full, dst + W_STAGE, s * 128, slot * TW, EVICT_LAST);
+      tma3(&maps.m[RES::HQ_SF], full, hsf_dst, 0, 0, slot * KT2 + s, EVICT_LAST);
+    }
   }
 #endif
+  if constexpr (WARP_LOAD) {
+    __syncwarp();
+  }
 }
 
 // Legacy W2 splits even/odd stages across the two accumulators. FlashInfer
@@ -1686,15 +1728,35 @@ __device__ __forceinline__ void run_dynamic(G const &g,
     j.tile0 = j.chunk0 = ex * (MT13 * KT_LAT) + e.b * KT_LAT;
   };
   if (warp == 0) {
+#if LOADER_ELECT
+    bool const one_w0 = issuer_lane<true>();
+    int qn = 0, chk = -1; // chk: the slot checked last (load_w2_job)
+    bool maps_pf = false;
+    auto take_atomic = [&](uint32_t *c, int reset_at) -> int {
+      __syncwarp();
+      int i = 0;
+      if (lane == 0) {
+        i = (int)atom_inc_lane0(c);
+        if (i == reset_at) {
+          atomicExch(c, 0u);
+        }
+      }
+      return __shfl_sync(0xffffffffu, i, 0);
+    };
+#else
     if (lane == 0) {
       int qn = 0, chk = -1; // chk: the slot checked last (load_w2_job)
       bool maps_pf = false;
+#endif
       auto publish = [&](QueueEntry const &e, int qn_) {
         int const qpos = qn_ % W2QD;
         if (qn_ >= W2QD) {
           mbar_wait(rt.qempty0 + 8 * qpos, ((qn_ / W2QD) - 1) & 1);
         }
         if (e.kind == QE_W2 && !maps_pf) { // the W2 maps -> descriptor cache
+#if LOADER_ELECT
+          if (one_w0) {
+#endif
           prefetch_tmap(&maps.m[RES::W2X2]);
           prefetch_tmap(&maps.m[RES::W2]);
 #if SWIGLU_W2_PAIR_BOX2
@@ -1710,8 +1772,14 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           prefetch_tmap(&maps.m[RES::HQ_SF2]);
           prefetch_tmap(&maps.m[RES::HQ_SF]);
           prefetch_tmap(&maps.m[RES::HQ_A8]);
+#if LOADER_ELECT
+          }
+#endif
           maps_pf = true;
         }
+#if LOADER_ELECT
+        if (one_w0) {
+#endif
         w2q[qpos][0] = e.kind;
         w2q[qpos][1] = e.a;
         w2q[qpos][2] = e.b;
@@ -1719,13 +1787,22 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 #endif
         mbar_arrive(rt.qfull0 + 8 * qpos);
+#if LOADER_ELECT
+        }
+#endif
         if (qn_ >= W2QD) {
           mbar_wait(rt.qempty7_0 + 8 * qpos, ((qn_ / W2QD) - 1) & 1);
         }
+#if LOADER_ELECT
+        if (one_w0) {
+#endif
         w2q7[qpos][0] = e.kind;
         w2q7[qpos][1] = e.a;
         w2q7[qpos][2] = e.b;
         mbar_arrive(rt.qfull7_0 + 8 * qpos);
+#if LOADER_ELECT
+        }
+#endif
       };
 #if SWIGLU_STAGE2_TICKET && !SWIGLU_SINGLE_TICKET
       // (stage2_ticket) the next second-stage entry of the plan's order [n13, nentries), one claim a CTA ready to serve
@@ -1736,10 +1813,14 @@ __device__ __forceinline__ void run_dynamic(G const &g,
       bool w2_open = served;
       auto w2_take = [&](QueueEntry &o) {
         if (w2_open) {
+#if LOADER_ELECT
+          int const i = take_atomic(w2tick, n_w2 + ncta_s - 1);
+#else
           int const i = (int)atom_inc_lane0(w2tick);
           if (i == n_w2 + ncta_s - 1) {
             atomicExch(w2tick, 0u);
           }
+#endif
           if (i < n_w2) {
             entry_of(n13 + i, o);
             return;
@@ -1757,10 +1838,14 @@ __device__ __forceinline__ void run_dynamic(G const &g,
       bool open = served;
       auto take = [&](QueueEntry &o) {
         if (open) {
+#if LOADER_ELECT
+          int const i = take_atomic(g.cnt + RES::W2NEXT, nentries + ncta_s - 1);
+#else
           int const i = (int)atom_inc_lane0(g.cnt + RES::W2NEXT);
           if (i == nentries + ncta_s - 1) {
             atomicExch(g.cnt + RES::W2NEXT, 0u);
           }
+#endif
           if (i < nentries) {
             entry_of(i, o);
             return;
@@ -1777,6 +1862,17 @@ __device__ __forceinline__ void run_dynamic(G const &g,
       bool w13_open = served; // a CTA past the cap (or skipped) serves nothing and makes no claim
       auto take = [&](QueueEntry &o) {
         if (w13_open) {
+#if LOADER_ELECT
+          int const i = take_atomic(g.cnt + RES::W2NEXT, n13 + ncta_s - 1);
+          if (i < n13) {
+            entry_of(i, o);
+            return;
+          }
+          // every first-stage item is claimed: the claims of a launch are n13 + ncta_s (one failing claim a serving
+          // CTA), so the last one is this and no other claim follows it. Put the word back to 0 for the next launch
+          // (its resets zero it as well).
+          w13_open = false;
+#else
           int const i = (int)atom_inc_lane0(g.cnt + RES::W2NEXT);
           if (i < n13) {
             entry_of(i, o);
@@ -1789,6 +1885,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           if (i == n13 + ncta_s - 1) {
             atomicExch(g.cnt + RES::W2NEXT, 0u);
           }
+#endif
         }
 #if SWIGLU_STAGE2_TICKET
         w2_take(o); // (stage2_ticket) this CTA will get no first-stage item again: its second-stage entries come from the ticket
@@ -1859,12 +1956,24 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #endif
             if constexpr (W2_PAIR) {
               if (step == 2) {
+#if LOADER_ELECT
+                load_w2_pair_job<RES, 0, true>(maps, g, base, gl, slot, ex, ot0 + i, chk WS_ARG(__ws + 24));
+#else
                 load_w2_pair_job<RES, 0>(maps, g, base, gl, slot, ex, ot0 + i, chk WS_ARG(__ws + 24));
+#endif
               } else {
+#if LOADER_ELECT
+                load_w2_job<RES, 0, true>(maps, g, base, gl, slot, ex, ot0 + i, chk WS_ARG(__ws + 24));
+#else
                 load_w2_job<RES, 0>(maps, g, base, gl, slot, ex, ot0 + i, chk WS_ARG(__ws + 24));
+#endif
               }
             } else {
+#if LOADER_ELECT
+              load_w2_job<RES, 0, true>(maps, g, base, gl, slot, ex, ot0 + i, chk WS_ARG(__ws + 24));
+#else
               load_w2_job<RES, 0>(maps, g, base, gl, slot, ex, ot0 + i, chk WS_ARG(__ws + 24));
+#endif
             }
 #ifdef WS_ON
             WS_SET(26, true, __ws[26] + gtime() - ws_t_)
@@ -1884,6 +1993,18 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #ifdef WS_ON
           unsigned long long const ws_t_ = __ws ? gtime() : 0; // wait-split: a first-stage load (its issues, any back-pressure)
 #endif
+#if LOADER_ELECT
+          if (lane == 0 && w13mk && !w13mk[2]) w13mk[0] = gtime();
+#if SWIGLU_STAGE1_LATE_CLAIM && SWIGLU_STAGE1_SPREAD
+          load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE, true>(j, base, gl, 0, 0);
+          take(en);
+#else
+          load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE, true>(j, base, gl, 0, 0, W13_TAKE_AT);
+          take(en);
+          load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE, true>(j, base, gl, 0, W13_TAKE_AT);
+#endif
+          if (lane == 0 && w13mk && !w13mk[2]) w13mk[1] = gtime();
+#else
           if (w13mk && !w13mk[2]) w13mk[0] = gtime();
 #if SWIGLU_STAGE1_LATE_CLAIM && SWIGLU_STAGE1_SPREAD
           load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, 0);
@@ -1894,6 +2015,7 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 0, W13_TAKE_AT);
 #endif
           if (w13mk && !w13mk[2]) w13mk[1] = gtime();
+#endif
 #ifdef WS_ON
           WS_SET(19, true, __ws[19] + gtime() - ws_t_)
 #endif
@@ -1902,7 +2024,9 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         e = en;
         qn++;
       }
+#if !LOADER_ELECT
     }
+#endif
   } else if (warp == 1 || warp == 6) { // the issuers
     int const iss = warp_same<true>((warp == 1) ? 0 : 1);
     int &gi = (warp == 1) ? gi0 : gi1;
@@ -2038,6 +2162,17 @@ __device__ __forceinline__ void run_dynamic(G const &g,
         int const slot = e.a / OT2, ex = eid_s[slot], ot0 = e.a - slot * OT2;
         int const step = W2_PAIR && e.b >= 2 && (e.b & 1) == 0 ? 2 : 1;
         for (int i = 0; i < e.b; i += step) {
+#if LOADER_ELECT
+          if constexpr (W2_PAIR) {
+            if (step == 2) {
+              load_w2_pair_job<RES, 1, true>(maps, g, base, gl, slot, ex, ot0 + i, chk7 WS_ARG(__ws + 8));
+            } else {
+              load_w2_job<RES, 1, true>(maps, g, base, gl, slot, ex, ot0 + i, chk7 WS_ARG(__ws + 8));
+            }
+          } else {
+            load_w2_job<RES, 1, true>(maps, g, base, gl, slot, ex, ot0 + i, chk7 WS_ARG(__ws + 8));
+          }
+#else
           if (lane == 0) {
             if constexpr (W2_PAIR) {
               if (step == 2) {
@@ -2051,16 +2186,21 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           } else {
             gl += step == 2 ? RES::KT2 : RES::NST2;
           }
+#endif
         }
         __syncwarp();
       } else {
         TileJob j;
         w13_job(e, j);
+#if LOADER_ELECT
+        load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE, true>(j, base, gl, 1);
+#else
         if (lane == 0) {
           load_job<128, 8192, true, RES::MEGA_GEMM2_PIPE>(j, base, gl, 1);
         } else {
           gl += j.nst;
         }
+#endif
       }
     }
   } else if (warp >= 2 && warp <= 5) { // the epilogue, 128 threads
@@ -2773,6 +2913,25 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
         WS_PAT(L.stage_stamps + 2, 31, lane == 0) // wait-split: every routing pair read
 #endif
       } else if (warp == 1 || warp == 6) { // both issuers, as before the closing barrier
+#if FRONT_CPSF_ELECT
+        // (ar722 FRONT_CPSF_ELECT) warp-wide elect issue: same 40 cp_sf, order,
+        // TMEM columns and misc0+16 commit, without the per-op ELECT loops.
+        if (warp == 1) {
+          uint32_t const tbu = (uint32_t)warp_same<true>((int)L.tb);
+          uint32_t const baseu = (uint32_t)warp_same<true>((int)L.base);
+          mbar_wait(rt.misc0, 0);
+          fence_after();
+          bool const one = issuer_lane<true>();
+          if (one) {
+            for (int kt = 0; kt < KT_LAT; kt++) {
+              cp_sf(tbu + swiglu_moe::TM_ZQ + 4 * kt, baseu + OFF_ZQ_SF + kt * SF_CHUNK);
+            }
+            tc_commit(rt.misc0 + 16);
+          }
+        }
+        mbar_wait(rt.misc0 + 16, 0);
+        fence_after();
+#else
         if (warp == 1) {
           mbar_wait(rt.misc0, 0);
           fence_after();
@@ -2785,6 +2944,7 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
         }
         mbar_wait(rt.misc0 + 16, 0);
         fence_after();
+#endif
       }
     } else if (warp >= 2 && warp <= 5) { // one pair per epilogue thread, polled during the wait
 #else

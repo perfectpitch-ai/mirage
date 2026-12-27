@@ -25,6 +25,15 @@
 
 namespace static_mk {
 
+#ifndef CMP_GQDIV
+// (ar722 SASS audit) CMP_GQDIV: compressor R=2 pooling's two __fdiv_rn(e0/e1,
+// sum) per element from one __frcp_rn(sum) and gq_div (Markstein, correctly
+// rounded x/s from a correctly rounded reciprocal); same quotient bits for the
+// normal e0/e1 in [0,1] and sum in [1,2]; macro default 0, StaticAttn injects
+// -DCMP_GQDIV=1 by default (DSV41_STATIC_CMP_GQDIV=0 or -DCMP_GQDIV=0 disables).
+#define CMP_GQDIV 0
+#endif
+
 // RMSNorm of a row of K columns held 8 per thread by the first K / 8 threads
 // (on), as rms_norm_parts8 (q_norm.cuh) does it: the squares rounded, added in
 // a fixed order (a thread's 8 in order, the warp's 32 by a butterfly, the
@@ -190,8 +199,28 @@ __device__ __forceinline__ void compressor_task(float const *part,
             float const e0 = ge ? 1.0f : elo;
             float const e1 = ge ? elo : 1.0f;
             float const sum = __fadd_rn(e0, e1);
+#if CMP_GQDIV
+            // Markstein gq_div is exact while its FMA remainder is normal: e0 or
+            // e1 is 1.0f (or both 1), and for the other term x in [2^-80, 1] with
+            // s=sum in [1,2] the exact remainder's lsb is >= 2^-126, so the
+            // quotient is bit-identical to __fdiv_rn (CPU oracle: all s and
+            // random x >= 2^-80, 0 mismatches). Below 2^-80 (huge score gaps)
+            // fall back to __fdiv_rn: same bits as before.
+            float const rsum = __frcp_rn(sum);
+            float w0, w1;
+            if (elo >= 0x1p-80f) {
+              w0 = gq_div(e0, sum, rsum);
+              w1 = gq_div(e1, sum, rsum);
+            } else {
+              w0 = __fdiv_rn(e0, sum);
+              w1 = __fdiv_rn(e1, sum);
+            }
+            x[k] = bf16r(__fadd_rn(__fmul_rn(k0[j], w0),
+                                   __fmul_rn(k1, w1)));
+#else
             x[k] = bf16r(__fadd_rn(__fmul_rn(k0[j], __fdiv_rn(e0, sum)),
                                    __fmul_rn(k1, __fdiv_rn(e1, sum))));
+#endif
           }
         }
       }

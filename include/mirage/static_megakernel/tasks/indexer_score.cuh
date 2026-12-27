@@ -69,6 +69,18 @@
 #error "indexer_score: SCORE_KDEFER requires IS_SCORE_FAST=1"
 #endif
 
+#ifndef IS_COPY_SPLIT
+// (ar722 SASS audit) IS_COPY_SPLIT: indexer_score's K-page cp.async loop copied
+// per page instead of one strided i=tid+256k loop over 2*nh*544 chunks: the 512
+// data chunks are 2 per thread per page with loop-invariant 64-B swizzle and
+// constant +1024 B/+4096 B offsets, and warp 0 copies the 32 scale chunks.
+// Same chunk set, same src/dst addresses and bytes (order of independent
+// cp.asyncs only); removes the /544 magic divide, %544 and data/scale select
+// from every chunk. Macro default 0, StaticAttn injects -DIS_COPY_SPLIT=1 by
+// default (DSV41_STATIC_IS_COPY_SPLIT=0 or -DIS_COPY_SPLIT=0 disables).
+#define IS_COPY_SPLIT 0
+#endif
+
 // (ar717 IS_CAND_PACK, default off; -DIS_CAND_PACK=1 / DSV41_STATIC_IS_CAND_PACK=1)
 // candidate-packed reindex indexer_score: CAND=1 layers gather only the mask-set
 // 8-position blocks into packed 128-position MMA pages (TOPB*8 packed capacity),
@@ -536,6 +548,95 @@ __host__ __device__ constexpr int is5_bpos_bytes(int cap) {
 __host__ __device__ constexpr int is5_off_red(int cap, int ch) {
   return is5_off_bpos(cap, ch) + is5_bpos_bytes(cap);
 }
+#if IS_COPY_SPLIT
+// (ar722) per-page split of the K-page copy (see IS_COPY_SPLIT). One page is
+// 544 16-B chunks: 512 e2m1 chunks (j=0..511) swizzled into the MMA layout and
+// 32 scale chunks (j=512..543) linear. Thread tid copies data chunks tid and
+// tid+256 of every page (j+=256 keeps j&3, o&3 and the 64-B swizzle bits fixed,
+// rw+=16 -> dst+=1024 B; src+=4096 B); threads 0..31 also copy scale chunk tid.
+// PACK: the bpos/ptab/okb lookup of each chunk is identical to the old loop.
+template <int CAP_, int CH_, bool PACK>
+__device__ __forceinline__ void is_copy_pages_split(
+    unsigned char const *kc, int const *pages, int t, int k0, int nh,
+    uint32_t base, uint16_t const *bpos, int nb_cand, int tid) {
+  constexpr int PG16 = IX_PAGE * IX_ROW / 16;
+  constexpr int KV16 = IS5_PG / 16;
+  static_assert(KV16 == 512 && PG16 - KV16 == 32 && IX_HD / 2 == 64,
+                "is_copy_pages_split: 512 data + 32 scale chunks a page");
+  int const o0 = tid >> 2;
+  int const rw0 = 32 * (o0 & 3) + (o0 >> 2);
+  int const swz0 = ((tid & 3) ^ ((rw0 >> 1) & 3)) << 4;
+  uint32_t const dst_d0 = base + (uint32_t)(rw0 * 64 + swz0);
+  uint32_t const dst_d1 = dst_d0 + 1024u; // rw+16 rows * 64 B
+  int const np = nh * 2;
+  if constexpr (PACK) {
+    int const *const ptab = pages + (size_t)t * (CAP_ / IX_PAGE);
+    int const pbase = k0 / IX_PAGE;
+    int const blk0 = tid >> 5;
+    int const op7 = (tid >> 2) & 7;
+    int const c4 = tid & 3;
+    int const qs = tid;
+    int const blk_s = qs >> 1;
+    bool const scale_t = tid < 32;
+#pragma unroll 1
+    for (int g = 0; g < np; ++g) {
+      int const bi0 = 16 * (pbase + g) + blk0;
+      int const bi1 = bi0 + 8;
+      bool const ok0 = bi0 < nb_cand, ok1 = bi1 < nb_cand;
+      int const b0 = ok0 ? (int)bpos[bi0] : 0;
+      int const b1 = ok1 ? (int)bpos[bi1] : 0;
+      int const p0 = ptab[b0 >> 4], p1 = ptab[b1 >> 4];
+      unsigned char const *const s0 =
+          kc + (size_t)p0 * IX_PAGE * IX_ROW +
+          (size_t)((b0 & 15) * 8 + op7) * (IX_HD / 2) + 16 * c4;
+      unsigned char const *const s1 =
+          kc + (size_t)p1 * IX_PAGE * IX_ROW +
+          (size_t)((b1 & 15) * 8 + op7) * (IX_HD / 2) + 16 * c4;
+      uint32_t const gd = (uint32_t)g * IS5_PG;
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst_d0 + gd),
+                   "l"(s0), "r"(ok0 ? 16 : 0) : "memory");
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst_d1 + gd),
+                   "l"(s1), "r"(ok1 ? 16 : 0) : "memory");
+      if (scale_t) {
+        int const bi_s = 16 * (pbase + g) + blk_s;
+        bool const okb = bi_s < nb_cand;
+        int const b = okb ? (int)bpos[bi_s] : 0;
+        int const phys = ptab[b >> 4];
+        unsigned char const *const src =
+            kc + (size_t)phys * IX_PAGE * IX_ROW +
+            IX_PAGE * (IX_HD / 2) + (b & 15) * 32 + (qs & 1) * 16;
+        uint32_t const dst =
+            base + is5_off_ksf(CH_) + (uint32_t)g * SF_CHUNK + 16 * qs;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst),
+                     "l"(src), "r"(okb ? 16 : 0) : "memory");
+      }
+    }
+  } else {
+    int const *const pt = pages + (size_t)t * (CAP_ / IX_PAGE) + k0 / IX_PAGE;
+    int const j0 = tid, j1 = tid + 256;
+#pragma unroll 1
+    for (int g = 0; g < np; ++g) {
+      unsigned char const *const pg = kc + (size_t)pt[g] * IX_PAGE * IX_ROW;
+      uint32_t const gd = (uint32_t)g * IS5_PG;
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst_d0 + gd),
+                   "l"(pg + 16 * j0) : "memory");
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst_d1 + gd),
+                   "l"(pg + 16 * j1) : "memory");
+    }
+    if (tid < 32) {
+      int const qs = tid;
+      uint32_t const dbase = base + is5_off_ksf(CH_) + 16 * qs;
+#pragma unroll 1
+      for (int g = 0; g < np; ++g) {
+        unsigned char const *const pg = kc + (size_t)pt[g] * IX_PAGE * IX_ROW;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(
+                         dbase + (uint32_t)g * SF_CHUNK),
+                     "l"(pg + IX_PAGE * (IX_HD / 2) + 16 * qs) : "memory");
+      }
+    }
+  }
+}
+#endif
 __shared__ __align__(8) uint64_t is5_bars[4]; // a page's MMAs are done
 
 // kind::mxf4: e2m1 x e2m1 -> fp32, ue8m0 scales, both K-major, M 128, N 32;
@@ -939,6 +1040,11 @@ __device__ __forceinline__ void
       } else {
         IWS_AT(0, threadIdx.x == 0);
     {
+#if IS_COPY_SPLIT
+      is_copy_pages_split<CAP, CH, PACK>(kc, pages, t, k0, nh, base,
+                                    reinterpret_cast<uint16_t const *>(bpos),
+                                    nb_cand, tid);
+#else
       constexpr int PG16 = IX_PAGE * IX_ROW / 16, // a page's 16-B chunks
           KV16 = IS5_PG / 16;                     // of them, the e2m1 bytes'
       if constexpr (PACK) {
@@ -997,6 +1103,7 @@ __device__ __forceinline__ void
                        : "memory");
         }
       }
+#endif
       asm volatile("cp.async.commit_group;" ::: "memory");
     }
         IWS_AT(1, threadIdx.x == 0);
@@ -1026,6 +1133,11 @@ __device__ __forceinline__ void
         CH == 256 ? 1 : min(CH, min((n_eff + 255) / 256 * 256, n_lim) - k0) / 256;
 #endif
     {
+#if IS_COPY_SPLIT
+      is_copy_pages_split<CAP, CH, PACK>(kc, pages, t, k0, nh, base,
+                                    reinterpret_cast<uint16_t const *>(bpos),
+                                    nb_cand, tid);
+#else
       constexpr int PG16 = IX_PAGE * IX_ROW / 16, // a page's 16-B chunks
           KV16 = IS5_PG / 16;                     // of them, the e2m1 bytes'
       if constexpr (PACK) {
@@ -1084,6 +1196,7 @@ __device__ __forceinline__ void
                        : "memory");
         }
       }
+#endif
       asm volatile("cp.async.commit_group;" ::: "memory");
     }
     IWS_AT(1, threadIdx.x == 0);
