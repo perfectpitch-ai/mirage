@@ -1684,3 +1684,16 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt729 (head patch 02 `02_head_skip_gather_logits.patch`, DSV41_L39_HEAD_NO_GATHER=1 + ALLOW_DUMP override of its --dump guard, ring6+tick1, fresh r409): golden exact (354/md5/acc269); 971.61 / 4.579 / 4.503.
 - opt730 cached repeat: golden exact; 970.98 / 4.585 / 4.509.
 - Two-run avg 971.30 / median 4.582 / steady 4.506 vs opt710-712 971.03 / 4.581 / 4.5067 -> neutral (logits tensor stale, needs guard bypass); not accepted. All head patches (01/02/03) reverted; remote tree clean at best opt710 env / cache r402.
+
+### Round 99: post device-n graph / deferred reset / PDL prefill scope arms — all neutral-negative or hang
+
+- Post-draft agent patch `01_post_dyn_dev_defer_reset.patch` (device accept kernel + fixed post graph P1; split/deferred target reset fill P2):
+  - opt731/732: P1 init failures (first `torch.tensor([ptr], int64)` overflow for >2^63 mapped device ptr; then get_binding("head_refine_ids") returned ~0ull because the buffer is kind `out` not `tensor` -> accept kernel dereferenced -1, illegal/misaligned address). Fixed locally: uint64-bit out_ptr tensor + mapped_host_to_dev_ptr() (cudaHostGetDevicePointer on moe[-1].w["head_ids"].data_ptr()).
+  - opt733 P1 active (log confirms accept kernel wired/captured/active): golden exact 354/md5 3b6bf73e..., acc 269; 969.14 tok/s / median 4.585 / steady 4.515.
+  - opt735 P1 repeat: golden exact; 969.44 / 4.595 / 4.513 vs opt710-712 971.03 / 4.581 / 4.5067 -> ~1.6 tok/s slower (fixed graph overhead; no host-roundtrip gain realized); rejected/reverted.
+  - opt734 P1+P2 (DSV41_DEFER_TARGET_RESET=1): hung at 100% GPU right after `[post-dyn-dev] verify accept kernel wired`, killed after 25 min; P2 deferred-reset path deadlocks before capture; rejected.
+- Verify-gap agent patch `01_pdl_prefill_scope.patch` (timing-only scope switch for deferred PDL weight prefill):
+  - opt736 (DSV41_PDL_PREFILL_SCOPE=no_head): golden exact; 972.00 / 4.578 / 4.501.
+  - opt737 repeat: golden exact; 967.88 / 4.573 / 4.522 (one 5.1ms block).
+  - opt738 repeat: golden exact; 968.71 / 4.598 / 4.517. Three-run avg 969.53 / 4.583 / 4.513 vs baseline 971.03 / 4.581 / 4.5067 -> neutral/slightly slower; rejected/reverted.
+  - opt739 (DSV41_PDL_PREFILL_SCOPE=no_attn): golden exact; 962.81 / 4.618 / 4.545 -> clearly slower: attention wq_a/wkv prefill during MoE hc_post tail is load-critical; rejected/reverted. PDL prefill scope left as-is.
