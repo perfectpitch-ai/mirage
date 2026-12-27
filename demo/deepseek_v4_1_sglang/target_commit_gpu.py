@@ -134,6 +134,66 @@ def _reset_fill_chunks64(PTRS, NB, WORDS, BLOCK: tl.constexpr):
     tl.store(ptr + offs, w64, mask=offs < (n // 8))
 
 
+# DSV41_RESET_OP_FUSE=1 (default OFF): the steady reset body's STEP_GEN.add_(1) and the Engram KV 0xFF
+# fills (one fill_ per EG_KV buffer) as one Triton kernel.  The gen bump is one int32 increment on a
+# scalar pointer; each fill writes -1 int64 words (0xFFFFFFFFFFFFFFFF) over an 8-byte-aligned view of
+# the uint8 buffer, the same 0xFF bytes the torch fill writes.  Program (0,0) does the gen bump; the
+# two writes are independent (both complete before the following step rendezvous).  Descriptor
+# arrays and views are built once before graph capture (the first eager reset executes this kernel
+# outside the capture so Triton compiles it there).
+@triton.jit
+def _reset_ops_fused_kernel(PTRS, NB, GEN, DO_GEN: tl.constexpr, BLOCK: tl.constexpr):
+    p = tl.program_id(0)
+    b = tl.program_id(1)
+    if DO_GEN:
+        if p == 0:
+            if b == 0:
+                go = tl.arange(0, 2)
+                gv = tl.load(GEN + go, mask=go < 1, other=0)
+                tl.store(GEN + go, (gv + 1).to(tl.int32), mask=go < 1)
+    ptr = tl.load(PTRS + p).to(tl.pointer_type(tl.int64))
+    n = tl.load(NB + p)
+    offs = b * BLOCK + tl.arange(0, BLOCK)
+    tl.store(ptr + offs, tl.full((BLOCK,), -1, tl.int64), mask=offs < n)
+
+
+class ResetOpsPlan:
+    """Descriptor plan for ResetOpsPlan's STEP_GEN.add_(1) + Engram 0xFF fills kernel."""
+    BLOCK = 2048
+    NUM_WARPS = 8
+
+    def __init__(self, gen, kv_bufs, block=None):
+        if not (isinstance(gen, torch.Tensor) and gen.dtype == torch.int32 and gen.is_contiguous()
+                and gen.numel() == 1):
+            raise ValueError("ResetOpsPlan: bad gen tensor")
+        if not kv_bufs:
+            raise ValueError("ResetOpsPlan: no Engram buffers")
+        dev = gen.device
+        views, ptrs, nbs = [], [], []
+        for b in kv_bufs:
+            if not (isinstance(b, torch.Tensor) and b.dtype == torch.uint8 and b.is_contiguous()
+                    and b.numel() % 8 == 0 and b.data_ptr() % 8 == 0 and b.device == dev):
+                raise ValueError("ResetOpsPlan: Engram buffer not a contiguous 8-byte-aligned uint8 tensor")
+            v = b.view(torch.int64)
+            if v.numel() <= 0 or v.data_ptr() % 8:
+                raise ValueError("ResetOpsPlan: bad int64 view")
+            views.append(v)
+            ptrs.append(v.data_ptr())
+            nbs.append(int(v.numel()))
+        self.gen = gen
+        self.views = views
+        self.ptrs = torch.tensor(ptrs, dtype=torch.int64, device=dev)
+        self.nbs = torch.tensor(nbs, dtype=torch.int32, device=dev)
+        self.block = int(block or self.BLOCK)
+        self.num_warps = self.NUM_WARPS
+        mx = max(nbs)
+        self.grid = (len(views), (mx + self.block - 1) // self.block)
+
+    def launch(self):
+        _reset_ops_fused_kernel[self.grid](self.ptrs, self.nbs, self.gen, DO_GEN=True,
+                                           BLOCK=self.block, num_warps=self.num_warps)
+
+
 class ResetFillPlan:
     """Chunked descriptor plan for a reset-export blob (ResetEntry x n, 24-byte records)."""
     CHUNK_BYTES = 16384

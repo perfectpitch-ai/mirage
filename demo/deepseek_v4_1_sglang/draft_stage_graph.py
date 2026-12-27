@@ -22,6 +22,15 @@ _VERIFY_GPU_EVENTS_ENV = os.environ.get("DSV41_VERIFY_GPU_EVENTS", "0") == "1"
 # DSV41_MERGE_RESET_TAIL (e2e_decode.py; default ON): keep the tail graph's raw cudaGraph_t so the combined
 # tail+reset graph's node count can be asserted against tail + reset (graph-node identity, no extra nodes).
 _MERGE_TAIL_ENV = os.environ.get("DSV41_MERGE_RESET_TAIL", "1") == "1"
+# DSV41_PDL_WRITER_STAGE0=1 (default ON): keep draft stage 0's PDL attribute on the writer -> stage0
+# edge captured in tail_graph_w / the combined tail_reset graph (the default forces att0.pdl=False so
+# the graph edge is full completion). With the flag on, the writer kernel (built with PDL_TRIGGER=1)
+# triggers its launch_dependents at entry and stage 0 may launch its CTAs on the writer's free SMs
+# (54 of 148 busy) and run its pre-wait-safe task preludes before griddepcontrol.wait; every task that
+# reads the writer's window_cache is non-safe (sparse_attn / kv_post etc.) and still waits
+# griddepcontrol.wait for the writer grid to finish. Only the edge type changes; node set/arithmetic
+# identical. PDL_WRITER_STAGE0_LOG=1 prints the capture decision.
+_PDL_WRITER_STAGE0 = os.environ.get("DSV41_PDL_WRITER_STAGE0", "1") == "1"
 
 
 class DraftStageGraph:
@@ -240,7 +249,8 @@ class DraftStageGraph:
                         _att0 = self.atts[0]
                         _pdl0 = getattr(_att0,"pdl",None)
                         _tw = torch.cuda.CUDAGraph(keep_graph=_MERGE_TAIL_ENV)
-                        if _pdl0 is not None:
+                        _keep_pdl0 = bool(_PDL_WRITER_STAGE0 and getattr(_att0, "pdl", False))
+                        if _pdl0 is not None and not _keep_pdl0:
                             _att0.pdl = False
                         try:
                             with torch.cuda.graph(_tw):
@@ -254,6 +264,9 @@ class DraftStageGraph:
                                 _att0.pdl = _pdl0
                         torch.cuda.synchronize(self.device)
                         self.tail_graph_w = _tw
+                        if os.environ.get("DSV41_PDL_WRITER_STAGE0_LOG", "0") == "1":
+                            print("[pdl-writer-stage0] on=%d (att0.pdl was %r, kept=%s)"
+                                  % (int(_PDL_WRITER_STAGE0), _pdl0, _keep_pdl0), flush=True)
                     except Exception as _e:                 # noqa: BLE001 (fall back to the old writer path)
                         self._tail_struct_failed = True
                         if not getattr(self,"_tail_struct_err_logged",False):

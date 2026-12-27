@@ -30873,3 +30873,26 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 - Draft `EG_KV_FILL_EARLY`: 1221.31, verify -5.5 us but p90 +15.6 us; `DRAFT4_COMBO` (MARKOV_GRID=444+hit unroll+rowshash unroll+pad skip+fold send): 1221.55, p90 +14.5 us; `PV_HASH_INLINE` on 9f13694 1219.77 (-4.68, p90 +23.9 us): negative/mixed; `IS_KPIPE` 1224.06 mixed.
 - `micro_header`/micro bundles: `micro_head_flags` (EG_EPOST+LOCAL48+EG_WINDOW_KV+PDL_DEMOTE_SA+HC_MIX_RANK_SYMMETRIC+PDL_HC_MIX_DEMOTE) 1223.37 (-1.08); `micro_combo_b6_3` (IS_KPIPE+FLATTENCOND+CHQ_PERK+PV_HASH_INLINE) 1219.42 (-5.03).
 - T-shape economics (A05): NO-GO T=7/8/10/16; 2500 tok/s requires verify <=1.26 ms at T=6 (block <=1.705 ms); T=8 OOD acceptance regression (13.ar.598).
+
+### 13.ar.719 PDL_WRITER_STAGE0 default on (writer->draft stage0 PDL prefill), B-only 1241.16 tok/s; correctness 560/424/130
+
+**What was measured.** `demo/deepseek_v4_1_sglang/draft_stage_graph.py` + `e2e_decode.py` + `device_chain_graph.py` + `target_commit_gpu.py` from `/home/saboxu/runs/patches/conn4_ar719.patch`; `DSV41_PDL_WRITER_STAGE0` flipped 0 -> 1 (other conn4 flags POSTTAIL_HCNT_FUSE/RESET_OP_FUSE remain default OFF):
+- Draft attn0's PDL attribute is kept on the writer -> stage0 edge in both `tail_graph_w` and the combined `tail_reset_graph` captures; the writer grid54 leaves 94 SMs idle for 11.5 us, so stage0's safe prelude can launch early while non-safe reads still `griddepcontrol.wait`.
+
+**Correctness.** Timing gate `e2e40_fmlalink__zorpxgq.9xrwIA` (`pdl_writer_stage0_ar719`) rc=0: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650. Defaults flipped 0->1 after same-path env run; py_compile passed. Strict80 countdown 4 -> 3 (not due).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar718 default (`3ac3c26`) | 1239.3213 | 3.416254 ms | 2.988247 ms | 3.446225 ms |
+| pdl_writer_stage0 | 1241.1561 | 3.411622 ms | 2.993131 ms | 3.442141 ms |
+
++1.84 tok/s (+0.15%), block -4.6 us, verify +4.9 us, p90 -4.1 us. Patch saved `/home/saboxu/runs/patches/conn4_ar719.patch`.
+
+**Pending positives not included in this commit:** `DEVPOST_FIXED` (fixed-shape device-n post graph + n=1/2/3 host fixup) measured 1224.89 tok/s (+0.44 vs ar718 base 1224.45), block -8.5 us, verify -3.5 us, p90 -2.4 us on 9f13694 (not yet retested/re-based on 3ac3c26); `POSTTAIL_HCNT_FUSE` 1239.59 (+0.27, mixed verify +5.5 us); `SWIGLU_CHQ_PERK` 1224.89 (+0.44 mixed).
+
+**Negatives/neutral since 13.ar.718 (reverted/off):**
+- `RESET_OP_FUSE` (fuse STEP_GEN.add + Engram fills into one Triton kernel, reset graph 5->3 nodes): 1238.43 tok/s, block -1.7 us, verify +9.7 us, p90 -1.6 us: mixed/negative.
+- `W13_HALF` (issuer-bank half split, `DSV41_W13_HALF=1`): first build failed (`MEGA_ROUTE/MEGA_W13_PACK/MEGA_W2_PACK/MEGA_GEMM2_PIPE` undefined before constexpr definition in Slots; moved asserts), after fix correctness passed but B-only 1212.68 tok/s, block 3.49371 ms, verify 3.06781 ms, p90 3.53198 ms: strongly negative (-26.64 tok/s, +77.5 us block, +76.6 us verify). Closed.
+- `CKMERGE` (drop fused full-layer ckv_post node, alias compress_cache->latent, CCNODE polls compressor aggregate counter): 1239.65 tok/s (+0.32 vs 3ac3c26), block 3.41726 ms (+1.0 us), verify 2.99172 ms (+3.5 us), p90 3.44677 ms (+0.5 us): neutral, not promoted.
+- `POSTTAIL_HCNT_FUSE` 1239.59 (+0.27, verify +5.5 us) mixed; `RESET_OP_FUSE` 1238.43 negative; both default OFF.

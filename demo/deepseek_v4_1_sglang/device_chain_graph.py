@@ -19,6 +19,15 @@ from triton.language.extra import libdevice
 # DSV41_EARLY_DRAFT_TRIM (default off): write the pinned pre-verify hash prefix through a cached numpy view
 # of the same pinned buffer instead of torch's per-element __setitem__/zero_ dispatch. Same int64 values.
 _EARLY_DRAFT_TRIM = os.environ.get("DSV41_EARLY_DRAFT_TRIM", "1") == "1"
+# DSV41_POSTTAIL_HCNT_FUSE=1 (default OFF): fold the post-projection epilogue's trailing
+# `self.hcnt += n` elementwise kernel into _pc_epilogue_kernel.  Every CTA loads HCNT at its start;
+# each CTA increments a self-clearing grid ticket after its loads/stores (the atomic increment value
+# depends on the loaded hc so the load precedes the increment in program order); the last CTA
+# (old == GRID_TOTAL-1) stores hc + N to HCNT and resets the ticket to 0.  All CTAs therefore used
+# the pre-increment hc for the history ring indices and the final HCNT equals the torch add's value.
+# One fewer graph node/kernel in every post body; same values, same order. With POST_COMMIT_FUSED=0
+# the flag has no effect (torch path unchanged).
+_POSTTAIL_HCNT_FUSE = os.environ.get("DSV41_POSTTAIL_HCNT_FUSE", "0") == "1"
 
 # DSV41_POST_COMMIT_FUSED (default ON since 13.ar.634): the post-projection RMS epilogue, the
 # mx/xf copies, the history append and the KV buffer copies as one Triton kernel
@@ -28,9 +37,11 @@ _EARLY_DRAFT_TRIM = os.environ.get("DSV41_EARLY_DRAFT_TRIM", "1") == "1"
 # order; all outputs are bit-identical to the torch path.
 @triton.jit
 def _pc_epilogue_kernel(MEAN, PROD, MN_W, MX, XF, HIST, HCNT, KV_XF, KV_POS, POS_DEV,
+                        TICKET,
                         N: tl.constexpr, T: tl.constexpr, HID: tl.constexpr,
                         BLOCK: tl.constexpr, HIST_ROWS: tl.constexpr, EPS: tl.constexpr,
-                        KV_COPY: tl.constexpr):
+                        KV_COPY: tl.constexpr, FUSE_HCNT: tl.constexpr,
+                        GRID_TOTAL: tl.constexpr):
     t = tl.program_id(0)
     b = tl.program_id(1)
     offs = b * BLOCK + tl.arange(0, BLOCK)
@@ -47,11 +58,23 @@ def _pc_epilogue_kernel(MEAN, PROD, MN_W, MX, XF, HIST, HCNT, KV_XF, KV_POS, POS
         if b == 0:
             p = tl.load(POS_DEV)
             tl.store(KV_POS + t, p + rs)
+    hc = tl.load(HCNT)
     if t < N:
         tl.store(MX + t * HID + offs, y, mask=mask)
-        hc = tl.load(HCNT)
         idx = ((hc + t) % HIST_ROWS).to(tl.int32)
         tl.store(HIST + idx * HID + offs, y, mask=mask)
+    if FUSE_HCNT:
+        # intra-CTA barrier: every thread's hc load and history store is done before the CTA's ticket
+        # increment.  The increment value depends on the loaded hc so the load precedes the atomic in
+        # program order too; only the last CTA (old == GRID_TOTAL - 1) writes the new value and clears
+        # the ticket for the next replay.  No CTA writes HCNT before the last one, so every CTA's hc is
+        # the pre-increment value used by the torch `hcnt += n` path.
+        tl.debug_barrier()
+        inc = tl.where(hc >= 0, 1, 0).to(tl.int32)
+        old = tl.atomic_add(TICKET, inc)
+        if old == GRID_TOTAL - 1:
+            tl.store(HCNT, hc + N)
+            tl.store(TICKET, (old - (GRID_TOTAL - 1)).to(tl.int32))
 
 
 class PostCommitFused:
@@ -60,7 +83,8 @@ class PostCommitFused:
     BLOCK = 512
     NUM_WARPS = 4
 
-    def __init__(self, mx, xf, hist, hcnt, kv_xf, kv_pos, pos_dev, mn_w, eps, T, HID, kv_copy=True):
+    def __init__(self, mx, xf, hist, hcnt, kv_xf, kv_pos, pos_dev, mn_w, eps, T, HID, kv_copy=True,
+                 fuse_hcnt=False):
         T, HID = int(T), int(HID)
         def ok(t, dtype, shape):
             return (isinstance(t, torch.Tensor) and t.dtype == dtype and t.is_contiguous()
@@ -88,6 +112,10 @@ class PostCommitFused:
         self.eps = float(eps)
         self.hist_rows = int(hist.shape[0])
         self.kv_copy = bool(kv_copy)
+        self.fuse_hcnt = bool(fuse_hcnt)
+        self.ticket = (torch.zeros(1, dtype=torch.int32, device=self.hcnt.device)
+                       if self.fuse_hcnt else None)
+        self.grid_total = int(self.T) * (int(self.HID) // int(self.BLOCK))
 
     def launch(self, prod, mean, n):
         n = int(n)
@@ -102,8 +130,10 @@ class PostCommitFused:
         _pc_epilogue_kernel[(self.T, self.HID // self.BLOCK)](
             mean, prod, self.mn_w, self.mx, self.xf, self.hist, self.hcnt,
             self.kv_xf, self.kv_pos, self.pos_dev,
+            self.ticket if self.ticket is not None else self.hcnt,
             N=n, T=self.T, HID=self.HID, BLOCK=self.BLOCK, HIST_ROWS=self.hist_rows,
-            EPS=self.eps, KV_COPY=self.kv_copy, num_warps=self.NUM_WARPS)
+            EPS=self.eps, KV_COPY=self.kv_copy, FUSE_HCNT=self.fuse_hcnt,
+            GRID_TOTAL=self.grid_total, num_warps=self.NUM_WARPS)
 
 
 class PreVerify:
@@ -272,7 +302,8 @@ class PostVerify:
             self.pc_plan = PostCommitFused(self.mx, self.xf, self.hist, self.hcnt,
                                            self.kv.xf, self.kv.pos, self.pos_dev, self.mn_w,
                                            self.eps, self.mx.shape[0], self.mx.shape[1],
-                                           kv_copy=(not self.side_on) or self.kv_direct)
+                                           kv_copy=(not self.side_on) or self.kv_direct,
+                                           fuse_hcnt=_POSTTAIL_HCNT_FUSE)
 
     def _fill_qd6(self):
         hid = self.mx.shape[1]
@@ -317,7 +348,8 @@ class PostVerify:
         if self.pc_plan is not None:
             mean = mx.square().mean(-1, keepdim=True)
             self.pc_plan.launch(mx, mean, n)
-            self.hcnt += n
+            if not self.pc_plan.fuse_hcnt:
+                self.hcnt += n
             return
         mx = (mx * torch.rsqrt(mx.square().mean(-1, keepdim=True) + self.eps) * self.mn_w).bfloat16()
         self.mx[:n].copy_(mx)

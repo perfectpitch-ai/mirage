@@ -3838,6 +3838,52 @@ _PIN_DT_OUT_ON = False
 # fills. Steady plain VWH/eager3 side-reset path only; audit/dump/other paths keep the original reset body.
 _EG_KV_FILL_EARLY = os.environ.get("DSV41_EG_KV_FILL_EARLY", "0") == "1"
 _EG_KV_FILL_EARLY_ON = False
+# DSV41_PDL_WRITER_STAGE0=1 (default ON): keep draft stage 0's PDL attribute on the writer -> stage0
+# edge in the combined tail_reset graph capture too (must match draft_stage_graph.py's tail_graph_w
+# capture; see that file). Same nodes, same arithmetic; only the graph edge type changes.
+_PDL_WRITER_STAGE0 = os.environ.get("DSV41_PDL_WRITER_STAGE0", "1") == "1"
+# DSV41_RESET_OP_FUSE=1 (default OFF): the steady reset body's STEP_GEN.add_(1) and the Engram KV 0xFF
+# fills (two EG_KV buffers) become one Triton kernel (target_commit_gpu.ResetOpsPlan) instead of three
+# torch kernels; values/order across barrier2/barrier3 identical; fallback to the torch path when
+# STEP_GEN_PIN/STEP_GEN_OFF/EG_KV_FILL_EARLY/RESET_EXTERNAL_ENGRAM or buffer shape prevents it.
+_RESET_OP_FUSE = os.environ.get("DSV41_RESET_OP_FUSE", "0") == "1"
+_RESET_FUSE = {"plan": None, "disabled": None, "logged": False}
+
+
+def _reset_ops_fused_try(engram_fill=True):
+    """XREADY-style helper: if DSV41_RESET_OP_FUSE is on and the steady reset shape allows it, launch one
+    Triton kernel doing STEP_GEN.add_(1) + every EG_KV 0xFF fill; True when launched (caller then skips
+    both torch ops).  Falls back (False) for STEP_GEN_PIN/STEP_GEN_OFF/EG_KV_FILL_EARLY/disabled/reset
+    external engram, or a shape the plan rejects; logs the reason once."""
+    if not _RESET_OP_FUSE or not engram_fill:
+        return False
+    if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") != "0":
+        return False
+    if STEP_GEN_OFF is not None:
+        return False
+    if os.environ.get("DSV41_RESET_EXTERNAL_ENGRAM", "1") == "0":
+        return False
+    if not EG_KV:
+        return False
+    pl = _RESET_FUSE.get("plan")
+    if pl is None:
+        if _RESET_FUSE.get("disabled"):
+            return False
+        try:
+            from target_commit_gpu import ResetOpsPlan
+            pl = ResetOpsPlan(STEP_GEN, [keep[0] for (_view, keep, _mc) in EG_KV.values()])
+            _RESET_FUSE["plan"] = pl
+        except Exception as _e:
+            _RESET_FUSE["disabled"] = repr(_e)
+            if RANK == 0:
+                log("[reset-op-fuse] disabled: %r" % (_e,))
+            return False
+    pl.launch()
+    if not _RESET_FUSE.get("logged"):
+        _RESET_FUSE["logged"] = True
+        if RANK == 0:
+            log("[reset-op-fuse] on: STEP_GEN.add_(1) + %d Engram 0xFF fills in one Triton kernel" % (len(EG_KV),))
+    return True
 # DSV41_DRAFT_TAIL_STRUCT=1 (default ON; audit 04 draft candidate TAILSTRUCT; 0 disables): replay the DraftHead graph
 # on a side stream concurrently with the post-verify graph and capture the prefix-KV writer launch as the
 # first node of a second draft-tail graph (tail_graph_w, captured once at block 0 without executing).
@@ -5903,18 +5949,24 @@ if _GEN_N > 0:
                                       and globals().get("_EG_KV_FILL_EARLY_DONE", False))
                         if not _early:
                             _eager3_draft_rendezvous()
+                        if _reset_ops_fused_try(engram_fill=not _early):
+                            _EAGER3["reset_fn"](rendezvous=False, target_fill=False, engram_fill=False)
+                        else:
+                            if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
+                                STEP_GEN.add_(1)
+                            if STEP_GEN_OFF is not None:
+                                STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
+                            _EAGER3["reset_fn"](rendezvous=False, target_fill=False, engram_fill=not _early)
+                        _eager3_step_rendezvous()
+                    _eager3_draft_rendezvous()
+                    if _reset_ops_fused_try(engram_fill=True):
+                        _EAGER3["reset_fn"](rendezvous=True, target_fill=False, engram_fill=False)
+                    else:
                         if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
                             STEP_GEN.add_(1)
                         if STEP_GEN_OFF is not None:
                             STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
-                        _EAGER3["reset_fn"](rendezvous=False, target_fill=False, engram_fill=not _early)
-                        _eager3_step_rendezvous()
-                    _eager3_draft_rendezvous()
-                    if os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0":
-                        STEP_GEN.add_(1)
-                    if STEP_GEN_OFF is not None:
-                        STEP_GEN_OFF.copy_(STEP_GEN).add_(GATE_GEN_OFF)
-                    _EAGER3["reset_fn"](rendezvous=True, target_fill=False)   # target fill is on the side stream
+                        _EAGER3["reset_fn"](rendezvous=True, target_fill=False)   # target fill is on the side stream
                     torch.cuda.synchronize(dev)
                     _g = torch.cuda.CUDAGraph(keep_graph=bool(_MERGE_TAIL.get("on")))
                     with torch.cuda.graph(_g):
@@ -5950,7 +6002,8 @@ if _GEN_N > 0:
                                     _ts_post_m.prime_writers()
                                     _att0_m = _dg_m.atts[0]
                                     _pdl0_m = getattr(_att0_m, "pdl", None)
-                                    if _pdl0_m is not None:
+                                    _keep_pdl0_m = bool(_PDL_WRITER_STAGE0 and getattr(_att0_m, "pdl", False))
+                                    if _pdl0_m is not None and not _keep_pdl0_m:
                                         _att0_m.pdl = False
                                     try:
                                         with torch.cuda.graph(_tg):
