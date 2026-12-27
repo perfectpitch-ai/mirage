@@ -489,3 +489,86 @@ def indexer_hoist(tasks, nodes, lists, num_sms, groups):
         return lists
     print(f"[plan] indexer_hoist: {moved} adjacent moves", flush=True)
     return out
+
+
+# ---------------------------------------------------------------------------
+# (indexer-latency-next) Full-layer indexer prelude hoist, env
+# DSV41_STATIC_PLAN_PRELUDE_HOIST=1.
+#
+# On the four full indexer layers (full_r2 L2/L8/L14, full_r1 L20) the
+# indexer_score chunks are gated by the serial prelude
+#     cmp_part GEMM (64/32 tasks) -> compressor (6) -> wk (1) ->
+#     ckv_post (6) / index_k_post (6)
+# where compressor sits at slot 1 behind wq_a (ends ~11 us, so the compressor
+# starts 11.1 and the chain runs to 24.8 us on L2; timing444) and index_k_post
+# sits at slot 1/2 behind wq_a or indexer_q; ckv_post sits behind indexer_q
+# (slot 3, ends ~22 us) on L20.  The score chunks queued behind those tasks
+# (SM74..86 / 89..100, slots 2-4) start ~25 us and finish 33-42 us, so the
+# token's top-k, sparse_attn and the whole after-chain follow serially.
+#
+# Pass (placement/order only; same tasks, same SM sets, same arithmetic and
+# counters): move compressor / ckv_post / index_k_post to slot 1 of SM lists
+# whose slot 0 is a prefilling cmp_part gemm_tile (safe PDL prefill) and whose
+# slot 1 is
+#   - sparse_attn (first choice: sparse only waits top-k / wq_b at ~42 us, so
+#     a prelude task in front of it is free), then
+#   - indexer_score, but only for compressor / ckv_post, whose modelled end
+#     (~12-20 us) leaves the score task in front of it enough time to stage
+#     before its q-ready (~21.8 us).  index_k_post (waits wk, ends ~21 us)
+#     only ever takes a sparse-behind slot.
+# Slot 0 (the PDL dispatch order and the prefill set) and every wq_b position
+# are untouched.  Deadlock-checked with _task_deadlock_free; returns the
+# original lists if the check fails.
+PRELUDE_HOIST_NAMES = ("index_k_post", "ckv_post", "compressor")
+PRELUDE_HOIST_SCORE_SAFE = ("compressor", "ckv_post")
+
+
+def prelude_hoist(tasks, nodes, lists, num_sms, groups):
+    """(DSV41_STATIC_PLAN_PRELUDE_HOIST=1) See the block comment above."""
+    by_idx = {n.graph_idx: n for n in nodes}
+    if not any(getattr(n, "name", "") == "indexer_score" for n in nodes):
+        return lists
+    if len(tasks) > 1500:   # MoE and other large layers are not indexer layers
+        return lists
+    cmp_nodes, _, _ = _prelude_nodes(nodes)
+    order = {nm: i for i, nm in enumerate(PRELUDE_HOIST_NAMES)}
+    late = [t.id for t in tasks if by_idx[t.node].name in order]
+    if not cmp_nodes or not late:
+        return lists
+
+    def nm(i):
+        return by_idx[tasks[i].node].name
+
+    late_set = set(late)
+    sparse_t, score_t = [], []
+    for sm, q in enumerate(lists):
+        if len(q) < 2 or tasks[q[0]].node not in cmp_nodes:
+            continue
+        if q[0] in late_set:
+            continue
+        n1 = nm(q[1])
+        if n1 == "sparse_attn" and q[1] not in late_set:
+            sparse_t.append(sm)
+        elif n1 == "indexer_score" and q[1] not in late_set:
+            score_t.append(sm)
+    moved = []
+    si = 0
+    for t in sorted(late, key=lambda i: (order[nm(i)], tuple(tasks[i].pos), i)):
+        if si < len(sparse_t):
+            moved.append((t, sparse_t[si]))
+            si += 1
+        elif nm(t) in PRELUDE_HOIST_SCORE_SAFE and score_t:
+            moved.append((t, score_t.pop(0)))
+    if not moved:
+        return lists
+    mset = {t for t, _ in moved}
+    out = [[t for t in q if t not in mset] for q in lists]
+    for t, sm in moved:
+        out[sm].insert(1, t)
+    if not _task_deadlock_free(tasks, out, groups):
+        print(f"[plan] prelude hoist skipped (deadlock check) for {len(moved)} tasks", flush=True)
+        return lists
+    n_sp = sum(1 for _, sm in moved if sm in set(sparse_t))
+    print(f"[plan] prelude hoist: {len(moved)} tasks ({n_sp} behind sparse_attn, "
+          f"{len(moved) - n_sp} behind indexer_score)", flush=True)
+    return out
