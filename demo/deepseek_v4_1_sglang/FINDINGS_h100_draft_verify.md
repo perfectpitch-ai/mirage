@@ -1707,3 +1707,13 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 ### Round 101: neutral mega-batch (5 stacked neutrals) slower — rejected
 
 - opt742 (opt710 env + head ring6+tick1 + MoE zq ring-window cache + PDL prefill scope no_head + proj MMA fuse-combine + adapt_read_fast_tmix5, fresh cache r410): golden exact 354/md5 3b6bf73e..., acc 269; 968.36 tok/s / median 4.595ms / steady 4.519ms vs opt710-712 971.03 / 4.581 / 4.5067 -> slower; individual neutrals do not stack positively (synergistic negative); all patches reverted, remote tree clean at HEAD 570d1ab. Best remains opt710-712 (971.03 tok/s avg, golden exact).
+
+### Round 102: indexer prelude hoist schedule ACCEPTED — NEW BEST 972.3 tok/s avg (peak 972.47)
+
+- indexer-latency-next agent patch `01_prelude_hoist.patch` (env DSV41_STATIC_PLAN_PRELUDE_HOIST=1, Python-only planner pass in plan_rebalance.py + compiler.py hook): on the 4 full indexer layers moves 6 compressor + 6 ckv_post + 6 index_k_post tasks to slot1 of SM lists whose slot0 is a prefilling cmp_part GEMM and slot1 is sparse_attn (12 behind sparse_attn, 6 behind indexer_score), removing L2 tok0/1 score stragglers and L20 ckv_post-behind-indexer_q serialization; kernel binary unchanged (zero reg/stack impact), bit-exact. Log: `[plan] prelude hoist: 18 tasks (12 behind sparse_attn, 6 behind indexer_score)`.
+- opt743 (fresh cache r411, opt710 env + PRELUDE_HOIST=1): golden exact 354/md5 3b6bf73e..., acc 269; profile 972.43 tok/s, median 4.573ms, steady 4.501ms.
+- opt744 cached repeat: golden exact; 971.98 / 4.581 / 4.502.
+- opt745 cached repeat: golden exact; 972.47 / 4.577 / 4.501.
+- Three-run avg **972.29 tok/s**, median **4.577**, steady **4.5013** vs opt710-712 971.03 / 4.581 / 4.5067 (+1.26 tok/s; all 3 runs above prior peak 971.53) -> accepted and committed. Launch /home/zhiyuan.xu/h100run/launch_opt743.sh (cache r411). Best: 972.3 tok/s avg (peak 972.5), golden exact.
+- MoE balance agent (agents/moe-balance-next/NOTES.md): no safe single default-off change >=15-25us; realistic ceiling <10us/block (imbalance spread only 1.6-2.9us; issuer/loader SASS already optimal; tail tuned). No patch.
+- Indexer agent honest ceiling: reindex layers have no placement slack; full layers capped by 48 score tasks structurally behind indexer_q (ranked #2 -5..-8us would edit hot score code at REG 255/STACK 96).
