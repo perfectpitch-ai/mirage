@@ -1737,3 +1737,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt748 cached repeat: golden exact; 974.80 / 4.559 / 4.490.
 - opt749 cached repeat: golden exact; 975.18 / 4.557 / 4.485.
 - Three-run avg **975.43 tok/s**, median **4.5577**, steady **4.4863** vs opt743-745 972.29 / 4.577 / 4.5013 (+3.14 tok/s, ~-19us median, -15us steady; all 3 runs > prior peak 972.47) -> accepted and committed. Launch /home/zhiyuan.xu/h100run/launch_opt747.sh (cache r413). Best: 975.4 tok/s avg (peak 976.3), golden exact.
+
+### Round 106: MoE stack follow-ups (HCMIX_STACK, SD_STACK2) neutral/slower — rejected
+
+- moe-schedule-next patch `02_moe_stack_followup.patch` on top of accepted opt747 stack:
+  - opt750 (`DSV41_STATIC_PLAN_MOE_HCMIX_STACK=1`: move 32 hc_mix gemm_tile to slot0 of freed [swiglu] SMs 91-122): golden exact 354/md5 3b6bf73e..., acc 269; 975.07 tok/s / median 4.575 / steady 4.488 vs opt747-749 975.43 / 4.5577 / 4.4863 -> neutral/slightly slower (median +17us); rejected.
+  - opt751 (`DSV41_STATIC_PLAN_MOE_SD_STACK2=1`: stack all 40 sd onto last 8 sgu lists, 5 each): golden exact; 969.44 / 4.579 / 4.515 -> slower (~-6 tok/s, delays 8 sgu chains); rejected.
+- Reverted; best remains opt747-749 975.43 tok/s avg (peak 976.32), median 4.5577ms, steady 4.4863ms, golden exact; launch launch_opt747.sh cache r413, remote HEAD 57503c7 clean.
