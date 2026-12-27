@@ -1781,3 +1781,7 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt764 cached repeat: golden exact; 976.51 / 4.559 / 4.481.
 - opt765 cached repeat: golden exact; 978.21 / 4.555 / 4.475.
 - Three-run avg **977.81 tok/s**, median **4.5547**, steady **4.4757** vs opt754-757 4-run avg 976.01 / 4.557 / 4.483 (+1.8 tok/s, -2.3us median, -7.3us steady; all runs > old median 976.65) -> accepted and committed. Launch /home/zhiyuan.xu/h100run/launch_opt763.sh (cache r416). Best: 977.8 tok/s avg (peak 978.7), golden exact.
+
+### Round 113: adaptive threshold env no-op under tmix5 (policy6 constants hardcoded)
+
+- opt766 (opt763 best env + ADAPT_T2_C1_MAX=0.95 ADAPT_T4_C1_MAX=1.70) and opt767 (1.05/1.90), both cache r416: golden exact 354/md5 3b6bf73e..., acc 269; 978.63/4.552/4.473 and 975.40/4.565/4.487 = run-to-run noise. Source check: POLICY==6 (tmix5) decision branch in adapt_t_graph.py uses hardcoded rule constants, not T2/T4 env thresholds (those feed only legacy/t4/t2t4 branches). No effect; adaptive oracle gap after tmix5 is only 6 verify rows/80 blocks (~negligible). Best unchanged: opt763-765 977.81 tok/s avg (peak 978.72), median 4.5547, steady 4.4757, golden exact.
