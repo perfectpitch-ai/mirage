@@ -1643,3 +1643,11 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt711 cached repeat: golden exact; 970.70 / 4.580 / 4.505.
 - opt712 cached repeat: golden exact; 970.87 / 4.581 / 4.510.
 - Three-run avg **971.03 tok/s**, median **4.581**, steady **4.5067** vs opt690/691 970.02 / 4.5815 / 4.511; all three runs >= 970.70 (prev peak 970.75) -> small repeatable gain; accepted (env change only). Launch /home/zhiyuan.xu/h100run/launch_opt710.sh (cache r402). Best: 971.0 tok/s avg (peak 971.5), golden exact.
+
+### Round 93: MoE ring-window z_q cache (SWIGLU_MOE_ZQ_CACHE) neutral — rejected
+
+- moe-stream-next agent patch `01_swiglu_zq_cache.patch`: caches each CTA's 40 z_q K tiles (40,960 B) once in the unused 16 KB window [16384, W_STAGE) of each ring stage; later W13 items skip the z_q TMA and its mbarrier bytes (bit-exact; ~6.5-7.3% fewer TMA bytes, ~21-27 fewer TMA ops/CTA; target ZQ_CACHE=true).
+- opt715 compile fail: `Slots::ZQ_CACHE` referenced dependent-base `KT_LAT`; fixed to `(LAT_ / 128)`.
+- opt716 (opt710 env + DSV41_MOE_STATIC_FLAGS=-DSWIGLU_MOE_ZQ_CACHE=1, fresh r403): golden exact 354/md5 3b6bf73e..., acc 269; profile 970.88 tok/s, median 4.578ms, steady 4.508ms.
+- opt717 cached repeat (r403): golden exact; 970.78 / 4.586 / 4.509.
+- Two-run avg 970.83 / median 4.582 / steady 4.5085 vs opt710-712 971.03 / 4.581 / 4.5067 -> neutral/slightly slower; rejected, patch reverted. Lesson: MoE streaming window is not TMA-box-byte bound (sync/issue/HBM latency dominated); further activation box-traffic cuts (h_q cache) unlikely to pay.
