@@ -1282,6 +1282,12 @@ class StaticMoE(MhcMixin):
         if (os.environ.get("DSV41_HQS_PAR4", "1") not in ("", "0")
                 and not any(f.startswith("-DHQS_PAR4=") for f in flags)):
             flags.append("-DHQS_PAR4=1")
+        # (ar721) DSV41_HCP_FOLD_LD32_ROWS (default ON; env "0" disables; explicit -D...=0 wins):
+        # folded hc_post_combine's hcp_fold_send loads each routed row (8 fp32 = 32 B) with one
+        # 32-B relaxed vector load instead of two 16-B loads; same floats and sum order. MoE build only.
+        if (os.environ.get("DSV41_HCP_FOLD_LD32_ROWS", "1") not in ("", "0")
+                and not any(f.startswith("-DHCP_FOLD_LD32_ROWS=") for f in flags)):
+            flags.append("-DHCP_FOLD_LD32_ROWS=1")
         # (M3) DSV41_EG_GATE_DEDICATED=1 (default off): L0/L13 Engram gate runs on the 24 CTAs that serve no
         # routed-expert plan entry; the expert node serves the same entries over sms-24 CTAs (SWIGLU_CTA_CAP) and
         # those CTAs return from the task after counting it (SWIGLU_SKIP_UNSERVED_FRONT). Needs the matching

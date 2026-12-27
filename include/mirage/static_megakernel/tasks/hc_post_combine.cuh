@@ -38,6 +38,17 @@
 #define HCP_SLEEP_NS 0
 #endif
 
+#ifndef HCP_FOLD_LD32_ROWS
+// (ar721 HCP_FOLD_LD32_ROWS macro default 0; StaticMoE injects -DHCP_FOLD_LD32_ROWS=1 by default;
+// DSV41_HCP_FOLD_LD32_ROWS=0 or -DHCP_FOLD_LD32_ROWS=0 disables) hcp_fold_send loads each routed row
+// (8 fp32 = 32 B) with one 32-B relaxed vector load ld.relaxed.gpu.global.v4.u64 instead of two
+// 16-B float4 loads: 12 -> 6 load instructions a thread (RK = 6). Alignment: the routed_rows
+// buffer is 256-B aligned, the row stride is H * 4 = 20,480 B (H % 8 == 0) and a thread's column
+// offset c = q * COLS + 8 v is 32-B aligned (COLS % 8 == 0). Same floats, same k = 0..RK-1 then
+// p = 0..P-1 fp32 addition order: bit-identical.
+#define HCP_FOLD_LD32_ROWS 0
+#endif
+
 #include "../core.cuh"
 #include "hc_pre.cuh"
 #ifdef HCP_WRITE_XQ
@@ -299,6 +310,20 @@ __device__ __forceinline__ void hcp_cluster_sync() {
 // real = false is the dry stand-in pass (the row/part loads and arithmetic, one poll round, no wait and no store:
 // the warm=false first-task pass sum_store's node ran while the experts were finishing). The part slots are
 // polled with ldf4_poll (0xFF before the launch) exactly as sum_store did; with REARM their one reader re-arms them.
+#if HCP_FOLD_LD32_ROWS
+// (HCP_FOLD_LD32_ROWS) one 32-byte relaxed vector load of 8 fp32 (unique name: this header shares its
+// translation unit with gemm_fp8_tile.cuh / act_quant.cuh helpers).
+__device__ __forceinline__ void hcp_ld32_rows(float const *p, float4 &a, float4 &b) {
+  unsigned long long r0, r1, r2, r3;
+  asm volatile("ld.relaxed.gpu.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+               : "=l"(r0), "=l"(r1), "=l"(r2), "=l"(r3)
+               : "l"(p));
+  a = make_float4(__uint_as_float((uint32_t)r0), __uint_as_float((uint32_t)(r0 >> 32)),
+                  __uint_as_float((uint32_t)r1), __uint_as_float((uint32_t)(r1 >> 32)));
+  b = make_float4(__uint_as_float((uint32_t)r2), __uint_as_float((uint32_t)(r2 >> 32)),
+                  __uint_as_float((uint32_t)r3), __uint_as_float((uint32_t)(r3 >> 32)));
+}
+#endif
 template <size_t S_RANK, int H, int RK, int P>
 __device__ __forceinline__ void hcp_fold_send(G const &g,
                                               float const *fold_part,
@@ -309,12 +334,20 @@ __device__ __forceinline__ void hcp_fold_send(G const &g,
                                               bool real) {
   static_assert(RK >= 1 && RK <= 16 && P >= 1 && P <= 16,
                 "hcp_fold_send: the routed rows / shared parts in registers");
+#if HCP_FOLD_LD32_ROWS
+  static_assert(H % 8 == 0,
+                "HCP_FOLD_LD32_ROWS: the 32-B row loads need H % 8 == 0 (row stride H * 4 a multiple of 32 B)");
+#endif
   float4 r0[RK], r1[RK];
 #pragma unroll
   for (int k = 0; k < RK; k++) {
     float const *const pr = fold_rows + ((size_t)t * RK + k) * H + c;
+#if HCP_FOLD_LD32_ROWS
+    hcp_ld32_rows(pr, r0[k], r1[k]);
+#else
     r0[k] = *reinterpret_cast<float4 const *>(pr);
     r1[k] = *reinterpret_cast<float4 const *>(pr + 4);
+#endif
   }
   float4 v0[P], v1[P];
   if constexpr (P == 1) {
@@ -431,6 +464,10 @@ __device__ HC_TASK_INLINE void
                     (CLUSTER_WIDTH == 8 && (Q == 4 || Q == 5) && NORM),
                 "hc_post_combine: cluster RMSNorm requires four or five data ranks");
   constexpr bool FOLD = FOLD_RK > 0;
+#if HCP_FOLD_LD32_ROWS
+  static_assert(!FOLD || (H % 8 == 0 && COLS % 8 == 0),
+                "HCP_FOLD_LD32_ROWS: routed rows and this thread's column offset are 32-B aligned");
+#endif
   constexpr int COEF_N = 2 * HC + CB;
   static_assert(COEF_N <= HC_COEF, "hc_post_combine: the loaded coefficients fit coef_s");
 #if defined(I1C_HCP) || defined(HCP_LOOP)

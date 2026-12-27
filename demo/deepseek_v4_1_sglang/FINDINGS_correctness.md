@@ -30911,3 +30911,24 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 | POST-EA-IDLE | 1242.2484 | 3.405693 ms | 2.993702 ms | 3.442003 ms |
 
 +1.09 tok/s (+0.09%), block -5.9 us, verify +0.6 us, p90 -0.1 us. Patch saved `/home/saboxu/runs/patches/postea_ar719.patch`.
+
+### 13.ar.721 HCP_FOLD_LD32_ROWS default on (fold hc_post routed-row 32-B relaxed loads), B-only 1243.32 tok/s; correctness 560/424/130
+
+**What was measured.** `include/mirage/static_megakernel/tasks/hc_post_combine.cuh` + `demo/deepseek_v4_1_sglang/dsv41_static_layer.py` from `/home/saboxu/runs/patches/positive_hcp_fold_ld32_ar721.patch`; `DSV41_HCP_FOLD_LD32_ROWS` flipped default ON (explicit env `0` / `-DHCP_FOLD_LD32_ROWS=0` disables):
+- Folded MoE `hc_post` routed-row loads use one 32-B relaxed vector load of 8 fp32 (`hcp_ld32_rows`) with alignment `static_assert`s (row stride H*4 multiple of 32 B), same values/order/merge as the previous two 16-B loads; composes with default HCP_EA_IDLE and L39 fold-skip paths.
+
+**Correctness.** Timing gate `e2e40_fmlalink_0t44alds.hhyH3V` (`hcp_fold_ld32_rows_ar721`) rc=0: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650. Default flipped 0->1 after same-path env run; py_compile passed. Strict80 countdown 2 -> 1 (not due).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar720 default (`5b19d7a`) | 1242.2484 | 3.405693 ms | 2.993702 ms | 3.442003 ms |
+| HCP_FOLD_LD32_ROWS | 1243.3240 | 3.407473 ms | 2.990244 ms | 3.434640 ms |
+
++1.08 tok/s (+0.09%), block +1.8 us, verify -3.5 us, p90 -7.4 us. Patch saved `/home/saboxu/runs/patches/positive_hcp_fold_ld32_ar721.patch`.
+
+**Pending small positives not included (not additive):** `SWIGLU_WARP2_CNT_E` individually 1243.20 tok/s (+0.95, block +2.9 us, verify -6.2 us, p90 -3.7 us); `QD_TAIL_CTAS=180` 1243.18 (+0.93, block -1.8 us, verify -3.5 us, p90 -2.8 us). Combined default-ON trio `positive_combo3_ar721` measured 1236.15 tok/s (-6.10 vs 5b19d7a), block 3.42276 ms, verify 2.98908 ms, p90 3.48016 ms: non-additive/negative, so only HCP_FOLD_LD32_ROWS promoted; other two remain default OFF.
+
+**Negatives/neutral since 13.ar.720 (reverted/off):**
+- WO_B_LEADER_QUANT 1202.24 (-22.2, verify +62.0 us); XREADY_FRONT 1176.10 (-48.4, block +140 us); MOE_SD_LATE 1189.88 (-34.6, verify +96.6 us); W13_HALF 1212.68 (-26.6, verify +76.6 us); IT_TOPWIDE 1216.60 (-25.7, verify +70.8 us); PREFETCH-FRONT 1222.88 (-19.4, verify +46.8 us); IT_CLUSTER2 width-2 1230.77 (-11.5, after fixing missing high-byte hist; v1 illegal memory access); markov_w2_persist64 1232.64 (-9.6, verify +16.4 us); proj_opt2 1234.11 (-8.1); micro3_combo_ar720 1234.11 (-8.1, 16-flag combo); draftport_combo 1238.92 (-3.3); posttail_fuse2 1238.63 (-3.6); post_start_decouple 1239.65 (-2.6); pdl_topk_mid73 1239.88 (-2.4); nsplit_wp_wk 1239.84 (-2.4); iq_direct 1239.63 (-2.6); sa_idx_wprep 1239.98 (-2.3); pv_hash_inline 1219.77 on ar718 (-4.7); draft_attn_quant_fuse2 1239.40 (-2.9); argmax_fused_nvcc 1240.45 (-1.8); argmax_reduce_nvcc2 1241.06 (-1.2); topk4 IT_SELMATCH+EMIT_OPT 1240.35 (-1.9); micro_combo_b6_3 1219.42 (-5.0); draft4_combo 1221.55 (-2.9); eg_kv_fill_early 1221.31 (-3.1); w13_pad_tma 1240.97 (-1.3; bit-exact OOB skip but overhead > 222.8MB saving); it_twolevel2 1172.51 (-37.9); splitk_woa4 / splitk_wkv4 relaxed fp32 reassociation failed accuracy gate (block 22/10 greedy token mismatch);
+- XPRED dynamic 868.80 (-373, verify +1.48 ms) and oracle 1229.14 (-13.1, verify +34 us); draft_head_prefetch64 1241.26 (-1.0); devpost_m6 1242.10 (-0.15 neutral); l39_fold 1241.61 (-0.6); eg_m3_latesd 1240.94 (-1.3); l39_gq148 invalid (129280 not divisible by 24); host2 1242.62 (+0.38 mixed); merge_verify 1241.72 (-0.5 neutral); topk4/two-level/IT_CLUSTER2 closed; individual isolation: pv_norm_alias -0.19, pv_engram_split2 +0.15 mixed, writer_aq_fused -0.81, post_hcnt_preinc +0.39 mixed, hcp_skip_own_mail -10.10, swiglu_pad_drain_skip -1.12, swiglu_pad_bar64 -0.10, swiglu_entry_bar_skip -0.40, flattencond +0.18 mixed, argmax_reduce_nuw4 -0.58.
