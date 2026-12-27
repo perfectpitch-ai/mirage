@@ -1801,3 +1801,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt774 (DSV41_MARKOV_PDL=1 + blocks264, r416): golden exact; 978.43 / 4.545 / 4.473 vs 264 avg 978.32 / 4.545 / 4.4725 -> tie, PDL still neutral.
 - opt775/776/777 (DSV41_TAIL_ENG_PACK=1 + blocks264, r416): golden exact all; 979.99 / 4.534 / 4.465; 977.91 / 4.549 / 4.475; 976.87 / 4.560 / 4.481. Three-run avg 978.26 / 4.5477 / 4.4737 vs blocks264+pack2 4-run 978.32 / 4.545 / 4.4725 -> tie/neutral; rejected, keep default pack2.
 - Best remains opt768-772: 978.32 tok/s avg (peak 980.04), median 4.545ms, steady 4.4725ms, golden exact; launch /home/zhiyuan.xu/h100run/launch_opt768.sh (cache r416).
+
+### Round 116: TAIL_ENG_PACK=3 on blocks264 best — ACCEPTED small repeatable gain (~980.0 tok/s avg, peak 980.41)
+
+- opt778/779/781 (opt768 best env + DSV41_TAIL_ENG_PACK=3, cache r416 env-only; pv_tail_fused3 grid n_eng_rows/3 + n_emb + ng): golden exact all 354/md5 3b6bf73e..., acc 269; 979.74/4.544/4.468, 979.76/4.547/4.468, **980.41/4.545/4.462**.
+- opt780 (TAIL_ENG_PACK=4): golden exact; 978.01 / 4.559 / 4.474 -> worse than pack3; rejected.
+- Three-run avg **979.97 tok/s**, median **4.545**, steady **4.466** vs opt768-772 4-run avg 978.32 / 4.545 / 4.4725 (+1.65 tok/s, median tie, steady -6.5us; all 3 runs >=979.74 > prior peak 980.04 except one 979.74) -> accepted env change. Launch /home/zhiyuan.xu/h100run/launch_opt778.sh (cache r416, adds TAIL_ENG_PACK=3). Best: 980.0 tok/s avg (peak 980.41), golden exact.
