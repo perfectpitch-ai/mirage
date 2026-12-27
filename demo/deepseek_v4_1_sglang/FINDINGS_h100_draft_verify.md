@@ -1748,3 +1748,12 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 ### Round 107: reuse-layer hc_mix hoist neutral — rejected
 
 - indexer-latency-next patch `03_reuse_hc_mix_hoist.patch` (DSV41_STATIC_PLAN_HC_MIX_HOIST=1: move 4 hc_mix tasks to slot1 of 4 [actq,kv_post,wo_a,sum_store] lists on 29 plain reuse layers; modeled 0..-3.9us/layer central -1.1us): opt752 fresh r414 golden exact 354/md5 3b6bf73e..., acc 269; 974.48 / median 4.566 / steady 4.491. opt753 repeat: 976.19 / 4.566 / 4.481. Two-run avg 975.34 / median 4.566 / steady 4.486 vs opt747-749 975.43 / 4.5577 / 4.4863 -> neutral/slightly worse (median consistently +8us); rejected/reverted. Best remains opt747-749 975.43 tok/s avg.
+
+### Round 108: draft MoE sd-stack schedule pass ACCEPTED — NEW BEST ~976.6-977.9 tok/s (4-run avg 976.01, median profile 976.77)
+
+- draft-schedule-next patch `01_draft_moe_sd_stack.patch` (env DSV41_STATIC_PLAN_DRAFT_STACK=1, Python-only planner pass): verify moe_sd_stack skipped draft MoE stages (draft act_hs grid (5,1,1) vs verify (6,1,1)); new pass moves 40 slot0 `sd` gemm_fp8 tasks off [sd, swiglu, ...] onto 25 sgu + 5 act_hs lists (10 sgu doubled) before swiglu for draft moe0/moe1/moe2 (T=5), freeing 40 SMs to start swiglu at ~3.8us vs ~12.3us. Log: `[plan] draft moe sd stack: 40 sd tasks -> 30 sgu/act_hs lists (10 doubled)` x192 (3 stages x 8 ranks x 8 GPU schedules); verify side untouched. Task multiset/PDL/deadlock validated.
+- opt754 (opt747 env + DRAFT_STACK=1, r413): golden exact 354/md5 3b6bf73e..., acc 269; **977.93 tok/s**, median 4.550ms, steady 4.475ms.
+- opt755 cached repeat: golden exact; 972.58 / 4.559 / 4.497 (one 5.1ms block).
+- opt756 cached repeat: golden exact; 976.92 / 4.557 / 4.480.
+- opt757 cached repeat: golden exact; 976.61 / 4.562 / 4.481.
+- 4-run avg 976.01 tok/s, median 4.557, steady 4.483 vs opt747-749 975.43 / 4.5577 / 4.4863; median-of-profile-tokens 976.77 vs 975.18; 3/4 runs >=976.6 -> small repeatable gain; accepted and committed. Launch /home/zhiyuan.xu/h100run/launch_opt754.sh (cache r413; includes PRELUDE_HOIST + MOE_SD_STACK + DRAFT_STACK + tcache1024/refineK2). Best: ~976.7 tok/s central (peak 977.93), golden exact.
