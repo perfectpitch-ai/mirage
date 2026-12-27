@@ -1669,3 +1669,11 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt723 cached repeat: golden exact; 967.62 / 4.589 / 4.523.
 - opt724 cached repeat: golden exact; 967.22 / 4.620 / 4.527.
 - Three-run avg 969.04 / median 4.594 / steady 4.517 vs opt710-712 971.03 / 4.581 / 4.5067 -> neutral/slower (first run lucky); rejected, demo.py reverted. Lesson: larger run variance (±5 tok/s) on schedule-grid changes; require 3 runs.
+
+### Round 97: L39 head ring6+tick1 (single-tick acc scratch, SMAX=6) neutral
+
+- head-kernel-next agent patch `01_l39_head_ring6_tick1.patch` (config.cuh/runtime.cuh/gemm_fp8_tile.cuh/dsv41_static_layer.py; env DSV41_L39_HEAD_TICK1=1 DSV41_L39_HEAD_RING=6): shrinks the split head kernel's Hopper accumulator scratch to 1 tick and drops swiglu acc_s reserve, letting SMAX=6 fit (HOP_ACC_END 226,816B; 3 ring slots/issuer parity, ISSUER_FREE=1 kept, 6 PDL-prefilled stages), bit-exact. Log confirms ring=6 issuer_free=1 tick1=1.
+- opt726 (opt710 env + tick1/ring6, fresh cache r407): golden exact 354/md5 3b6bf73e..., acc 269; profile 970.95 tok/s, median 4.581ms, steady 4.507ms.
+- opt727 cached repeat: golden exact; 971.60 / 4.581 / 4.505.
+- Two-run avg 971.28 / median 4.581 / steady 4.506 vs opt710-712 971.03 / 4.581 / 4.507 -> neutral (tie within noise; +0.25 tok/s). Recorded neutral; patch left applied temporarily for follow-up head patches, keep in pending neutral batch.
+- Also opt725 (DSV41_HEAD_REFINE_K=3, cache r402): golden exact, 966.91 / 4.594 / 4.527 -> slower (K=2 best); rejected.
