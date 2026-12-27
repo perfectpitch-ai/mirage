@@ -1825,3 +1825,6 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 
 ### Round 122: attention topk split + IT_SEL_FUSE prototype — golden exact but much slower, rejected
 - opt793 (arch-topk-split patches 01_indexer_topk_sel_fuse + 02_attn_topk_split, env DSV41_STATIC_ATTN_SPLIT=topk DSV41_STATIC_IT_SEL_FUSE=1, fresh r418): compiled/ran golden exact 354/md5 3b6bf73e..., acc 269; 944.35 tok/s / median 4.717 / steady 4.633 vs 979.97 / 4.545 / 4.466 -> ~+125us/block slower (2 extra kernel launches per heavy layer + PDL/resume overhead + likely residual topk spills dominate the intended IT_SEL_FUSE gain). Rejected/reverted; best remains opt778-781 979.97 avg (peak 980.41).
+
+### Round 123: MARKOV_L2_PIN_MB=0 on best — slightly slower, rejected
+- opt794 (opt778 best env + DSV41_MARKOV_L2_PIN_MB=0, r416): golden exact 354/md5 3b6bf73e..., acc 269; 978.69 / 4.546 / 4.472 vs opt778-781 979.97 / 4.545 / 4.466 -> slightly slower; keep default L2 pin. Best unchanged opt778-781 979.97 avg (peak 980.41).
