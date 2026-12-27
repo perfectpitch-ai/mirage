@@ -508,6 +508,9 @@ def compile_plan(pk, plan: dict, out_dir: str, validate_grids: bool = True) -> T
         if os.environ.get("DSV41_STATIC_PLAN_PRELUDE_HOIST", "0") == "1" and cluster_size == 1:
             from .plan_rebalance import prelude_hoist
             lists = prelude_hoist(tasks, nodes, lists, num_sms, concurrent_groups(tasks, nodes))
+        if os.environ.get("DSV41_STATIC_PLAN_MOE_SD_STACK", "0") == "1" and cluster_size == 1:
+            from .plan_rebalance import moe_sd_stack
+            lists = moe_sd_stack(tasks, nodes, lists, num_sms, concurrent_groups(tasks, nodes))
         longest = max(len(sm_list) for sm_list in lists)
         if longest > max_tasks:
             raise ValueError(f"GPU {gpu}: an SM has {longest} tasks, at most {max_tasks}")
