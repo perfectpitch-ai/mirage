@@ -1337,6 +1337,13 @@ class StaticMoE(MhcMixin):
             # GPU's sum before its wait for the sums (tasks/hc_post_combine.cuh HCP_EPI_EARLY; the same
             # multiply and add operations in the same order, only earlier)
             flags.append("-DHCP_EPI_EARLY=1")
+        # (A02 ar719) DSV41_HCP_EA_IDLE=1 (default off; explicit -DHCP_EA_IDLE=<0|1> wins): POST-EA-IDLE
+        # folded hc_post_combine (tasks/hc_post_combine.cuh HCP_EA_IDLE): idle warps 5..7 stage coef_s,
+        # wait coef_cnt and precompute ea_s for all owner vectors while warps 0..4 run hcp_fold_send.
+        # MoE build only; folded shapes without the preconditions keep the old path (EA_IDLE constexpr).
+        if (os.environ.get("DSV41_HCP_EA_IDLE", "1") not in ("", "0")
+                and not any(f.startswith("-DHCP_EA_IDLE=") for f in flags)):
+            flags.append("-DHCP_EA_IDLE=1")
         if PROF_SHARE:
             flags.append("-DSTATIC_STAMP_REBIND")
         if XFLAG:

@@ -232,6 +232,23 @@ __device__ __forceinline__ void hcp_cnt_add_relaxed(uint32_t *c, uint32_t v) {
 #if DSV41_HCP_ROLL_EA && defined(HCP_LOOP)
 #error "DSV41_HCP_ROLL_EA: not with HCP_LOOP"
 #endif
+
+#ifndef HCP_EA_IDLE
+// (A02 ar719, POST-EA-IDLE, default OFF; env DSV41_HCP_EA_IDLE=1 -> -DHCP_EA_IDLE=1)
+// Folded hc_post_combine: warps 0..4 (v < NV = 160) run hcp_fold_send while the idle
+// warps 5..7 (96 threads) stage coef_s, wait its counter and precompute the ea_s
+// sum-free combine for every owner vector vv = 0..NV-1 (same R loads/conversions,
+// same coef_s reads, same __fmul_rn/__fadd_rn order, same ea_s addresses), then one
+// CTA barrier joins both halves and owners go straight to the mailbox poll / y loop.
+// Warps 5..7 use named barrier id 2 (count 96; unused by the MoE kernel's task set).
+// Requires FOLD, DSV41_HCP_ROLL_EA, !I1C_HCP, !HCP_LOOP, NV <= 160, 2*HC+CB <= 32;
+// other shapes keep the original path even with the flag. Bit-exact; one fewer
+// CTA barrier than the original coef-wait + coef-load sequence.
+#define HCP_EA_IDLE 0
+#endif
+#if HCP_EA_IDLE && defined(HCP_FOLD_COEF) && HCP_FOLD_COEF
+#error "HCP_EA_IDLE includes the fold coef staging; not with HCP_FOLD_COEF"
+#endif
 // (I1C_HCP + DSV41_HCP_ROLL_EA) compatible: the R values are prefetched into L1 at the task start,
 // then loaded here just before the pre-poll sum-free combine and stored to the shared ea scratch, so
 // they are not live across the coefficient wait or the mailbox poll.
@@ -414,6 +431,17 @@ __device__ HC_TASK_INLINE void
                     (CLUSTER_WIDTH == 8 && (Q == 4 || Q == 5) && NORM),
                 "hc_post_combine: cluster RMSNorm requires four or five data ranks");
   constexpr bool FOLD = FOLD_RK > 0;
+  constexpr int COEF_N = 2 * HC + CB;
+  static_assert(COEF_N <= HC_COEF, "hc_post_combine: the loaded coefficients fit coef_s");
+#if defined(I1C_HCP) || defined(HCP_LOOP)
+  constexpr bool EA_IDLE_OK = false;
+#else
+  constexpr bool EA_IDLE_OK = true;
+#endif
+  constexpr bool EA_IDLE = FOLD && HCP_EA_IDLE && DSV41_HCP_ROLL_EA && EA_IDLE_OK &&
+                           NV <= 160 && COEF_N <= 32;
+  static_assert(!EA_IDLE || (NV >= 1 && 160 + COEF_N <= 256),
+                "HCP_EA_IDLE: helper warps 5..7 cover the coefficient loads");
   static_assert(!FOLD || (FOLD_RK >= 1 && FOLD_RK <= 16 && FOLD_P >= 1 && FOLD_P <= 16),
                 "hc_post_combine fold: the routed rows / shared parts in registers");
   static_assert(!FOLD || (!FP32_MAILBOX && !LAMPORT && CLUSTER_WIDTH == 0),
@@ -536,10 +564,77 @@ __device__ HC_TASK_INLINE void
       }
       __syncthreads();
     }
-    if (v < NV) {
-      hcp_fold_send<S_RANK, H, FOLD_RK, FOLD_P>(g, fold_part, fold_rows, t, c, SOFF, real);
+    if constexpr (EA_IDLE) {
+      if (v < NV) {
+        hcp_fold_send<S_RANK, H, FOLD_RK, FOLD_P>(g, fold_part, fold_rows, t, c, SOFF, real);
+      } else if (v >= 160) {
+        // (HCP_EA_IDLE) warps 5..7: stage coef_s, wait its counter, precompute ea_s for all
+        // owner vectors while warps 0..4 send. FOLD runs only the real pass (pass_begin 1).
+        if (v == 160 && real) {
+          cnt_wait(coef_cnt, coef_need); // acquire: the coefficients of every token
+#ifdef WS_ON
+          WS_AT(0, true) // wait-split: the coefficients counted
+#endif
+        }
+        asm volatile("bar.sync 2, 96;" ::: "memory"); // members: warps 5..7
+        if (v < 160 + COEF_N) {
+          coef_s[v - 160] = real ? coef[(size_t)t * HC_COEF + (v - 160)] : 0.f;
+        }
+        asm volatile("bar.sync 2, 96;" ::: "memory");
+        float *const ea_s = reinterpret_cast<float *>(sm_scratch);
+#pragma unroll 1
+        for (int vv = v - 160; vv < NV; vv += 96) {
+          int const ch = q * COLS + 8 * vv;
+          uint4 hr[HC];
+#pragma unroll
+          for (int i = 0; i < HC; i++) {
+            hr[i] = *reinterpret_cast<uint4 const *>(
+                res + ((size_t)t * HC + i) * H + ch);
+          }
+          float hrf[HC][8];
+#pragma unroll
+          for (int qq = 0; qq < 4; qq++) {
+#pragma unroll
+            for (int i = 0; i < HC; i++) {
+              uint32_t const wv = qq == 0 ? hr[i].x : qq == 1 ? hr[i].y
+                                   : qq == 2 ? hr[i].z : hr[i].w;
+              float2 const f = hc_bf16x2_to_f2(wv);
+              hrf[i][2 * qq] = f.x;
+              hrf[i][2 * qq + 1] = f.y;
+            }
+          }
+#pragma unroll 1
+          for (int j = 0; j < HC; j++) {
+            float cj[HC];
+#pragma unroll
+            for (int i = 0; i < HC; i++) {
+              cj[i] = coef_s[2 * HC + i * HC + j];
+            }
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+              float a = __fmul_rn(cj[0], hrf[0][k]);
+#pragma unroll
+              for (int i = 1; i < HC; i++) {
+                a = __fadd_rn(a, __fmul_rn(cj[i], hrf[i][k]));
+              }
+              ea_s[(j * 8 + k) * NV + vv] = a;
+            }
+          }
+        }
+      }
+#if HCP_LAND_ON
+      if (v == 0) {
+        hcp_landed = 0;
+      }
+#endif
+      __syncthreads(); // join: fold send + coef_s + ea_s published
+    } else {
+      if (v < NV) {
+        hcp_fold_send<S_RANK, H, FOLD_RK, FOLD_P>(g, fold_part, fold_rows, t, c, SOFF, real);
+      }
     }
   }
+  if constexpr (!EA_IDLE) {
   if (v == 0 && real) {
 #ifdef DSV41_HCP_DEBUG
     // (rebuild 2026-12-10) DIAGNOSTIC (inert unless -DDSV41_HCP_DEBUG): what the post sees at its wait.
@@ -567,10 +662,11 @@ __device__ HC_TASK_INLINE void
   }
 #endif
   __syncthreads();
-  if (v < 2 * HC + CB) {
+  if (v < COEF_N) {
     coef_s[v] = real ? coef[(size_t)t * HC_COEF + v] : 0.f;
   }
   __syncthreads();
+  }
 #ifdef WS_ON
   WS_AT(1, threadIdx.x == 0) // wait-split: the coefficients in shared memory (the own sums that need no mailbox follow)
 #endif
@@ -589,6 +685,7 @@ __device__ HC_TASK_INLINE void
     // (attn-bw-issue25) the HCP_EPI_EARLY sum-free part, as a rolled stream
     // loop over the widened residual rf[HC][8]; ea goes to this thread's
     // private column of the dynamic shared scratch (ea_s[(j*8+k)*NV + v]).
+    if constexpr (!EA_IDLE) {
 #ifdef I1C_HCP
     // (I1C_HCP) R was prefetched to L1 at the task start; load it here, after the coefficient wait,
     // compute the sum-free part into shared scratch, and let these registers die before the poll.
@@ -635,6 +732,7 @@ __device__ HC_TASK_INLINE void
         ea_s[(j * 8 + k) * NV + v] = a;
       }
     }
+    } // !EA_IDLE (warps 5..7 precomputed ea_s before the join barrier)
 #elif HCP_EPI_EARLY
     // Only the combine weights are needed before the poll to form ea; pre and
     // post are read from coef_s after it, so they are not live across the

@@ -30896,3 +30896,18 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 - `W13_HALF` (issuer-bank half split, `DSV41_W13_HALF=1`): first build failed (`MEGA_ROUTE/MEGA_W13_PACK/MEGA_W2_PACK/MEGA_GEMM2_PIPE` undefined before constexpr definition in Slots; moved asserts), after fix correctness passed but B-only 1212.68 tok/s, block 3.49371 ms, verify 3.06781 ms, p90 3.53198 ms: strongly negative (-26.64 tok/s, +77.5 us block, +76.6 us verify). Closed.
 - `CKMERGE` (drop fused full-layer ckv_post node, alias compress_cache->latent, CCNODE polls compressor aggregate counter): 1239.65 tok/s (+0.32 vs 3ac3c26), block 3.41726 ms (+1.0 us), verify 2.99172 ms (+3.5 us), p90 3.44677 ms (+0.5 us): neutral, not promoted.
 - `POSTTAIL_HCNT_FUSE` 1239.59 (+0.27, verify +5.5 us) mixed; `RESET_OP_FUSE` 1238.43 negative; both default OFF.
+
+### 13.ar.720 POST-EA-IDLE default on (fold hc_post idle warps stage coef/ea during fold send), B-only 1242.25 tok/s; correctness 560/424/130
+
+**What was measured.** `include/mirage/static_megakernel/tasks/hc_post_combine.cuh` + `demo/deepseek_v4_1_sglang/dsv41_static_layer.py` from `/home/saboxu/runs/patches/postea_ar719.patch`; `DSV41_HCP_EA_IDLE` flipped 0 -> 1:
+- In the folded MoE hc_post path, idle warps 5-7 wait `coef_cnt`, stage `coef_s`, and precompute `ea_s` for all NV=160 owner vectors concurrently with warps 0-4 running `hcp_fold_send`; one join `__syncthreads` replaces the old two coef barriers; owners skip the `ea` computation and run unchanged mailbox/y/ssq/norm/stores. `bar.sync 2,96` used only by the 96 helper threads (barrier ID 2 unused by MoE tasks); non-fold paths (L39_FOLD_SKIP/attention) unchanged.
+
+**Correctness.** Timing gate `e2e40_fmlalink_rdzk12mp.wo4SKT` (`hcp_ea_idle_ar719`) rc=0: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650. Default flipped 0->1 after same-path env run; py_compile passed. Strict80 countdown 3 -> 2 (not due).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar719 default (`9aeb41b`) | 1241.1561 | 3.411622 ms | 2.993131 ms | 3.442141 ms |
+| POST-EA-IDLE | 1242.2484 | 3.405693 ms | 2.993702 ms | 3.442003 ms |
+
++1.09 tok/s (+0.09%), block -5.9 us, verify +0.6 us, p90 -0.1 us. Patch saved `/home/saboxu/runs/patches/postea_ar719.patch`.
