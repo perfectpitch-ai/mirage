@@ -1629,3 +1629,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt675 cached repeat: golden exact; 968.41 / 4.594 / 4.518.
 - opt676 cached repeat: golden exact; **969.39** / 4.594 / 4.514.
 - Three-run avg 968.36 tok/s, median 4.596, steady 4.519 vs opt663/664 967.12 / 4.5945 / 4.523 -> +1.24 tok/s avg (peak 969.4); accepted and committed. Remote HEAD includes patch; launch /home/zhiyuan.xu/h100run/launch_opt674.sh (cache r402). Best: 968.4 tok/s avg golden exact.
+
+### Round 91: FP8 tensor-core post projection ACCEPTED — NEW BEST 970.0 tok/s avg (peak 970.8)
+
+- Implemented `proj_mma_kernel<M>` / `proj_launch_mma` in demo/deepseek_v4_1_sglang/proj_fp8.{cu,py} (agents/proj-mma/patches/01_proj_fp8_mma.patch, env DSV41_PROJ_FP8_MMA=1, default off; only proj_fp8.so rebuilds): 1-warp CTAs grid (160,8/10)=1280/1600 warps, 0 smem/no barriers, 2-buffer register prefetch, W_PROJ prepacked into [j16][k32][lane][16B] A-fragment layout (78.64MB), m16n8k16 f16-pair MMA with exact e4m3->f16 unpack, fp32 block scale applied after each 32-k sum; q uses hi+lo f16 split (CPU sim rel_l2 2.2e-6). Output feeds only draft main_x/KV ring, so bit-exactness vs cuBLAS not required; golden target stream gate required.
+- opt690 (opt674 env + DSV41_PROJ_FP8_MMA=1, cache r402): compiled, golden exact 354/md5 3b6bf73e..., acc 269; profile 969.29 tok/s, median 4.585ms, steady 4.515ms.
+- opt691 cached repeat: golden exact; profile **970.75 tok/s**, median 4.578ms, steady 4.507ms.
+- Two-run avg 970.02 tok/s, median 4.5815, steady 4.511 vs opt674-676 968.36 / 4.596 / 4.519 -> +1.66 tok/s repeatable; accepted and committed. Launch /home/zhiyuan.xu/h100run/launch_opt690.sh (cache r402). Best: 970.0 tok/s avg (peak 970.8) golden exact.
