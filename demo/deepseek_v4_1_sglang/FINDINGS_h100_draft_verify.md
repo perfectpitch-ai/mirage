@@ -1785,3 +1785,12 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 ### Round 113: adaptive threshold env no-op under tmix5 (policy6 constants hardcoded)
 
 - opt766 (opt763 best env + ADAPT_T2_C1_MAX=0.95 ADAPT_T4_C1_MAX=1.70) and opt767 (1.05/1.90), both cache r416: golden exact 354/md5 3b6bf73e..., acc 269; 978.63/4.552/4.473 and 975.40/4.565/4.487 = run-to-run noise. Source check: POLICY==6 (tmix5) decision branch in adapt_t_graph.py uses hardcoded rule constants, not T2/T4 env thresholds (those feed only legacy/t4/t2t4 branches). No effect; adaptive oracle gap after tmix5 is only 6 verify rows/80 blocks (~negligible). Best unchanged: opt763-765 977.81 tok/s avg (peak 978.72), median 4.5547, steady 4.4757, golden exact.
+
+### Round 114: Markov int8 blocks 264 on new best — ACCEPTED small gain (~978.3 tok/s avg, median -10us)
+
+- opt768 (opt763 best env + DSV41_MARKOV_INT8_BLOCKS=264 [2 blocks/SM for the 5 Markov int8 step kernels; 132 baseline], cache r416 env-only): golden exact 354/md5 3b6bf73e..., acc 269; **979.42 tok/s / median 4.542 / steady 4.468**.
+- opt769 cached repeat: golden exact; **980.04 / 4.528 / 4.465**.
+- opt770 (DSV41_MARKOV_INT8_BLOCKS=396): golden exact; 975.14 / 4.548 / 4.489 (one 5.1ms block) -> over-subscribed, rejected.
+- opt771 repeat 264: golden exact; 974.13 / 4.572 / 4.491 (run variance).
+- opt772 repeat 264: golden exact; 979.70 / 4.539 / 4.466.
+- Four-run avg 978.32 tok/s, median 4.545, steady 4.4725 vs opt763-765 977.81 / 4.5547 / 4.4757 (+0.51 tok/s avg; median -9.7us; steady -3.2us; 3/4 runs >=979.4, median-of-profile 979.56 vs 978.21) -> small repeatable gain, accepted as env change. Launch /home/zhiyuan.xu/h100run/launch_opt768.sh (cache r416, adds DSV41_MARKOV_INT8_BLOCKS=264). Best: 978.3 tok/s avg (peak 980.04), golden exact.
