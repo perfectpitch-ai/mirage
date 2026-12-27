@@ -1636,3 +1636,10 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 - opt690 (opt674 env + DSV41_PROJ_FP8_MMA=1, cache r402): compiled, golden exact 354/md5 3b6bf73e..., acc 269; profile 969.29 tok/s, median 4.585ms, steady 4.515ms.
 - opt691 cached repeat: golden exact; profile **970.75 tok/s**, median 4.578ms, steady 4.507ms.
 - Two-run avg 970.02 tok/s, median 4.5815, steady 4.511 vs opt674-676 968.36 / 4.596 / 4.519 -> +1.66 tok/s repeatable; accepted and committed. Launch /home/zhiyuan.xu/h100run/launch_opt690.sh (cache r402). Best: 970.0 tok/s avg (peak 970.8) golden exact.
+
+### Round 92: Markov token-cache 1024 + head refine K=2 on best env — ACCEPTED NEW BEST 971.0 tok/s avg
+
+- opt710 (launch_opt690 env + DSV41_MARKOV_TCACHE_SLOTS=1024 [tcache on, direct-mapped doubled from 512] + DSV41_HEAD_REFINE_K=2 [from default 4], cache r402; env-only, no code change): golden exact 354/md5 3b6bf73e..., acc 269; profile **971.53 tok/s**, median 4.582ms, steady 4.506ms.
+- opt711 cached repeat: golden exact; 970.70 / 4.580 / 4.505.
+- opt712 cached repeat: golden exact; 970.87 / 4.581 / 4.510.
+- Three-run avg **971.03 tok/s**, median **4.581**, steady **4.5067** vs opt690/691 970.02 / 4.5815 / 4.511; all three runs >= 970.70 (prev peak 970.75) -> small repeatable gain; accepted (env change only). Launch /home/zhiyuan.xu/h100run/launch_opt710.sh (cache r402). Best: 971.0 tok/s avg (peak 971.5), golden exact.
