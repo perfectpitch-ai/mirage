@@ -1819,3 +1819,6 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 
 ### Round 120: reset fill slimming (sparse hc_mix + skip draft routed, -6.1MB) neutral/slower — rejected
 - reset-slim-next patch `01_reset_slim_hc_mix.patch` (DSV41_RESET_SPARSE_HC_MIX=1 strided 192B/row hc_mix prefix fill, DSV41_RESET_SKIP_DRAFT_ROUTED=1; log confirms chunks 5429->4949, draft routed -0.92MB): opt787 golden exact 354/md5 3b6bf73e..., acc 269; 978.05 / median 4.547 / steady 4.473 (launch_mean 6.67). opt788 repeat: golden exact; 976.85 / 4.551 / 4.481. Two-run avg 977.45 / 4.549 / 4.477 vs opt778-781 979.97 / 4.545 / 4.466 -> neutral/slower; strided fill overhead offsets the 6.7% byte cut; rejected/reverted. Best unchanged: opt778-781 979.97 avg (peak 980.41), golden exact.
+
+### Round 121: IT_NOINLINE compile flag mixed — rejected
+- opt790/791/792 (opt778 best env + -DIT_NOINLINE=1, fresh cache r417): golden exact all; 980.19/4.525/4.458, 975.68/4.535/4.484, 977.80/4.543/4.476; avg 977.89/4.534/4.473 vs opt778-781 979.97/4.545/4.466 -> mixed/slightly slower; rejected, keep no flag. arch-topk-split prototype patches (02_attn_topk_split + IT_SEL_FUSE) not GPU-tested (expected best -10us, high risk). Best unchanged opt778-781 979.97 avg (peak 980.41).
