@@ -1846,3 +1846,6 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 
 ### Round 129: markov int8 L2 evict_first hints slower — rejected
 - thin-m-next patch 03 (preverify_fused.py only, env DSV41_MARKOV_L2_EVICT_FIRST=1/0.5 + DSV41_MARKOV_INT8_PIN_MB, bit-exact cache-policy operand change on mk_tile_fused_bf16_i8 weight cp.async): opt806 pure EF (=1, 0MiB pinned) golden exact 354/md5 3b6bf73e... acc 269; 973.39 / median 4.555 / steady 4.489 (lost warm-miss L2 hits as predicted). opt807 hybrid (=1 PIN_MB=16) golden exact; 978.47 / 4.549 / 4.473 vs opt778-781 979.97 / 4.545 / 4.466 -> no gain (slightly slower); rejected/reverted. Dirty-L2 writeback model does not convert to e2e gain.
+
+### Round 130: draft stages structural review — no viable >=10us candidate (analysis only, no patch)
+- draft-struct-next (local agents/draft-struct-next/NOTES.md) audit of opt784 trace + draft layer.cu: stage effective work attn0 47.7, moe0 42.2, attn1 38.3, moe1 37.1, attn2 38.4, moe2+head 81.6 us; cross-rank skew host jitter; moe body at HBM roof (E4M3 trimmed 2.4-2.9 TB/s), moe2 head 85.8MB ~2.0 TB/s; postdraft critical path markov 49.6 + max(adapt 21.0, pvf 21.0). No new bit-exact structural lever >=10us (only unattempted L2 prefetch of stage0 slices <=3-4us, not implemented). No test run.
