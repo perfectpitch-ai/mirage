@@ -1865,3 +1865,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
   - opt813 (both flags): golden exact 354/md5 3b6bf73ef631ee7baffbe48d536d6ae7 acc 269; 964.83 / median 4.600 / steady 4.535 vs opt778-781 979.97 / 4.545 / 4.466 -> ~+55us/block slower. STACK not worse (attn3 64 vs 80, attn2 176 vs 192, attn24 96).
   - opt814 (TAIL_WIDE alone, ACQREL off): golden exact; 970.22 / 4.592 / 4.512 -> still ~-10 tok/s slower (~+47us/block).
   - Rejected/reverted; sparse_attn stays at accepted code (agent review also closed >1.5-2us/layer sparse task structural options). Best remains opt778-781 979.97 tok/s avg (peak 980.41), median 4.545 ms, steady 4.466 ms, golden exact.
+
+### Round 135: proj_mma TMA bulk ring (plain / evict_first) golden exact but neutral — rejected
+- thin-m-next patch 04_proj_fp8_mma_tma_ring (DSV41_PROJ_FP8_MMA_TMA=1, optional _TMA_EF=1; 1D cp.async.bulk 4-stage smem ring, 4-deep q/scale prefetch, same proj_mma_qfrag/tile order). First build IMA fixed: TMA dst used shared-space address while consumer added the same shared offset to the generic smem pointer; fixed to relative offsets -> unit bit-exact TOTAL_BAD 0 for both plain and EF. proj_fp8.so rebuild only (cache r416).
+- opt815 (TMA plain): golden exact 354/md5 3b6bf73ef631ee7baffbe48d536d6ae7 acc 269; 979.01 / median 4.551 / steady 4.471 vs opt778-781 979.97 / 4.545 / 4.466 -> neutral/slightly slower.
+- opt816 (TMA + L2::evict_first): golden exact; 978.0 / 4.553 / 4.473 -> neutral/slightly slower.
+- Also diagnosed opt796/797 cp.async ring: delta scales with n (S=8 nkt=60 +15.9us vs S=10 nkt=48 +2.0us), per-warp serialized ~1.20us/k32; cp ring did not lift the ceiling. proj_mma stays accepted register-LDG MMA path. Best remains opt778-781 979.97 tok/s avg (peak 980.41), median 4.545 ms, steady 4.466 ms, golden exact.
