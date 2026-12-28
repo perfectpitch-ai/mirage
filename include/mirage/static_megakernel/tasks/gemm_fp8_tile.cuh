@@ -474,6 +474,14 @@ __device__ __forceinline__ void hop_fp8_pair_sync(int iss) {
   }
 }
 #endif
+// (DSV41_FP8_DUAL_ACC128) 128-row tasks: all four issuer warps split the 128
+// rows into four 32-row quarters, each processing EVERY stage for its rows and
+// keeping both K-stage-parity accumulators (rows 0..127 x iss 0/1 unchanged in
+// scratch). Same K32 chunk order / fmaf chain per accumulator and the same
+// epilogue sum (x_iss0 + y_iss1), bit-exact; 64-row tasks are unchanged.
+#ifndef DSV41_FP8_DUAL_ACC128
+#define DSV41_FP8_DUAL_ACC128 0
+#endif
 template <int ROWS = 128>
 __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
                                              uint32_t base,
@@ -491,6 +499,112 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
   // rows r / 32 shifted by +2 -> +8 bytes). Four issuer warps (2 stage
   // parities x 2 M halves) run on the four SMSPs; the arithmetic of every row
   // (its K-chunk order, fmaf scales, two-parity accumulator sum) is unchanged.
+#if defined(DSV41_FP8_DUAL_ACC128) && DSV41_FP8_DUAL_ACC128
+  if constexpr (ROWS == 128) {
+    // (DSV41_FP8_DUAL_ACC128) four issuer warps, each a 32-row quarter
+    // (rows 32 q .. 32 q + 31, one 32-row scale block) for EVERY stage,
+    // accumulating each stage's parity into its own accumulator set
+    // (a0 = even stages, a1 = odd stages): per row the K32 chunk order,
+    // fmaf scale chain and the epilogue's x_iss0 + y_iss1 sum are unchanged.
+    int const lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+    int const jA = (lane >> 3) & 3, r8 = lane & 7;
+    uint32_t const aRow = (uint32_t)(((jA & 1) * 8 + r8) * 128);
+    uint32_t const aSwz = (uint32_t)(((jA >> 1) ^ r8) << 4);
+    int const jB = jA & 1;
+    uint32_t const bRow = (uint32_t)(r8 * 128);
+    uint32_t const bSwz = (uint32_t)((jB ^ r8) << 4);
+    int const q = iss * 2 + mh; // issuer quarter 0..3 (warps 1/4/6/3 -> 0/1/2/3)
+    float a0[2][4] = {}, a1[2][4] = {};
+    for (int s = 0; s < j.nst; s++, g++) {
+      int const st = g % SMAX;
+      mbar_wait(full0 + 8 * st, (g / SMAX) & 1);
+      STAGE_STAMP(FP8_STAMP == 1 ? s == 0 : s == j.nst - 1)
+      auto stage_body = [&](float (&ac)[2][4]) {
+        for (int at = 0; at < 2; at++) {
+          int const c = 2 * st + at;
+          uint32_t const waddr = base + st * FSTAGE +
+                                 at * (uint32_t)(128 * 128) +
+                                 (uint32_t)(q * 32 * 128);
+          uint32_t const baddr = base + st * FSTAGE + W_STAGE + at * (TW * 128u);
+          uint32_t const sfb = base + OFF_XSF + c * FP8_XSF_B;
+          uint32_t const sb0w = hop_ld_u32(sfb + 16u * (2 * tig));
+          uint32_t const sb1w = hop_ld_u32(sfb + 16u * (2 * tig + 1));
+#if DSV41_WSCALE16
+          uint32_t const sfa = base + OFF_WSF + st * FP8_WSF_STAGE +
+                               at * FP8_WSF_B + (uint32_t)(4 * q);
+          uint32_t const wA = hop_ld_u32(sfa);
+#else
+          uint32_t const sfa =
+              base + OFF_WSF + st * FP8_WSF_STAGE + at * FP8_WSF_B;
+          uint32_t saw0[2], saw1[2];
+#pragma unroll
+          for (int m = 0; m < 2; m++) {
+            int const r0 = q * 32 + m * 16 + gid, r1 = r0 + 8;
+            saw0[m] = hop_ld_u32(sfa + (uint32_t)FP8_WSF_LINE * (r0 & 31) +
+                                 4u * (r0 >> 5));
+            saw1[m] = hop_ld_u32(sfa + (uint32_t)FP8_WSF_LINE * (r1 & 31) +
+                                 4u * (r1 >> 5));
+          }
+#endif
+#pragma unroll
+          for (int k = 0; k < 4; k++) {
+            uint32_t const kw = (uint32_t)(k << 5);
+            float const sb0 = __uint_as_float(((sb0w >> (8 * k)) & 255u) << 23);
+            float const sb1 = __uint_as_float(((sb1w >> (8 * k)) & 255u) << 23);
+#if DSV41_WSCALE16
+            float const sa = __uint_as_float(((wA >> (8 * k)) & 255u) << 23);
+            float const p0 = sa * sb0, p1 = sa * sb1;
+#endif
+            uint32_t b[2];
+            hop_ldsm_x2(baddr + bRow + (bSwz ^ kw), b);
+            HopF16B const bf = hop_cvt_b_e4m3(b[0], b[1]);
+            uint32_t const aAddr = waddr + aRow + (aSwz ^ kw);
+#pragma unroll
+            for (int m = 0; m < 2; m++) {
+              uint32_t aw[4];
+              hop_ldsm_x4(aAddr + (uint32_t)(m * 2048), aw);
+              float tmp[4];
+              hop_mma_e4m3_f16b(tmp, aw, bf);
+#if DSV41_WSCALE16
+              ac[m][0] = fmaf(tmp[0], p0, ac[m][0]);
+              ac[m][1] = fmaf(tmp[1], p1, ac[m][1]);
+              ac[m][2] = fmaf(tmp[2], p0, ac[m][2]);
+              ac[m][3] = fmaf(tmp[3], p1, ac[m][3]);
+#else
+              float const sa0 =
+                  __uint_as_float(((saw0[m] >> (8 * k)) & 255u) << 23);
+              float const sa1 =
+                  __uint_as_float(((saw1[m] >> (8 * k)) & 255u) << 23);
+              ac[m][0] = fmaf(tmp[0], sa0 * sb0, ac[m][0]);
+              ac[m][1] = fmaf(tmp[1], sa0 * sb1, ac[m][1]);
+              ac[m][2] = fmaf(tmp[2], sa1 * sb0, ac[m][2]);
+              ac[m][3] = fmaf(tmp[3], sa1 * sb1, ac[m][3]);
+#endif
+            }
+          }
+        }
+      };
+      if ((s & 1) == 0) {
+        stage_body(a0);
+      } else {
+        stage_body(a1);
+      }
+      __syncwarp();
+      asm volatile("bar.sync 10, 128;" ::: "memory");
+      if (iss == 0 && lane == 0) {
+        mbar_arrive(empty0 + 8 * st); // `empty` count 2: the two iss-0 warps
+      }
+    }
+    hop_store_acc8<2>(base, 0, a, a0, q * 32);
+    hop_store_acc8<2>(base, 1, a, a1, q * 32);
+    __syncwarp();
+    asm volatile("bar.sync 10, 128;" ::: "memory");
+    if (iss == 0 && lane == 0) {
+      mbar_arrive(rt.acc_full0 + 8 * a); // `acc_full` count 2
+    }
+    return g;
+  } else {
+#endif
   int const lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
   // ldmatrix fragment addresses (lane-constant row + swizzled 16-B chunk,
   // XORed with k << 5 = the k-th 32-B pair of chunks in the 128-B row):
@@ -639,6 +753,9 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
     mbar_arrive(rt.acc_full0 + 8 * a); // `acc_full` count 2: one per issuer pair
   }
   return g;
+#if defined(DSV41_FP8_DUAL_ACC128) && DSV41_FP8_DUAL_ACC128
+  }
+#endif
 #else
   (void)mh;
   uint32_t const acc =

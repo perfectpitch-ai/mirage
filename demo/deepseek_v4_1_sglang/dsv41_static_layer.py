@@ -808,6 +808,14 @@ def _wsf16_flag(flags: list) -> None:
         flags.append("-DFP8_XSF128=1")
 
 
+def _fp8_dualacc_flag(flags: list) -> None:
+    """(DSV41_FP8_DUAL_ACC128) attention gemm_fp8_tile 128-row tasks: four 32-row
+    issuer quarters, both stage-parity accumulators per warp (gemm_fp8_tile.cuh).
+    Attention builds only (the MoE shared-expert gemm_fp8 nodes keep the default)."""
+    if os.environ.get("DSV41_FP8_DUAL_ACC128", "0") == "1" and "-DDSV41_FP8_DUAL_ACC128=1" not in flags:
+        flags.append("-DDSV41_FP8_DUAL_ACC128=1")
+
+
 def tpb_flag(flags: list, tp: int, pdl: bool, what: str) -> None:
     """Legacy TP-barrier hook kept for call-site compatibility.
 
@@ -890,6 +898,7 @@ class StaticAttn(MhcMixin):
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
         flags += _struct_fusion_flags()
         _wsf16_flag(flags)
+        _fp8_dualacc_flag(flags)
         # DSV41_STATIC_SERVING=0: the host reset path (static_launch memsets every buffer before each launch, and the
         # kernel always runs its TP start barrier). The serving build resets only 3 buffers per launch and leaves the
         # 7 by_reader ones to their readers, so whatever the harness wrote into them is consumed once.
@@ -1240,6 +1249,7 @@ class StaticAttnTail(MhcMixin):
         out = os.path.join(out_root, f"rank{rank}", f"attn_tail{layer}" + (f"_t{T}" if T != 8 else ""))
         flags = [f"-DSTATIC_PDL_TRIGGER={int(pdl)}"] + os.environ.get("DSV41_STATIC_FLAGS", "").split()
         _wsf16_flag(flags)
+        _fp8_dualacc_flag(flags)
         if os.environ.get("DSV41_STATIC_SERVING", "1") != "0":
             flags.insert(0, "-DSTATIC_RESET_IN_KERNEL")
             tpb_flag(flags, tp, pdl, "the attn_tail build")
