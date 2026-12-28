@@ -1828,3 +1828,13 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 
 ### Round 123: MARKOV_L2_PIN_MB=0 on best — slightly slower, rejected
 - opt794 (opt778 best env + DSV41_MARKOV_L2_PIN_MB=0, r416): golden exact 354/md5 3b6bf73e..., acc 269; 978.69 / 4.546 / 4.472 vs opt778-781 979.97 / 4.545 / 4.466 -> slightly slower; keep default L2 pin. Best unchanged opt778-781 979.97 avg (peak 980.41).
+
+### Round 124: indexer topk half-streaming (IT_HALF_STREAM) golden exact but slower — rejected
+- opt795 (indexer-topk-next patch 01_indexer_topk_half_stream, -DIT_HALF_STREAM=1, fresh cache r419): score publishes one release bit per 256-position half into score node counter line; topk streams fill + pass-0 histogram. Golden exact 354/md5 3b6bf73ef631ee7baffbe48d536d6ae7 acc 269; 958.52 tok/s / median 4.652ms / steady 4.568ms vs opt778-781 979.97 / 4.545 / 4.466 -> ~+105us/block slower (114 score tasks x per-half release fences + streamed topk overhead). Reverted.
+
+### Round 125: proj_mma cp.async shared-memory ring slower e2e — rejected
+- opt796/797 (thin-m-next patch 01_proj_fp8_mma_cp_ring, env DSV41_PROJ_FP8_MMA_CP=1, cache r416; unit gate bit-exact TOTAL_BAD 0): golden exact 354/md5 3b6bf73e... acc 269; 977.33/4.563/4.479 and 977.71/4.563/4.477 vs 979.97/4.545/4.466 -> e2e consistently ~-2 tok/s / +18us median slower. Reverted; proj_mma stays accepted MMA path.
+
+### Round 126: markov fast finalize neutral — rejected
+- opt798 failed before GPU: ctypes argtypes typo for mk_tile_fused_bf16_i8_tc_ff_launch (argument 19).
+- opt799 (fixed argtypes [v]*11+[i]*7+[v]*2; env DSV41_MARKOV_FAST_FIN=1, cache r416): golden exact 354/md5 3b6bf73e... acc 269; 979.0 / median 4.549 / steady 4.471 vs 979.97/4.545/4.466 -> neutral/slightly slower; rejected. Best remains opt778-781: 979.97 tok/s avg (peak 980.41), median 4.545ms, steady 4.466ms, golden exact.
