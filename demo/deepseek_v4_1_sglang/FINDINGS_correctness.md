@@ -31150,3 +31150,18 @@ Scorer cost ~+10.3 us median / -3.5 tok/s; b300 policy saves ~19-20 us median ov
 | ar730 b300 policy + early overlap (job 317) | **1338.8435** | **3.163187 ms** | **2.773149 ms** | **3.208289 ms** |
 
 +3.15 tok/s, block median -8.44 us, verify -0.26 us, p90 -7.98 us vs job316: hides ~7.5 us of the ~10.3 us scorer cost (remaining ~2.8 us exposed), net vs ar728 env-on reference 1331.837 +7.0 tok/s. Patch saved `/home/saboxu/runs/patches/adapt_early_overlap_ar734.patch`; strict80 countdown 3 -> 2.
+
+### 13.ar.731 SASS9_RT_HOIST_MOE default ON: hoist invariant mbarrier bases in swiglu_moe_experts ring helpers, B-only 1334.18 tok/s default gate; correctness 560/424/130
+
+**What was measured.** Patch `/home/saboxu/runs/patches/positive_sass9_moe_ar729.patch` (6 files, +297/-70) on ar730 base; among the five SASS9 flags (all default OFF except this one), sets `SASS9_RT_HOIST_MOE` default ON (explicit `DSV41_SASS9_RT_HOIST_MOE=0` or `-DSASS9_RT_HOIST_MOE=0` disables). Transform: in `swiglu_moe_experts.cuh` W2/W13 loader/issuer/drain and `phase_switch` ring helpers, hoist the invariant `__shared__` mbarrier addresses (`rt.full0`, `rt.empty0`, `rt.acc_full0`, `rt.acc_empty0`) into registers at function top, avoiding repeated LDS of the same shared words forced by the `"memory"` clobber on each mbarrier asm; same addresses, waits, ring order and arithmetic (bit-exact). C3 static audit (`agent_reports/sass_audit/19_sass9_ar730.md`): no `rt` writes hoisted, no unroll explosion on the MoE path; moe0_t6 instruction count 11336 -> 11312, UTCHMMA 32 unchanged, Rt LDS 122 -> 96. Sibling `SASS9_RT_HOIST` (runtime.cuh) remains OFF/rejected: its correctness failure (block71 offset336 row1 actual305 expected1055) is a ptxas unroll/timing race in that path, not present in the MoE-only transform.
+- Clean default-on gate `sass9_moe_default_ar734` (run `e2e40_fmlalink__9ny7q0e.3IVO1A`): rc=0, IDs=560, serial prefix equal=True, blocks=130, accepted=424/650.
+- Earlier isolated env-on run on ar728 `sass9_rt_hoist_moe_ar730`: 1334.56 tok/s (+2.72 vs 1331.84 env ref), block 3.17353 ms, verify 2.77782 ms, p90 3.20365 ms, IDs ok; consistent.
+
+**Timing (B-only, empty board, no A; references are earlier single runs, not paired).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar728 default gate reference | 1329.1355 | 3.177199 ms | 2.785170 ms | 3.210635 ms |
+| ar728 env-on reference | 1331.8372 | 3.176877 ms | 2.785471 ms | 3.209384 ms |
+| ar731 SASS9_RT_HOIST_MOE default-on (job 318) | **1334.1768** | **3.175413 ms** | **2.783196 ms** | **3.202964 ms** |
+
++2.34 tok/s vs ar728 env-on ref / +5.04 vs default-gate ref; median block -1.5 us, verify -2.3 us, p90 -6.4 us (job318 clean run; earlier env-on 1334.56 confirms). Patch saved `/home/saboxu/runs/patches/positive_sass9_moe_ar729.patch`; strict80 countdown 2 -> 1.

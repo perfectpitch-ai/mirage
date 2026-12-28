@@ -20,6 +20,45 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+// ---- C3 sass9 flags (all default OFF; env DSV41_SASS9_* =1 enables; explicit -D wins;
+//  each is bit-exact, see agent_reports/sass_audit/19_sass9_ar730.md) ----
+//   RT_HOIST:      hoist the invariant __shared__ Rt barrier bases (full0/empty0/
+//                  acc_full0/acc_empty0) into registers at the top of the ring
+//                  helpers, so the "memory"-clobbered mbarrier asm no longer
+//                  forces an LDS of the same shared word on every stage wait/arrive
+//   RT_HOIST_FP8:  the same hoist for gemm_fp8_tile's loader/issuer/drain helpers
+//   RT_HOIST_MOE:  the same hoist for swiglu_moe_experts' loaders/issuers/epilogue
+//   HC_COEF_SLIM:  hc_coef_task: forward the warp-0 coefficient through a register
+//                  instead of the shared coef_s write/read (and drop its barrier)
+//   IS_POLL_PEND:  indexer_score weights_proj K-part polls: pending bitmask instead
+//                  of bool ok[WP] (no PRMT/SEL byte packing, no local spills)
+#ifndef SASS9_RT_HOIST
+#define SASS9_RT_HOIST 0
+#endif
+#ifndef SASS9_RT_HOIST_FP8
+#define SASS9_RT_HOIST_FP8 0
+#endif
+#ifndef SASS9_RT_HOIST_MOE
+#define SASS9_RT_HOIST_MOE 0
+#endif
+#ifndef SASS9_HC_COEF_SLIM
+#define SASS9_HC_COEF_SLIM 0
+#endif
+#ifndef SASS9_IS_POLL_PEND
+#define SASS9_IS_POLL_PEND 0
+#endif
+#if SASS9_RT_HOIST
+#define S9RT_FULL0 s9_rt_full0
+#define S9RT_EMPTY0 s9_rt_empty0
+#define S9RT_AFULL0 s9_rt_afull0
+#define S9RT_AEMPTY0 s9_rt_aempty0
+#else
+#define S9RT_FULL0 rt.full0
+#define S9RT_EMPTY0 rt.empty0
+#define S9RT_AFULL0 rt.acc_full0
+#define S9RT_AEMPTY0 rt.acc_empty0
+#endif
+
 // (SWIGLU_W13_MT4_TMA1, default OFF) w13 mt4 single-box TMA view; the MoE
 // builders add -DSWIGLU_W13_MT4_TMA1=1 when DSV41_SWIGLU_W13_MT4_TMA1=1.
 #ifndef SWIGLU_W13_MT4_TMA1
@@ -1057,6 +1096,10 @@ __device__ __forceinline__ void load_job(TileJob const &j,
                                          int par = -1,
                                          int s0 = 0,
                                          int s1 = 1 << 20 STAGE_STAMP_PARAM) {
+#if SASS9_RT_HOIST
+  uint32_t const s9_rt_full0 = rt.full0, s9_rt_empty0 = rt.empty0;
+#endif
+
   int st = g % SMAX;
   uint32_t ph = ((g / SMAX) - 1) &
                 1; // stage slot and its `empty` parity, advanced as g advances
@@ -1077,11 +1120,11 @@ __device__ __forceinline__ void load_job(TileJob const &j,
       continue;
     } // wait on `empty` only for own stages (parity rule)
     if (g >= SMAX) {
-      mbar_wait(rt.empty0 + 8 * st, ph);
+      mbar_wait(S9RT_EMPTY0 + 8 * st, ph);
     }
     if (one) {
       STAGE_STAMP(s == s0)
-      uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
+      uint32_t const full = S9RT_FULL0 + 8 * st, dst = base + st * FSTAGE;
       if constexpr (DOUBLE_ARRIVE) {
         // MoE GEMM1 uses one producer per stage even in the two-arrival ring.
         mbar_arrive(full);
@@ -1150,13 +1193,17 @@ __device__ __forceinline__ void load_job(TileJob const &j,
 template <int ROWS = 128, int PIECE_BYTES = 8192, bool WSF = true>
 __device__ __forceinline__ void
     prefill_weights(TileJob const &j, uint32_t base, int g, int n) {
+#if SASS9_RT_HOIST
+  uint32_t const s9_rt_full0 = rt.full0, s9_rt_empty0 = rt.empty0;
+#endif
+
   int st = g % SMAX;
   uint32_t ph = ((g / SMAX) - 1) & 1;
   for (int s = 0; s < n; s++, g++) {
     if (g >= SMAX) {
-      mbar_wait(rt.empty0 + 8 * st, ph);
+      mbar_wait(S9RT_EMPTY0 + 8 * st, ph);
     }
-    uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
+    uint32_t const full = S9RT_FULL0 + 8 * st, dst = base + st * FSTAGE;
     if (j.kind == 0) {
       mbar_expect(full, ROWS * 256 + A_STAGE);
       // (13.ar.50) BF16_WEIGHT_HINT: the bf16 tile GEMM is the node whose per-task time doubles on a slow replay
@@ -1197,9 +1244,13 @@ __device__ __forceinline__ void
 }
 __device__ __forceinline__ void
     prefill_acts(TileJob const &j, uint32_t base, int g, int n) {
+#if SASS9_RT_HOIST
+  uint32_t const s9_rt_full0 = rt.full0;
+#endif
+
   int st = g % SMAX;
   for (int s = 0; s < n; s++) {
-    uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE + W_STAGE;
+    uint32_t const full = S9RT_FULL0 + 8 * st, dst = base + st * FSTAGE + W_STAGE;
     if (j.kind == 0) {
       tma3(j.amap, full, dst, 0, 0, (j.k0 + s) * 2, EVICT_LAST);
     } else if (j.natoms - 2 * s >= 2) {
@@ -1238,6 +1289,11 @@ __device__ __forceinline__ void issue_job(TileJob const &j,
                                           int iss,
                                           int &g,
                                           int a STAGE_STAMP_PARAM) {
+#if SASS9_RT_HOIST
+  uint32_t const s9_rt_full0 = rt.full0, s9_rt_empty0 = rt.empty0;
+  uint32_t const s9_rt_afull0 = rt.acc_full0;
+#endif
+
   uint32_t const acc = tb + TW * a + ACC_STAGES * TW * iss;
   bool first = true;
 #if GATE_WARP_ISSUE
@@ -1248,7 +1304,7 @@ __device__ __forceinline__ void issue_job(TileJob const &j,
   for (int s = 0; s < j.nst; s++, g++) {
     bool const mine = (s & 1) == iss;
     int const st = g % SMAX;
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(S9RT_FULL0 + 8 * st, (g / SMAX) & 1);
     fence_after();
     if (one) {
       STAGE_STAMP(s == 0)
@@ -1259,7 +1315,7 @@ __device__ __forceinline__ void issue_job(TileJob const &j,
     // already completed twice: deadlock)
     if (!mine) {
       if (one) {
-        mbar_arrive(rt.empty0 + 8 * st);
+        mbar_arrive(S9RT_EMPTY0 + 8 * st);
       }
       continue;
     }
@@ -1278,12 +1334,12 @@ __device__ __forceinline__ void issue_job(TileJob const &j,
       first = false;
     }
     if (one) {
-      tc_commit(rt.empty0 + 8 * st); // `empty` count 2: the owning issuer's MMAs
+      tc_commit(S9RT_EMPTY0 + 8 * st); // `empty` count 2: the owning issuer's MMAs
                                      // done + the other issuer's arrive
     }
   }
   if (one) {
-    tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: every job gives both
+    tc_commit(S9RT_AFULL0 + 8 * a); // `acc_full` count 2: every job gives both
                                      // issuers at least one stage / piece
   }
 #if GATE_WARP_ISSUE
@@ -1310,12 +1366,17 @@ __device__ __forceinline__ void
                    int &g,
                    int a,
                    uint32_t sfb_base STAGE_STAMP_PARAM) {
+#if SASS9_RT_HOIST
+  uint32_t const s9_rt_full0 = rt.full0, s9_rt_empty0 = rt.empty0;
+  uint32_t const s9_rt_afull0 = rt.acc_full0;
+#endif
+
   uint32_t const acc = tb + TW * a + ACC_STAGES * TW * iss;
   bool first = true;
   for (int s = 0; s < j.nst; s++, g++) {
     bool const mine = (s & 1) == iss;
     int const st = g % SMAX;
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(S9RT_FULL0 + 8 * st, (g / SMAX) & 1);
     fence_after();
     STAGE_STAMP(s == 0)
     // the issuer that does not own this stage arrives on `empty` once it has
@@ -1325,7 +1386,7 @@ __device__ __forceinline__ void
     bool const one = issuer_lane<true>(); // the elected lane that issues
     if (!mine) {
       if (one) {
-        mbar_arrive(rt.empty0 + 8 * st);
+        mbar_arrive(S9RT_EMPTY0 + 8 * st);
       }
       continue;
     }
@@ -1349,12 +1410,12 @@ __device__ __forceinline__ void
       first = false;
     }
     if (one) {
-      tc_commit(rt.empty0 + 8 * st); // `empty` count 2: the owning issuer's
+      tc_commit(S9RT_EMPTY0 + 8 * st); // `empty` count 2: the owning issuer's
                                      // MMAs done + the other issuer's arrive
     }
   }
   if (issuer_lane<true>()) {
-    tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: every job gives both
+    tc_commit(S9RT_AFULL0 + 8 * a); // `acc_full` count 2: every job gives both
                                      // issuers at least one stage / piece
   }
 }
@@ -1368,10 +1429,14 @@ __device__ __forceinline__ void
 // 0..15 and lanes 16..31 have no row
 template <int ROWS = 128>
 __device__ int drain_acc(uint32_t tb, int a, int parity, float *v) {
+#if SASS9_RT_HOIST
+  uint32_t const s9_rt_afull0 = rt.acc_full0, s9_rt_aempty0 = rt.acc_empty0;
+#endif
+
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31, lgrp = warp & 3;
   int const row =
       (ROWS == 128) ? lgrp * 32 + lane : (lane < 16 ? lgrp * 16 + lane : -1);
-  mbar_wait(rt.acc_full0 + 8 * a, parity);
+  mbar_wait(S9RT_AFULL0 + 8 * a, parity);
   fence_after();
   float v2[TW];
   // both issuers' loads before one wait
@@ -1385,7 +1450,7 @@ __device__ int drain_acc(uint32_t tb, int a, int parity, float *v) {
     v[t] += v2[t];
   }
   fence_before();
-  mbar_arrive(rt.acc_empty0 + 8 * a); // 128 arrivals
+  mbar_arrive(S9RT_AEMPTY0 + 8 * a); // 128 arrivals
   return row;
 }
 

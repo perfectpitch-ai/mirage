@@ -391,6 +391,19 @@
 #include "moe_experts.cuh" // ExpertSlots, QueueEntry, table_poll, build_table
 
 namespace static_mk {
+#if SASS9_RT_HOIST_MOE
+#define S9MOE_FULL0 s9_moe_full0
+#define S9MOE_EMPTY0 s9_moe_empty0
+#define S9MOE_AFULL0 s9_moe_afull0
+#define S9MOE_AEMPTY0 s9_moe_aempty0
+#define S9MOE_MISC0 s9_moe_misc0
+#else
+#define S9MOE_FULL0 rt.full0
+#define S9MOE_EMPTY0 rt.empty0
+#define S9MOE_AFULL0 rt.acc_full0
+#define S9MOE_AEMPTY0 rt.acc_empty0
+#define S9MOE_MISC0 rt.misc0
+#endif
 namespace swiglu_moe {
 
 // DSV41_MOE_MEGA_SWIGLU=1 selects the routed GEMM1 epilogue arithmetic
@@ -770,6 +783,10 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
                                             int ex,
                                             int ot,
                                             int &chk WS_PARAM) {
+#if SASS9_RT_HOIST_MOE
+  uint32_t const s9_moe_full0 = rt.full0, s9_moe_empty0 = rt.empty0;
+#endif
+
   constexpr int KT2 = RES::KT2, NST = RES::NST2;
   constexpr bool PIPE = RES::MEGA_GEMM2_PIPE;
   constexpr bool WEIGHTS = !PIPE || LOADER == 0;
@@ -799,20 +816,20 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
         if (q >= SMAX) {
           uint32_t ok;
           asm volatile("{\n.reg .pred P;\nmbarrier.try_wait.parity.shared::cta.b64 P, [%1], %2;\nselp.u32 %0, 1, 0, P;\n}"
-                       : "=r"(ok) : "r"(rt.empty0 + 8 * sts), "r"(phs) : "memory");
+                       : "=r"(ok) : "r"(S9MOE_EMPTY0 + 8 * sts), "r"(phs) : "memory");
           if (!ok) continue;
         }
       } else if (q >= SMAX) {
 #ifdef WS_ON
         unsigned long long const ws_t_ = __ws ? gtime() : 0;
 #endif
-        mbar_wait(rt.empty0 + 8 * sts, phs);
+        mbar_wait(S9MOE_EMPTY0 + 8 * sts, phs);
 #ifdef WS_ON
         WS_SET(1, true, __ws[1] + gtime() - ws_t_)
 #endif
       }
       int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2;
-      uint32_t const full = rt.full0 + 8 * sts, dst = base + sts * FSTAGE;
+      uint32_t const full = S9MOE_FULL0 + 8 * sts, dst = base + sts * FSTAGE;
       if (one) {
 #if SWIGLU_W2_TAIL_TMA1
         mbar_expect(full, w2_tail_expect_single<RES>(na, s));
@@ -850,13 +867,13 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
       int const sts = q % SMAX;
       int const phs = ((q / SMAX) - 1) & 1;
       int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2;
-      uint32_t const full = rt.full0 + 8 * sts, dst = base + sts * FSTAGE;
+      uint32_t const full = S9MOE_FULL0 + 8 * sts, dst = base + sts * FSTAGE;
       if (!((pf_mask >> s) & 1u)) {
         if (q >= SMAX) {
 #ifdef WS_ON
           unsigned long long const ws_t_ = __ws ? gtime() : 0;
 #endif
-          mbar_wait(rt.empty0 + 8 * sts, phs);
+          mbar_wait(S9MOE_EMPTY0 + 8 * sts, phs);
 #ifdef WS_ON
           WS_SET(1, true, __ws[1] + gtime() - ws_t_)
 #endif
@@ -904,13 +921,13 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
 #ifdef WS_ON
         unsigned long long const ws_t_ = __ws ? gtime() : 0; // wait-split: a free ring stage
 #endif
-        mbar_wait(rt.empty0 + 8 * st, ph);
+        mbar_wait(S9MOE_EMPTY0 + 8 * st, ph);
 #ifdef WS_ON
         WS_SET(1, true, __ws[1] + gtime() - ws_t_)
 #endif
       }
       int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2;
-      uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
+      uint32_t const full = S9MOE_FULL0 + 8 * st, dst = base + st * FSTAGE;
       constexpr int W_BYTES = 8192 + SF_CHUNK;
       constexpr int H_BYTES = TW * 128 + SF_CHUNK;
       // The paired arrivals also prevent completion if either producer is
@@ -1048,6 +1065,10 @@ __device__ __forceinline__ void load_w2_pair_job(Maps const &maps,
                                                  int ex,
                                                  int ot,
                                                  int &chk WS_PARAM) {
+#if SASS9_RT_HOIST_MOE
+  uint32_t const s9_moe_full0 = rt.full0, s9_moe_empty0 = rt.empty0;
+#endif
+
   constexpr int KT2 = RES::KT2;
   constexpr int W_BYTES = 8192 + SF_CHUNK, // one tile's weight piece + scale chunk (tx bytes)
                 H_BYTES = TW * 128 + SF_CHUNK, // one shared activation K tile + h_q scale chunk
@@ -1070,19 +1091,19 @@ __device__ __forceinline__ void load_w2_pair_job(Maps const &maps,
         if (q >= SMAX) {
           uint32_t ok;
           asm volatile("{\n.reg .pred P;\nmbarrier.try_wait.parity.shared::cta.b64 P, [%1], %2;\nselp.u32 %0, 1, 0, P;\n}"
-                       : "=r"(ok) : "r"(rt.empty0 + 8 * sts), "r"(phs) : "memory");
+                       : "=r"(ok) : "r"(S9MOE_EMPTY0 + 8 * sts), "r"(phs) : "memory");
           if (!ok) continue;
         }
       } else if (q >= SMAX) {
 #ifdef WS_ON
         unsigned long long const ws_t_ = __ws ? gtime() : 0;
 #endif
-        mbar_wait(rt.empty0 + 8 * sts, phs);
+        mbar_wait(S9MOE_EMPTY0 + 8 * sts, phs);
 #ifdef WS_ON
         WS_SET(1, true, __ws[1] + gtime() - ws_t_)
 #endif
       }
-      uint32_t const full = rt.full0 + 8 * sts, dst = base + sts * FSTAGE;
+      uint32_t const full = S9MOE_FULL0 + 8 * sts, dst = base + sts * FSTAGE;
       if (one) {
 #if SWIGLU_W2_TAIL_TMA1
         mbar_expect(full, w2_tail_expect_pair<RES>(s));
@@ -1113,13 +1134,13 @@ __device__ __forceinline__ void load_w2_pair_job(Maps const &maps,
       int const q = gq0 + s;
       int const sts = q % SMAX;
       int const phs = ((q / SMAX) - 1) & 1;
-      uint32_t const full = rt.full0 + 8 * sts, dst = base + sts * FSTAGE;
+      uint32_t const full = S9MOE_FULL0 + 8 * sts, dst = base + sts * FSTAGE;
       if (!((pf_mask >> s) & 1u)) {
         if (q >= SMAX) {
 #ifdef WS_ON
           unsigned long long const ws_t_ = __ws ? gtime() : 0;
 #endif
-          mbar_wait(rt.empty0 + 8 * sts, phs);
+          mbar_wait(S9MOE_EMPTY0 + 8 * sts, phs);
 #ifdef WS_ON
           WS_SET(1, true, __ws[1] + gtime() - ws_t_)
 #endif
@@ -1154,12 +1175,12 @@ __device__ __forceinline__ void load_w2_pair_job(Maps const &maps,
 #ifdef WS_ON
       unsigned long long const ws_t_ = __ws ? gtime() : 0;
 #endif
-      mbar_wait(rt.empty0 + 8 * st, ((gq / SMAX) - 1) & 1);
+      mbar_wait(S9MOE_EMPTY0 + 8 * st, ((gq / SMAX) - 1) & 1);
 #ifdef WS_ON
       WS_SET(1, true, __ws[1] + gtime() - ws_t_)
 #endif
     }
-    uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
+    uint32_t const full = S9MOE_FULL0 + 8 * st, dst = base + st * FSTAGE;
     if (one) {
 #if SWIGLU_W2_TAIL_TMA1
       mbar_expect(full, w2_tail_expect_pair<RES>(s));
@@ -1204,6 +1225,11 @@ __device__ __forceinline__ void
                 bool first_tile
 #endif
                 WS_PARAM) {
+#if SASS9_RT_HOIST_MOE
+  uint32_t const s9_moe_full0 = rt.full0, s9_moe_empty0 = rt.empty0;
+  uint32_t const s9_moe_afull0 = rt.acc_full0;
+#endif
+
   constexpr int KT2 = RES::KT2, NST = RES::NST2;
 #if SWIGLU_W2_SCALE_ONCE
   static_assert(TW == 8 && !RES::MEGA_W2_PACK && !RES::MEGA_GEMM2_PIPE,
@@ -1224,7 +1250,7 @@ __device__ __forceinline__ void
 #ifdef WS_ON
     unsigned long long const ws_tf_ = __ws ? gtime() : 0; // wait-split: a second-stage ring stage landing
 #endif
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(S9MOE_FULL0 + 8 * st, (g / SMAX) & 1);
 #ifdef WS_ON
     WS_SET(10, true, __ws[10] + gtime() - ws_tf_) // wait-split: issuer 0's sum of waits for a stage to land
 #endif
@@ -1250,7 +1276,7 @@ __device__ __forceinline__ void
       }
 #endif
       if (one) {
-        mbar_arrive(rt.empty0 + 8 * st);
+        mbar_arrive(S9MOE_EMPTY0 + 8 * st);
       }
       continue;
     }
@@ -1285,12 +1311,12 @@ __device__ __forceinline__ void
       first = false;
     }
     if (one) {
-      tc_commit(rt.empty0 + 8 * st);
+      tc_commit(S9MOE_EMPTY0 + 8 * st);
     }
   }
   if (issuer_lane<true>()) {
-    if (RES::MEGA_W2_PACK && iss != 0) mbar_arrive(rt.acc_full0 + 8 * a);
-    else tc_commit(rt.acc_full0 + 8 * a);
+    if (RES::MEGA_W2_PACK && iss != 0) mbar_arrive(S9MOE_AFULL0 + 8 * a);
+    else tc_commit(S9MOE_AFULL0 + 8 * a);
   }
 }
 
@@ -1308,6 +1334,11 @@ __device__ __forceinline__ void issue_w2_pair_job(uint32_t base, uint32_t tb,
                                                   bool first_pair
 #endif
                                                   WS_PARAM) {
+#if SASS9_RT_HOIST_MOE
+  uint32_t const s9_moe_full0 = rt.full0, s9_moe_empty0 = rt.empty0;
+  uint32_t const s9_moe_afull0 = rt.acc_full0;
+#endif
+
   constexpr int KT2 = RES::KT2;
 #if SWIGLU_W2_SCALE_ONCE
   static_assert(TW == 8 && !RES::MEGA_W2_PACK && !RES::MEGA_GEMM2_PIPE,
@@ -1328,7 +1359,7 @@ __device__ __forceinline__ void issue_w2_pair_job(uint32_t base, uint32_t tb,
 #ifdef WS_ON
     unsigned long long const ws_tf_ = __ws ? gtime() : 0;
 #endif
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(S9MOE_FULL0 + 8 * st, (g / SMAX) & 1);
 #ifdef WS_ON
     WS_SET(10, true, __ws[10] + gtime() - ws_tf_)
 #endif
@@ -1351,7 +1382,7 @@ __device__ __forceinline__ void issue_w2_pair_job(uint32_t base, uint32_t tb,
       }
 #endif
       if (one) {
-        mbar_arrive(rt.empty0 + 8 * st);
+        mbar_arrive(S9MOE_EMPTY0 + 8 * st);
       }
       continue;
     }
@@ -1384,12 +1415,12 @@ __device__ __forceinline__ void issue_w2_pair_job(uint32_t base, uint32_t tb,
       first[at] = false;
     }
     if (one) {
-      tc_commit(rt.empty0 + 8 * st);
+      tc_commit(S9MOE_EMPTY0 + 8 * st);
     }
   }
   if (issuer_lane<true>()) {
-    tc_commit(rt.acc_full0 + 8 * aA);
-    tc_commit(rt.acc_full0 + 8 * aB);
+    tc_commit(S9MOE_AFULL0 + 8 * aA);
+    tc_commit(S9MOE_AFULL0 + 8 * aB);
   }
 }
 
@@ -1399,15 +1430,20 @@ __device__ __forceinline__ void issue_w2_pair_job(uint32_t base, uint32_t tb,
 template <class RES>
 __device__ __forceinline__ void issue_w13_ordered(
     uint32_t base, uint32_t tb, int iss, int &g, int a STAGE_STAMP_PARAM) {
+#if SASS9_RT_HOIST_MOE
+  uint32_t const s9_moe_full0 = rt.full0, s9_moe_empty0 = rt.empty0;
+  uint32_t const s9_moe_afull0 = rt.acc_full0;
+#endif
+
   uint32_t const acc = tb + TW * a;
   for (int s = 0; s < (RES::KT_LAT + 1) / 2; ++s, ++g) {
     int const st = g % SMAX;
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(S9MOE_FULL0 + 8 * st, (g / SMAX) & 1);
     fence_after();
     STAGE_STAMP(s == 0)
     if (issuer_lane<true>()) {
       if (iss != 0) {
-        mbar_arrive(rt.empty0 + 8 * st);
+        mbar_arrive(S9MOE_EMPTY0 + 8 * st);
       } else {
         int const na = min(2, RES::KT_LAT - 2 * s);
         for (int at = 0; at < na; ++at) {
@@ -1421,25 +1457,29 @@ __device__ __forceinline__ void issue_w13_ordered(
           mma_mx(acc, dw + 4, db + 4, idesc_mx(2), 1u, sfa, sfb);
           mma_mx(acc, dw + 6, db + 6, idesc_mx(3), 1u, sfa, sfb);
         }
-        tc_commit(rt.empty0 + 8 * st);
+        tc_commit(S9MOE_EMPTY0 + 8 * st);
       }
     }
   }
   if (issuer_lane<true>()) {
-    if (iss == 0) tc_commit(rt.acc_full0 + 8 * a);
-    else mbar_arrive(rt.acc_full0 + 8 * a);
+    if (iss == 0) tc_commit(S9MOE_AFULL0 + 8 * a);
+    else mbar_arrive(S9MOE_AFULL0 + 8 * a);
   }
 }
 
 __device__ __forceinline__ int drain_ordered(uint32_t tb, int a,
                                               int parity, float *v) {
+#if SASS9_RT_HOIST_MOE
+  uint32_t const s9_moe_afull0 = rt.acc_full0, s9_moe_aempty0 = rt.acc_empty0;
+#endif
+
   int const group = (threadIdx.x >> 5) & 3;
-  mbar_wait(rt.acc_full0 + 8 * a, parity);
+  mbar_wait(S9MOE_AFULL0 + 8 * a, parity);
   fence_after();
   tmem_ld_cols_nw<TW>(tb + TW * a + ((uint32_t)(group * 32) << 16), v);
   tmem_keep_cols<TW>(v);
   fence_before();
-  mbar_arrive(rt.acc_empty0 + 8 * a);
+  mbar_arrive(S9MOE_AEMPTY0 + 8 * a);
   return group * 32 + (threadIdx.x & 31);
 }
 
@@ -2759,6 +2799,10 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
                                              int &gi0,
                                              int &gi1,
                                              unsigned long long *mk = nullptr) {
+#if SASS9_RT_HOIST_MOE
+  uint32_t const s9_moe_misc0 = rt.misc0;
+#endif
+
   constexpr int KT_LAT = RES::KT_LAT, OFF_ZQ_SF = Smem<RES>::OFF_ZQ_SF;
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   // The phase before may still have ring work in flight, and ring_reinit
@@ -2771,8 +2815,8 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
   __syncthreads();
   if (threadIdx.x == 0 && mk) mk[0] = gtime();   // ring re-initialised
   if (threadIdx.x == 0) {
-    mbar_expect(rt.misc0, KT_LAT * SF_CHUNK);
-    tma3(&maps.m[RES::ZQ_SF], rt.misc0, base + OFF_ZQ_SF, 0, 0, 0, EVICT_LAST);
+    mbar_expect(S9MOE_MISC0, KT_LAT * SF_CHUNK);
+    tma3(&maps.m[RES::ZQ_SF], S9MOE_MISC0, base + OFF_ZQ_SF, 0, 0, 0, EVICT_LAST);
   }
 #if SWIGLU_SWITCH_POLL_EARLY
   // (B60) The routing pairs and x_q's scale chunks are two independent global round trips, and the poll used to
@@ -2785,7 +2829,7 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
     }
   }
 #endif
-  mbar_wait(rt.misc0, 0);
+  mbar_wait(S9MOE_MISC0, 0);
   if (threadIdx.x == 0 && mk) mk[1] = gtime();   // x_q scale chunks landed
   fence_after();
   if (warp == 1 && lane == 0) {
@@ -2801,7 +2845,7 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
       cp_sf(tb + TM_ZQ + 4 * kt, base + OFF_ZQ_SF + kt * SF_CHUNK);
     }
 #endif
-    tc_commit(rt.misc0 + 16);
+    tc_commit(S9MOE_MISC0 + 16);
   }
 #if !SWIGLU_SWITCH_POLL_EARLY
   if (warp >= 2 && warp <= 5) { // one pair per epilogue thread (more: in turn)
@@ -2811,7 +2855,7 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
   }
 #endif
   if (threadIdx.x == 0 && mk) mk[2] = gtime();   // route pairs + TMEM scales done
-  mbar_wait(rt.misc0 + 16, 0);
+  mbar_wait(S9MOE_MISC0 + 16, 0);
   fence_after();
   __syncthreads();
   if (threadIdx.x == 0 && mk) mk[3] = gtime();   // closing barrier

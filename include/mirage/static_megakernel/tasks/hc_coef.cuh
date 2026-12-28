@@ -250,6 +250,9 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
     reinterpret_cast<float4 *>(mix_s)[(threadIdx.x >> 5) * Q + lane] = a;
   }
   __syncthreads();
+#if SASS9_HC_COEF_SLIM
+  float s9_coef_v = 0.f;
+#endif
   if (threadIdx.x < 32) {
     float m = 0.f;
 #pragma unroll
@@ -261,12 +264,22 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
     float const z = __shfl_sync(0xffffffffu, m, ci) * rr * scale + base;
     float const val = lane >= CB && lane < CB + HC ? hc_sigmoid(z) + hc_eps
                                                    : (lane < NMIX ? z : 0.f);
+#if SASS9_HC_COEF_SLIM
+    s9_coef_v = val;
+#else
     coef_s[ci] = val;
+#endif
   }
+#if !SASS9_HC_COEF_SLIM
   __syncthreads();
+#endif
   HC_MARK(3)
   if (threadIdx.x < 32) {
+#if SASS9_HC_COEF_SLIM
+    float const zv = s9_coef_v;
+#else
     float const zv = coef_s[ci];
+#endif
     float const c = hc_comb_post<HC, ITERS>(zv, lane, hc_eps, post_mult);
     if (lane < NMIX) { // this lane's coefficient: its place in the row is ci
       float const val = lane >= CB && lane < CB + HC ? zv : c;

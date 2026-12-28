@@ -126,6 +126,37 @@ static_assert(!IT_CSRC_NOP && !IT_CSRC_SKIP && !IT_CSRC_PRE && !IT_CSRC_CODEBLOA
 #endif
 
 namespace static_mk {
+#if SASS9_IS_POLL_PEND
+// pending-mask poll of the WP weights_proj K parts (same loads, values, rounds and
+// pause as the bool ok[] loop; no predicate/byte packing or local spills)
+template <int WP>
+__device__ __forceinline__ void s9_is_poll_wparts(float const *wpart, int WN,
+                                                  int t, int col,
+                                                  float (&v)[WP]) {
+  static_assert(WP <= 31, "s9_is_poll_wparts: pending mask fits uint32");
+  uint32_t pend = (1u << WP) - 1u;
+  do {
+#pragma unroll
+    for (int k = 0; k < WP; k++) {
+      if (pend & (1u << k)) {
+        float const *a = wpart + ((size_t)k * T + t) * WN + col;
+        asm volatile("ld.relaxed.gpu.global.f32 %0, [%1];"
+                     : "=f"(v[k])
+                     : "l"(a));
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < WP; k++) {
+      if ((pend & (1u << k)) && validf(v[k])) {
+        pend &= ~(1u << k);
+      }
+    }
+    if (pend) {
+      poll_pause(STATIC_POLL_NS);
+    }
+  } while (pend);
+}
+#endif
 
 #if IS_SCORE_FAST
 // 16 columns of this thread's TMEM lane, without the wait; tie the wait to
@@ -305,6 +336,9 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
     }
     if (tid < H) { // w: weights_proj's K parts (polled) -> bf16 -> x 2^-6
       float v[WP];
+#if SASS9_IS_POLL_PEND
+      s9_is_poll_wparts<WP>(wpart, WN, t, tid, v);
+#else
       bool ok[WP];
 #pragma unroll
       for (int k = 0; k < WP; k++) {
@@ -328,6 +362,7 @@ __device__ __forceinline__ void indexer_score_task(__nv_bfloat16 const *q,
           poll_pause(STATIC_POLL_NS);
         }
       } while (!all);
+#endif
       float s = v[0];
 #pragma unroll
       for (int k = 1; k < WP; k++) { // in part order
@@ -854,6 +889,9 @@ __device__ __forceinline__ void
     if (tid >= 32 && tid < 32 + H) {
       int const wi = tid - 32;
       float v[WP];
+#if SASS9_IS_POLL_PEND
+      s9_is_poll_wparts<WP>(wpart, WN, t, wi, v);
+#else
       bool ok[WP];
 #pragma unroll
       for (int k = 0; k < WP; k++) {
@@ -877,6 +915,7 @@ __device__ __forceinline__ void
           poll_pause(STATIC_POLL_NS);
         }
       } while (!all);
+#endif
       float s = v[0];
 #pragma unroll
       for (int k = 1; k < WP; k++) { // in part order
@@ -1228,6 +1267,9 @@ __device__ __forceinline__ void
 #if !IS_SCORE_FAST
     if (tid < H) { // w: weights_proj's K parts (polled) -> bf16 -> x 2^-6
       float v[WP];
+#if SASS9_IS_POLL_PEND
+      s9_is_poll_wparts<WP>(wpart, WN, t, tid, v);
+#else
       bool ok[WP];
 #pragma unroll
       for (int k = 0; k < WP; k++) {
@@ -1251,6 +1293,7 @@ __device__ __forceinline__ void
           poll_pause(STATIC_POLL_NS);
         }
       } while (!all);
+#endif
       float s = v[0];
 #pragma unroll
       for (int k = 1; k < WP; k++) { // in part order

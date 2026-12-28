@@ -22,6 +22,17 @@
 #include "gemm_tile.cuh" // tile_epilogue
 
 namespace static_mk {
+#if SASS9_RT_HOIST_FP8
+#define S9FP8_FULL0 s9_fp8_full0
+#define S9FP8_EMPTY0 s9_fp8_empty0
+#define S9FP8_AFULL0 s9_fp8_afull0
+#define S9FP8_AEMPTY0 s9_fp8_aempty0
+#else
+#define S9FP8_FULL0 rt.full0
+#define S9FP8_EMPTY0 rt.empty0
+#define S9FP8_AFULL0 rt.acc_full0
+#define S9FP8_AEMPTY0 rt.acc_empty0
+#endif
 
 #ifndef SPARSE_GROUP_RELEASE
 // (C16 ar726, default 0; env DSV41_SPARSE_GROUP_RELEASE=1 -> -DSPARSE_GROUP_RELEASE=1)
@@ -197,6 +208,10 @@ __device__ __forceinline__ void
                  uint32_t const *act_cnt,
                  uint32_t act_target,
                  uint32_t const *wait0 STAGE_STAMP_PARAM WS_PARAM) {
+#if SASS9_RT_HOIST_FP8
+  uint32_t const s9_fp8_full0 = rt.full0, s9_fp8_empty0 = rt.empty0;
+#endif
+
 #ifdef WS_ON
   WS_AT(12, true) // wait-split: the loader entered (nothing armed yet)
 #endif
@@ -260,7 +275,7 @@ __device__ __forceinline__ void
   uint32_t ph = ((g / SMAX) - 1) & 1; // `empty` parity, advanced with g
   uint32_t const tx = (act_cnt || XQ_PREV) ? FP8_STAGE_TX : FP8_W_TX;
   auto weights = [&](int s, int st_) {
-    uint32_t const full = rt.full0 + 8 * st_;
+    uint32_t const full = S9FP8_FULL0 + 8 * st_;
     int const kt = j.kt0 + 2 * s;
 #if GATE_WARP_ISSUE
     if (one) {
@@ -295,7 +310,7 @@ __device__ __forceinline__ void
       if (hi != lo) cnt_wait(act_cnt + 1 + hi, 1);
       asm volatile("fence.proxy.async.global;" ::: "memory");
     }
-    uint32_t const full = rt.full0 + 8 * st_;
+    uint32_t const full = S9FP8_FULL0 + 8 * st_;
     int const kt = j.kt0 + 2 * s;
 #if GATE_WARP_ISSUE
     if (one) {
@@ -323,14 +338,14 @@ __device__ __forceinline__ void
 #endif
   for (int s = 0; s < npre; s++, g++) { // the weights ahead of x_q
     if (g >= SMAX) {
-      mbar_wait(rt.empty0 + 8 * st, ph);
+      mbar_wait(S9FP8_EMPTY0 + 8 * st, ph);
     }
 #if GATE_WARP_ISSUE
     if (one) { STAGE_STAMP(FP8_STAMP == 1 && s == 0) }
-    if (one) mbar_expect(rt.full0 + 8 * st, tx);
+    if (one) mbar_expect(S9FP8_FULL0 + 8 * st, tx);
 #else
     STAGE_STAMP(FP8_STAMP == 1 && s == 0)
-    mbar_expect(rt.full0 + 8 * st, tx);
+    mbar_expect(S9FP8_FULL0 + 8 * st, tx);
 #endif
     weights(s, st);
 #ifdef WS_ON
@@ -412,14 +427,14 @@ __device__ __forceinline__ void
 #endif
   for (int s = npre; s < j.nst; s++, g++) {
     if (g >= SMAX) {
-      mbar_wait(rt.empty0 + 8 * st, ph);
+      mbar_wait(S9FP8_EMPTY0 + 8 * st, ph);
     }
 #if GATE_WARP_ISSUE
     if (one) { STAGE_STAMP(FP8_STAMP == 1 && s == 0) }
-    if (one) mbar_expect(rt.full0 + 8 * st, tx);
+    if (one) mbar_expect(S9FP8_FULL0 + 8 * st, tx);
 #else
     STAGE_STAMP(FP8_STAMP == 1 && s == 0)
-    mbar_expect(rt.full0 + 8 * st, tx);
+    mbar_expect(S9FP8_FULL0 + 8 * st, tx);
 #endif
     weights(s, st);
     if (act_cnt || XQ_PREV) {
@@ -448,6 +463,11 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
                                              int iss,
                                              int g,
                                              int a STAGE_STAMP_PARAM WS_PARAM) {
+#if SASS9_RT_HOIST_FP8
+  uint32_t const s9_fp8_full0 = rt.full0, s9_fp8_empty0 = rt.empty0;
+  uint32_t const s9_fp8_afull0 = rt.acc_full0;
+#endif
+
   uint32_t const acc =
       tb + fp8_acc_col(a, iss); // (F8: TW a + ACC_STAGES TW iss; J1: 2 TW a + TW iss)
   bool first = true;
@@ -456,7 +476,7 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
 #endif
   for (int s = 0; s < j.nst; s++, g++) {
     int const st = g % SMAX;
-    mbar_wait(rt.full0 + 8 * st, (g / SMAX) & 1);
+    mbar_wait(S9FP8_FULL0 + 8 * st, (g / SMAX) & 1);
 #ifdef WS_ON
     { int const wss = s >> 1; // wait-split: stage s landed (this issuer's wait returned)
       WS_AT(iss == 0 ? 16 + 2 * (wss < 4 ? wss : 3) : 28 + 2 * (wss < 2 ? wss : 1), iss == 0 ? wss < 4 : wss < 2) }
@@ -474,10 +494,10 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
                           // issuers passed it
 #if GATE_WARP_ISSUE
       if (one) {
-        mbar_arrive(rt.empty0 + 8 * st);
+        mbar_arrive(S9FP8_EMPTY0 + 8 * st);
       }
 #else
-      mbar_arrive(rt.empty0 + 8 * st);
+      mbar_arrive(S9FP8_EMPTY0 + 8 * st);
 #endif
       continue;
     }
@@ -530,10 +550,10 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
     }
 #if GATE_WARP_ISSUE
     if (one) {
-      tc_commit(rt.empty0 + 8 * st);
+      tc_commit(S9FP8_EMPTY0 + 8 * st);
     }
 #else
-    tc_commit(rt.empty0 + 8 * st); // `empty` count 2: these MMAs done + the
+    tc_commit(S9FP8_EMPTY0 + 8 * st); // `empty` count 2: these MMAs done + the
                                    // other issuer's arrive
 #endif
 #ifdef WS_ON
@@ -546,12 +566,12 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
 #endif
 #if GATE_WARP_ISSUE
   if (one) {
-    tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: both issuers own a
+    tc_commit(S9FP8_AFULL0 + 8 * a); // `acc_full` count 2: both issuers own a
                                      // stage (nst >= 2)
   }
   __syncwarp();
 #else
-  tc_commit(rt.acc_full0 + 8 * a); // `acc_full` count 2: both issuers own a
+  tc_commit(S9FP8_AFULL0 + 8 * a); // `acc_full` count 2: both issuers own a
                                    // stage (nst >= 2)
 #endif
   return g;
@@ -562,13 +582,17 @@ __device__ __forceinline__ int issue_fp8_job(Fp8Job const &j,
 // and acc_empty still takes its 128 arrivals. Otherwise the shared drain_acc is used unchanged.
 template <int ROWS = 128>
 __device__ __forceinline__ int drain_acc_fp8(uint32_t tb, int a, int parity, float *v) {
+#if SASS9_RT_HOIST_FP8
+  uint32_t const s9_fp8_afull0 = rt.acc_full0, s9_fp8_aempty0 = rt.acc_empty0;
+#endif
+
   static_assert(ROWS == 128, "gemm_fp8_tile: 128-row tiles");
   if constexpr (!FP8_ACC_ILV) {
     return drain_acc<ROWS>(tb, a, parity, v);
   } else {
     int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31, lgrp = warp & 3;
     int const row = lgrp * 32 + lane;
-    mbar_wait(rt.acc_full0 + 8 * a, parity);
+    mbar_wait(S9FP8_AFULL0 + 8 * a, parity);
     fence_after();
     float vv[2 * TW];
     tmem_ld_cols_nw<2 * TW>(tb + fp8_acc_col(a, 0) + ((uint32_t)(lgrp * 32) << 16), vv);
@@ -578,7 +602,7 @@ __device__ __forceinline__ int drain_acc_fp8(uint32_t tb, int a, int parity, flo
       v[t] = vv[t] + vv[TW + t];
     }
     fence_before();
-    mbar_arrive(rt.acc_empty0 + 8 * a); // 128 arrivals (unchanged)
+    mbar_arrive(S9FP8_AEMPTY0 + 8 * a); // 128 arrivals (unchanged)
     return row;
   }
 }
@@ -688,6 +712,10 @@ __device__ __noinline__ int
                   void *parts,   // hop: the K parts in slots (buf_slots[1])
                   int parts_n,   // hop: how many (0: no publish)
                   size_t puboff STAGE_STAMP_PARAM WS_PARAM) {
+#if SASS9_RT_HOIST_FP8
+  uint32_t const s9_fp8_aempty0 = rt.acc_empty0;
+#endif
+
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   // accumulator tick wt: its columns' index a and parity (T = 8 and 16: 4 ticks)
   int const a = ACC_STAGES == 4 ? (wt & 3) : acc_slot(wt),
@@ -716,7 +744,7 @@ __device__ __noinline__ int
     uint32_t const tbu = (uint32_t)warp_same<true>((int)tb);
     int const au = warp_same<true>(a);
     if (wt >= ACC_STAGES) {
-      mbar_wait(rt.acc_empty0 + 8 * au,
+      mbar_wait(S9FP8_AEMPTY0 + 8 * au,
                 ((ACC_STAGES == 4 ? (wt >> 2) : acc_round(wt)) - 1) &
                     1); // the stage's previous tile is drained
     }
@@ -733,7 +761,7 @@ __device__ __noinline__ int
 #else
     if (lane == 0) {
       if (wt >= ACC_STAGES) {
-        mbar_wait(rt.acc_empty0 + 8 * a,
+        mbar_wait(S9FP8_AEMPTY0 + 8 * a,
                   ((ACC_STAGES == 4 ? (wt >> 2) : acc_round(wt)) - 1) &
                       1); // the stage's previous tile is drained
       }

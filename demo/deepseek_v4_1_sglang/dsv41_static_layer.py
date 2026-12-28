@@ -995,6 +995,23 @@ class StaticAttn(MhcMixin):
             if os.environ.get(_env, "1" if _def in ("SASS7_TR_POLL_UMAX", "SASS7_LAYER_POLL_UMAX") else "0") not in ("", "0") and not any(
                     f.split("=", 1)[0] == f"-D{_def}" for f in flags):
                 flags.append(f"-D{_def}=1")
+        # (C3 sass9 ar730; default OFF, env DSV41_SASS9_* =1 enables, explicit -D wins;
+        #  each is bit-exact, see agent_reports/sass_audit/19_sass9_ar730.md):
+        #   RT_HOIST:      hoist the invariant __shared__ Rt barrier bases in runtime.cuh ring helpers
+        #   RT_HOIST_FP8:  same hoist in gemm_fp8_tile.cuh loader/issuer/drain helpers
+        #   RT_HOIST_MOE:  same hoist in swiglu_moe_experts.cuh W2/W13 loader/issuer/drain + phase_switch
+        #   HC_COEF_SLIM:  hc_coef: register-forward warp-0 coef instead of shared coef_s + barrier
+        #   IS_POLL_PEND:  indexer_score weights_proj K-part polls: pending bitmask
+        for _env, _def in (
+            ("DSV41_SASS9_RT_HOIST", "SASS9_RT_HOIST"),
+            ("DSV41_SASS9_RT_HOIST_FP8", "SASS9_RT_HOIST_FP8"),
+            ("DSV41_SASS9_RT_HOIST_MOE", "SASS9_RT_HOIST_MOE"),
+            ("DSV41_SASS9_HC_COEF_SLIM", "SASS9_HC_COEF_SLIM"),
+            ("DSV41_SASS9_IS_POLL_PEND", "SASS9_IS_POLL_PEND"),
+        ):
+            if os.environ.get(_env, "1" if _def == "SASS9_RT_HOIST_MOE" else "0") not in ("", "0") and not any(
+                    f.split("=", 1)[0] == f"-D{_def}" for f in flags):
+                flags.append(f"-D{_def}=1")
         # (C16 ar726; default OFF, env =1 enables, an explicit -D<name>=... already in the
         # flags wins incl. =0 and bare -D, never duplicated; independent of the SASS6 flags above):
         #   SPARSE_GROUP_RELEASE: the 60-task T=6 TP8 fp8 split sparse_attn's completion
@@ -1511,6 +1528,23 @@ class StaticMoE(MhcMixin):
             ("DSV41_SASS7_IT_MASK_OR", "SASS7_IT_MASK_OR"),
         ):
             if os.environ.get(_env, "1" if _def in ("SASS7_TR_POLL_UMAX", "SASS7_LAYER_POLL_UMAX") else "0") not in ("", "0") and not any(
+                    f.split("=", 1)[0] == f"-D{_def}" for f in flags):
+                flags.append(f"-D{_def}=1")
+        # (C3 sass9 ar730; default OFF, env DSV41_SASS9_* =1 enables, explicit -D wins;
+        #  each is bit-exact, see agent_reports/sass_audit/19_sass9_ar730.md):
+        #   RT_HOIST:      hoist the invariant __shared__ Rt barrier bases in runtime.cuh ring helpers
+        #   RT_HOIST_FP8:  same hoist in gemm_fp8_tile.cuh loader/issuer/drain helpers
+        #   RT_HOIST_MOE:  same hoist in swiglu_moe_experts.cuh W2/W13 loader/issuer/drain + phase_switch
+        #   HC_COEF_SLIM:  hc_coef: register-forward warp-0 coef instead of shared coef_s + barrier
+        #   IS_POLL_PEND:  indexer_score weights_proj K-part polls: pending bitmask
+        for _env, _def in (
+            ("DSV41_SASS9_RT_HOIST", "SASS9_RT_HOIST"),
+            ("DSV41_SASS9_RT_HOIST_FP8", "SASS9_RT_HOIST_FP8"),
+            ("DSV41_SASS9_RT_HOIST_MOE", "SASS9_RT_HOIST_MOE"),
+            ("DSV41_SASS9_HC_COEF_SLIM", "SASS9_HC_COEF_SLIM"),
+            ("DSV41_SASS9_IS_POLL_PEND", "SASS9_IS_POLL_PEND"),
+        ):
+            if os.environ.get(_env, "1" if _def == "SASS9_RT_HOIST_MOE" else "0") not in ("", "0") and not any(
                     f.split("=", 1)[0] == f"-D{_def}" for f in flags):
                 flags.append(f"-D{_def}=1")
         # (C01 ar724 SASS3; default OFF, env DSV41_SASS3_* =1 enables, explicit -D wins):
