@@ -26,6 +26,13 @@
 // no expert outside the live rows' is streamed. Row 0 waits for nothing in the
 // node; the plan must not put row 0's task behind another row's on its SM
 // (moe_demo.hand_plan asserts it).
+// RT_ROWS (params[8] = 1; DSV41_ADAPT_RUNTIME_ROWS, with COPY0 and ROWS == T):
+// the live row count is read at run time from a device int32 scalar in buffer
+// slot 1 (BUF_SLOTS: bias, valid_rows), so one T-row build serves both a full
+// T-row verify and a shorter live-row verify: a row t >= valid_rows[0] takes
+// the COPY0 idle branch (row 0's experts at weight 0); rows t < valid_rows[0]
+// route exactly as the full build does. The live row set must be the same on
+// every TP rank (it is a host-written scalar; all ranks write the same value).
 // SCORE selects the gate: 0 the sigmoid one above (K3, GLM); 1 DeepSeek-V4's
 // Gate.forward (inference/model.py), as torch computes it: scores =
 // sqrt(softplus(logit)) (softplus's threshold 20; IEEE expf, log1pf, sqrtf),
@@ -214,18 +221,44 @@ template <int NSPLIT,
           int SHARED = 0,
           int ROWS = T,
           int SCORE = 0,
-          bool COPY0 = false>
+          bool COPY0 = false,
+          bool RT_ROWS = false>
 __device__ __forceinline__ void topk_route_task(float const *bias,
                                                 float *lpart,
                                                 unsigned long long *pairs,
                                                 int t,
+                                                int const *rows_ptr,
                                                 char *sm,
                                                 bool warm STAGE_STAMP_PARAM WS_PARAM) {
   int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   __syncthreads(); // the scratch below is in the ring area: the previous tile's
                    // epilogue must have read every landed stage
   static_assert(ROWS >= 1 && ROWS <= T, "topk_route: 1 .. T live rows");
-  if constexpr (ROWS < T) {
+  if constexpr (RT_ROWS) {
+    // (DSV41_ADAPT_RUNTIME_ROWS) the live rows from the device scalar; rows past
+    // them take the COPY0 branch (row 0's experts, weight 0). This is kept as
+    // its own constexpr branch so the non-RT builds below compile the exact
+    // source they did before (off-state byte-identical).
+    static_assert(COPY0 && SHARED == 0, "topk_route RT_ROWS: needs COPY0 and no shared bank experts");
+    int live = rows_ptr ? (int)rows_ptr[0] : T;
+    if (live < 1) live = 1;
+    if (live > T) live = T;
+    if (t >= live) {
+      if (threadIdx.x < K * DUP) {
+        unsigned long long r0;
+        do {
+          asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];"
+                       : "=l"(r0)
+                       : "l"(pairs + threadIdx.x)
+                       : "memory");
+        } while (r0 == ~0ull);
+        pairs[t * K * DUP + threadIdx.x] =
+            (r0 & 0xFFFFFFFF00000000ull) |
+            (unsigned long long)__float_as_uint(0.f);
+      }
+      return;
+    }
+  } else if constexpr (ROWS < T) {
     if (t >= ROWS) { // an idle row (the header comment): no expert of its own
       if constexpr (COPY0) {
         static_assert(SHARED == 0, "topk_route COPY0: no shared bank experts");
@@ -853,7 +886,11 @@ __device__ __forceinline__ void run_topk_route(Maps const &,
       param_or<PARAMS, 5, 0>() > 0 ? param_or<PARAMS, 5, 0>() : T;
   constexpr int SCORE = param_or0<PARAMS, 6>();
   constexpr bool COPY0 = param_or0<PARAMS, 7>() == 1;
-  static_assert(!COPY0 || ROWS < T, "topk_route COPY0: a build of fewer live rows");
+  constexpr bool RT_ROWS = param_or0<PARAMS, 8>() == 1;
+  static_assert(!COPY0 || RT_ROWS || ROWS < T, "topk_route COPY0: a build of fewer live rows");
+  static_assert(!RT_ROWS || (COPY0 && ROWS == T), "topk_route RT_ROWS: COPY0 and compile-time ROWS == T");
+  int const *rows_ptr = nullptr;
+  if constexpr (RT_ROWS) rows_ptr = buf_at<int const>(g, slot_at<BUF_SLOTS, 1>());
   topk_route_task<LOGITS::y,
                   NE,
                   N,
@@ -863,10 +900,12 @@ __device__ __forceinline__ void run_topk_route(Maps const &,
                   topk_shared<PARAMS>(),
                   ROWS,
                   SCORE,
-                  COPY0>(buf_at<float const>(g, slot_at<BUF_SLOTS, 0>()),
+                  COPY0,
+                  RT_ROWS>(buf_at<float const>(g, slot_at<BUF_SLOTS, 0>()),
                         buf_at<float>(g, LOGITS::buf),
                         buf_at<unsigned long long>(g, SELF::buf),
                         tk.x,
+                        rows_ptr,
                         L.sm,
                         warm STAGE_STAMP_ARG(L.stage_stamps) WS_ARG(L.stage_stamps + 2));
 }

@@ -22,7 +22,8 @@
 
 __global__ void dpost_dispatch_kernel(int* k_dev, const void* out_ids, const void* draft_ids,
                                       cudaGraphConditionalHandle handle,
-                                      int ndraft, int out_i64) {
+                                      int ndraft, int out_i64,
+                                      const int32_t* cap_ptr) {
   if (blockIdx.x != 0 || threadIdx.x != 0) return;
   int k = 0;
   for (int j = 0; j < ndraft; ++j) {
@@ -31,6 +32,15 @@ __global__ void dpost_dispatch_kernel(int* k_dev, const void* out_ids, const voi
     long long d = (long long)((const int64_t*)draft_ids)[j];
     if (o == d) ++k;
     else break;
+  }
+  // (DSV41_ADAPT_RUNTIME_ROWS) optional live-row cap written by the device scorer or host plan:
+  // at most cap_ptr[0] - 1 leading drafts may be accepted; clamp before committing k_dev and
+  // selecting the per-n post graph so the post/dispatch and the host cap agree.
+  if (cap_ptr) {
+    int max_k = (int)cap_ptr[0] - 1;
+    if (max_k < 0) max_k = 0;
+    if (max_k > ndraft) max_k = ndraft;
+    if (k > max_k) k = max_k;
   }
   *k_dev = k;
   cudaGraphSetConditional(handle, (unsigned int)k);
@@ -45,10 +55,11 @@ typedef struct DPostState {
   int* k_dev;
   const void* out_ids;
   const void* draft_ids;
+  const void* cap_ptr;
   int ndraft;
   int out_i64;
   int device;
-  void* args[6];
+  void* args[7];
   cudaKernelNodeParams kp;
 } DPostState;
 
@@ -99,7 +110,7 @@ extern "C" const char* dpost_error_string(int code) {
 extern "C" void* dpost_create(void** child_graphs, int nchild,
                               const void* out_ids, int out_i64,
                               const void* draft_ids, int ndraft,
-                              void* k_dev,
+                              void* k_dev, const void* cap_ptr,
                               int device, int* err_out) {
   if (err_out) *err_out = 0;
   if (!child_graphs || nchild <= 0 || nchild > 32 || !out_ids || !draft_ids ||
@@ -115,6 +126,7 @@ extern "C" void* dpost_create(void** child_graphs, int nchild,
   st->k_dev = (int*)k_dev;
   st->out_ids = out_ids;
   st->draft_ids = draft_ids;
+  st->cap_ptr = cap_ptr;
   st->ndraft = ndraft;
   st->out_i64 = out_i64 ? 1 : 0;
   st->device = device;
@@ -142,6 +154,7 @@ extern "C" void* dpost_create(void** child_graphs, int nchild,
   st->args[3] = &st->handle;
   st->args[4] = &st->ndraft;
   st->args[5] = &st->out_i64;
+  st->args[6] = &st->cap_ptr;
   memset(&st->kp, 0, sizeof(st->kp));
   st->kp.func = (void*)dpost_dispatch_kernel;
   st->kp.gridDim = dim3(1, 1, 1);

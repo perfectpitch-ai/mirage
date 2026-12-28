@@ -1303,7 +1303,7 @@ class StaticMoE(MhcMixin):
                  exchange_pool: ExchangePool = None, mhc: bool = False, norm_next: bool = False, stats: bool = False,
                  engram: bool = False, gamma_name: str = None, engram_kv: torch.Tensor = None, head: bool = False,
                  weights_from=None, step_gen: torch.Tensor = None, prefetched=None, name_prefix: str = None,
-                 experts: int = 384, topk: int = None, balanced_ep: bool = None):
+                 experts: int = 384, topk: int = None, balanced_ep: bool = None, rows_tensor=None):
         """(13.ar.293) name_prefix: the DSpark draft stages' ffn tensors live under "mtp.<stage>.ffn.*"."""
         """engram (11-20, DSV41_ENGRAM=1, with mHC and no next input): the next layer's Engram in this kernel after the post
         (moe_demo.engram_nodes); SGLang then takes R'' (hc_state) and skips its own (dsv41_static_hook). weights_from (11-21,
@@ -1352,6 +1352,8 @@ class StaticMoE(MhcMixin):
             assert mhc and norm_next, "the head in the MoE kernel: mHC's post computes its input (norm.weight)"
             hw = head_demo.head_tensors(read, tp, rank, dev, sw)
             w.update({k: hw[k] for k in ("head_w", "logits", "head_ids", "head_w_q", "head_w_scales") if k in hw})
+        if rows_tensor is not None:   # (DSV41_ADAPT_RUNTIME_ROWS) [1] int32 live-row scalar read by topk_route (RT_ROWS/COPY0)
+            w["valid_rows"] = rows_tensor
         if step_gen is not None:   # (FINDINGS 12.59.6) the Engram kv's generation for the gate in this kernel
             w["step_gen"] = step_gen
         # (13.ar.213) speculative expert L2 prefetch for this layer from u_{L-1} prediction
@@ -1608,6 +1610,7 @@ class StaticMoE(MhcMixin):
         _xq_from = _xq_prepare(w, "moe", xq_next=bool(mhc and norm_next and not head), name_prefix=name_prefix, dev=dev)
         self.sk, self.bufs, self.info, self.shared = _build_shared(moe_demo.build, [w], out, extra_flags=flags, device=dev.index,
                                                                    profile=TIMING, x_flag=XFLAG, x_flag_prefill=XFLAG_PREFILL,
+                                                                   runtime_rows=(rows_tensor is not None),
                                                                    **rk)   # (bufs: as StaticAttn)
         _xq_link(self, "moe", _xq_from, w)
         if _moe_mb_old is None:

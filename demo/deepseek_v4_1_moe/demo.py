@@ -92,7 +92,7 @@ XQ_PREWAIT_WARM_MOE_T5 = os.environ.get("DSV41_DRAFT_MOE_XQ_PREWAIT_T5", "1") ==
 
 
 def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=None, mhc: bool = True,
-                *, mega_w2_pack: bool = False) -> None:
+                *, mega_w2_pack: bool = False, runtime_rows: bool = False) -> None:
     """Declare the layer calls on the tensors of w (load_weights and the inputs). valid_rows < T (11-21): a decode build of
     that many live rows (the others idle: not routed, their pairs row 0's experts at weight 0).
 
@@ -128,8 +128,12 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     logit_part, pairs = nt((T, E_), float32, "logit_part"), nt((T, K_), int64, "pairs")
     mpk.gemm_tile_layer(input=a("x"), weight=a("gate_weight"), output=logit_part)                    # logits, fp32 K parts
     rows = valid_rows if valid_rows is not None and valid_rows < T else None
-    mpk.topk_route_layer(input=logit_part, bias=a("gate_bias"), output=pairs, routed_scaling_factor=ROUTE_SCALE,
-                         score_func="sqrtsoftplus", valid_rows=rows, idle_row0=rows is not None)   # top 6, sorted by id
+    if runtime_rows:   # (DSV41_ADAPT_RUNTIME_ROWS) live rows from the device scalar w["valid_rows"] (RT_ROWS/COPY0)
+        mpk.topk_route_layer(input=logit_part, bias=a("gate_bias"), output=pairs, routed_scaling_factor=ROUTE_SCALE,
+                             score_func="sqrtsoftplus", runtime_rows=True, rows=a("valid_rows"))   # top 6, sorted by id
+    else:
+        mpk.topk_route_layer(input=logit_part, bias=a("gate_bias"), output=pairs, routed_scaling_factor=ROUTE_SCALE,
+                             score_func="sqrtsoftplus", valid_rows=rows, idle_row0=rows is not None)   # top 6, sorted by id
     x_q = nt((T, HID), uint8, "x_q")
     _xq_ghost = bool(w.pop("xq_ghost", False))
     # (K3MOE, DSV41_MOE_XQ_PREWAIT_WARM, default off) prewait_warm only on the standalone main-shape MoE's graph-input
@@ -551,7 +555,8 @@ def x_flag_modes(mpk: StaticMegakernel, prefill: bool = False) -> dict:
 
 def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, plan: str = "hand", search: list = None,
           costs_code: str = "current", time_limit_s: float = 300, device: int = 0, num_gpus: int = None, rank: int = None,
-          exchange_pool=None, x_flag: bool = False, x_flag_prefill: bool = False, valid_rows: int = None):
+          exchange_pool=None, x_flag: bool = False, x_flag_prefill: bool = False, valid_rows: int = None,
+          runtime_rows: bool = False):
     """Build the graph on len(ws) GPUs (ws: each GPU's tensors), compile its plan (plan "hand": hand_plan; else a plan file;
     search: the solver's plan from these cost record files, starting from that plan -> <out>/plan.json) and load the kernel.
     Return the kernel, each GPU's node buffers (by output tensor name) and the information from compile_plan, with "paths",
@@ -560,7 +565,7 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
     if ready:
         required = {"-DSTATIC_RESET_IN_KERNEL", "-DSTATIC_NO_START_BARRIER", "-DSWIGLU_FRONT_WARP=1"}
         unsupported = ("MOE_ROWS_POLL", "DSV41_MOE_BALANCED_EP", "STATIC_SWIGLU_NOP", "DSV41_MOE_MEGA")
-        if (T != 6 or profile or valid_rows is not None or x_flag or plan != "hand" or search
+        if (T != 6 or profile or valid_rows is not None or runtime_rows or x_flag or plan != "hand" or search
                 or not required.issubset(extra_flags or [])
                 or any(any(k in f for k in unsupported) for f in (extra_flags or []))
                 or os.environ.get("DSV41_MOE_SLOT", "0") != "0"
@@ -596,7 +601,11 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
     mpk.moe_stage_slot = os.environ.get("DSV41_MOE_SLOT", "0") == "1"
     if mpk.moe_stage_slot and (x_flag or "-DSTATIC_RESET_IN_KERNEL" not in (extra_flags or [])):
         raise ValueError("a dedicated MoE stage requires in-kernel resets and XFLAG off")
-    build_graph(mpk, w, valid_rows=valid_rows, mega_w2_pack=mega_w2_pack_enabled(extra_flags or []))
+    if runtime_rows and ("-DDSV41_MOE_READY_SEND=1" in (extra_flags or []) or split or projection_slots
+                         or mpk.moe_stage_slot):
+        raise ValueError("runtime_rows: not with MoE ready-send, Hop B split, projection slots or MoE slot")
+    build_graph(mpk, w, valid_rows=valid_rows, mega_w2_pack=mega_w2_pack_enabled(extra_flags or []),
+                runtime_rows=runtime_rows)
     if "w2_tail" in w:   # (SWIGLU_W2_TAIL_TMA1) every GPU's gpu_tensors needs the derived tensor
         for wg in ws:
             if "w2_tail" not in wg:

@@ -688,6 +688,10 @@ class StaticMegakernel(PersistentKernel):
         block_dim: tuple = (256, 1, 1),
         idle_row0: bool = False,   # (11-21, with valid_rows < T, no shared experts) an idle row's pairs: row 0's experts at
                                    # weight 0, not expert 0 (params[7] = 1: tasks/topk_route.cuh COPY0)
+        runtime_rows: bool = False,  # (DSV41_ADAPT_RUNTIME_ROWS) live rows read at run time from a device int32 graph
+                                   # tensor `rows` ([1]), one T-row build serving full and shorter live-row verify
+                                   # steps (params[7] = 1 COPY0, params[8] = 1 RT_ROWS)
+        rows: DTensor = None,      # [1] int32 graph tensor: live row count (1 .. T); buffer slot 1 (after bias)
     ):
         """Task t = token t: adds the router's partial sums of row t, top K ((output.dim(1) - shared_experts) / sub_experts)
         of the E experts (bias.dim(0)). params = [E, K], [E, K, the routed scaling factor as fp32 bits], with sub-experts [E, K,
@@ -700,6 +704,11 @@ class StaticMegakernel(PersistentKernel):
         self._dtypes("topk_route_layer", input=(input, float32), bias=(bias, float32), output=(output, int64))
         assert input.num_dims == 2 and input.dim(1) >= E and input.dim(1) % 4 == 0 and bias.num_dims == 1
         assert output.num_dims == 2 and output.dim(0) == T and DUP >= 1 and SH >= 0 and (output.dim(1) - SH) % DUP == 0
+        if runtime_rows:
+            assert rows is not None and SH == 0 and valid_rows is None and not idle_row0, \
+                "runtime_rows: needs rows, no shared_experts/valid_rows/idle_row0"
+            self._dtypes("topk_route_layer", rows=(rows, int32))
+            assert rows.num_dims == 1 and rows.dim(0) == 1, "topk_route_layer: runtime_rows rows must be [1]"
         K = (output.dim(1) - SH) // DUP
         if routed_scaling_factor is not None and not (math.isfinite(routed_scaling_factor) and routed_scaling_factor > 0):
             # the kernel reads the fp32 bits 0 as "no scaling": 0.0 would not scale
@@ -724,14 +733,20 @@ class StaticMegakernel(PersistentKernel):
         if idle_row0:
             assert valid_rows is not None and valid_rows < T and SH == 0, "idle_row0: valid_rows < T, no shared experts"
             params = params + [0] * (7 - len(params)) + [1]
+        if runtime_rows:
+            params = params + [0] * (7 - len(params)) + [1]   # params[7] = 1: COPY0 idle rows
+            params = params + [0] * (8 - len(params)) + [1]   # params[8] = 1: RT_ROWS (rows slot read at run time)
         _pairs_bytes = T * (K * DUP + SH) * 8 + (-T * (K * DUP + SH) * 8) % 16
-        self._add_node("topk_route", (output.dim(0), 1, 1), block_dim, [input, bias, output],
-                       [(0, -1, -1), (-1, -1, -1), (0, -1, -1)], params,
+        _rt = bool(runtime_rows)
+        self._add_node("topk_route", (output.dim(0), 1, 1), block_dim,
+                       [input, bias, output] + ([rows] if _rt else []),
+                       [(0, -1, -1), (-1, -1, -1), (0, -1, -1)] + ([(-1, -1, -1)] if _rt else []), params,
                        # the pairs, u64, polled by every moe_experts task. (DSV41_SPEC_DRAFT_SMALL_GRID) a row count whose pairs are
                        # not whole 16-B words (T = 5, K = 3: 120 bytes): the host reset list takes only whole 16-B words (host.cuh
                        # static_host_reset), so the buffer is padded to the next one; the pairs themselves are the first T (K DUP + SH)
                        out_buffer=lambda n: (_pairs_bytes, 0xFF, False),
-                       buf_slots=[self._tensor_slot(bias)], dry=True, cost_inputs=[0])   # adds the router's K parts
+                       buf_slots=[self._tensor_slot(bias)] + ([self._tensor_slot(rows)] if _rt else []),
+                       dry=True, cost_inputs=[0])   # adds the router's K parts
 
     def sum_quant_send_layer(
         self,
@@ -2044,8 +2059,11 @@ class StaticMegakernel(PersistentKernel):
         if xq is None or xq.name != "act_quant" or list(xq.params) != [L]:
             raise ValueError("swiglu_moe_experts_layer: x_q must be an act_quant node's output of x (a graph input)")
         route = producer_of(pairs, nodes)
-        if route is None or route.name != "topk_route" or len(route.params) not in (7, 8) or \
-                list(route.params[:2]) != [E, K] or route.params[6] != 1:   # (8: + idle rows on row 0's experts)
+        _rlen = len(route.params) if route is not None else 0
+        # (9: + params[8] = 1 RT_ROWS, runtime live rows with COPY0 params[7] = 1)
+        if route is None or route.name != "topk_route" or _rlen not in (7, 8, 9) or \
+                list(route.params[:2]) != [E, K] or route.params[6] != 1 or \
+                (_rlen == 9 and (route.params[7] != 1 or route.params[8] != 1)):   # (8: + idle rows on row 0's experts)
             raise ValueError(f"swiglu_moe_experts_layer: the pairs must be a topk_route node's with the DeepSeek-V4 gate "
                              f"(score_func 'sqrtsoftplus') over the {E} experts of w13")
         if mega_w2_pack and T > 8:

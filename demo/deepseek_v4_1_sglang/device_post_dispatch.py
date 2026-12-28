@@ -153,7 +153,7 @@ def load():
     lib.dpost_create.restype = ctypes.c_void_p
     lib.dpost_create.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int,
                                  ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
-                                 ctypes.c_void_p, ctypes.c_int,
+                                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
                                  ctypes.POINTER(ctypes.c_int)]
     lib.dpost_launch.restype = ctypes.c_int
     lib.dpost_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -168,7 +168,7 @@ def load():
 class DevicePostDispatch:
     """Owns the parent switch graph (dispatch kernel -> conditional node over the per-n post graphs)."""
 
-    def __init__(self, child_graphs, out_ids, draft_ids, k_dev, device):
+    def __init__(self, child_graphs, out_ids, draft_ids, k_dev, device, cap=None):
         if not child_graphs:
             raise ValueError("DevicePostDispatch: no child graphs")
         import torch
@@ -177,20 +177,27 @@ class DevicePostDispatch:
                 raise ValueError("DevicePostDispatch: expected tensors for the device inputs")
         if out_ids.dtype not in (torch.int32, torch.int64):
             raise ValueError("DevicePostDispatch: out_ids must be int32 or int64")
+        if cap is not None:
+            if (not isinstance(cap, torch.Tensor) or cap.dtype != torch.int32
+                    or not cap.is_contiguous() or cap.numel() < 1):
+                raise ValueError("DevicePostDispatch: cap must be a contiguous int32 tensor (>=1 elem)")
         self._lib = load()
         n = len(child_graphs)
         arr = (ctypes.c_void_p * n)(*[int(g) for g in child_graphs])
         out_i64 = 1 if out_ids.dtype == torch.int64 else 0
         rc = ctypes.c_int(0)
+        cap_ptr = (ctypes.c_void_p(int(cap.data_ptr())) if cap is not None
+                   else ctypes.c_void_p(0))
         ptr = self._lib.dpost_create(arr, n,
                                      ctypes.c_void_p(int(out_ids.data_ptr())), out_i64,
                                      ctypes.c_void_p(int(draft_ids.data_ptr())), int(draft_ids.numel()),
-                                     ctypes.c_void_p(int(k_dev.data_ptr())),
+                                     ctypes.c_void_p(int(k_dev.data_ptr())), cap_ptr,
                                      int(device), ctypes.byref(rc))
         if not ptr or rc.value != 0:
             msg = self._lib.dpost_error_string(rc.value).decode("utf-8", "replace")
             raise RuntimeError("DevicePostDispatch: build failed rc=%d: %s" % (rc.value, msg))
         self._h = ctypes.c_void_p(ptr)
+        self.cap = cap   # keep the device cap tensor alive for the parent graph
         self.nchild = n
         self.out_i64 = out_i64
         self.ndraft = int(draft_ids.numel())

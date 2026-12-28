@@ -402,13 +402,15 @@ class PostVerify:
             self._run_writers()
             return
         # Side stream: pin pair -> tables -> commit, under the projection on the default stream.
+        # The pinned pos/k H2D copies stay on the main stream BEFORE the side-stream fork: both the
+        # side-stream tables/commit and the main-stream _pc_epilogue_kernel read pos_dev/k_dev.
         cur = torch.cuda.current_stream(dev)
         side = self.side_stream
+        if self.pin is not None and not self._dev_inputs:
+            self.pos_dev.copy_(self.pin[0:1], non_blocking=True)
+            self.k_dev.copy_(self.pin[1:2], non_blocking=True)
         side.wait_stream(cur)
         with torch.cuda.stream(side):
-            if self.pin is not None and not self._dev_inputs:
-                self.pos_dev.copy_(self.pin[0:1], non_blocking=True)
-                self.k_dev.copy_(self.pin[1:2], non_blocking=True)
             if self.writer_reset_early:
                 # DSV41_POST_WRITER_RESET_EARLY: the writer reset fill joins the side-stream work under the
                 # projection; cur waits `side` before _run_writers launches the writer.

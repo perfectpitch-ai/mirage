@@ -22,6 +22,7 @@ The prompts are bench32k's (data/long-code-arena/bench32k/*.jsonl), so the posit
 import argparse
 import glob
 import json
+import math
 import os
 import ctypes
 import sys
@@ -760,6 +761,198 @@ _GAMMA_ONES = torch.ones(HID, dtype=torch.bfloat16, device=dev)   # (12.59.5) se
 STEP_GEN = torch.zeros(1, dtype=torch.int32, device=dev)   # (12.59.6) the kv generations' step id
 _STEP_NO = [0]   # (12.59.10) the step's number, for the drift injection below
 STEP_GEN_OFF = None   # (12.59.10) the gate's own counter when DSV41_E2E_GATE_GEN_OFF != 0
+
+# =====================================================================================
+# Adaptive runtime verify rows -- default OFF (DSV41_ADAPT_RUNTIME_ROWS=1).
+#
+# One T=6 verify graph and one T=6 set of layer builds: every target MoE's topk_route
+# reads a device int32 scalar (w["valid_rows"]) at run time (tasks/topk_route.cuh RT_ROWS +
+# COPY0).  Rows t < valid_rows[0] route exactly as the full build does; rows t >= it
+# take the existing COPY0 idle branch (row 0's experts at weight 0, swiglu_moe_experts'
+# build_table derives n_live from the live pairs at run time), so no extra expert outside
+# the live rows' is streamed.  Attention kernels stay the T=6 builds unchanged.
+#
+# The verify path stays the single T=6 graph: no second graph, no variant modules, no
+# extra exchange regions or reset plans (every target module launches once per block,
+# so the launch generation / exchange-set parity and ResetFillPlan are unchanged).
+# The host selects the live-row count per block (DSV41_ADAPT_ROWS_PLAN: comma list
+# indexed by block, last entry repeats; or DSV41_ADAPT_FORCE_T: one value for all blocks;
+# default T, which is the baseline with the RT_ROWS scalar read).  The selected value is
+# written to rows_dev on the main stream BEFORE the block's draft tail / prequeued verify
+# graph (loop start or _early_draft_launch for the next block), so the ordering is the
+# same stream order the prequeue already relies on.
+#
+# Acceptance is capped at valid_rows[0] - 1 leading draft matches: rows 0..valid_rows-1
+# are bit-identical to the T=6 build (live routing), so the emitted tokens stay on the
+# target-greedy golden prefix while rows >= valid_rows are never accepted, committed or
+# read as the next anchor.  Device-dispatched post is disabled in this mode (its dispatch
+# kernel has no acceptance cap); the host path replays the existing per-n post graph for
+# n = k + 1 <= valid_rows.  A device-side decision (H100 adapt_t_graph.DeviceDecision) can
+# replace the host plan later without touching the kernel or graph plumbing.
+# =====================================================================================
+_ADAPT = {
+    "on": os.environ.get("DSV41_ADAPT_RUNTIME_ROWS", "0") == "1",
+    "pre_ok": False, "enabled": False, "err": None,
+    "rows_dev": None, "rows_dev_value": None,
+    "plan": [], "force": 0, "t_cur": int(T),
+    "prepared_block": None, "logged_block": None,
+    "debug": os.environ.get("DSV41_ADAPT_ROWS_LOG", "0") == "1",
+    # DSV41_ADAPT_SCORE + DSV41_ADAPT_RUNTIME_ROWS: the device scorer's T_ACTIVE writes the same
+    # rows_dev tensor; a pinned int32 host copy is queued after the verify replay for the host cap.
+    "scorer_rows": False, "pin_rows": None, "pin_rows_np": None,
+}
+
+
+def _adapt_parse_rows():
+    plan = []
+    raw = (os.environ.get("DSV41_ADAPT_ROWS_PLAN") or "").strip()
+    if raw:
+        for tok in raw.replace(" ", ",").split(","):
+            if not tok:
+                continue
+            v = int(tok)
+            if not 1 <= v <= int(T):
+                raise ValueError("DSV41_ADAPT_ROWS_PLAN: active rows %d not in 1 .. %d" % (v, T))
+            plan.append(v)
+    force = 0
+    fr = (os.environ.get("DSV41_ADAPT_FORCE_T") or "").strip()
+    if fr:
+        force = int(fr)
+        if not 1 <= force <= int(T):
+            raise ValueError("DSV41_ADAPT_FORCE_T: active rows %d not in 1 .. %d" % (force, T))
+    return plan, force
+
+
+if _ADAPT["on"]:
+    _ADAPT["plan"], _ADAPT["force"] = _adapt_parse_rows()
+_ADAPT["pre_ok"] = bool(
+    _ADAPT["on"] and int(T) == 6 and GRAPH and MHC
+    and not FUSE and not HOP_ON and not WO_B_LL and not SA_FLASHMLA
+    and not MEGA_PROJECTION_SLOTS and not MEGA_HOP_B_SPLIT and not MEGA_FUSE_CHAIN
+    and not NO_MOE_POST and not SA_MEGA_DSM and not _MOE_READY_SEND
+    and os.environ.get("DSV41_MOE_SLOT", "0") not in ("1",)
+    and os.environ.get("DSV41_X_FLAG", "0") in ("", "0")
+    and os.environ.get("DSV41_STATIC_MOE_READY_SEND", "0") not in ("1",)
+)
+if _ADAPT["on"] and not _ADAPT["pre_ok"]:
+    _ADAPT["err"] = "build-time preconditions (T=6, GRAPH, MHC, no FUSE/HOP/WO_B_LL/SA_FLASHMLA/Mega slots/NO_MOE_POST/ready-send/MOE_SLOT/X_FLAG)"
+if _ADAPT["pre_ok"]:
+    _ADAPT["rows_dev"] = torch.full((1,), int(T), dtype=torch.int32, device=dev)
+    _ADAPT["rows_dev_value"] = int(T)
+
+
+def _adapt_rows_for_block(block):
+    """Host decision: the live-row count for block number `block`."""
+    if _ADAPT["plan"]:
+        return int(_ADAPT["plan"][min(int(block), len(_ADAPT["plan"]) - 1)])
+    if _ADAPT["force"]:
+        return int(_ADAPT["force"])
+    return int(T)
+
+
+def _adapt_prepare_rows_for_block(block):
+    """Set rows_dev to the block's live-row count (a tiny fill_ kernel on the current/main
+    stream, only when the value changes), before that block's draft tail / verify replay.
+    Does NOT update t_cur: t_cur is the live-row count of the block currently being verified
+    and is set only by _block_launch.  _early_draft_launch prepares block s+1 while block s's
+    post-verify/acceptance bookkeeping still needs block s's t_cur (non-VWH fallback cap).
+    In DSV41_ADAPT_SCORE device-scorer mode (scorer_rows) the scorer kernel writes rows_dev in
+    the draft tail graph before this block's verify graph; the host skips every fill_."""
+    block = int(block)
+    if _ADAPT.get("scorer_rows", False):
+        return int(_ADAPT.get("t_cur", T))
+    if not _ADAPT["enabled"]:
+        _ADAPT["t_cur"] = int(T)
+        return int(T)
+    a = _adapt_rows_for_block(block)
+    if a != _ADAPT["rows_dev_value"]:
+        _ADAPT["rows_dev"].fill_(int(a))
+        _ADAPT["rows_dev_value"] = int(a)
+    _ADAPT["prepared_block"] = block
+    if _ADAPT["debug"] and RANK == 0 and _ADAPT["logged_block"] != block:
+        _ADAPT["logged_block"] = block
+        log("[adapt-rows] block %d -> live rows %d (rows_dev=%d)" % (block, a, _ADAPT["rows_dev_value"]))
+    return a
+
+
+def _adapt_score_read_pin():
+    """Host read of the device scorer's decision for the block just verified (scorer_rows mode).
+
+    The scorer kernel writes rows_dev (= its T_ACTIVE) in the draft tail graph; _block_launch
+    queues an async D2H copy of rows_dev into the pinned int32 tensor pin_rows on the main
+    stream after the verify replay and before the existing verify synchronize.  By the time
+    this runs the synchronize has completed, so reading the pinned numpy view is a pure host
+    read: no extra sync, no device-tensor access.  Updates _ADAPT["t_cur"] for the acceptance
+    cap and the host post graph n = k + 1.  A corrupt/out-of-range value falls back to T."""
+    if not _ADAPT.get("scorer_rows", False):
+        return int(_ADAPT.get("t_cur", T))
+    try:
+        _pn = _ADAPT.get("pin_rows_np")
+        if _pn is not None:
+            _t = int(_pn[0])
+        else:
+            _ph = _ADAPT.get("pin_rows")
+            _t = int(_ph[0]) if _ph is not None else int(T)   # CPU pinned scalar, no device read
+    except Exception:
+        _t = int(T)
+    if not 1 <= _t <= int(T):
+        _t = int(T)
+    _ADAPT["t_cur"] = int(_t)
+    _ADAPT["rows_dev_value"] = int(_t)   # informational host mirror; rows_dev is device-written
+    return int(_t)
+
+
+def _adapt_activate():
+    """Resolved-config guards (called once in the spec setup, after _EAGER3 / _HEAD_IN_POST
+    / _DEV_DISPATCH / _PREQ_VERIFY / _VWH_ACTIVE are known)."""
+    _ADAPT["enabled"] = False
+    _ADAPT["t_cur"] = int(T)
+    _ADAPT["rows_dev_value"] = int(T)
+    _ADAPT["scorer_rows"] = False
+    if not _ADAPT["on"]:
+        return
+    why = None
+    g = globals()
+    if not _ADAPT["pre_ok"]:
+        why = _ADAPT.get("err") or "build-time preconditions"
+    elif _ADAPT.get("rows_dev") is None:
+        why = "rows_dev tensor missing"
+    elif not (g.get("_EAGER3", {}).get("on") and not g.get("_EAGER3", {}).get("audit")):
+        why = "needs DSV41_SPEC_EAGER_GRAPHS=3 level-3 eager graphs (non-audit)"
+    elif g.get("_HEAD_IN_POST", {}).get("on"):
+        why = "not with DSV41_SPEC_HEAD_IN_POSTVERIFY"
+    elif not (g.get("_DEV_CHAIN") and g.get("_DEV_CHAIN_ON") and g.get("_EAGER_GRAPHS_DRAFT")):
+        why = "needs the device chain with the draft head graph"
+    elif g.get("_GRAPH_ARGMAX_REQUESTED") or g.get("_VEVENTS"):
+        why = "not with graph argmax / verify GPU events"
+    elif g.get("_stock_teacher_blocks") is not None or g.get("_STAMP_BLOCKS"):
+        why = "not with stock-teacher / stamp-dump diagnostics"
+    elif float(os.environ.get("DSV41_E2E_SPEC_TEMP", "0") or 0) != 0:
+        why = "greedy only (DSV41_E2E_SPEC_TEMP=0)"
+    elif os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1") != "-1":
+        why = "not with DSV41_VERIFY_BRANCH_AUDIT"
+    elif os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") == "1":
+        why = "not with DSV41_DEVICE_CHAIN_AUDIT"
+    elif os.environ.get("DSV41_DRAFT_AUDIT", "0") == "1":
+        why = "not with DSV41_DRAFT_AUDIT"
+    if why is not None:
+        _ADAPT["err"] = why
+        if RANK == 0:
+            log("[adapt-rows] requested (DSV41_ADAPT_RUNTIME_ROWS=1) but disabled: %s; rows_dev stays %d (baseline)" % (why, T))
+        return
+    _ADAPT["enabled"] = True
+    # DSV41_ADAPT_SCORE + runtime rows: the scorer kernel will write rows_dev (T_ACTIVE) inside the
+    # draft tail graph.  Anticipate it here so the block-0 loop-top host fill_ is skipped too; the
+    # scorer setup in _get_device_chain confirms it (or clears it on any failure, restoring the
+    # host plan/force path unchanged).
+    _ADAPT["scorer_rows"] = bool(globals().get("_ADAPT_SCORE_ON", False))
+    # DSV41_DEVICE_DISPATCHED_POST stays on: its dispatch kernel reads rows_dev (the same int32[1]
+    # tensor topk_route RT_ROWS reads) and clamps k/k_dev/handle to rows_dev[0] - 1 before the exact
+    # per-n post graph runs, so the device-dispatched post carries the adaptive acceptance cap.
+    if RANK == 0:
+        _pl = _ADAPT["plan"] if _ADAPT["plan"] else "fixed %d" % (_ADAPT["force"] or int(T))
+        log("[adapt-rows] ENABLED: single T=%d verify graph, topk_route RT_ROWS+COPY0 reads rows_dev; per-block live rows: %s"
+            % (T, _pl))
 
 
 def _drift_pair(var: str):
@@ -2152,7 +2345,8 @@ for L in range(a.layers):
                       mhc=MHC, stats=False, engram=en, gamma_name="norm.weight" if head else None,
                       engram_kv=_kv, head=head,
                       step_gen=(STEP_GEN if _kv is not None else None),
-                      prefetched=(_pf_fut.get(L).result() if _pf_fut else None))
+                      prefetched=(_pf_fut.get(L).result() if _pf_fut else None),
+                      rows_tensor=(_ADAPT["rows_dev"] if _ADAPT["pre_ok"] else None))
     if MEGA_GRAPH_SLOTS:
         ac, mc = sa.info["cluster_size"], sm.info["cluster_size"]
         attn_lists = {len(lists) for lists in sa.info["plan"]["lists"]}
@@ -3922,6 +4116,61 @@ _MERGE_TAIL = {"requested": _MERGE_RESET_TAIL, "on": False, "disabled": None}
 # DSV41_SPEC_PREVERIFY_FUSED; only for the graph path with the draft head graph; ignored elsewhere.
 _SPEC_MARKOV_KERNEL = os.environ.get("DSV41_SPEC_MARKOV_KERNEL", "3")   # "1", "3": exact order; "2": the faster order
 assert _SPEC_MARKOV_KERNEL in ("0", "1", "2", "3"), "DSV41_SPEC_MARKOV_KERNEL: 0, 1, 2 or 3"
+# DSV41_ADAPT_SCORE=1 (default OFF): opt-in device-side adaptive verify scorer + decision (the B300 port of the
+# H100 fused scorer/decision kernel, adapt_t_graph.py).  The kernel runs inside the captured draft tail graph
+# right after the pre-verify work, reads only data the draft stages / Markov pre-verify already produced
+# (draft stage-2 h_pre + streams_out, markov_head.embed rows of [anchor, d0..d3], the checkpoint's
+# mtp.2.confidence_head.proj.weight [1,5376] bf16 widened to fp32) and writes the int32 decision T_active to a
+# device buffer plus the fp32 score and per-row confidences (device buffers; no host sync, no extra forward
+# work, no runtime-row/rows wiring).  Independent of the runtime-row selection: alone it changes no row count.
+#   DSV41_ADAPT_SCORE=1              enable (also accepts a score mode name: conf3 | conf_min03 | conf_mean03)
+#   DSV41_ADAPT_SCORE_MODE=...       score mode when DSV41_ADAPT_SCORE=1 (default conf_mean03)
+#   DSV41_ADAPT_POLICY=legacy        legacy (score <= CONF_THRESH -> T_LOW else T_HIGH) | t4 | t2t4 | tmix |
+#                                    tmix4 | tmix4s | tmix5 (H100 lossless precedence rules, T in 1..6)
+#   DSV41_ADAPT_CONF_THRESH=0.74     legacy threshold (or "auto" for the H100 auto table)
+#   DSV41_ADAPT_T_HIGH / _T_LOW      6 / 4 (legacy/t4/t2t4)
+#   DSV41_ADAPT_FORCE_T=0            0 auto, 1..6 force T
+#   DSV41_ADAPT_T2_THRESH / _T2_C1_MAX / _T4_THRESH / _T4_C1_MAX   H100 policy thresholds 0.85/0.80/0.90/1.20
+# Needs the spec chain with the draft head graph and verify T == 6 (draft n_draft == 5); ignored and logged
+# elsewhere.  Thresholds/rules are H100-fixture-calibrated: recalibrate on a B300 fixture before enabling a policy.
+def _adapt_env_float(_name, _default):
+    try:
+        _v = float(os.environ.get(_name, str(_default)))
+        return _v if math.isfinite(_v) else _default
+    except Exception:
+        return _default
+def _adapt_env_int(_name, _default):
+    try:
+        return int(os.environ.get(_name, str(_default)))
+    except Exception:
+        return _default
+_ADAPT_SCORE_RAW = os.environ.get("DSV41_ADAPT_SCORE", "0").strip().lower()
+_ADAPT_SCORE_ON = _ADAPT_SCORE_RAW not in ("", "0", "off", "false", "no")
+_ADAPT_SCORE_MODE = (_ADAPT_SCORE_RAW if _ADAPT_SCORE_RAW in ("conf3", "conf_min03", "conf_mean03")
+                     else os.environ.get("DSV41_ADAPT_SCORE_MODE", "conf_mean03").strip().lower())
+_ADAPT_POLICY = (os.environ.get("DSV41_ADAPT_POLICY", "legacy") or "legacy").strip().lower()
+_ADAPT_POLICY_IDS = {"legacy": 0, "t4": 1, "t2t4": 2, "tmix": 3, "tmix4": 4, "tmix4s": 5, "tmix5": 6,
+                     "b300": 7}
+_ADAPT_POLICY_ID = _ADAPT_POLICY_IDS.get(_ADAPT_POLICY, -1)
+_ADAPT_THR_RAW = os.environ.get("DSV41_ADAPT_CONF_THRESH", "0.74").strip().lower()
+if _ADAPT_THR_RAW in ("", "auto"):
+    _ADAPT_THR, _ADAPT_THR_AUTO = {"conf3": 0.186, "conf_min03": 0.172, "conf_mean03": 1.0}.get(
+        _ADAPT_SCORE_MODE, 0.74), True
+else:
+    try:
+        _ADAPT_THR, _ADAPT_THR_AUTO = float(_ADAPT_THR_RAW), False
+    except ValueError:
+        _ADAPT_THR, _ADAPT_THR_AUTO = 0.74, False
+_ADAPT_FORCE = _adapt_env_int("DSV41_ADAPT_FORCE_T", 0)
+_ADAPT_T_HIGH = _adapt_env_int("DSV41_ADAPT_T_HIGH", 6)
+_ADAPT_T_LOW = _adapt_env_int("DSV41_ADAPT_T_LOW", 4)
+_ADAPT_T2_THR = _adapt_env_float("DSV41_ADAPT_T2_THRESH", 0.85)
+_ADAPT_T2_C1_MAX = _adapt_env_float("DSV41_ADAPT_T2_C1_MAX", 0.80)
+_ADAPT_T4_THR = _adapt_env_float("DSV41_ADAPT_T4_THRESH", 0.90)
+_ADAPT_T4_C1_MAX = _adapt_env_float("DSV41_ADAPT_T4_C1_MAX", 1.20)
+_ADAPT_SCORE_STATE = {"enabled": False, "scorer": None, "disabled": None,
+                      "t_active": None, "score_dev": None, "conf_dev": None,
+                      "rows_dev": None, "scorer_rows": False}
 _HEAD_IN_POST = {"on": False, "armed": False, "wrapped": False}
 # DSV41_SPEC_EAGER3_EARLY_DRAFT: shared state (module scope) between the spec loop's post-verify hook and
 # _draft_forward_graphed (different nested scopes).
@@ -6154,6 +6403,8 @@ if _GEN_N > 0:
                 _pc_ts = globals().get("_DEV_CHAIN_OBJ")
                 if _pc_ts is not None and _pc_ts.pre.pin_dt is not None:
                     _pin_pair = (_pc_ts.pre.pin_dt, _pc_ts.pre.dt)
+            if _ADAPT.get("enabled", False) and int(globals().get("_s", 0)) + 1 < _SPEC_N:
+                _adapt_prepare_rows_for_block(int(globals().get("_s", 0)) + 1)
             _dg.run(None, None, prepared=True, tail=_tail, head=_hk.launch,
                     after_tail=_eager3_target_reset, reset_queued=_eager3_draft_reset_queued(), wait=False,
                     writers_overlap=_wov, tail_struct=_DRAFT_TAIL_STRUCT["on"], pin_dt_copy=_pin_pair)
@@ -6169,8 +6420,15 @@ if _GEN_N > 0:
             before any rank queues its fill (the draft graph of the same block has crossed ranks with every
             rank since), so the rendezvous can sit here, right after the verify graph. The loop's bookkeeping
             then runs under these. Returns k."""
+            if _ADAPT.get("scorer_rows", False):
+                # Host t_cur = the device scorer's decision for this block.  The verify synchronize in
+                # _block_launch already completed the pinned D2H copy queued after the verify replay.
+                _adapt_score_read_pin()
+            _kcap = len(_draft)
+            if _ADAPT.get("enabled", False):
+                _kcap = min(_kcap, max(0, int(_ADAPT["t_cur"]) - 1))
             _k = 0
-            while _k < len(_draft) and _out[_k] == _draft[_k]:
+            while _k < _kcap and _out[_k] == _draft[_k]:
                 _k += 1
             _dd_q = bool(_DEV_DISPATCH.get("queued"))
             _DEV_DISPATCH["queued"] = False
@@ -6324,6 +6582,24 @@ if _GEN_N > 0:
             _pre_t = time.perf_counter()
             assert _toks is None or len(_toks) == _NB
             assert _P + T <= attn[0].w["freqs_cis"].shape[0], "RoPE capacity exhausted before verify block"
+            if _ADAPT.get("enabled", False) and not _ADAPT.get("scorer_rows", False):
+                # Host plan/force path.  In DSV41_ADAPT_SCORE device-scorer mode rows_dev is written
+                # by the scorer kernel inside this block's draft tail graph (before the verify graph),
+                # so there is no prepared_block/fill_/prequeue-value check here: host t_cur comes from
+                # the pinned copy of rows_dev read after the existing verify synchronize.
+                _blk_cur = int(globals().get("_s", 0))
+                _a_cur = _adapt_rows_for_block(_blk_cur)
+                if _ADAPT.get("prepared_block") not in (None, _blk_cur):
+                    raise RuntimeError("adapt-rows: block %d verified but rows were prepared for block %s"
+                                       % (_blk_cur, _ADAPT.get("prepared_block")))
+                if _ADAPT.get("rows_dev_value") != _a_cur:
+                    if _PREQ_VERIFY.get("armed"):
+                        raise RuntimeError("adapt-rows: verify graph for block %d was prequeued with rows_dev=%s, wanted %d"
+                                           % (_blk_cur, _ADAPT.get("rows_dev_value"), _a_cur))
+                    _adapt_prepare_rows_for_block(_blk_cur)
+                else:
+                    _ADAPT["prepared_block"] = _blk_cur
+                _ADAPT["t_cur"] = _a_cur
             if _PREQ_VERIFY.get("armed") and not (
                     _EAGER3["on"] and globals().get("_EAGER3_RESET_DONE")
                     and not _GEN_PENDING[0] and not _POS_ADV
@@ -6346,6 +6622,15 @@ if _GEN_N > 0:
                     # 24-byte argmax D2H copy, queued on the main stream after the side reset's completion
                     # event so the side chain starts at the verify kernels' end, not after this copy.
                     _EAGER_ARGMAX[2].copy_(_EAGER_ARGMAX[1], non_blocking=True)
+                if _ADAPT.get("scorer_rows", False):
+                    # DSV41_ADAPT_SCORE + DSV41_ADAPT_RUNTIME_ROWS: async D2H copy of the device-written
+                    # rows_dev (the scorer's T_ACTIVE, written in this block's draft tail graph before the
+                    # verify replay on the same stream) into a pinned int32 host scalar.  Same stream
+                    # position as the argmax copy, after the side-reset event; the existing verify
+                    # synchronize below waits for it, so _eager3_post_verify reads the pinned value with
+                    # no extra sync.  The verify graph's topk_route RT_ROWS reads rows_dev on device after
+                    # the tail graph's scorer write (stream order, no host round trip).
+                    _ADAPT["pin_rows"].copy_(_ADAPT["rows_dev"], non_blocking=True)
                 if _DEV_DISPATCH["requested"] or _DEV_DISPATCH["on"]:
                     _DEV_DISPATCH["queued"] = False
                 _dd_queued = False
@@ -6520,6 +6805,10 @@ if _GEN_N > 0:
                     step()
             finally:
                 globals()["_SPEC_GPU_TABLES_ACTIVE"] = False
+            if _ADAPT.get("scorer_rows", False):
+                # Fallback (non-eager3) path: same async pinned D2H copy of rows_dev before the existing
+                # synchronize below; no extra sync added.
+                _ADAPT["pin_rows"].copy_(_ADAPT["rows_dev"], non_blocking=True)
             if _VEVENTS:
                 _drain_t = time.perf_counter()
             if _GRAPH_ARGMAX_REQUESTED:
@@ -6718,6 +7007,9 @@ if _GEN_N > 0:
                     "ignored: both need the device chain with the draft head graph (DSV41_SPEC_EAGER_GRAPHS and "
                     "DSV41_DRAFT_GRAPH), which this configuration does not run"
                     % (int(_SPEC_PREVERIFY_FUSED), int(_SPEC_MARKOV_KERNEL)))
+            if _ADAPT_SCORE_ON and RANK == 0 and not _EAGER_GRAPHS_DRAFT:
+                log("[adapt-score] requested (DSV41_ADAPT_SCORE=%s) but ignored: needs the device chain with the "
+                    "draft head graph (DSV41_SPEC_EAGER_GRAPHS and DSV41_DRAFT_GRAPH)" % (_ADAPT_SCORE_RAW,))
 
         def _hash_prefix_list(_emitted_of=None):
             """The n-1 tokens before the verify rows: the same suffix as the tail
@@ -6801,7 +7093,91 @@ if _GEN_N > 0:
                                T, _W_TAB, globals().get("_QD6_BUF"), _sources, pinned=_EAGER_GRAPHS_ON,
                                proj=globals().get("PROJ_FP8"),
                                writer_overlap=_POST_WRITERS_OVERLAP["on"])
-            _c = SimpleNamespace(pre=_pre, post=_post)
+            _c = SimpleNamespace(pre=_pre, post=_post, adapt_scorer=None)
+            if _ADAPT_SCORE_ON:
+                _why, _sc = None, None
+                try:
+                    if _ADAPT_SCORE_MODE not in ("conf3", "conf_min03", "conf_mean03"):
+                        raise RuntimeError("bad DSV41_ADAPT_SCORE_MODE %r" % (_ADAPT_SCORE_MODE,))
+                    if _ADAPT_POLICY_ID < 0:
+                        raise RuntimeError("bad DSV41_ADAPT_POLICY %r" % (_ADAPT_POLICY,))
+                    if not (1 <= int(_ADAPT_T_HIGH) <= 6 and 1 <= int(_ADAPT_T_LOW) <= 6):
+                        raise RuntimeError("DSV41_ADAPT_T_HIGH/T_LOW %r/%r not in 1..6"
+                                           % (int(_ADAPT_T_HIGH), int(_ADAPT_T_LOW)))
+                    if not 0 <= int(_ADAPT_FORCE) <= 6:
+                        raise RuntimeError("DSV41_ADAPT_FORCE_T %r not in 0..6" % (int(_ADAPT_FORCE),))
+                    if not _EAGER_GRAPHS_DRAFT:
+                        raise RuntimeError("needs the spec chain with the draft head graph")
+                    if int(T) != 6 or int(_pre.n_draft) != 5:
+                        raise RuntimeError("needs verify T == 6 / draft n_draft == 5, got T=%r n_draft=%r"
+                                           % (int(T), int(_pre.n_draft)))
+                    if int(HC) != 4 or int(HID) % 1024 != 0:
+                        raise RuntimeError("unsupported HC/HID %r/%r (need HC=4, HID%%1024=0)"
+                                           % (int(HC), int(HID)))
+                    _dmw = DRAFT_MOE[-1].w
+                    if "h_pre" not in _dmw or "streams_out" not in _dmw:
+                        raise RuntimeError("draft stage 2 has no h_pre/streams_out")
+                    if globals().get("_WCONF") is None:
+                        with safe_open(os.path.join(a.checkpoint, idx["mtp.2.confidence_head.proj.weight"]),
+                                       "pt") as _hw:
+                            _wc = _hw.get_tensor("mtp.2.confidence_head.proj.weight")
+                        _wc = _wc.to(dev, dtype=torch.float32).reshape(-1).contiguous()
+                        if tuple(_wc.shape) != (int(HID) + 256,):
+                            raise RuntimeError("confidence_head.proj shape %s" % (tuple(_wc.shape),))
+                        globals()["_WCONF"] = _wc
+                    from adapt_t_graph import AdaptScorer
+                    _bind_rows = bool(_ADAPT.get("enabled", False) and _ADAPT.get("rows_dev") is not None)
+                    _sc = AdaptScorer(
+                        _dmw["h_pre"], _dmw["streams_out"], globals()["_MW1"], globals()["_WCONF"],
+                        _pre.anchor, _pre.dt,
+                        hid=int(HID), hc=int(HC), emb=256,
+                        mode=_ADAPT_SCORE_MODE, policy=_ADAPT_POLICY,
+                        thresh=float(_ADAPT_THR), force=int(_ADAPT_FORCE),
+                        t_high=int(_ADAPT_T_HIGH), t_low=int(_ADAPT_T_LOW),
+                        t2_thr=float(_ADAPT_T2_THR), t2_c1_max=float(_ADAPT_T2_C1_MAX),
+                        t4_thr=float(_ADAPT_T4_THR), t4_c1_max=float(_ADAPT_T4_C1_MAX),
+                        num_draft=int(_pre.n_draft), dev=dev,
+                        t_active=(_ADAPT["rows_dev"] if _bind_rows else None))
+                except Exception as _e:
+                    _why = repr(_e)
+                    _ADAPT["scorer_rows"] = False
+                if _sc is None:
+                    _ADAPT_SCORE_STATE["disabled"] = _why
+                    if RANK == 0:
+                        log("[adapt-score] requested (DSV41_ADAPT_SCORE=%s) but disabled: %s"
+                            % (_ADAPT_SCORE_RAW, _why))
+                else:
+                    _c.adapt_scorer = _sc
+                    if _bind_rows:
+                        # The scorer kernel's T_ACTIVE output IS _ADAPT["rows_dev"] (the same int32[1]
+                        # tensor bound to every target StaticMoE's topk_route RT_ROWS: w["valid_rows"]).
+                        # Pinned int32 host scalar receives an async D2H copy of rows_dev queued on the
+                        # main stream after the verify replay (_block_launch), before the existing sync.
+                        _pin_rows = torch.zeros((1,), dtype=torch.int32, pin_memory=True)
+                        _pin_rows[0] = int(T)
+                        _ADAPT["pin_rows"] = _pin_rows
+                        _ADAPT["pin_rows_np"] = _pin_rows.numpy()
+                        _ADAPT["scorer_rows"] = True
+                        _ADAPT["t_cur"] = int(T)
+                        _ADAPT["rows_dev_value"] = int(T)
+                    else:
+                        _ADAPT["scorer_rows"] = False
+                    _ADAPT_SCORE_STATE.update(enabled=True, scorer=_sc, t_active=_sc.t_active,
+                                              score_dev=_sc.score_dev, conf_dev=_sc.conf_dev,
+                                              rows_dev=(_ADAPT["rows_dev"] if _bind_rows else None),
+                                              scorer_rows=bool(_ADAPT["scorer_rows"]))
+                    globals()["_ADAPT_SCORER"] = _sc
+                    globals()["_ADAPT_T_ACTIVE"] = _sc.t_active
+                    if RANK == 0:
+                        log("[adapt-score] on: fused scorer+decision in the draft tail graph (mode=%s policy=%s "
+                            "thr=%+.4f%s force=%s T=%d/%d); %s"
+                            % (_ADAPT_SCORE_MODE, _ADAPT_POLICY, float(_ADAPT_THR),
+                               " auto" if _ADAPT_THR_AUTO else "", str(int(_ADAPT_FORCE) or "auto"),
+                               int(_ADAPT_T_HIGH), int(_ADAPT_T_LOW),
+                               ("T_ACTIVE IS rows_dev (shared int32[1] device buffer read by topk_route RT_ROWS; "
+                                "async pinned D2H copy queued after verify replay)" if _bind_rows else
+                                "writes its own T_active int32 device buffer + score/conf device buffers "
+                                "(no host sync, no runtime-row wiring)")))
             globals()["_DEV_CHAIN_OBJ"] = _c
             log("[device-chain] ready: precompute=%s" % (_DEV_CHAIN_ON,))
             return _c
@@ -6818,8 +7194,19 @@ if _GEN_N > 0:
             _c = _get_device_chain(_pg)
             if _EAGER_GRAPHS_DRAFT:
                 if _SPEC_PREVERIFY_FUSED or _SPEC_MARKOV_KERNEL != "0":
-                    return _preverify_fused_launch(_c)
-                return _c.pre._launch   # DSV41_SPEC_EAGER_GRAPHS: the draft graph's head (DraftHead) writes these inputs
+                    _tail_base = _preverify_fused_launch(_c)
+                else:
+                    _tail_base = _c.pre._launch   # DSV41_SPEC_EAGER_GRAPHS: the draft graph's head (DraftHead) writes these inputs
+                _adapt_sc = getattr(_c, "adapt_scorer", None)
+                if _adapt_sc is not None:
+                    # DSV41_ADAPT_SCORE: the fused scorer+decision kernel is appended to the tail work (captured in
+                    # the draft tail graph after the draft stages and the pre-verify work; same stream order).
+                    def _tail_adapt(_base=_tail_base, _sc=_adapt_sc):
+                        _base()
+                        _sc.launch()
+                    globals()["__PV_ADAPT_LAUNCH"] = _tail_adapt
+                    return _tail_adapt
+                return _tail_base
             _pg.pos.fill_(_P)
             _c.pre.set_inputs(_DEV_INPUT["anchor"], _DEV_INPUT["prefix"])
             return _c.pre._launch
@@ -7283,6 +7670,7 @@ if _GEN_N > 0:
                     "writer launch is captured as the first node of the draft tail graph"
                     if _ts_ok else "requested (DSV41_DRAFT_TAIL_STRUCT=1) but ignored: %s"
                     % _DRAFT_TAIL_STRUCT["disabled"]))
+        _adapt_activate()
 
         def _vwh_flush_pending():
             """DSV41_VERIFY_WAIT_HIDE: execute the pending block's deferred device-chain bookkeeping.
@@ -7381,7 +7769,11 @@ if _GEN_N > 0:
                 _raw = [int(_graphs[_n].raw_cuda_graph()) for _n in range(1, int(_post.mx.shape[0]) + 1)]
                 from device_post_dispatch import DevicePostDispatch
                 _dev_index = _post.pos.device.index or 0
-                _state = DevicePostDispatch(_raw, _out_dev, _draft_dev, _post.k_dev, _dev_index)
+                # (DSV41_ADAPT_RUNTIME_ROWS) pass rows_dev as the device cap pointer: the dispatch
+                # kernel clamps k/k_dev/handle to rows_dev[0]-1 (NULL when adaptive rows are off).
+                _cap_t = _ADAPT.get("rows_dev") if _ADAPT.get("enabled", False) else None
+                _state = DevicePostDispatch(_raw, _out_dev, _draft_dev, _post.k_dev, _dev_index,
+                                            cap=_cap_t)
                 _DEV_DISPATCH["state"] = _state
                 _DEV_DISPATCH["event"] = torch.cuda.Event()
                 _DEV_DISPATCH["pos_pin"] = torch.zeros(1, dtype=torch.int32, pin_memory=True)
@@ -7603,6 +7995,8 @@ if _GEN_N > 0:
                 if _decode_prof is not None:
                     _decode_prof.begin_block(_s)
                 _stall_begin(_s)
+                if _ADAPT.get("enabled", False):
+                    _adapt_prepare_rows_for_block(_s)
                 _P = _p0 + 1                                      # the block's first row position
                 if _DEV_CHAIN:
                     _DEV_INPUT.update(anchor=int(_emitted[-1]), prefix=_hash_prefix_list())
@@ -7749,6 +8143,10 @@ if _GEN_N > 0:
                     _branch_input_snapshot = {"positions": positions.detach().cpu()}
                     _branch_input_snapshot["compressor_state0"] = {str(_li): _sa.w["cmp_state"][0].detach().cpu() for _li,_sa in enumerate(attn) if "cmp_state" in _sa.w}
                 _out = _block_launch(None if _DEV_CHAIN else _bt, _P)
+                if _ADAPT.get("scorer_rows", False):
+                    # Pinned device-scorer decision is ready (the verify synchronize in _block_launch
+                    # waited the D2H copy); sets _ADAPT["t_cur"] for the cap and the post graph.
+                    _adapt_score_read_pin()
                 if _PIN_DT_OUT_ON and _DEV_CHAIN:
                     _dg_p = _draft_graph[0] if _draft_graph else None
                     _pdev = getattr(_dg_p, "_pin_dt_out_done", None) if _dg_p is not None else None
@@ -8000,7 +8398,10 @@ if _GEN_N > 0:
                     else:
                         _bonus = int(torch.argmax(_vl[_k].float()))
                 else:
-                    while _k < len(_draft) and _out[_k] == _draft[_k]:
+                    _kcap = len(_draft)
+                    if _ADAPT.get("enabled", False):
+                        _kcap = min(_kcap, max(0, int(_ADAPT["t_cur"]) - 1))
+                    while _k < _kcap and _out[_k] == _draft[_k]:
                         _k += 1
                     _bonus = _out[_k]
                 if not _VWH_ACTIVE:
