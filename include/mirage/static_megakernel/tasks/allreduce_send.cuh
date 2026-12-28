@@ -190,6 +190,31 @@ __device__ __forceinline__ void
     int const t = i / C8, c = i - t * C8;
     float4 p0 = make_float4(0.f, 0.f, 0.f, 0.f), p1 = p0;
     float4 xa[NSPLIT], xb[NSPLIT];
+#if SASS7_LAYER_POLL_UMAX
+    uint32_t pend = (1u << NSPLIT) - 1u;
+    while (pend) {
+#pragma unroll
+      for (int p = 0; p < NSPLIT; p++) {
+        if (pend & (1u << p)) {
+          float const *s = src + ((size_t)p * T + t) * W + 8 * c;
+#if DSV41_POLL32EXT
+          static_assert(W % 8 == 0, "allreduce_send (POLL32EXT): 8-float aligned rows");
+          ar_ld32(s, xa[p], xb[p]);
+#else
+          xa[p] = ldf4_poll(s);
+          xb[p] = ldf4_poll(s + 4);
+#endif
+        }
+      }
+#pragma unroll
+      for (int p = 0; p < NSPLIT; p++) {
+        if (pend & (1u << p)) {
+          bool const ready = s7_validf8(xa[p], xb[p]);
+          if (ready) pend ^= (1u << p);
+        }
+      }
+    }
+#else
     bool ok[NSPLIT];
     bool all;
 #pragma unroll
@@ -219,6 +244,7 @@ __device__ __forceinline__ void
         all = all && ok[p];
       }
     } while (!all);
+#endif
 #pragma unroll
     for (int p = 0; p < NSPLIT; p++) { // in order
       float4 const a = xa[p], b = xb[p];

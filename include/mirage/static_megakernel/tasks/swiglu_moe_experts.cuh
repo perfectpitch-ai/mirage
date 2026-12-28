@@ -294,6 +294,23 @@
 #define SWIGLU_W13_PAD_SKIP 1
 #endif
 
+#ifndef SWIGLU_W13_MT4_TMA1
+// (w13_mt4_tma1, default OFF; builder env DSV41_SWIGLU_W13_MT4_TMA1=1 adds
+// -DSWIGLU_W13_MT4_TMA1=1 and the w13mt4 map) 1: the last W13 item
+// (mt = MT13 - 1, the 32 real features of TP8's padded 64-feature item) loads
+// its two consecutive 128-row pieces per stage with ONE 3-D 16U4_ALIGN16B TMA
+// from a single-box view of the existing w13 tensor instead of wmap2's two
+// 8 KB pieces. In the existing [piece][gate 64 rows | up 64 rows] layout each
+// 4096-B half starts with the real 32 rows, so gd={128,32,2*pieces},
+// gs={64,4096}, box={128,64,4} reads 4 halves (gate, up of pieces p and p+1)
+// and zero-fills the OOB rows 32..63 of each half (OOB_FILL_NONE). The SMEM
+// image, the expected bytes (16,384 weight tx), the TMA issue count (still one
+// weight TMA) and the scale/activation loads are the baseline's; the 8192 B of
+// HBM pad rows per mt4 stage are not read. Gated to pad_features = 32 and the
+// standard (non-Mega) layout.
+#define SWIGLU_W13_MT4_TMA1 0
+#endif
+
 #ifndef MOE_SLEEP_NS
 // (13.ar.175) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every expert task, before its SM counts
 // its rows. 13.ar.173 measured that sum_store ends every MoE launch after waiting on this node's counter, and the task
@@ -416,7 +433,12 @@ template <int HQ_,
           bool MEGA_W2_PACK_,
           int PAD_,
           int W2P_ = -1,
+#if SWIGLU_W13_MT4_TMA1
+          int W2PSF_ = -1,
+          int W13T4_ = -1>
+#else
           int W2PSF_ = -1>
+#endif
 struct Slots : ExpertSlots<HQ_,
                            HSF_,
                            CNT_,
@@ -461,6 +483,18 @@ struct Slots : ExpertSlots<HQ_,
   static_assert(MEGA_W2_PACK, "Mega GEMM2 pipe requires the packed W2 layout");
 #else
   static constexpr bool MEGA_GEMM2_PIPE = false;
+#endif
+#if SWIGLU_W13_MT4_TMA1
+  // (w13_mt4_tma1) standard TP8-style 32-feature pad item only: its 32 real
+  // rows sit at the start of each 4096-B half of every piece in the existing
+  // w13 tensor; Mega-packed layouts reorder rows and do not use the view.
+  static constexpr int W13T4 = W13T4_; // (SWIGLU_W13_MT4_TMA1) mt4 single-box view map (-1: absent)
+  static constexpr bool MT4_TMA1 =
+      PAD_ == 32 && !MEGA_W13_PACK && !MEGA_W2_PACK && !MEGA_ROUTE &&
+      !MEGA_GEMM2_PIPE;
+  static_assert(!MT4_TMA1 || (W13T4_ >= 0 && LAT_ % 256 == 0),
+                "swiglu_moe_experts: SWIGLU_W13_MT4_TMA1 needs the w13mt4 map "
+                "(pad_features 32, standard layout) and an even KT_LAT (L % 256 == 0)");
 #endif
   static_assert(!MEGA_W2_PACK || (TW == 8 && T <= 8),
                 "FlashInfer W2 requires an M128 x N8 MMA tile");
@@ -1456,6 +1490,15 @@ __device__ __forceinline__ void prefetch_w13_weights(Maps const &maps, int ex, i
       continue;
     }
     int const na = min(2, KT_LAT - 2 * s);
+#if SWIGLU_W13_MT4_TMA1
+    if constexpr (RES::MT4_TMA1) {
+      if (mt == RES::MT13 - 1) {
+        tma_prefetch3(&maps.m[RES::W13T4], 0, 0, 2 * tile0 + 4 * s);
+        tma_prefetch3(&maps.m[na == 2 ? RES::W13SFX2 : RES::W13SF], 0, 0, tile0 + 2 * s);
+        continue;
+      }
+    }
+#endif
     tma_prefetch3(&maps.m[na == 2 ? RES::W13X2 : RES::W13], 0, 0, tile0 + 2 * s);
     tma_prefetch3(&maps.m[na == 2 ? RES::W13SFX2 : RES::W13SF], 0, 0, tile0 + 2 * s);
   }
@@ -1726,6 +1769,14 @@ __device__ __forceinline__ void run_dynamic(G const &g,
     j.amap = &maps.m[RES::ZQ];
     j.amap2 = &maps.m[RES::ZQ_KT];
     j.tile0 = j.chunk0 = ex * (MT13 * KT_LAT) + e.b * KT_LAT;
+#if SWIGLU_W13_MT4_TMA1
+    if constexpr (RES::MT4_TMA1) {
+      if (e.b == MT13 - 1) { // 32-feature pad item: single-box 4-half view
+        j.wmap2 = &maps.m[RES::W13T4];
+        j.tail4 = 1;
+      }
+    }
+#endif
   };
   if (warp == 0) {
 #if LOADER_ELECT
@@ -2642,8 +2693,20 @@ using SwigluSlotsOf = swiglu_moe::Slots<slot_at<BUF_SLOTS, 0>(),
                                         param_or0<PARAMS, 2>() != 0,
                                         param_or0<PARAMS, 3>(),
                                         // (SWIGLU_W2_PAIR_BOX2) the pair maps, appended by the builder at slots 15, 16
+#if SWIGLU_W13_MT4_TMA1
+                                        slot_or<MAP_SLOTS, 15, -1>(),
+                                        slot_or<MAP_SLOTS, 16, -1>(),
+                                        // (SWIGLU_W13_MT4_TMA1) the w13mt4 map, appended after the pair maps
+#if SWIGLU_W2_PAIR_BOX2
+                                        slot_or<MAP_SLOTS, 17, -1>()
+#else
+                                        slot_or<MAP_SLOTS, 15, -1>()
+#endif
+                                        >;
+#else
                                         slot_or<MAP_SLOTS, 15, -1>(),
                                         slot_or<MAP_SLOTS, 16, -1>()>;
+#endif
 
 // swiglu_moe_experts task (one per SM, task x on SM x): wait for x_q (its
 // node's counter: all of act_quant's tasks), phase switch, routing table, then
@@ -2737,6 +2800,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
 #if HOP_MOE_TRIM
     prefetch_tmap(&maps.m[RES::W13T]);
     prefetch_tmap(&maps.m[RES::W13TX2]);
+#endif
+#if SWIGLU_W13_MT4_TMA1
+    if constexpr (RES::MT4_TMA1) prefetch_tmap(&maps.m[RES::W13T4]);
 #endif
     prefetch_tmap(&maps.m[RES::W13SF]);
     prefetch_tmap(&maps.m[RES::W13SFX2]);
@@ -2892,6 +2958,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
       prefetch_tmap(&maps.m[RES::W13T]);
       prefetch_tmap(&maps.m[RES::W13TX2]);
 #endif
+#if SWIGLU_W13_MT4_TMA1
+      if constexpr (RES::MT4_TMA1) prefetch_tmap(&maps.m[RES::W13T4]);
+#endif
       prefetch_tmap(&maps.m[RES::W13SF]);
       prefetch_tmap(&maps.m[RES::W13SFX2]);
       prefetch_tmap(&maps.m[RES::ZQ]);
@@ -2928,6 +2997,9 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
 #if HOP_MOE_TRIM
       prefetch_tmap(&maps.m[RES::W13T]);
       prefetch_tmap(&maps.m[RES::W13TX2]);
+#endif
+#if SWIGLU_W13_MT4_TMA1
+      if constexpr (RES::MT4_TMA1) prefetch_tmap(&maps.m[RES::W13T4]);
 #endif
       prefetch_tmap(&maps.m[RES::W13SF]);
       prefetch_tmap(&maps.m[RES::W13SFX2]);

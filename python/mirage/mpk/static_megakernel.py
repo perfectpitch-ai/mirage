@@ -62,6 +62,24 @@ def _w2_pair_box2_enabled() -> bool:
     return True
 
 
+def _w13_mt4_tma1_enabled() -> bool:
+    """(SWIGLU_W13_MT4_TMA1, default OFF) True when enabled: an explicit
+    -DSWIGLU_W13_MT4_TMA1=<0|1> in DSV41_STATIC_FLAGS or DSV41_MOE_STATIC_FLAGS wins
+    (MOE last), else env DSV41_SWIGLU_W13_MT4_TMA1=1 (alias DSV41_MOE_W13_MT4_TMA1=1)
+    enables. The MoE builders (StaticMoE / demo.build) add -DSWIGLU_W13_MT4_TMA1=1 so
+    the C++ macro (default 0) agrees, and swiglu_moe_experts_layer appends the w13mt4
+    map for the pad_features=32 standard layout only."""
+    explicit = None
+    for _env in ("DSV41_STATIC_FLAGS", "DSV41_MOE_STATIC_FLAGS"):
+        for _tok in os.environ.get(_env, "").split():
+            if _tok.startswith("-DSWIGLU_W13_MT4_TMA1="):
+                explicit = int(_tok.split("=", 1)[1]) != 0
+    if explicit is not None:
+        return explicit
+    return any(os.environ.get(_en, "1") not in ("", "0")
+               for _en in ("DSV41_SWIGLU_W13_MT4_TMA1", "DSV41_MOE_W13_MT4_TMA1"))
+
+
 def ring_stages(tokens: int) -> int:
     """The GEMM weight ring's stages (config.cuh SMAX) at T tokens: 5, 4 at T = 32, 3 at T = 64 (the activation's T x 256 B
     a stage). STATIC_RING_STAGES_T16 overrides the T <= 16 depth on the C++ side, so the mirror follows it here."""
@@ -2045,6 +2063,21 @@ class StaticMegakernel(PersistentKernel):
             ntiles = E * (L // 128)
             maps += [self._map("w2pair", ("t", w2), (ntiles, KT2)),
                      self._map("w2pairsf", ("t", w2_scales), (ntiles, KT2))]
+        # (SWIGLU_W13_MT4_TMA1, default OFF) single-box 3-D 16U4_ALIGN16B view of the
+        # existing w13 tensor for the 32-feature pad item (mt = I/64 - 1): each 8-KB
+        # piece is two 4096-B halves (gate 64 rows | up 64 rows) whose first 32 rows
+        # are the real rows for that item; gd={128,32,2*pieces}, gs={64,4096},
+        # box={128,64,4} reads gate/up of two consecutive pieces and TMA zero-fills
+        # rows 32..63 of each half. Appended after the optional W2 pair maps: node map
+        # slot 15 without them, 17 with them (C++ Slots W13T4). No weight repack, no
+        # memory change; SMEM image, expect bytes and TMA issue count unchanged.
+        if _w13_mt4_tma1_enabled() and pad_features == 32 and not mega_w2_pack:
+            assert (L // 128) % 2 == 0, \
+                "swiglu_moe_experts_layer: SWIGLU_W13_MT4_TMA1 needs an even W13 K-tile count (L % 256 == 0)"
+            pieces = w13.dim(0) * w13.dim(1) * w13.dim(2) // 8192
+            assert pieces == E * (I // 64) * (L // 128), \
+                "swiglu_moe_experts_layer: SWIGLU_W13_MT4_TMA1 needs the standard [E][2 I][L/2] w13 layout"
+            maps += [self._map("w13mt4", ("t", w13), (pieces,))]
         tensors = [x_q, pairs, w13, w2, output]
         # (DSV41_MOE_SLOT) the node's own launch: grid = the plan's entry upper bound, min(E, T K) experts x (MT13 + OT2)
         # entries -- a bound from the routing's shape, as Mega's max_ctas is, not from the SM count. Without the flag the

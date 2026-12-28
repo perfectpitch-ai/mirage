@@ -18,7 +18,7 @@
 //       wblk8 <pieces> <box pieces> | mega_w2 <experts> <rows> <K> <box pieces> |
 //       sf <chunks> <box chunks> | w2pair <tiles> <KT2> | w2pairsf <tiles> <KT2> |
 //       act8 <K bytes> <rows> | act8kt <K bytes> <rows> <K tiles> |
-//       w8kt <K bytes> <rows> <K tiles>
+//       w8kt <K bytes> <rows> <K tiles> | w13mt4 <pieces>
 // The node output buffers are allocated first, then the scratch buffers, then
 // the counters and the time stamps. Keep this order: the buffers' addresses
 // decide where they fall in L2, and a different order makes the layer slower.
@@ -219,6 +219,34 @@ static void map_wblk(CUtensorMap *m,
                                 CU_TENSOR_MAP_L2_PROMOTION_NONE,
                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
 }
+// (SWIGLU_W13_MT4_TMA1) single-box 16U4_ALIGN16B view of the existing w13
+// tensor for the 32-feature pad item (mt = MT13 - 1): each 8192-B piece is two
+// 4096-B halves (64 gate rows then 64 up rows), and the pad item's 32 real rows
+// start each half; gd={128,32,2*pieces}, gs={64,4096}, box={128,64,4} loads
+// the gate/up halves of two consecutive pieces into 4 x 8192 B of expanded SMEM
+// and zero-fills box rows 32..63 of each half (OOB along dim1).
+#if SWIGLU_W13_MT4_TMA1
+static void map_w13_mt4(CUtensorMap *m, void *base, uint64_t pieces) {
+  cuuint64_t gd[3] = {128, 32, 2 * pieces};
+  cuuint64_t gs[2] = {64, 4096};
+  cuuint32_t bd[3] = {128, 64, 4}, es[3] = {1, 1, 1};
+  MKS_CU(cuTensorMapEncodeTiled(m,
+                                CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
+                                3,
+                                base,
+                                gd,
+                                gs,
+                                bd,
+                                es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_128B,
+                                CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
+#endif
+#if !SWIGLU_W13_MT4_TMA1
+#line 221
+#endif
 // FlashInfer W2: [expert][shuffled output row][K/2]. The 4-D box
 // lands each K128 piece as the same swizzled SMEM atom as map_wblk.
 static void map_mega_w2(CUtensorMap *m,
@@ -665,6 +693,13 @@ static void build_map(Maps &maps,
     map_wblk(&maps.m[i], p, u(2), (uint32_t)u(3));
   } else if (kind == "wblk8" && m.size() == 4) {
     map_wblk(&maps.m[i], p, u(2), (uint32_t)u(3), true);
+#if SWIGLU_W13_MT4_TMA1
+  } else if (kind == "w13mt4" && m.size() == 3) {
+    map_w13_mt4(&maps.m[i], p, u(2));
+#endif
+#if !SWIGLU_W13_MT4_TMA1
+#line 667
+#endif
   } else if (kind == "mega_w2" && m.size() == 6) {
     map_mega_w2(&maps.m[i], p, u(2), u(3), u(4), (uint32_t)u(5));
   } else if (kind == "w2pair" && m.size() == 4) {

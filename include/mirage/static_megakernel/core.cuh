@@ -142,6 +142,39 @@ __device__ __forceinline__ void s6_bf16r2(float a, float b, float &ra,
 }
 #endif
 
+// ---- C19 sass7 flags (all default OFF; env DSV41_SASS7_* =1 enables;
+// explicit -D<name>=... wins in the driver; see agent_reports/sass_audit/17_sass7_ar727.md) ----
+#ifndef SASS7_KEEP_PACKED
+#define SASS7_KEEP_PACKED 0
+#endif
+#ifndef SASS7_TR_POLL_UMAX
+#define SASS7_TR_POLL_UMAX 0
+#endif
+#ifndef SASS7_LAYER_POLL_UMAX
+#define SASS7_LAYER_POLL_UMAX 0
+#endif
+#ifndef SASS7_IT_SELECT_BAR
+#define SASS7_IT_SELECT_BAR 0
+#endif
+#ifndef SASS7_IT_SEL_PRED
+#define SASS7_IT_SEL_PRED 0
+#endif
+#ifndef SASS7_IT_MASK_OR
+#define SASS7_IT_MASK_OR 0
+#endif
+#if SASS7_TR_POLL_UMAX || SASS7_LAYER_POLL_UMAX
+// branchless "no 32-bit word is 0xFFFFFFFF" over two float4 (8 words):
+// unsigned max tree (max == 0xFFFFFFFF iff some word is 0xFFFFFFFF), one
+// compare; same predicate as validf4(a) && validf4(b).
+__device__ __forceinline__ bool s7_validf8(float4 const &a, float4 const &b) {
+  uint32_t const m0 = max(max(__float_as_uint(a.x), __float_as_uint(a.y)),
+                          max(__float_as_uint(a.z), __float_as_uint(a.w)));
+  uint32_t const m1 = max(max(__float_as_uint(b.x), __float_as_uint(b.y)),
+                          max(__float_as_uint(b.z), __float_as_uint(b.w)));
+  return max(m0, m1) != 0xFFFFFFFFu;
+}
+#endif
+
 // ---- the exchange region's layout (from the layers) ----
 constexpr size_t EXCHANGE_SET = STATIC_EXCHANGE_SET,
                  EXCHANGE_HELLO = STATIC_EXCHANGE_HELLO;

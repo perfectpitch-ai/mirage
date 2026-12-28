@@ -31053,3 +31053,25 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 - Retests on ar725 base: `POST_DISPATCH_HCNT` 1319.42 (+0.45 neutral/mixed); `POST_COMBINE_SQUARE` 1318.80 (-0.17 neutral); `DRAFT_MOE_GATE64_T5` 1318.52 (-0.45 neutral); `DRAFT_F3_REARM_T5` 1317.63 (-1.33 negative); `HCP6_NORM_PACKROUND` 1315.65 (-3.32, block +10.6 us, verify +6.2 us negative); `HCP6_EA_HELPER_PIPE` 1318.72 (-0.25 neutral); `HCP6_FOLD_PART_PRELOAD` 1317.07 (-1.90, verify +5.3 us negative).
 - SASS6 preverify/post/task: `SASS6_ENGRAM` 1319.13 (+0.16 neutral); `SASS6_ROWSHASH` 1310.37 (-8.60, p90 +41 us negative); `SASS6_GATHER_BITMOVE` 1317.66 (-1.31 negative).
 - Sparse: `SA_HEAD_MAX_POLL` 1307.09 (-11.88, block +29.8 us, verify +28.6 us negative); `ATTN_PDL_WKV_FIRST` 1318.59 (-0.38 neutral/negative); `SPARSE_QPREP_SHARE` first compile failed (`SPLIT` undefined, fixed), then 1300.36 (-18.61, block +41.5 us, verify +43.5 us, IDs ok) strongly negative.
+
+### 13.ar.727 SASS7 poll max-tree (topk_route + allreduce/sum_store) and W13 mt4 single-box TMA pad skip (3 defaults ON), B-only 1330.09 tok/s; correctness 560/424/130
+
+**What was measured.** Combined default-ON patch `/home/saboxu/runs/patches/positive_sass7_combo_ar727.patch` (13 files, +457/-8) on ar726 base `eaae0bc`; 3 selected flags default ON (explicit env `0` / `-D...=0` disables), other SASS7 flags remain default OFF:
+- **SASS7_TR_POLL_UMAX** (`topk_route.cuh`): replace the three router logits poll paths' `bool all` short-circuit/branch chains with unsigned max-tree validity; identical loads/retry/exit. Individual `sass7_tr_poll_umax_ar727`: 1326.16 tok/s (+1.80), block 3.19392 ms, verify 2.79777 ms, p90 3.22278 ms.
+- **SASS7_LAYER_POLL_UMAX** (`allreduce_send.cuh` + `sum_store.cuh`): pending-bitmask + max-tree validity polls in `NSPLIT` slot poll (removes 3 BSSY/BRA + PRMT byte packing) and `sum_store` P-part/GPUS receive polls; identical loads/order/exit. Individual `sass7_layer_poll_umax_ar727`: 1327.80 tok/s (+3.44), block 3.18922 ms, verify 2.79519 ms, p90 3.21479 ms. Pair env combo `sass7_pair_combo_ar727`: 1328.56 tok/s, block 3.18469 ms, verify 2.78851 ms, p90 3.22052 ms.
+- **SWIGLU_W13_MT4_TMA1** (`host.cuh` `map_w13_mt4`, `runtime.cuh` `TileJob::tail4`, `swiglu_moe_experts.cuh` loader, builder wiring): single-box 3-D `16U4_ALIGN16B` TMA view over existing `w13` tensor (`gd={128,32,153600}`, `gs={64,4096}`, `box={128,64,4}`, swizzle 128 B, OOB zero-fill) for mt4 stages; real 32-row mt4 chunks at uniform 4096-B stride, same 3 TMA issues/stage, same 19,456-B expect, byte-identical 32,768-B SMEM, unchanged ring/arithmetic/epilogue; removes 209,715,200 B/block HBM pad reads. Individual `w13_mt4_tma1_ar727`: 1326.49 tok/s (+2.13), block 3.18925 ms, verify 2.79721 ms, p90 3.21641 ms.
+
+**Correctness.** Combined default-on queue timing gate `positive_sass7_combo_ar727` (run `e2e40_fmlalink_hgao9kff.W4DJBJ`) rc=0: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650. Each selected flag individually passed correctness in its timing gate on `eaae0bc`. Strict80 countdown 1 -> 0; running strict80 80/80 (DSV41_VERIFY_BRANCH_AUDIT=-3) on this default.
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar726 default (`eaae0bc`) | 1324.3637 | 3.194070 ms | 2.800754 ms | 3.227649 ms |
+| ar727 SASS7+pad combo | 1330.0877 | 3.184002 ms | 2.787145 ms | 3.216211 ms |
+
++5.72 tok/s (+0.43%), block -10.07 us, verify -13.61 us, p90 -11.44 us (sub-additive vs individual sum +7.37). Patch saved `/home/saboxu/runs/patches/positive_sass7_combo_ar727.patch`.
+
+**Negatives/neutral since 13.ar.726 (reverted/off):**
+- C18 small flags: `SWIGLU_CHQ_SPREAD` 1323.35 (-1.01, p90 +9.5 us mixed/negative); `HCP_SKIP_DEAD_END` 1321.46 (-2.90, block +10.7 us, verify +3.1 us negative); `HC_GATHER_PIPE` 1304.77 (-19.59, block +47.9 us, verify +52.9 us strongly negative).
+- SASS7 other flags: `KEEP_PACKED` 1317.67 (-6.69, block +17.3 us, verify +16.1 us negative); `IT_SELECT_BAR` 1323.48 (-0.88, block +6.8 us negative); `IT_SEL_PRED` fail_timing (ids_ok False, correctness gate failure); `IT_MASK_OR` 1324.09 (-0.27 neutral).
+- Expert pad feasibility (B10): pad truly read 557,056,000 B/block at n_live=32; prior trims negative; A' is the only new untested scheme and it measured positive above.

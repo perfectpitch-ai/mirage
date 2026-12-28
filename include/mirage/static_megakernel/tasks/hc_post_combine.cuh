@@ -748,6 +748,9 @@ __device__ HC_TASK_INLINE void
 #else
   float yb[8];
 #endif
+#if SASS7_KEEP_PACKED
+  uint32_t ybw[4];
+#endif
   if (v < NV) {
 #if DSV41_HCP_ROLL_EA
     // (attn-bw-issue25) the HCP_EPI_EARLY sum-free part, as a rolled stream
@@ -1047,6 +1050,13 @@ __device__ HC_TASK_INLINE void
         ss += y[k] * y[k];
         reinterpret_cast<__nv_bfloat16 *>(&ybp)[k] = __float2bfloat16(y[k]);
       }
+#elif SASS7_KEEP_PACKED
+#pragma unroll
+      for (int k = 0; k < 4; k++) { // the squares of the fp32 sum, yb rounded in pairs (kept packed)
+        ss += y[2 * k] * y[2 * k];
+        ss += y[2 * k + 1] * y[2 * k + 1];
+        ybw[k] = hc_f2_to_bf16x2(y[2 * k], y[2 * k + 1]);
+      }
 #elif SASS5_BF16_PACKROUND
 #pragma unroll
       for (int k = 0; k < 4; k++) { // the squares of the fp32 sum, yb rounded in pairs
@@ -1264,6 +1274,14 @@ __device__ HC_TASK_INLINE void
 #ifdef I1_BF16
         float const ybk = __bfloat162float(
             reinterpret_cast<__nv_bfloat16 const *>(&ybp)[k]);
+#if SASS5_BF16_BITMOVE
+        ob[k] = __float2bfloat16(ybk * rn * s5_bf16_at(gm, k));
+#else
+        ob[k] = __float2bfloat16(ybk * rn * __bfloat162float(gb[k]));
+#endif
+#elif SASS7_KEEP_PACKED
+        float2 const ybv = hc_bf16x2_to_f2(ybw[k >> 1]);
+        float const ybk = (k & 1) ? ybv.y : ybv.x;
 #if SASS5_BF16_BITMOVE
         ob[k] = __float2bfloat16(ybk * rn * s5_bf16_at(gm, k));
 #else

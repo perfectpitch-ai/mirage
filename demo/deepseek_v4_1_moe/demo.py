@@ -62,7 +62,7 @@ import torch
 from mirage.core import bfloat16, float32, int64, uint8
 from mirage.mpk import compiler
 from mirage.mpk.static_harness import Harness
-from mirage.mpk.static_megakernel import StaticMegakernel, _flag_int, _w2_pair_box2_enabled
+from mirage.mpk.static_megakernel import StaticMegakernel, _flag_int, _w2_pair_box2_enabled, _w13_mt4_tma1_enabled
 
 try:
     from .weights import (checkpoint_reader, download_layer, layer_tensors, model_config, routed_tensors, unpack_pieces,
@@ -97,10 +97,11 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     bind, mhc (fusing an attention and this MoE into one kernel, FINDINGS 12.49): bind(k, w[k]) -> a DTensor (the tensor is
     a graph tensor, e.g. this layer's x produced by that attention's post; None falls back to attach_input), and mhc=False
     leaves the residual's post to the caller (the fused graph has one mHC post per layer, not one per sublayer)."""
-    if _w2_pair_box2_enabled():
+    if _w2_pair_box2_enabled() or _w13_mt4_tma1_enabled():
         # (SWIGLU_W2_PAIR_BOX2, default ON since ar.717 combo; explicit -D...=0 or
         # DSV41_SWIGLU_W2_PAIR_BOX2=0 disables) the two extra W2 tile-pair maps (node map slots 15, 16) push
-        # moe39's graph from 31 to 33 map slots, past config.cuh's default 32.
+        # moe39's graph from 31 to 33 map slots, past config.cuh's default 32; the optional w13mt4 map
+        # (SWIGLU_W13_MT4_TMA1) adds one more.
         mpk.max_maps = max(getattr(mpk, "max_maps", 32), 36)
     t = {}
     def a(k):   # one tensor per name: writers and readers
@@ -628,6 +629,11 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
     if (_w2_pair_box2_enabled()
             and not any(f.startswith("-DSWIGLU_W2_PAIR_BOX2=") for f in _compile_flags)):
         _compile_flags.append("-DSWIGLU_W2_PAIR_BOX2=1")
+    # (SWIGLU_W13_MT4_TMA1, default OFF): include -DSWIGLU_W13_MT4_TMA1=1 when enabled
+    # unless the CLI flags already name it (e.g. =0).
+    if (_w13_mt4_tma1_enabled()
+            and not any(f.startswith("-DSWIGLU_W13_MT4_TMA1=") for f in _compile_flags)):
+        _compile_flags.append("-DSWIGLU_W13_MT4_TMA1=1")
     try:
         sk = mpk.compile_static(paths, gpu_tensors=[{**wg, **bg} for wg, bg in zip(ws, bufs)], out_dir=os.path.join(out, "build"),
                                 extra_flags=_compile_flags, profile=profile, device=device,

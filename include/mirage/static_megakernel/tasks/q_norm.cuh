@@ -40,6 +40,9 @@ __device__ __forceinline__ bool
   __shared__ float red_q[8]; // the warps' sums of squares
   float x[8];
   uint4 gb;
+#if SASS7_KEEP_PACKED
+  uint32_t xpw[4];
+#endif
 #ifdef I1_BF16
   uint4 xp = {};
 #endif
@@ -71,7 +74,19 @@ __device__ __forceinline__ bool
       ss = __fadd_rn(ss, __fmul_rn(xk, xk)); // no fma: the squares rounded
     }
 #else
-#if SASS5_BF16_PACKROUND
+#if SASS7_KEEP_PACKED
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+      // the GEMM's bf16 output, rounded in pairs and kept packed across the
+      // barrier (4 words instead of 8 widened floats); same values, same
+      // square addition order
+      uint32_t const pw = hc_f2_to_bf16x2(x[2 * k], x[2 * k + 1]);
+      xpw[k] = pw;
+      float2 const xr = hc_bf16x2_to_f2(pw);
+      ss = __fadd_rn(ss, __fmul_rn(xr.x, xr.x)); // no fma: the squares rounded
+      ss = __fadd_rn(ss, __fmul_rn(xr.y, xr.y));
+    }
+#elif SASS5_BF16_PACKROUND
 #pragma unroll
     for (int k = 0; k < 4; k++) {
       float r0, r1;
@@ -127,7 +142,14 @@ __device__ __forceinline__ bool
       y[2 * k + 1] =
           __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fmul_rn(xk.y, r), gm.y)));
 #else
-#if SASS5_BF16_PACKROUND
+#if SASS7_KEEP_PACKED
+      float2 const xr = hc_bf16x2_to_f2(xpw[k]);
+      float const v0 = __fmul_rn(__fmul_rn(xr.x, r), gm.x);
+      float const v1 = __fmul_rn(__fmul_rn(xr.y, r), gm.y);
+      float2 const yr = hc_bf16x2_to_f2(hc_f2_to_bf16x2(v0, v1));
+      y[2 * k] = yr.x;
+      y[2 * k + 1] = yr.y;
+#elif SASS5_BF16_PACKROUND
       float const v0 = __fmul_rn(__fmul_rn(x[2 * k], r), gm.x);
       float const v1 = __fmul_rn(__fmul_rn(x[2 * k + 1], r), gm.y);
       s5_bf16r2(v0, v1, y[2 * k], y[2 * k + 1]);

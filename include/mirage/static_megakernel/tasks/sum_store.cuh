@@ -109,6 +109,27 @@ __device__ __forceinline__ void sum_store_task(G const &g,
       }
 #endif
       float4 v[P];
+#if SASS7_LAYER_POLL_UMAX && !defined(MOE_ROWS_POLL)
+      uint32_t pend = (1u << P) - 1u;
+      do {
+#pragma unroll
+        for (int p = 0; p < P; p++) {
+          if (pend & (1u << p)) {
+            v[p] = ldf4_poll(part + ((size_t)p * T + t) * N + c);
+          }
+        }
+#pragma unroll
+        for (int p = 0; p < P; p++) {
+          if (pend & (1u << p)) {
+            bool const ready = validf4(v[p]);
+            if (ready) pend ^= (1u << p);
+          }
+        }
+        if (pend && real) {
+          poll_pause(STATIC_POLL_NS);
+        }
+      } while (pend && real);
+#else
       bool ok[P];
 #pragma unroll
       for (int p = 0; p < P; p++) {
@@ -160,6 +181,7 @@ __device__ __forceinline__ void sum_store_task(G const &g,
           poll_pause(STATIC_POLL_NS);
         }
       } while (!all && real);
+#endif
 #ifdef WS_ON
       WS_AT(16 + (threadIdx.x >> 5), real && (threadIdx.x & 31) == 0) // wait-split: this warp's inputs landed (its latest column group)
 #endif
@@ -303,6 +325,27 @@ __device__ __forceinline__ void sum_store_task(G const &g,
       unsigned char const *row =
           g.rv + XOFF + rg_set() + ((size_t)t * N + (c & ~7)) * 2;
       uint4 u[GPUS];
+#if SASS7_LAYER_POLL_UMAX
+      uint32_t pend = (1u << GPUS) - 1u;
+      while (pend) {
+#pragma unroll
+        for (int r = 0; r < GPUS; r++) {
+          if (pend & (1u << r)) {
+            u[r] = ld16_poll(row + (size_t)r * XR);
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < GPUS; r++) {
+          if (pend & (1u << r)) {
+            bool const ready = valid16(u[r]);
+            if (ready) pend ^= (1u << r);
+          }
+        }
+        if (pend) {
+          poll_pause(STATIC_POLL_NS);
+        }
+      }
+#else
       bool ok[GPUS] = {};
       bool all;
       do {
@@ -324,6 +367,7 @@ __device__ __forceinline__ void sum_store_task(G const &g,
           poll_pause(STATIC_POLL_NS);
         }
       } while (!all);
+#endif
       float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
       for (int r = 0; r < GPUS; r++) {

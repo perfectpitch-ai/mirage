@@ -59,6 +59,23 @@ def _w2_box2_on() -> bool:
     return True
 
 
+def _w13_mt4_tma1_on() -> bool:
+    """(SWIGLU_W13_MT4_TMA1, default OFF) mirrors static_megakernel._w13_mt4_tma1_enabled:
+    an explicit -DSWIGLU_W13_MT4_TMA1=<0|1> in DSV41_STATIC_FLAGS / DSV41_MOE_STATIC_FLAGS
+    wins (MOE last), else env DSV41_SWIGLU_W13_MT4_TMA1=1 (alias DSV41_MOE_W13_MT4_TMA1=1)
+    enables. StaticMoE's build flags add -DSWIGLU_W13_MT4_TMA1=1 so the C++ macro
+    (default 0) agrees with the builder's w13mt4 map."""
+    explicit = None
+    for _env in ("DSV41_STATIC_FLAGS", "DSV41_MOE_STATIC_FLAGS"):
+        for _tok in os.environ.get(_env, "").split():
+            if _tok.startswith("-DSWIGLU_W13_MT4_TMA1="):
+                explicit = int(_tok.split("=", 1)[1]) != 0
+    if explicit is not None:
+        return explicit
+    return any(os.environ.get(_en, "1") not in ("", "0")
+               for _en in ("DSV41_SWIGLU_W13_MT4_TMA1", "DSV41_MOE_W13_MT4_TMA1"))
+
+
 def _load_copy(path: str, name: str, tokens: int):
     """(11-21) the module at path as sys.modules[name], executed with STATIC_TOKENS = tokens: the demos' and this module's T is
     a module constant, so a process with layers of several T (DSV41_STATIC_T) has one copy of each per T > 8"""
@@ -937,6 +954,28 @@ class StaticAttn(MhcMixin):
             if os.environ.get(_env, "1") not in ("", "0") and not any(
                     f.split("=", 1)[0] == f"-D{_def}" for f in flags):
                 flags.append(f"-D{_def}=1")
+        # (C19 sass7 ar727; default OFF, env DSV41_SASS7_* =1 enables, explicit -D wins;
+        #  each is bit-exact, see agent_reports/sass_audit/17_sass7_ar727.md):
+        #   KEEP_PACKED:     rms_norm_parts8 (q_norm/kv_post) and hc_post norm: keep bf16-rounded
+        #                    values packed (4 words) across the barrier instead of 8 floats
+        #   TR_POLL_UMAX:    topk_route logits poll: one unsigned max-tree validity (no bool/branch chain)
+        #   LAYER_POLL_UMAX: allreduce_send slot poll + sum_store part/GPU polls: pending bitmask +
+        #                    max-tree validity (no bool[] predicate/byte packing)
+        #   IT_SELECT_BAR:   indexer_topk it_select: drop the redundant __syncthreads after the
+        #                    hist[256]/hist[257] reads (next iteration's clear barrier orders them)
+        #   IT_SEL_PRED:     indexer_topk radix pass 1: predicated red.shared.add (no dummy-bin SEL)
+        #   IT_MASK_OR:      indexer_topk count pass: predicated-OR bitset + popc tie mask
+        for _env, _def in (
+            ("DSV41_SASS7_KEEP_PACKED", "SASS7_KEEP_PACKED"),
+            ("DSV41_SASS7_TR_POLL_UMAX", "SASS7_TR_POLL_UMAX"),
+            ("DSV41_SASS7_LAYER_POLL_UMAX", "SASS7_LAYER_POLL_UMAX"),
+            ("DSV41_SASS7_IT_SELECT_BAR", "SASS7_IT_SELECT_BAR"),
+            ("DSV41_SASS7_IT_SEL_PRED", "SASS7_IT_SEL_PRED"),
+            ("DSV41_SASS7_IT_MASK_OR", "SASS7_IT_MASK_OR"),
+        ):
+            if os.environ.get(_env, "1" if _def in ("SASS7_TR_POLL_UMAX", "SASS7_LAYER_POLL_UMAX") else "0") not in ("", "0") and not any(
+                    f.split("=", 1)[0] == f"-D{_def}" for f in flags):
+                flags.append(f"-D{_def}=1")
         # (C16 ar726; default OFF, env =1 enables, an explicit -D<name>=... already in the
         # flags wins incl. =0 and bare -D, never duplicated; independent of the SASS6 flags above):
         #   SPARSE_GROUP_RELEASE: the 60-task T=6 TP8 fp8 split sparse_attn's completion
@@ -1313,6 +1352,11 @@ class StaticMoE(MhcMixin):
         # the flags is already present and not duplicated.
         if _w2_box2_on() and not any(f.startswith("-DSWIGLU_W2_PAIR_BOX2=") for f in flags):
             flags.append("-DSWIGLU_W2_PAIR_BOX2=1")
+        # (SWIGLU_W13_MT4_TMA1, default OFF): MoE builds include -DSWIGLU_W13_MT4_TMA1=1
+        # unless disabled (explicit -D...=0 in the flags) or env unset; matches the
+        # builder's w13mt4 map append in static_megakernel.swiglu_moe_experts_layer.
+        if _w13_mt4_tma1_on() and not any(f.startswith("-DSWIGLU_W13_MT4_TMA1=") for f in flags):
+            flags.append("-DSWIGLU_W13_MT4_TMA1=1")
         # (native_expert_tail) DSV41_STATIC_EXPERT_TWO_RANGE=1: the expert node's W2 entries cut evenly over every CTA
         # (tasks/swiglu_moe_experts.cuh SWIGLU_EXPERT_TWO_RANGE, default off). This build only: the MoE kernels read
         # the header, the attention builds do not get the flag.
@@ -1419,6 +1463,28 @@ class StaticMoE(MhcMixin):
             ("DSV41_SASS6_PACKROUND_EXT", "SASS6_PACKROUND_EXT"),
         ):
             if os.environ.get(_env, "1") not in ("", "0") and not any(
+                    f.split("=", 1)[0] == f"-D{_def}" for f in flags):
+                flags.append(f"-D{_def}=1")
+        # (C19 sass7 ar727; default OFF, env DSV41_SASS7_* =1 enables, explicit -D wins;
+        #  each is bit-exact, see agent_reports/sass_audit/17_sass7_ar727.md):
+        #   KEEP_PACKED:     rms_norm_parts8 (q_norm/kv_post) and hc_post norm: keep bf16-rounded
+        #                    values packed (4 words) across the barrier instead of 8 floats
+        #   TR_POLL_UMAX:    topk_route logits poll: one unsigned max-tree validity (no bool/branch chain)
+        #   LAYER_POLL_UMAX: allreduce_send slot poll + sum_store part/GPU polls: pending bitmask +
+        #                    max-tree validity (no bool[] predicate/byte packing)
+        #   IT_SELECT_BAR:   indexer_topk it_select: drop the redundant __syncthreads after the
+        #                    hist[256]/hist[257] reads (next iteration's clear barrier orders them)
+        #   IT_SEL_PRED:     indexer_topk radix pass 1: predicated red.shared.add (no dummy-bin SEL)
+        #   IT_MASK_OR:      indexer_topk count pass: predicated-OR bitset + popc tie mask
+        for _env, _def in (
+            ("DSV41_SASS7_KEEP_PACKED", "SASS7_KEEP_PACKED"),
+            ("DSV41_SASS7_TR_POLL_UMAX", "SASS7_TR_POLL_UMAX"),
+            ("DSV41_SASS7_LAYER_POLL_UMAX", "SASS7_LAYER_POLL_UMAX"),
+            ("DSV41_SASS7_IT_SELECT_BAR", "SASS7_IT_SELECT_BAR"),
+            ("DSV41_SASS7_IT_SEL_PRED", "SASS7_IT_SEL_PRED"),
+            ("DSV41_SASS7_IT_MASK_OR", "SASS7_IT_MASK_OR"),
+        ):
+            if os.environ.get(_env, "1" if _def in ("SASS7_TR_POLL_UMAX", "SASS7_LAYER_POLL_UMAX") else "0") not in ("", "0") and not any(
                     f.split("=", 1)[0] == f"-D{_def}" for f in flags):
                 flags.append(f"-D{_def}=1")
         # (C01 ar724 SASS3; default OFF, env DSV41_SASS3_* =1 enables, explicit -D wins):

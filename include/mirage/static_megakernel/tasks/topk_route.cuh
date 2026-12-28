@@ -305,6 +305,25 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
 #pragma unroll
         for (int p_ = 0; p_ < NSPLIT; p_++) lp[p_] = 0.f;
         if (real) {
+#if SASS7_TR_POLL_UMAX
+          uint32_t mx;
+          do {
+#pragma unroll
+            for (int p_ = 0; p_ < NSPLIT; p_++) {
+              float v;
+              float const *const src = lpart + ((size_t)p_ * T + t) * N + e;
+              asm volatile("ld.relaxed.gpu.global.f32 %0, [%1];"
+                           : "=f"(v)
+                           : "l"(src));
+              lp[p_] = v;
+            }
+            mx = 0u;
+#pragma unroll
+            for (int p_ = 0; p_ < NSPLIT; p_++) {
+              mx = max(mx, __float_as_uint(lp[p_]));
+            }
+          } while (mx == 0xFFFFFFFFu);
+#else
           bool all;
           do {
 #pragma unroll
@@ -322,6 +341,7 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
               all = all && (__float_as_uint(lp[p_]) != 0xFFFFFFFFu);
             }
           } while (!all);
+#endif
         }
 #pragma unroll
         for (int p_ = 0; p_ < NSPLIT; p_++) acc += lp[p_];
@@ -362,6 +382,26 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
       float2 const b2 = *reinterpret_cast<float2 const *>(bias + threadIdx.x * 2);
 #endif
       if (real) {
+#if SASS7_TR_POLL_UMAX
+        uint32_t mx;
+        do {
+          float2 v[NSPLIT];
+#pragma unroll
+          for (int p_ = 0; p_ < NSPLIT; p_++) {
+            v[p_] = tr_ldf2_relaxed(lpart + ((size_t)p_ * T + t) * N + threadIdx.x * 2);
+          }
+          mx = 0u;
+#pragma unroll
+          for (int p_ = 0; p_ < NSPLIT; p_++) {
+            mx = max(mx, max(__float_as_uint(v[p_].x), __float_as_uint(v[p_].y)));
+          }
+#pragma unroll
+          for (int p_ = 0; p_ < NSPLIT; p_++) {
+            lp[0][p_] = v[p_].x;
+            lp[1][p_] = v[p_].y;
+          }
+        } while (mx == 0xFFFFFFFFu);
+#else
         bool all;
         do {
           float2 v[NSPLIT];
@@ -380,6 +420,7 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
             lp[1][p_] = v[p_].y;
           }
         } while (!all);
+#endif
       }
 #pragma unroll
       for (int k = 0; k < 2; k++)
@@ -429,6 +470,22 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
             0.f, 0.f, 0.f, 0.f); // dry pass: scores from the bias only
       }
       if (real) { // re-load all parts until every one has landed (0xFF prefill)
+#if SASS7_TR_POLL_UMAX
+        uint32_t mx;
+        do {
+#pragma unroll
+          for (int p_ = 0; p_ < NSPLIT; p_++) {
+            lp[p_] = ldf4_relaxed(lpart + ((size_t)p_ * T + t) * N +
+                                  threadIdx.x * 4);
+          }
+          mx = 0u;
+#pragma unroll
+          for (int p_ = 0; p_ < NSPLIT; p_++) {
+            mx = max(mx, max(max(__float_as_uint(lp[p_].x), __float_as_uint(lp[p_].y)),
+                             max(__float_as_uint(lp[p_].z), __float_as_uint(lp[p_].w))));
+          }
+        } while (mx == 0xFFFFFFFFu);
+#else
         bool all;
         do {
 #pragma unroll
@@ -442,6 +499,7 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
             all = all && validf4(lp[p_]);
           }
         } while (!all);
+#endif
       }
 #pragma unroll
       for (int p_ = 0; p_ < NSPLIT; p_++) {

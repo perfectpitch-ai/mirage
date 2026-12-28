@@ -20,6 +20,12 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+// (SWIGLU_W13_MT4_TMA1, default OFF) w13 mt4 single-box TMA view; the MoE
+// builders add -DSWIGLU_W13_MT4_TMA1=1 when DSV41_SWIGLU_W13_MT4_TMA1=1.
+#ifndef SWIGLU_W13_MT4_TMA1
+#define SWIGLU_W13_MT4_TMA1 0
+#endif
+
 namespace static_mk {
 
 // (13.ar.50) measurement only: the bf16 tile GEMM's weight L2 policy. 0 (default) EVICT_FIRST, 1 EVICT_LAST,
@@ -1022,6 +1028,10 @@ struct TileJob {
   int natoms;        // kind 1: weight pieces of the job
   CUtensorMap const *wmap2;  // kind 1: the weight, two pieces per box
   CUtensorMap const *sfmap2; // kind 1: the scales, two chunks per box
+#if SWIGLU_W13_MT4_TMA1
+  int tail4; // (SWIGLU_W13_MT4_TMA1) wmap2 is the mt4 single-box view over
+             // 4096-B halves: weight coord = 2*tile0 + 4*s (else 0)
+#endif
 };
 
 // loader: arm stages [s0, min(nst, s1)) of the job. par >= 0: two loaders split
@@ -1087,7 +1097,12 @@ __device__ __forceinline__ void load_job(TileJob const &j,
         mbar_expect(full, na * (PIECE_BYTES + (WSF ? SF_CHUNK : 0) + TW * 128));
         uint32_t const sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK;
         if (na == 2) {
+#if SWIGLU_W13_MT4_TMA1
+          int const wtile = j.tail4 ? (j.tile0 << 1) + 4 * s : j.tile0 + 2 * s;
+          tma3(j.wmap2, full, dst, 0, 0, wtile, EVICT_FIRST);
+#else
           tma3(j.wmap2, full, dst, 0, 0, j.tile0 + 2 * s, EVICT_FIRST);
+#endif
           if constexpr (WSF) {
             tma3(j.sfmap2, full, sf_dst, 0, 0, j.chunk0 + 2 * s, EVICT_FIRST);
           }
@@ -1152,7 +1167,12 @@ __device__ __forceinline__ void
       mbar_expect(full, na * (PIECE_BYTES + (WSF ? SF_CHUNK : 0) + TW * 128));
       uint32_t const sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK;
       if (na == 2) {
+#if SWIGLU_W13_MT4_TMA1
+        int const wtile = j.tail4 ? (j.tile0 << 1) + 4 * s : j.tile0 + 2 * s;
+        tma3(j.wmap2, full, dst, 0, 0, wtile, EVICT_FIRST);
+#else
         tma3(j.wmap2, full, dst, 0, 0, j.tile0 + 2 * s, EVICT_FIRST);
+#endif
         if constexpr (WSF) {
           tma3(j.sfmap2, full, sf_dst, 0, 0, j.chunk0 + 2 * s, EVICT_FIRST);
         }

@@ -632,7 +632,7 @@ __device__ __forceinline__ void it_hist_add_low_pair(uint32_t w, uint32_t pfx8,
   asm volatile("red.shared.add.u32 [%0], 1;" ::"r"(d0) : "memory");
   asm volatile("red.shared.add.u32 [%0], 1;" ::"r"(d1) : "memory");
 }
-#if DSV41_IT_SEL_SLIM >= 2
+#if (DSV41_IT_SEL_SLIM >= 2) || SASS7_IT_SEL_PRED
 // optional arm (not enabled by =1): the non-matching increment is predicated
 // instead of redirected to the dummy bin (one less select per key); validate
 // that ptxas keeps ATOMS.POPC.INC.32 under the predicate before adopting.
@@ -705,7 +705,7 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
 #pragma unroll 1
         for (int wi = tid; wi < nw; wi += 256) {
           uint4 const v = src[wi];
-#if DSV41_IT_SEL_SLIM >= 2
+#if (DSV41_IT_SEL_SLIM >= 2) || SASS7_IT_SEL_PRED
           it_hist_add_low_pair_pred(v.x, pfx8, pfx24, hbase);
           it_hist_add_low_pair_pred(v.y, pfx8, pfx24, hbase);
           it_hist_add_low_pair_pred(v.z, pfx8, pfx24, hbase);
@@ -795,7 +795,9 @@ __device__ __forceinline__ void it_select(uint16_t const *keys,
     __syncthreads();
     uint32_t const bin = hist[256];
     int const a = hist[257];
+#if !SASS7_IT_SELECT_BAR
     __syncthreads();
+#endif
     gt += a;
     need -= a;
     prefix = pass == 0 ? bin : (prefix << 8) | bin;
@@ -944,12 +946,26 @@ __device__ __forceinline__ void it_compact(uint16_t const *keys,
       if (i0 + 8 <= hi) {
         uint4 const v = reinterpret_cast<uint4 const *>(keys)[i0 >> 3];
         uint32_t const wv[4] = {v.x, v.y, v.z, v.w};
+#if SASS7_IT_MASK_OR
+        uint32_t eqb = 0;
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+          uint32_t const key = (wv[k >> 1] >> (16 * (k & 1))) & 0xFFFFu;
+          uint32_t const bm = 1u << ((q << 3) + k);
+          asm("{ .reg .pred pg, pe; setp.ge.u32 pg, %2, %3; setp.eq.u32 pe, %2, %3;"
+              " @pg or.b32 %0, %0, %4; @pe or.b32 %1, %1, %4; }"
+              : "+r"(bits), "+r"(eqb)
+              : "r"(key), "r"(tk), "r"(bm));
+        }
+        neq += __popc(eqb);
+#else
 #pragma unroll
         for (int k = 0; k < 8; k++) {
           uint32_t const key = (wv[k >> 1] >> (16 * (k & 1))) & 0xFFFFu;
           if (key >= tk) bits |= 1u << ((q << 3) + k);
           if (key == tk) neq++;
         }
+#endif
       } else if (i0 < hi) { // partial last chunk (only the last active thread)
         for (int k = 0; i0 + k < hi; k++) {
           uint32_t const key = keys[i0 + k];
