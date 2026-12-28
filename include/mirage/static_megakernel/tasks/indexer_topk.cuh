@@ -976,6 +976,19 @@ __device__ __forceinline__ void it_compact(uint16_t const *keys,
       int const b = __ffs(bits) - 1;
       bits &= bits - 1;
       int const i = base + b;
+#if SASS5_TOPK_EMIT_MERGE
+      // one emit site (one shared-store address computation): gt keys always
+      // emit, tie keys emit while es < eq; es advances only on ties, after the
+      // emit decision read the old es (same positions, same order)
+      bool const gt = keys[i] > tk; // only >= tk is set: the other is the tie
+      bool const take = gt || es < eq;
+      if (!gt) {
+        es++;
+      }
+      if (take) {
+        emit(i, o++);
+      }
+#else
       if (keys[i] > tk) { // only >= tk is set: the other case is the tie
         emit(i, o++);
       } else {
@@ -984,6 +997,7 @@ __device__ __forceinline__ void it_compact(uint16_t const *keys,
         }
         es++;
       }
+#endif
     }
   }
 #else

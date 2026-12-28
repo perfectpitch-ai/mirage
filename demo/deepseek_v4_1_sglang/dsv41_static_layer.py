@@ -892,6 +892,28 @@ class StaticAttn(MhcMixin):
             if os.environ.get(_env, "1") not in ("", "0") and not any(
                     f.split("=", 1)[0] == f"-D{_flag}" for f in flags):
                 flags.append(f"-D{_flag}=1")
+
+        # (C11 sass5 ar725; default OFF, env DSV41_SASS5_* =1 enables, explicit -D wins;
+        #  each is bit-exact, see agent_reports/sass_audit/13_sass5_ar725.md):
+        #   BF16_BITMOVE:       bf16->f32 widening by bit moves instead of __bfloat1622float2
+        #                       / __bfloat162float (removes the PRMT+IMAD high-half sequence)
+        #   BF16_PACKROUND:     pairs of bf16 roundings via one cvt.rn.bf16x2.f32 + bit moves
+        #   SA_STAGE_NODIV:     sparse_attn sa_stage_rows row=c/18 via exact magic multiply asm
+        #                       (stops ptxas hoisting 9 divisions + stack spills to every task)
+        #   SA_EARLY_GUARD:     incremental e/SA_EJ, e%SA_EJ in the window-early guard loop
+        #   POLL_BRANCHLESS:    pending-mask poll + max-tree validity in add_parts8/indexer_q
+        #   TOPK_EMIT_MERGE:    it_compact IT_MASK_REG emit: one emit site for gt/tie keys
+        for _env, _def in (
+            ("DSV41_SASS5_BF16_BITMOVE", "SASS5_BF16_BITMOVE"),
+            ("DSV41_SASS5_BF16_PACKROUND", "SASS5_BF16_PACKROUND"),
+            ("DSV41_SASS5_SA_STAGE_NODIV", "SASS5_SA_STAGE_NODIV"),
+            ("DSV41_SASS5_SA_EARLY_GUARD", "SASS5_SA_EARLY_GUARD"),
+            ("DSV41_SASS5_POLL_BRANCHLESS", "SASS5_POLL_BRANCHLESS"),
+            ("DSV41_SASS5_TOPK_EMIT_MERGE", "SASS5_TOPK_EMIT_MERGE"),
+        ):
+            if os.environ.get(_env, "1" if _def in ("SASS5_BF16_PACKROUND", "SASS5_TOPK_EMIT_MERGE") else "0") not in ("", "0") and not any(
+                    f.split("=", 1)[0] == f"-D{_def}" for f in flags):
+                flags.append(f"-D{_def}=1")
         # the node buffers are torch tensors the kernel writes to: they must stay referenced as long as the layer runs
         rk = dict(num_gpus=tp, rank=rank, exchange_pool=exchange_pool) if exchange_pool is not None else {}
         # C16 (11-18; default off): DSV41_SA_DRY_IDX=1 turns sparse_attn's dry pass on for the index layers (full_r2,
@@ -1331,6 +1353,28 @@ class StaticMoE(MhcMixin):
         if os.environ.get("DSV41_SASS_FP8_EPI_PREFETCH_SKIP", "1") not in ("", "0") and not any(
                 f.split("=", 1)[0] == "-DFP8_EPI_PREFETCH_SKIP" for f in flags):
             flags.append("-DFP8_EPI_PREFETCH_SKIP=1")
+
+        # (C11 sass5 ar725; default OFF, env DSV41_SASS5_* =1 enables, explicit -D wins;
+        #  each is bit-exact, see agent_reports/sass_audit/13_sass5_ar725.md):
+        #   BF16_BITMOVE:       bf16->f32 widening by bit moves instead of __bfloat1622float2
+        #                       / __bfloat162float (removes the PRMT+IMAD high-half sequence)
+        #   BF16_PACKROUND:     pairs of bf16 roundings via one cvt.rn.bf16x2.f32 + bit moves
+        #   SA_STAGE_NODIV:     sparse_attn sa_stage_rows row=c/18 via exact magic multiply asm
+        #                       (stops ptxas hoisting 9 divisions + stack spills to every task)
+        #   SA_EARLY_GUARD:     incremental e/SA_EJ, e%SA_EJ in the window-early guard loop
+        #   POLL_BRANCHLESS:    pending-mask poll + max-tree validity in add_parts8/indexer_q
+        #   TOPK_EMIT_MERGE:    it_compact IT_MASK_REG emit: one emit site for gt/tie keys
+        for _env, _def in (
+            ("DSV41_SASS5_BF16_BITMOVE", "SASS5_BF16_BITMOVE"),
+            ("DSV41_SASS5_BF16_PACKROUND", "SASS5_BF16_PACKROUND"),
+            ("DSV41_SASS5_SA_STAGE_NODIV", "SASS5_SA_STAGE_NODIV"),
+            ("DSV41_SASS5_SA_EARLY_GUARD", "SASS5_SA_EARLY_GUARD"),
+            ("DSV41_SASS5_POLL_BRANCHLESS", "SASS5_POLL_BRANCHLESS"),
+            ("DSV41_SASS5_TOPK_EMIT_MERGE", "SASS5_TOPK_EMIT_MERGE"),
+        ):
+            if os.environ.get(_env, "1" if _def in ("SASS5_BF16_PACKROUND", "SASS5_TOPK_EMIT_MERGE") else "0") not in ("", "0") and not any(
+                    f.split("=", 1)[0] == f"-D{_def}" for f in flags):
+                flags.append(f"-D{_def}=1")
         # (C01 ar724 SASS3; default OFF, env DSV41_SASS3_* =1 enables, explicit -D wins):
         #   FRONT_CP_SF_DESC:     swiglu front cp_sf loop: one mkdesc_sf descriptor, +32 low
         #                         gdesc per 512-B chunk (same TMEM cols/order; removes address

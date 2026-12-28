@@ -118,11 +118,20 @@ __device__ __forceinline__ void index_k_post_task(float const *part,
       // RMSNorm as rms_norm_parts8 (q_norm.cuh): the squares rounded, added in
       // a fixed order (the lane's 4 in order, the warp by a butterfly)
       float ss = 0.f;
+#if SASS5_BF16_PACKROUND
+#pragma unroll
+      for (int k = 0; k < 2; k++) {
+        s5_bf16r2(x[2 * k], x[2 * k + 1], x[2 * k], x[2 * k + 1]); // wk's output
+        ss = __fadd_rn(ss, __fmul_rn(x[2 * k], x[2 * k]));
+        ss = __fadd_rn(ss, __fmul_rn(x[2 * k + 1], x[2 * k + 1]));
+      }
+#else
 #pragma unroll
       for (int k = 0; k < 4; k++) {
         x[k] = bf16r(x[k]); // wk's output
         ss = __fadd_rn(ss, __fmul_rn(x[k], x[k]));
       }
+#endif
       for (int d = 16; d > 0; d >>= 1) {
         ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, d));
       }
@@ -139,17 +148,34 @@ __device__ __forceinline__ void index_k_post_task(float const *part,
       __nv_bfloat162 const *g2 = reinterpret_cast<__nv_bfloat162 const *>(&gb);
 #pragma unroll
       for (int k = 0; k < 2; k++) {
+#if SASS5_BF16_BITMOVE
+        float2 const gm = hc_bf16x2_to_f2(
+            *reinterpret_cast<uint32_t const *>(&g2[k]));
+#else
         float2 const gm = __bfloat1622float2(g2[k]);
+#endif
+#if SASS5_BF16_PACKROUND
+        float const v0 = __fmul_rn(__fmul_rn(x[2 * k], r), gm.x);
+        float const v1 = __fmul_rn(__fmul_rn(x[2 * k + 1], r), gm.y);
+        s5_bf16r2(v0, v1, x[2 * k], x[2 * k + 1]);
+#else
         x[2 * k] = bf16r(__fmul_rn(__fmul_rn(x[2 * k], r), gm.x));
         x[2 * k + 1] = bf16r(__fmul_rn(__fmul_rn(x[2 * k + 1], r), gm.y));
+#endif
       }
       if (rope) {
 #pragma unroll
         for (int k = 0; k < 2; k++) {
           float const a = x[2 * k], b = x[2 * k + 1];
           float const cr = k ? fq.z : fq.x, ci = k ? fq.w : fq.y;
+#if SASS5_BF16_PACKROUND
+          float const v0 = __fmaf_rn(a, cr, -__fmul_rn(b, ci));
+          float const v1 = __fmaf_rn(b, cr, __fmul_rn(a, ci));
+          s5_bf16r2(v0, v1, x[2 * k], x[2 * k + 1]);
+#else
           x[2 * k] = bf16r(__fmaf_rn(a, cr, -__fmul_rn(b, ci)));
           x[2 * k + 1] = bf16r(__fmaf_rn(b, cr, __fmul_rn(a, ci)));
+#endif
         }
       }
       float amax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])),

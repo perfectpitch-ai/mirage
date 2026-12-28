@@ -176,6 +176,39 @@ __device__ __forceinline__ void add_parts8(
   static_assert(!ACT_PARTS_LD32 || K % 8 == 0,
                 "add_parts8: ACT_PARTS_LD32 polls 8-float (32-B aligned) row units");
   float4 v[P][2];
+#if SASS5_POLL_BRANCHLESS
+  static_assert(P >= 1 && P <= 31, "add_parts8: pending mask fits uint32");
+  uint32_t pend = (1u << P) - 1u;
+  bool all;
+  do {
+    all = true;
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      if (pend & (1u << p)) {
+        float const *src = part + ((size_t)p * T + t) * K + c;
+#if ACT_PARTS_LD32
+        add_parts_ld32(src, v[p][0], v[p][1]);
+#else
+        v[p][0] = ldf4_poll(src);
+        v[p][1] = ldf4_poll(src + 4);
+#endif
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      if (pend & (1u << p)) {
+        if (s5_validf8(v[p][0], v[p][1])) {
+          pend &= ~(1u << p);
+        } else {
+          all = false;
+        }
+      }
+    }
+    if (!all && !dry) {
+      poll_pause(STATIC_POLL_NS);
+    }
+  } while (!all && !dry);
+#else
   bool ok[P];
 #pragma unroll
   for (int p = 0; p < P; p++) {
@@ -207,6 +240,7 @@ __device__ __forceinline__ void add_parts8(
       poll_pause(STATIC_POLL_NS);
     }
   } while (!all && !dry);
+#endif
 #pragma unroll
   for (int h = 0; h < 2; h++) {
     x[4 * h] = v[0][h].x;
@@ -285,7 +319,12 @@ __device__ __forceinline__ void
       __nv_bfloat162 const *b = reinterpret_cast<__nv_bfloat162 const *>(&u[h]);
 #pragma unroll
       for (int k = 0; k < 4; k++) {
+#if SASS5_BF16_BITMOVE
+        float2 const f = hc_bf16x2_to_f2(
+            *reinterpret_cast<uint32_t const *>(&b[k]));
+#else
         float2 const f = __bfloat1622float2(b[k]);
+#endif
         v[8 * h + 2 * k] = f.x;
         v[8 * h + 2 * k + 1] = f.y;
       }
@@ -438,11 +477,23 @@ __device__ __forceinline__ void
         STAGE_STAMP_AT(1)
       }
       float amax = 0.f;
+#if SASS5_BF16_PACKROUND
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        float r0, r1;
+        s5_bf16r2(y[2 * k], y[2 * k + 1], r0, r1); // the GEMM's output
+        y[2 * k] = r0;
+        y[2 * k + 1] = r1;
+        amax = fmaxf(amax, fabsf(r0));
+        amax = fmaxf(amax, fabsf(r1));
+      }
+#else
 #pragma unroll
       for (int k = 0; k < 8; k++) {
         y[k] = __bfloat162float(__float2bfloat16_rn(y[k])); // the GEMM's output
         amax = fmaxf(amax, fabsf(y[k]));
       }
+#endif
       for (int d = 1; d < 4; d <<= 1) { // over the 4 threads of the group
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
       }

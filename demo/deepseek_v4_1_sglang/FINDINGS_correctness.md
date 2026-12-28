@@ -31002,3 +31002,25 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 - `SASS3_PROJ_QCOPY` (proj_fp8 q-chunk copy row-major loop): 1308.15 tok/s (+0.06, block 3.23705 ms +5.8 us, verify 2.83266 ms, p90 3.27170 ms +2.4 us) neutral/mixed.
 - `SASS3_KVW_GATE_WARP_ISSUE` alone: 1311.59 tok/s (+3.50, block 3.22735 ms, verify 2.82732 ms, p90 3.25519 ms); positive but subsumed by SASS3_DRAFT_WRITER_ELECT (which also enables FP8_PREFETCH_LATE=2/ROLL/EPI_SKIP), not separately enabled.
 - `SASS3_KVW_FP8_PREFETCH_ROLL` alone: 1309.12 tok/s (+1.03, block 3.23652 ms +5.3 us, verify 2.83079 ms, p90 3.26510 ms) mixed.
+
+### 13.ar.725 SASS5 wave: paired bf16 pack-round + indexer top-k emit merge (2 defaults ON), B-only 1318.97 tok/s; correctness 560/424/130
+
+**What was measured.** Combined default-ON patch `/home/saboxu/runs/patches/positive_sass5_combo_ar725.patch` (15 files, +574/-2) on ar724 base `71f9066`; 2 selected fifth-SASS-audit flags default ON (explicit env `0` / `-D...=0` disables), other 4 SASS5 flags remain default OFF:
+- **SASS5_BF16_PACKROUND**: paired bf16 rounding via one `cvt.rn.bf16x2.f32` (`F2FP.BF16.F32.PACK_AB`) + bit moves instead of two `F2F`+`IMAD` sequences; covers q_norm, kv_post, indexer_q, index_k_post, ckv_post, compressor, sparse_attn, engram_gate, hc_post, act_quant parts. Individual `sass5_bf16_packround_ar725`: 1318.17 tok/s (+6.76), block 3.21065 ms, verify 2.81605 ms, p90 3.24524 ms.
+- **SASS5_TOPK_EMIT_MERGE**: merges the two `it_compact` `IT_MASK_REG` emit branches to one store site (base remat 7-ins in both branches of indexer topk node 54). Individual `sass5_topk_emit_merge_ar725`: 1314.15 tok/s (+2.74), block 3.22011 ms, verify 2.82369 ms, p90 3.25498 ms.
+
+**Correctness.** Combined default-on queue timing gate `positive_sass5_combo_ar725` (run `e2e40_fmlalink_yvb8wdgv.8iYBjK`) rc=0: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650. Each selected flag individually passed correctness in its timing gate on `71f9066`; pair env combo `sass5_pair_combo_ar725` (run `e2e40_fmlalink_ywzqjrns.MvI1mr`) also passed 560/424/130 at 1319.58 tok/s. Strict80 countdown 3 -> 2 (not due; ar722 strict80 80/80 covers base).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar724 default (`71f9066`) | 1311.4078 | 3.228866 ms | 2.828155 ms | 3.263513 ms |
+| ar725 SASS5 combo | 1318.9669 | 3.207519 ms | 2.811764 ms | 3.241394 ms |
+
++7.56 tok/s (+0.58%), block -21.35 us, verify -16.39 us, p90 -22.12 us (sub-additive vs individual sum +9.50). Patch saved `/home/saboxu/runs/patches/positive_sass5_combo_ar725.patch`.
+
+**Negatives/neutral since 13.ar.724 (reverted/off):**
+- SASS4 isolated flags: `SASS4_SWIGLU_RING_STEP` 1308.90 (-2.51, verify +6.2 us mixed); `SASS4_PROJ_COMBINE_2D` 1309.56 (-1.85 mixed); `SASS4_PROJ_SCALE_PAIR` 1308.76 (-2.65 mixed); `SASS4_EPI_PREFETCH_WARP_ISSUE` 1311.66 (+0.25 neutral); `SASS4_HCCOEF_SKIP_SELF_BAR` 1311.79 (+0.38 neutral).
+- SASS5 other flags: `SASS5_BF16_BITMOVE` 1310.45 (-0.96, verify +6.7 us neg); `SASS5_SA_STAGE_NODIV` 1303.77 (-7.64, verify +13.0 us neg); `SASS5_SA_EARLY_GUARD` 1311.55 (+0.14 mixed); `SASS5_POLL_BRANCHLESS` 1307.26 (-4.15 neg).
+- `MKBF_PIPE3` Markov 3-buffer miss pipeline 1300.70 (-10.71, block +23.5 us, p90 +35.7 us) negative; `PROJ_SMALL_NT=64` 1310.71 (-0.70 neutral); `PROJ_SMALL_NT=32` 1298.63 (-12.77, p90 +38.9 us) negative; `EG_EPOST` 1310.83 (-0.58 neutral); `STATIC_SA_Q32` correctness failure (rc=1, run `e2e40_fmlalink_uwr3_g2c.5GpEaD`); `STATIC_POLL32EXT` 1311.49 (+0.08 neutral).
+- `FORK_SIDE_RESET_BEFORE_TAIL` 1311.19 (-0.22 neutral); `DEVPOST_FIXED` 1311.62 (+0.21 neutral/mixed; expected -8.5 us not realized); `POST_DISPATCH_HCNT` 1312.58 (+1.17, block -3.1 us, p90 -6.9 us small positive); `POST_COMBINE_SQUARE` 1311.70 (+0.29, block -4.6 us mixed); `SCORE_KSAFE` 1311.14 (-0.27 mixed); `DRAFT_MOE_FOLD_SEND_T5` 1311.55 (+0.14 mixed); `DRAFT_MOE_PAD_FEATURES_T5` 1309.50 (-1.92 neg); `micro4_ar725` (hcnt+combine_square+foldsend_t5+ksafe) 1310.73 (-0.68, block -1.8 us neutral/sub-additive); `POST_EARLY_PROJ` 1302.91 (-8.5, block +15.1 us, p90 +16.8 us negative).

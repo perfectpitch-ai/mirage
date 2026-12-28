@@ -851,10 +851,17 @@ __device__ HC_TASK_INLINE void
 #if defined(HCP_SYNCWARP) && defined(STATIC_TIMING_BUILD)
     __syncwarp(); // (the stamping thread is back with its warp)
 #endif
+#if SASS5_BF16_PACKROUND
+#pragma unroll
+    for (int k = 0; k < 4; k++) { // the 8 columns, rounded in pairs
+      s5_bf16r2(s[2 * k], s[2 * k + 1], s[2 * k], s[2 * k + 1]); // the all-reduced bf16
+    }
+#else
 #pragma unroll
     for (int k = 0; k < 8; k++) { // the 8 columns
       s[k] = __bfloat162float(__float2bfloat16(s[k])); // the all-reduced bf16
     }
+#endif
     if (v == HCP_V && !real) {
       HCP_MARK(20 + 2 * (pass + HCP_EXTRA_DRY))
     }
@@ -1003,15 +1010,26 @@ __device__ HC_TASK_INLINE void
       HCP_MARK(21 + 2 * (pass + HCP_EXTRA_DRY))
     }
     if constexpr (NORM) {
+#ifdef I1_BF16
 #pragma unroll
       for (int k = 0; k < 8; k++) { // the squares of the fp32 sum
         ss += y[k] * y[k];
-#ifdef I1_BF16
         reinterpret_cast<__nv_bfloat16 *>(&ybp)[k] = __float2bfloat16(y[k]);
-#else
-        yb[k] = __bfloat162float(__float2bfloat16(y[k]));
-#endif
       }
+#elif SASS5_BF16_PACKROUND
+#pragma unroll
+      for (int k = 0; k < 4; k++) { // the squares of the fp32 sum, yb rounded in pairs
+        ss += y[2 * k] * y[2 * k];
+        ss += y[2 * k + 1] * y[2 * k + 1];
+        s5_bf16r2(y[2 * k], y[2 * k + 1], yb[2 * k], yb[2 * k + 1]);
+      }
+#else
+#pragma unroll
+      for (int k = 0; k < 8; k++) { // the squares of the fp32 sum
+        ss += y[k] * y[k];
+        yb[k] = __bfloat162float(__float2bfloat16(y[k]));
+      }
+#endif
     }
   }
   if constexpr (NORM) {
@@ -1205,6 +1223,9 @@ __device__ HC_TASK_INLINE void
           gamma + c)); // (I1c: prefetched at the task's start)
 #endif
       __nv_bfloat16 const *gb = reinterpret_cast<__nv_bfloat16 const *>(&gm);
+#if SASS5_BF16_BITMOVE
+      (void)gb;
+#endif
       uint4 ou;
       __nv_bfloat16 *ob = reinterpret_cast<__nv_bfloat16 *>(&ou);
 #pragma unroll
@@ -1212,9 +1233,17 @@ __device__ HC_TASK_INLINE void
 #ifdef I1_BF16
         float const ybk = __bfloat162float(
             reinterpret_cast<__nv_bfloat16 const *>(&ybp)[k]);
+#if SASS5_BF16_BITMOVE
+        ob[k] = __float2bfloat16(ybk * rn * s5_bf16_at(gm, k));
+#else
         ob[k] = __float2bfloat16(ybk * rn * __bfloat162float(gb[k]));
+#endif
+#else
+#if SASS5_BF16_BITMOVE
+        ob[k] = __float2bfloat16(yb[k] * rn * s5_bf16_at(gm, k));
 #else
         ob[k] = __float2bfloat16(yb[k] * rn * __bfloat162float(gb[k]));
+#endif
 #endif
       }
       if (real) {
@@ -1334,10 +1363,17 @@ __device__ __forceinline__ void hcp_one_task_part(G const &g,
       comb[i][j] = coef_s[2 * HC + i * HC + j];
     }
   }
+#if SASS5_BF16_PACKROUND
+#pragma unroll
+  for (int k = 0; k < 4; k++) { // the 8 columns, rounded in pairs
+    s5_bf16r2(s[2 * k], s[2 * k + 1], s[2 * k], s[2 * k + 1]);
+  }
+#else
 #pragma unroll
   for (int k = 0; k < 8; k++) { // the 8 columns
     s[k] = __bfloat162float(__float2bfloat16(s[k])); // the all-reduced bf16
   }
+#endif
 #pragma unroll
   for (int j = 0; j < HC; j++) {
     uint4 ou;
@@ -1474,17 +1510,31 @@ __device__ HC_TASK_INLINE void hc_post_combine_one_task(
         hcp_one_task_part<S_RANK, H, HC, NORM, CHECK_WORDS, FP32_MAILBOX, false>(
             g, row, v, c, t, res, rout, coef_s, s, y);
         float yb[8];
+#if SASS5_BF16_PACKROUND
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          s5_bf16r2(y[2 * k], y[2 * k + 1], yb[2 * k], yb[2 * k + 1]);
+        }
+#else
 #pragma unroll
         for (int k = 0; k < 8; k++) {
           yb[k] = __bfloat162float(__float2bfloat16(y[k]));
         }
+#endif
         uint4 const gm = __ldg(reinterpret_cast<uint4 const *>(gamma + c));
         __nv_bfloat16 const *gb = reinterpret_cast<__nv_bfloat16 const *>(&gm);
+#if SASS5_BF16_BITMOVE
+        (void)gb;
+#endif
         uint4 ou;
         __nv_bfloat16 *ob = reinterpret_cast<__nv_bfloat16 *>(&ou);
 #pragma unroll
         for (int k = 0; k < 8; k++) { // SGLang's fused norm: one rounding
+#if SASS5_BF16_BITMOVE
+          ob[k] = __float2bfloat16(yb[k] * rn * s5_bf16_at(gm, k));
+#else
           ob[k] = __float2bfloat16(yb[k] * rn * __bfloat162float(gb[k]));
+#endif
         }
         *reinterpret_cast<uint4 *>(x + (size_t)t * H + c) = ou;
 #ifdef HCP_WRITE_XQ

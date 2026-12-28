@@ -147,8 +147,12 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
       uint32_t const wv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
 #pragma unroll
       for (int k = 0; k < 8; k++) {
+#if SASS5_BF16_BITMOVE
+        float2 const f = hc_bf16x2_to_f2(wv[k]);
+#else
         float2 const f = __bfloat1622float2(
             *reinterpret_cast<__nv_bfloat162 const *>(&wv[k]));
+#endif
         x[2 * k] = f.x;
         x[2 * k + 1] = f.y;
       }
@@ -171,8 +175,14 @@ __device__ __forceinline__ void ckv_post_task(__nv_bfloat16 const *latent,
         float const a = x[2 * k], b = x[2 * k + 1];
         float const cr = (k & 1) ? fq[k / 2].z : fq[k / 2].x,
                     ci = (k & 1) ? fq[k / 2].w : fq[k / 2].y;
+#if SASS5_BF16_PACKROUND
+        float const v0 = __fmaf_rn(a, cr, -__fmul_rn(b, ci));
+        float const v1 = __fmaf_rn(b, cr, __fmul_rn(a, ci));
+        s5_bf16r2(v0, v1, x[2 * k], x[2 * k + 1]);
+#else
         x[2 * k] = bf16r(__fmaf_rn(a, cr, -__fmul_rn(b, ci)));
         x[2 * k + 1] = bf16r(__fmaf_rn(b, cr, __fmul_rn(a, ci)));
+#endif
       }
     }
     int const j = p / R;

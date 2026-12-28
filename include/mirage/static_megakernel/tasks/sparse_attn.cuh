@@ -617,10 +617,17 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
       x[6] += vb[pp].z;
       x[7] += vb[pp].w;
     }
+#if SASS5_BF16_PACKROUND
+#pragma unroll
+    for (int e = 0; e < 8; e += 2) {
+      s5_bf16r2(x[e], x[e + 1], x[e], x[e + 1]); // wq_b's output
+    }
+#else
 #pragma unroll
     for (int e = 0; e < 8; e++) {
       x[e] = bf16r(x[e]); // wq_b's output
     }
+#endif
     if (c8 >= D - RD) { // 4 RoPE pairs: (c8,c8+1) .. (c8+6,c8+7)
       float4 const *const fp = reinterpret_cast<float4 const *>(
           freqs + ((size_t)p * (RD / 2) + (c8 - (D - RD)) / 2) * 2);
@@ -728,10 +735,17 @@ __device__ __forceinline__ void sa_q_parts(float const *part,
       x[2] += v[pp][k].z;
       x[3] += v[pp][k].w;
     }
+#if SASS5_BF16_PACKROUND
+#pragma unroll
+    for (int e = 0; e < 4; e += 2) {
+      s5_bf16r2(x[e], x[e + 1], x[e], x[e + 1]); // wq_b's output
+    }
+#else
 #pragma unroll
     for (int e = 0; e < 4; e++) {
       x[e] = bf16r(x[e]); // wq_b's output
     }
+#endif
     if (c >= D - RD) { // 2 RoPE pairs: (c, c + 1), (c + 2, c + 3)
       float4 const f = *reinterpret_cast<float4 const *>(
           freqs + ((size_t)p * (RD / 2) + (c - (D - RD)) / 2) * 2);
@@ -903,10 +917,20 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
     int const q4 = tid & 3;
     auto quant8 = [&](int r, int gi, float(&x)[8], float den, bool st) {
       int const c = 32 * gi + 8 * q4;
+#if SASS5_BF16_PACKROUND
+#pragma unroll
+      for (int e = 0; e < 8; e += 2) {
+        float r0, r1;
+        s5_bf16r2(__fdiv_rn(x[e], den), __fdiv_rn(x[e + 1], den), r0, r1);
+        x[e] = r0;
+        x[e + 1] = r1;
+      }
+#else
 #pragma unroll
       for (int e = 0; e < 8; e++) {
         x[e] = bf16r(__fdiv_rn(x[e], den));
       }
+#endif
       if (c >= D - RD
 #if defined(DSV41_WOA_INVERSE_ROPE) && !defined(DSV41_WOA_LEGACY_O_ROUND)
           && !(V4 && BF16O && H == 8)
@@ -917,8 +941,13 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
           float2 const f = fs[(c + e - (D - RD)) / 2]; // (cos, sin)
           float const cr = f.x, ci = -f.y;             // conj(freqs_cis)
           float const a = x[e], b = x[e + 1];
+#if SASS5_BF16_PACKROUND
+          s5_bf16r2(__fmaf_rn(a, cr, -__fmul_rn(b, ci)),
+                    __fmaf_rn(b, cr, __fmul_rn(a, ci)), x[e], x[e + 1]);
+#else
           x[e] = bf16r(__fmaf_rn(a, cr, -__fmul_rn(b, ci)));
           x[e + 1] = bf16r(__fmaf_rn(b, cr, __fmul_rn(a, ci)));
+#endif
         }
       }
       if constexpr (BF16O) {
@@ -1280,7 +1309,22 @@ __device__ __forceinline__ void sa_stage_rows(unsigned char const *ccache,
   uint32_t const x = su32(sm + SA_OFF_X);
 #pragma unroll
   for (int k = 0; k < (KEYS * 18 + 255) / 256; k++) {
+#if SASS5_SA_STAGE_NODIV
+    int const c = threadIdx.x + 256 * k;
+    // floor(c / 18) == (c * 0xe39) >> 16 exactly for 0 <= c < 32768: KEYS*18
+    // <= 2304 here. The volatile asm keeps ptxas from hoisting the nine
+    // divisions out of the task to the kernel prologue (where it computed them
+    // for every task and spilled the results to local memory).
+    static_assert((KEYS * 18 + 255) / 256 * 256 <= 32768,
+                  "sa_stage_rows: /18 magic needs c < 32768");
+    int row;
+    asm volatile("{ .reg .u32 t; mul.lo.u32 t, %1, 3641; shr.u32 %0, t, 16; }"
+                 : "=r"(row)
+                 : "r"((uint32_t)c));
+    int const o = 16 * (c - 18 * row);
+#else
     int const c = threadIdx.x + 256 * k, row = c / 18, o = 16 * (c - 18 * row);
+#endif
     if (c >= KEYS * 18) continue;
 #ifdef SA_DRY_NOLOAD // the dry pass stages zeros (src-size 0): the same instructions, no global loads
     int const id = real ? ids[KEYS * pr + row] : -1;
@@ -2797,6 +2841,29 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       int own[T];
 #pragma unroll
       for (int tt = 0; tt < T; ++tt) own[tt] = wrows[(size_t)tt * W];
+#if SASS5_SA_EARLY_GUARD
+      {
+        // incremental e / SA_SJ and e % SA_SJ (e = tid + 256 k): one initial
+        // division per thread, then a fixed step (256 = q*EJ + r, one subtract)
+        int ej = tid / SA_SJ, eo = tid - ej * SA_SJ;
+        for (int e = tid; e < T * SA_SJ; e += 256) {
+          int const r = wrows[(size_t)ej * W + T + eo];
+          for (int tt = 0; tt < T; ++tt) {
+#if KVP_LOC_FROM_POS
+            sa_bad |= (r == own[tt]) | (r == tt * W + pos[tt] % W);
+#else
+            sa_bad |= (r == own[tt]);
+#endif
+          }
+          ej += 256 / SA_SJ;
+          eo += 256 % SA_SJ;
+          if (eo >= SA_SJ) {
+            eo -= SA_SJ;
+            ++ej;
+          }
+        }
+      }
+#else
       for (int e = tid; e < T * SA_SJ; e += 256) {
         int const r = wrows[(size_t)(e / SA_SJ) * W + T + (e % SA_SJ)];
         for (int tt = 0; tt < T; ++tt) {
@@ -2807,6 +2874,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #endif
         }
       }
+#endif
       sa_early_n = __syncthreads_and(sa_bad == 0) ? 1 : 0;
     }
   }
@@ -2818,6 +2886,27 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
       int own[T];
 #pragma unroll
       for (int tt = 0; tt < T; ++tt) own[tt] = wrows[(size_t)tt * W];
+#if SASS5_SA_EARLY_GUARD
+      {
+        int ej = tid / SA_EJ, eo = tid - ej * SA_EJ;
+        for (int e = tid; e < T * SA_EJ; e += 256) {
+          int const r = wrows[(size_t)ej * W + (W - SA_EJ) + eo];
+          for (int tt = 0; tt < T; ++tt) {
+#if KVP_LOC_FROM_POS
+            sa_bad |= (r == own[tt]) | (r == tt * W + pos[tt] % W);
+#else
+            sa_bad |= (r == own[tt]);
+#endif
+          }
+          ej += 256 / SA_EJ;
+          eo += 256 % SA_EJ;
+          if (eo >= SA_EJ) {
+            eo -= SA_EJ;
+            ++ej;
+          }
+        }
+      }
+#else
       for (int e = tid; e < T * SA_EJ; e += 256) {
         int const r = wrows[(size_t)(e / SA_EJ) * W + (W - SA_EJ) + e % SA_EJ];
         for (int tt = 0; tt < T; ++tt) {
@@ -2828,6 +2917,7 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #endif
         }
       }
+#endif
       sa_early_n = __syncthreads_and(sa_bad == 0) ? SA_EARLY_R : 0;
     }
   }
@@ -3823,10 +3913,20 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
     int const q4 = tid & 3;
     auto quant8 = [&](int r, int gi, float(&x)[8], float den, bool st) {
       int const c = 32 * gi + 8 * q4;
+#if SASS5_BF16_PACKROUND
+#pragma unroll
+      for (int e = 0; e < 8; e += 2) {
+        float r0, r1;
+        s5_bf16r2(__fdiv_rn(x[e], den), __fdiv_rn(x[e + 1], den), r0, r1);
+        x[e] = r0;
+        x[e + 1] = r1;
+      }
+#else
 #pragma unroll
       for (int e = 0; e < 8; e++) {
         x[e] = bf16r(__fdiv_rn(x[e], den));
       }
+#endif
       if (c >= D - RD
 #if defined(DSV41_WOA_INVERSE_ROPE) && !defined(DSV41_WOA_LEGACY_O_ROUND)
           && !(V4 && BF16O && H == 8)
@@ -3837,8 +3937,13 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
           float2 const f = fs[(c + e - (D - RD)) / 2]; // (cos, sin)
           float const cr = f.x, ci = -f.y;             // conj(freqs_cis)
           float const a = x[e], b = x[e + 1];
+#if SASS5_BF16_PACKROUND
+          s5_bf16r2(__fmaf_rn(a, cr, -__fmul_rn(b, ci)),
+                    __fmaf_rn(b, cr, __fmul_rn(a, ci)), x[e], x[e + 1]);
+#else
           x[e] = bf16r(__fmaf_rn(a, cr, -__fmul_rn(b, ci)));
           x[e + 1] = bf16r(__fmaf_rn(b, cr, __fmul_rn(a, ci)));
+#endif
         }
       }
       if constexpr (BF16O) {

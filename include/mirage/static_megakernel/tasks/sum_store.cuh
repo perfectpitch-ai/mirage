@@ -315,10 +315,14 @@ __device__ __forceinline__ void sum_store_task(G const &g,
       for (int r = 0; r < GPUS; r++) {
         uint32_t const a = (l & 1) ? u[r].z : u[r].x,
                        b = (l & 1) ? u[r].w : u[r].y;
+#if SASS5_BF16_BITMOVE
+        float2 const fa = hc_bf16x2_to_f2(a), fb = hc_bf16x2_to_f2(b);
+#else
         float2 const fa = __bfloat1622float2(
                          *reinterpret_cast<__nv_bfloat162 const *>(&a)),
                      fb = __bfloat1622float2(
                          *reinterpret_cast<__nv_bfloat162 const *>(&b));
+#endif
         s.x += fa.x;
         s.y += fa.y;
         s.z += fb.x;

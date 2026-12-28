@@ -170,13 +170,19 @@ __device__ __forceinline__ void
 #pragma unroll
     for (int j = 0; j < NJ; j++) {
       if (v + 256 * j < V) {
+#if !SASS5_BF16_BITMOVE
         __nv_bfloat16 const *hb = reinterpret_cast<__nv_bfloat16 const *>(&h[j]);
         __nv_bfloat16 const *kb = reinterpret_cast<__nv_bfloat16 const *>(&k[j]);
+#endif
         float const w[8] = {w0[j].x, w0[j].y, w0[j].z, w0[j].w,
                             w1[j].x, w1[j].y, w1[j].z, w1[j].w};
 #pragma unroll
         for (int e = 0; e < 8; e++) {
+#if SASS5_BF16_BITMOVE
+          float const hf = s5_bf16_at(h[j], e), kf = s5_bf16_at(k[j], e);
+#else
           float const hf = __bfloat162float(hb[e]), kf = __bfloat162float(kb[e]);
+#endif
           ssh += hf * hf;
           ssk += kf * kf;
           d += hf * w[e] * kf; // (h w) key, as h * weight * key
@@ -211,13 +217,19 @@ __device__ __forceinline__ void
     for (int j = 0; j < NJ; j++) {
       int const c8 = v + 256 * j;
       if (c8 < V) {
+#if !SASS5_BF16_BITMOVE
         __nv_bfloat16 const *hb = reinterpret_cast<__nv_bfloat16 const *>(&h[j]);
         __nv_bfloat16 const *vb =
             reinterpret_cast<__nv_bfloat16 const *>(&val[j]);
+#endif
         float a[8];
 #pragma unroll
         for (int e = 0; e < 8; e++) {
+#if SASS5_BF16_BITMOVE
+          a[e] = s5_bf16_at(h[j], e) + gate * s5_bf16_at(val[j], e);
+#else
           a[e] = __bfloat162float(hb[e]) + gate * __bfloat162float(vb[e]);
+#endif
         }
         uint4 const o = pack_bf16x8(make_float4(a[0], a[1], a[2], a[3]),
                                     make_float4(a[4], a[5], a[6], a[7]));
@@ -297,12 +309,28 @@ __device__ __forceinline__ void
             for (int k = 0; k < HC; k++) {
               uint4 const r = __ldcg(reinterpret_cast<uint4 const *>(
                   out + ((size_t)t * HC + k) * H + 8 * c8));
+#if !SASS5_BF16_BITMOVE
               __nv_bfloat16 const *rb = reinterpret_cast<__nv_bfloat16 const *>(&r);
+#endif
 #pragma unroll
               for (int e = 0; e < 8; e++) {
+#if SASS5_BF16_BITMOVE
+                y[e] += p[k] * s5_bf16_at(r, e);
+#else
                 y[e] += p[k] * __bfloat162float(rb[e]);
+#endif
               }
             }
+#if SASS5_BF16_PACKROUND
+            uint32_t *const bw = reinterpret_cast<uint32_t *>(&yb[j]);
+#pragma unroll
+            for (int e = 0; e < 8; e += 2) {
+              float r0, r1;
+              bw[e >> 1] = s5_bf16r2p(y[e], y[e + 1], r0, r1);
+              ss += r0 * r0;
+              ss += r1 * r1;
+            }
+#else
             __nv_bfloat16 *b = reinterpret_cast<__nv_bfloat16 *>(&yb[j]);
 #pragma unroll
             for (int e = 0; e < 8; e++) {
@@ -310,6 +338,7 @@ __device__ __forceinline__ void
               float const r = __bfloat162float(b[e]);
               ss += r * r;
             }
+#endif
           }
         }
 #pragma unroll
@@ -331,13 +360,20 @@ __device__ __forceinline__ void
           int const c8 = v + 256 * j;
           if (c8 < V) {
             uint4 const gm = gmx[j];
+#if !SASS5_BF16_BITMOVE
             __nv_bfloat16 const *gb = reinterpret_cast<__nv_bfloat16 const *>(&gm);
             __nv_bfloat16 const *b = reinterpret_cast<__nv_bfloat16 const *>(&yb[j]);
+#endif
             uint4 ou;
             __nv_bfloat16 *ob = reinterpret_cast<__nv_bfloat16 *>(&ou);
 #pragma unroll
             for (int e = 0; e < 8; e++) {
+#if SASS5_BF16_BITMOVE
+              ob[e] = __float2bfloat16(
+                  s5_bf16_at(yb[j], e) * rn * s5_bf16_at(gm, e));
+#else
               ob[e] = __float2bfloat16(__bfloat162float(b[e]) * rn * __bfloat162float(gb[e]));
+#endif
             }
             if (real) {
               *reinterpret_cast<uint4 *>(xo + (size_t)t * H + 8 * c8) = ou;
@@ -377,12 +413,28 @@ __device__ __forceinline__ void
               for (int k = 0; k < HC; k++) {
                 uint4 const r = __ldcg(reinterpret_cast<uint4 const *>(
                     out + ((size_t)t * HC + k) * H + 8 * c8));
+#if !SASS5_BF16_BITMOVE
                 __nv_bfloat16 const *rb = reinterpret_cast<__nv_bfloat16 const *>(&r);
+#endif
 #pragma unroll
                 for (int e = 0; e < 8; e++) {
+#if SASS5_BF16_BITMOVE
+                  y[e] += p[k] * s5_bf16_at(r, e);
+#else
                   y[e] += p[k] * __bfloat162float(rb[e]);
+#endif
                 }
               }
+#if SASS5_BF16_PACKROUND
+              uint32_t *const bw = reinterpret_cast<uint32_t *>(&yb[j]);
+#pragma unroll
+              for (int e = 0; e < 8; e += 2) {
+                float r0, r1;
+                bw[e >> 1] = s5_bf16r2p(y[e], y[e + 1], r0, r1);
+                ss += r0 * r0;
+                ss += r1 * r1;
+              }
+#else
               __nv_bfloat16 *b = reinterpret_cast<__nv_bfloat16 *>(&yb[j]);
 #pragma unroll
               for (int e = 0; e < 8; e++) {
@@ -390,6 +442,7 @@ __device__ __forceinline__ void
                 float const r = __bfloat162float(b[e]);
                 ss += r * r;
               }
+#endif
             }
           }
 #pragma unroll
@@ -427,13 +480,20 @@ __device__ __forceinline__ void
             int const c8 = vo + 256 * j;
             if (c8 < V) {
               uint4 const gm = gmx[j];
+#if !SASS5_BF16_BITMOVE
               __nv_bfloat16 const *gb = reinterpret_cast<__nv_bfloat16 const *>(&gm);
               __nv_bfloat16 const *b = reinterpret_cast<__nv_bfloat16 const *>(&yb[j]);
+#endif
               uint4 ou;
               __nv_bfloat16 *ob = reinterpret_cast<__nv_bfloat16 *>(&ou);
 #pragma unroll
               for (int e = 0; e < 8; e++) {
+#if SASS5_BF16_BITMOVE
+                ob[e] = __float2bfloat16(
+                    s5_bf16_at(yb[j], e) * rn * s5_bf16_at(gm, e));
+#else
                 ob[e] = __float2bfloat16(__bfloat162float(b[e]) * rn * __bfloat162float(gb[e]));
+#endif
               }
               if (real) {
                 *reinterpret_cast<uint4 *>(xo + (size_t)t * H + 8 * c8) = ou;

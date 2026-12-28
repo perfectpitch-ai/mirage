@@ -101,6 +101,43 @@ __device__ __forceinline__ void indexer_q_task(float const *part,
 #endif
   }
   float4 v[P][4];
+#if SASS5_POLL_BRANCHLESS
+  static_assert(P >= 1 && P <= 31, "indexer_q: pending mask fits uint32");
+  uint32_t pend = (1u << P) - 1u;
+  bool all; // all P parts' loads in flight at once
+  do {
+    all = true;
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      if (pend & (1u << p)) {
+#if DSV41_POLL32EXT
+        static_assert(N % 8 == 0 && HD % 8 == 0, "indexer_q (POLL32EXT): 8-float aligned rows");
+        float const *const pb = part + ((size_t)p * T + t) * N + col;
+        iq_ld32(pb, v[p][0], v[p][1]);
+        iq_ld32(pb + 8, v[p][2], v[p][3]);
+#else
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          v[p][k] = ldf4_poll(part + ((size_t)p * T + t) * N + col + 4 * k);
+        }
+#endif
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < P; p++) {
+      if (pend & (1u << p)) {
+        if (s5_validf16(v[p])) {
+          pend &= ~(1u << p);
+        } else {
+          all = false;
+        }
+      }
+    }
+    if (!all) {
+      poll_pause(STATIC_POLL_NS);
+    }
+  } while (!all);
+#else
   bool ok[P];
 #pragma unroll
   for (int p = 0; p < P; p++) {
@@ -137,6 +174,7 @@ __device__ __forceinline__ void indexer_q_task(float const *part,
       poll_pause(STATIC_POLL_NS);
     }
   } while (!all);
+#endif
   IWS_AT(0, threadIdx.x == 0);
   float x[16];
 #pragma unroll
@@ -156,10 +194,17 @@ __device__ __forceinline__ void indexer_q_task(float const *part,
       x[4 * k + 3] += v[p][k].w;
     }
   }
+#if SASS5_BF16_PACKROUND
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    s5_bf16r2(x[2 * j], x[2 * j + 1], x[2 * j], x[2 * j + 1]); // wq_b's output
+  }
+#else
 #pragma unroll
   for (int j = 0; j < 16; j++) {
     x[j] = bf16r(x[j]); // wq_b's output
   }
+#endif
   if (rope) {
 #if I1B_FQ
     float4 fq[4];
@@ -177,8 +222,14 @@ __device__ __forceinline__ void indexer_q_task(float const *part,
       float const a = x[2 * k], b = x[2 * k + 1];
       float const cr = (k & 1) ? fq[k / 2].z : fq[k / 2].x,
                   ci = (k & 1) ? fq[k / 2].w : fq[k / 2].y;
+#if SASS5_BF16_PACKROUND
+      float const v0 = __fmaf_rn(a, cr, -__fmul_rn(b, ci));
+      float const v1 = __fmaf_rn(b, cr, __fmul_rn(a, ci));
+      s5_bf16r2(v0, v1, x[2 * k], x[2 * k + 1]);
+#else
       x[2 * k] = bf16r(__fmaf_rn(a, cr, -__fmul_rn(b, ci)));
       x[2 * k + 1] = bf16r(__fmaf_rn(b, cr, __fmul_rn(a, ci)));
+#endif
     }
   }
   float amax = 0.f;

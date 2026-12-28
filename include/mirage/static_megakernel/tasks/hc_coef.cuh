@@ -119,10 +119,17 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
       for (int i = 0; i < NI; i++) v[i] = ld16_relaxed(rb + 16 * i);
 #pragma unroll
       for (int i = 0; i < NI; i++) {
+#if SASS5_BF16_BITMOVE
+        float2 const f0 = hc_bf16x2_to_f2(v[i].x),
+                     f1 = hc_bf16x2_to_f2(v[i].y),
+                     f2 = hc_bf16x2_to_f2(v[i].z),
+                     f3 = hc_bf16x2_to_f2(v[i].w);
+#else
         float2 const f0 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&v[i].x)),
                      f1 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&v[i].y)),
                      f2 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&v[i].z)),
                      f3 = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&v[i].w));
+#endif
         s += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
              f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
       }
@@ -139,6 +146,10 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
 #endif
     for (int i = 0; i < (HC * H) / 256 / 8; i++) {
       uint4 const v = ld16_relaxed(rb + 16 * i);
+#if SASS5_BF16_BITMOVE
+      float2 const f0 = hc_bf16x2_to_f2(v.x), f1 = hc_bf16x2_to_f2(v.y),
+                   f2 = hc_bf16x2_to_f2(v.z), f3 = hc_bf16x2_to_f2(v.w);
+#else
       float2 const f0 = __bfloat1622float2(
                        *reinterpret_cast<__nv_bfloat162 const *>(&v.x)),
                    f1 = __bfloat1622float2(
@@ -147,6 +158,7 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
                        *reinterpret_cast<__nv_bfloat162 const *>(&v.z)),
                    f3 = __bfloat1622float2(
                        *reinterpret_cast<__nv_bfloat162 const *>(&v.w));
+#endif
       s += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
            f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
     }
@@ -170,12 +182,30 @@ __device__ HC_TASK_INLINE void hc_coef_task(float const *mix,
       float const *const row = mix + ((size_t)pp * T + t) * MIXSTRIDE;
       float const *const m0 = row + 4 * q, *const m1 = row + NMIX + 4 * q;
       float4 v0 = ldf4_poll(m0), v1 = ldf4_poll(m1);
+#if SASS5_POLL_BRANCHLESS
+      {
+        // both pending 16-B vectors stay in flight together (same loads, same
+        // final valid values; only the re-load schedule changes)
+        bool ok0 = validf4(v0), ok1 = validf4(v1);
+        while (!(ok0 && ok1)) {
+          if (!ok0) {
+            v0 = ldf4_poll(m0);
+            ok0 = validf4(v0);
+          }
+          if (!ok1) {
+            v1 = ldf4_poll(m1);
+            ok1 = validf4(v1);
+          }
+        }
+      }
+#else
       while (!validf4(v0)) {
         v0 = ldf4_poll(m0);
       }
       while (!validf4(v1)) {
         v1 = ldf4_poll(m1);
       }
+#endif
       a = f4_add(v0, v1);
       if constexpr (REARM) {
         rearm16(m0);

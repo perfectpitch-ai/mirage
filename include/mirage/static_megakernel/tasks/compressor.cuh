@@ -72,9 +72,20 @@ __device__ __forceinline__ void
     __nv_bfloat162 const *g2 = reinterpret_cast<__nv_bfloat162 const *>(&gb);
 #pragma unroll
     for (int k = 0; k < 4; k++) {
+#if SASS5_BF16_BITMOVE
+      float2 const gm = hc_bf16x2_to_f2(
+          *reinterpret_cast<uint32_t const *>(&g2[k]));
+#else
       float2 const gm = __bfloat1622float2(g2[k]);
+#endif
+#if SASS5_BF16_PACKROUND
+      float const v0 = __fmul_rn(__fmul_rn(x[2 * k], r), gm.x);
+      float const v1 = __fmul_rn(__fmul_rn(x[2 * k + 1], r), gm.y);
+      s5_bf16r2(v0, v1, y[2 * k], y[2 * k + 1]);
+#else
       y[2 * k] = bf16r(__fmul_rn(__fmul_rn(x[2 * k], r), gm.x));
       y[2 * k + 1] = bf16r(__fmul_rn(__fmul_rn(x[2 * k + 1], r), gm.y));
+#endif
     }
   }
 }
@@ -129,10 +140,17 @@ __device__ __forceinline__ void compressor_task(float const *part,
     if constexpr (R == 1) {
       add_parts8<NW, P>(part, t, c, x);
       rearm_parts8<NW, P>(part, t, c);
+#if SASS5_BF16_PACKROUND
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        s5_bf16r2(x[2 * k], x[2 * k + 1], x[2 * k], x[2 * k + 1]); // wkv's bf16 output
+      }
+#else
 #pragma unroll
       for (int k = 0; k < 8; k++) {
         x[k] = bf16r(x[k]); // wkv's bf16 output
       }
+#endif
     } else {
       float kv[8], sc[8];
       add_parts8<NW, P>(part, t, c, kv);     // wkv(x), fp32
@@ -264,8 +282,14 @@ __device__ __forceinline__ void compressor_task(float const *part,
             float const a = xv[2 * k], b = xv[2 * k + 1];
             float const cr = (k & 1) ? fq[k / 2].z : fq[k / 2].x,
                         ci = (k & 1) ? fq[k / 2].w : fq[k / 2].y;
+#if SASS5_BF16_PACKROUND
+            float const v0 = __fmaf_rn(a, cr, -__fmul_rn(b, ci));
+            float const v1 = __fmaf_rn(b, cr, __fmul_rn(a, ci));
+            s5_bf16r2(v0, v1, xv[2 * k], xv[2 * k + 1]);
+#else
             xv[2 * k] = bf16r(__fmaf_rn(a, cr, -__fmul_rn(b, ci)));
             xv[2 * k + 1] = bf16r(__fmaf_rn(b, cr, __fmul_rn(a, ci)));
+#endif
           }
         }
         ckv_post_store<D, CAP, 8, MEGA>(cache, physical, c, xv);

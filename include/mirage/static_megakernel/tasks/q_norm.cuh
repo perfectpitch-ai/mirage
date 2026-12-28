@@ -71,11 +71,25 @@ __device__ __forceinline__ bool
       ss = __fadd_rn(ss, __fmul_rn(xk, xk)); // no fma: the squares rounded
     }
 #else
+#if SASS5_BF16_PACKROUND
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+      float r0, r1;
+      // the GEMM's bf16 output, rounded in pairs; same values, same square
+      // addition order
+      s5_bf16r2(x[2 * k], x[2 * k + 1], r0, r1);
+      x[2 * k] = r0;
+      x[2 * k + 1] = r1;
+      ss = __fadd_rn(ss, __fmul_rn(x[2 * k], x[2 * k])); // no fma: the squares rounded
+      ss = __fadd_rn(ss, __fmul_rn(x[2 * k + 1], x[2 * k + 1]));
+    }
+#else
 #pragma unroll
     for (int k = 0; k < 8; k++) {
       x[k] = __bfloat162float(__float2bfloat16_rn(x[k])); // the GEMM's output
       ss = __fadd_rn(ss, __fmul_rn(x[k], x[k])); // no fma: the squares rounded
     }
+#endif
 #endif
     for (int d = 16; d > 0; d >>= 1) {
       ss = __fadd_rn(ss, __shfl_xor_sync(0xffffffffu, ss, d));
@@ -99,7 +113,12 @@ __device__ __forceinline__ bool
     __nv_bfloat162 const *g2 = reinterpret_cast<__nv_bfloat162 const *>(&gb);
 #pragma unroll
     for (int k = 0; k < 4; k++) {
+#if SASS5_BF16_BITMOVE
+      float2 const gm = hc_bf16x2_to_f2(
+          *reinterpret_cast<uint32_t const *>(&g2[k]));
+#else
       float2 const gm = __bfloat1622float2(g2[k]);
+#endif
 #ifdef I1_BF16
       float2 const xk = __bfloat1622float2(
           reinterpret_cast<__nv_bfloat162 const *>(&xp)[k]);
@@ -108,10 +127,16 @@ __device__ __forceinline__ bool
       y[2 * k + 1] =
           __bfloat162float(__float2bfloat16_rn(__fmul_rn(__fmul_rn(xk.y, r), gm.y)));
 #else
+#if SASS5_BF16_PACKROUND
+      float const v0 = __fmul_rn(__fmul_rn(x[2 * k], r), gm.x);
+      float const v1 = __fmul_rn(__fmul_rn(x[2 * k + 1], r), gm.y);
+      s5_bf16r2(v0, v1, y[2 * k], y[2 * k + 1]);
+#else
       y[2 * k] = __bfloat162float(
           __float2bfloat16_rn(__fmul_rn(__fmul_rn(x[2 * k], r), gm.x)));
       y[2 * k + 1] = __bfloat162float(
           __float2bfloat16_rn(__fmul_rn(__fmul_rn(x[2 * k + 1], r), gm.y)));
+#endif
 #endif
     }
   }

@@ -45,6 +45,78 @@ __device__ __forceinline__ uint32_t hc_f2_to_bf16x2(float a, float b) {
   return *reinterpret_cast<uint32_t const *>(&h);
 }
 
+// ---- C11 sass5 flags (all default OFF; env DSV41_SASS5_* =1 enables;
+// explicit -D<name>=... wins in the driver) ----
+#ifndef SASS5_BF16_BITMOVE
+#define SASS5_BF16_BITMOVE 0
+#endif
+#ifndef SASS5_BF16_PACKROUND
+#define SASS5_BF16_PACKROUND 0
+#endif
+#ifndef SASS5_SA_STAGE_NODIV
+#define SASS5_SA_STAGE_NODIV 0
+#endif
+#ifndef SASS5_SA_EARLY_GUARD
+#define SASS5_SA_EARLY_GUARD 0
+#endif
+#ifndef SASS5_POLL_BRANCHLESS
+#define SASS5_POLL_BRANCHLESS 0
+#endif
+#ifndef SASS5_TOPK_EMIT_MERGE
+#define SASS5_TOPK_EMIT_MERGE 0
+#endif
+#if SASS5_BF16_BITMOVE
+// exact bf16 -> f32 widening by bit moves (same bits as __bfloat1622float2 /
+// __bfloat162float: low half << 16, high half masked in place). One instruction
+// a half pair instead of ptxas's PRMT + IMAD sequence for the high half.
+__device__ __forceinline__ float s5_bf16_w(uint32_t w, int e) {
+  return (e & 1) ? __uint_as_float(w & 0xFFFF0000u)
+                 : __uint_as_float(w << 16);
+}
+__device__ __forceinline__ float s5_bf16_at(uint4 const &v, int e) {
+  uint32_t const w = e < 2 ? v.x : (e < 4 ? v.y : (e < 6 ? v.z : v.w));
+  return s5_bf16_w(w, e);
+}
+#endif
+#if SASS5_BF16_PACKROUND
+// two float -> bf16 round-to-nearest-even values in one cvt.rn.bf16x2.f32
+// (F2FP.BF16.F32.PACK_AB), widened back to float by bit moves: same bits as
+// two __bfloat162float(__float2bfloat16_rn(x)) pairs. Returns the packed word.
+__device__ __forceinline__ uint32_t s5_bf16r2p(float a, float b, float &ra,
+                                               float &rb) {
+  __nv_bfloat162 const h = __floats2bfloat162_rn(a, b);
+  uint32_t const w = *reinterpret_cast<uint32_t const *>(&h);
+  ra = __uint_as_float(w << 16);
+  rb = __uint_as_float(w & 0xFFFF0000u);
+  return w;
+}
+__device__ __forceinline__ void s5_bf16r2(float a, float b, float &ra,
+                                          float &rb) {
+  (void)s5_bf16r2p(a, b, ra, rb);
+}
+#endif
+#if SASS5_POLL_BRANCHLESS
+// branchless "no 32-bit word is 0xFFFFFFFF" over 8/16 words: unsigned max tree
+// (max == 0xFFFFFFFF iff some word is 0xFFFFFFFF), one compare, no short-circuit
+// BSSY/BRA/BSYNC and no bool[P] predicate/byte packing in poll loops.
+__device__ __forceinline__ bool s5_validf8(float4 const &a, float4 const &b) {
+  uint32_t const m0 = max(max(__float_as_uint(a.x), __float_as_uint(a.y)),
+                          max(__float_as_uint(a.z), __float_as_uint(a.w)));
+  uint32_t const m1 = max(max(__float_as_uint(b.x), __float_as_uint(b.y)),
+                          max(__float_as_uint(b.z), __float_as_uint(b.w)));
+  return max(m0, m1) != 0xFFFFFFFFu;
+}
+__device__ __forceinline__ bool s5_validf16(float4 const (&v)[4]) {
+  uint32_t m = 0u;
+#pragma unroll
+  for (int k = 0; k < 4; k++) {
+    m = max(m, max(max(__float_as_uint(v[k].x), __float_as_uint(v[k].y)),
+                   max(__float_as_uint(v[k].z), __float_as_uint(v[k].w))));
+  }
+  return m != 0xFFFFFFFFu;
+}
+#endif
+
 // ---- the exchange region's layout (from the layers) ----
 constexpr size_t EXCHANGE_SET = STATIC_EXCHANGE_SET,
                  EXCHANGE_HELLO = STATIC_EXCHANGE_HELLO;

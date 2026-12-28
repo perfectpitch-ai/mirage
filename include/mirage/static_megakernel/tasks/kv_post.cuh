@@ -127,10 +127,16 @@ __device__ KVP_TASK_INLINE void kv_post_task(float const *part,
         float const a = y[2 * k], b = y[2 * k + 1];
         float const cr = (k & 1) ? fq[k / 2].z : fq[k / 2].x,
                     ci = (k & 1) ? fq[k / 2].w : fq[k / 2].y;
+#if SASS5_BF16_PACKROUND
+        float const v0 = __fmaf_rn(a, cr, -__fmul_rn(b, ci));
+        float const v1 = __fmaf_rn(b, cr, __fmul_rn(a, ci));
+        s5_bf16r2(v0, v1, y[2 * k], y[2 * k + 1]);
+#else
         y[2 * k] = __bfloat162float(
             __float2bfloat16_rn(__fmaf_rn(a, cr, -__fmul_rn(b, ci))));
         y[2 * k + 1] = __bfloat162float(
             __float2bfloat16_rn(__fmaf_rn(b, cr, __fmul_rn(a, ci))));
+#endif
       }
     }
 #ifdef DSV41_SA_KNEW_LEGACY
