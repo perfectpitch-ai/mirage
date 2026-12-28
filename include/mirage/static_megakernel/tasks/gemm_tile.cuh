@@ -60,24 +60,46 @@ __device__ __forceinline__ TileJob make_bf16_tile(CUtensorMap const *wmap,
   return j;
 }
 
+// (sass-stalls-next) Force the per-token epilogue loops (and the gemm_fp8
+// split-K publish loop) to unroll, so the float v[TW] row array stays in
+// registers instead of a 32-byte local frame (gemm_fp8_task<...,64> currently
+// emits 2x STL.128 + 6x LDL per epilogue row in a rolled t loop, while the
+// 128-row instantiation is unrolled by ptxas and spills nothing). Default 0:
+// the compiled SASS is unchanged unless -DDSV41_EPI_T_UNROLL=1 is added.
+#ifndef DSV41_EPI_T_UNROLL
+#define DSV41_EPI_T_UNROLL 0
+#endif
+
 template <int MODE>
 __device__ __forceinline__ void tile_epilogue(
     void *out, int N, int row0, int split, int row, float const *v) {
   if (MODE == COMBINE_STORE) {
+#if defined(DSV41_EPI_T_UNROLL) && DSV41_EPI_T_UNROLL
+#pragma unroll
+#endif
     for (int t = 0; t < T; t++) {
       reinterpret_cast<float *>(out)[t * N + row0 + row] = v[t];
     }
   } else if (MODE == COMBINE_STORE_BF16) {
+#if defined(DSV41_EPI_T_UNROLL) && DSV41_EPI_T_UNROLL
+#pragma unroll
+#endif
     for (int t = 0; t < T; t++) {
       reinterpret_cast<__nv_bfloat16 *>(out)[t * N + row0 + row] =
           __float2bfloat16(v[t]);
     }
   } else if (MODE == COMBINE_SLOTS) {
+#if defined(DSV41_EPI_T_UNROLL) && DSV41_EPI_T_UNROLL
+#pragma unroll
+#endif
     for (int t = 0; t < T; t++) {
       reinterpret_cast<float *>(out)[((size_t)split * T + t) * N + row0 + row] =
           v[t];
     }
   } else {
+#if defined(DSV41_EPI_T_UNROLL) && DSV41_EPI_T_UNROLL
+#pragma unroll
+#endif
     for (int t = 0; t < T; t++) {
       red_add_fx(reinterpret_cast<unsigned long long *>(out) + t * N + row0 +
                      row,

@@ -929,6 +929,9 @@ __device__ __noinline__ int
         // (12.62.112, hop) the node's LAST K part: poll the other parts of its
         // own column, add them in part order (sum_store's bits), bf16, and
         // multicast into every GPU's exchange slot.
+#if defined(DSV41_EPI_T_UNROLL) && DSV41_EPI_T_UNROLL
+#pragma unroll
+#endif
         for (int t = 0; t < T; t++) {
           size_t const col = (size_t)t * N + row0 + row;
           auto const *scratch = static_cast<float const *>(parts);
@@ -1065,6 +1068,9 @@ __device__ __noinline__ int
       // other tiles still compute, so the sums are in the peers' mailboxes
       // when the consumer (hc_post_combine) starts -- no separate send node
       // after the GEMM, and no "send, then wait".
+#if defined(DSV41_EPI_T_UNROLL) && DSV41_EPI_T_UNROLL
+#pragma unroll
+#endif
       for (int t = 0; t < T; t++) {
         size_t const col = (size_t)t * N + row0 + row;
         auto const *scratch = static_cast<float const *>(parts);
