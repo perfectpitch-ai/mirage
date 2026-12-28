@@ -1859,3 +1859,9 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 
 ### Round 133: indexer topk 12-bit high-radix single pass (IT_H12) golden exact but much slower — rejected
 - opt812 (indexer-topk-next patch 03_indexer_topk_h12_12bit, -DIT_H12=1, fresh cache r424): 4096-bin packed hist with 8 bank-shifted copies + low-nibble resolve + fused mask emit; golden exact 354/md5 3b6bf73ef631ee7baffbe48d536d6ae7 acc 269; 910.79 tok/s / median 4.897 ms / steady 4.807 ms vs opt778-781 979.97 / 4.545 / 4.466 -> ~+350 us/block slower. Resource: attn2 STACK 192->208, attn20 208->288, attn24 96->112; 4096-bin x8 hist init/reduce + divergent low-nibble loop/divergence dominate. Rejected/reverted; multi-CTA direction by agent judged not credible >=10us (old IT_CTAS=2 +69us, two-way opt531 +47us; fixed ~5.5-6.7us per select/merge). Best remains opt778-781 979.97 tok/s avg (peak 980.41), median 4.545 ms, steady 4.466 ms, golden exact.
+
+### Round 134: sparse_attn split-tail WIDE / ACQREL slower — rejected
+- sparse-chain-next patch 01_sa_tail_wide (default-off -DDSV41_SA_TAIL_WIDE=1 one-warp-per-128-col tail merge/quant, -DDSV41_SA_TAIL_ACQREL=1 single acq_rel split counter; bit-exact), fresh caches r425/r426:
+  - opt813 (both flags): golden exact 354/md5 3b6bf73ef631ee7baffbe48d536d6ae7 acc 269; 964.83 / median 4.600 / steady 4.535 vs opt778-781 979.97 / 4.545 / 4.466 -> ~+55us/block slower. STACK not worse (attn3 64 vs 80, attn2 176 vs 192, attn24 96).
+  - opt814 (TAIL_WIDE alone, ACQREL off): golden exact; 970.22 / 4.592 / 4.512 -> still ~-10 tok/s slower (~+47us/block).
+  - Rejected/reverted; sparse_attn stays at accepted code (agent review also closed >1.5-2us/layer sparse task structural options). Best remains opt778-781 979.97 tok/s avg (peak 980.41), median 4.545 ms, steady 4.466 ms, golden exact.
