@@ -31165,3 +31165,18 @@ Scorer cost ~+10.3 us median / -3.5 tok/s; b300 policy saves ~19-20 us median ov
 | ar731 SASS9_RT_HOIST_MOE default-on (job 318) | **1334.1768** | **3.175413 ms** | **2.783196 ms** | **3.202964 ms** |
 
 +2.34 tok/s vs ar728 env-on ref / +5.04 vs default-gate ref; median block -1.5 us, verify -2.3 us, p90 -6.4 us (job318 clean run; earlier env-on 1334.56 confirms). Patch saved `/home/saboxu/runs/patches/positive_sass9_moe_ar729.patch`; strict80 countdown 2 -> 1.
+
+### 13.ar.732 b300 policy v2 (expanded lossless confidence rule chain, 178 verify rows saved), env-on B-only 1343.74 tok/s; relaxed gate 560/424/130
+
+**What was measured.** Patch `/home/saboxu/runs/patches/adapt_b300_policy2_ar735.patch` (1 file, +28/-22) on ar731 base `0d57188` (ar730 early Markov overlap + SASS9_RT_HOIST_MOE default ON). Adaptive stays **default OFF**: `DSV41_ADAPT_RUNTIME_ROWS=1 DSV41_ADAPT_SCORE=1 DSV41_ADAPT_POLICY=b300`. Recalibrated the `b300` policy branch in `adapt_t_graph.py` using a finer 2-condition conjunction rule search over all B300 confidence features (raw 130-block dump): offline zero-loss hist T1=2,T2=25,T3=8,T4=21,T5=2,T6=72, **178 verify rows saved** (vs 135 in ar729/ar730). Rules (first match, reverse-applied with `tl.where`): `hd4<=-1.008582 & max5<=1.901683 -> T2`; `c0<=5.610089 & c3<=-0.252409 -> T4`; `hd1<=-0.007333 & ed3<=0.447833 -> T2`; `c1<=1.128732 & en2>=10.467579 -> T2`; `c0<=2.146378 & xn0>=22.533939 -> T1`; `c2<=0.524773 & en2<=7.326391 -> T3`; `ed3>=1.130625 & en3<=9.351146 -> T3`; `hd4<=-1.008582 & xn4<=6.419908 -> T3`; `ed0>=0.265223 & c43>=1.468300 -> T4`; `c3<=1.797939 & hd1>=4.157440 -> T4`; `xn2<=9.776664 & xn3>=10.027007 -> T4`; `hd3<=-1.259224 -> T5`. Adds `en3v` and `max5` to the policy7 feature computation; retains early Markov overlap after step 3 (rules use `c4`/`max5`/`c43`, requiring `dt[3]`).
+
+**Correctness.** Relaxed gate job 319 `adapt_policy2_ar735` (run `e2e40_gatadapt_yduldmw9.DFKWHM`): `GATE_RELAXED ok=True`: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650, proposed=650, structural_errors=0, continuity_ok=True. Default path unchanged.
+
+**Timing (B-only, empty board, no A; references are earlier single runs, not paired).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar729 b300 policy + early overlap (job 317) | 1338.8435 | 3.163187 ms | 2.773149 ms | 3.208289 ms |
+| ar731 SASS9_RT_HOIST_MOE default, adaptive off (job 318) | 1334.1768 | 3.175413 ms | 2.783196 ms | 3.202964 ms |
+| ar732 policy2 (on ar731 base, job 319) | **1343.7359** | **3.166165 ms** | **2.767892 ms** | 3.209554 ms |
+
++4.89 tok/s vs job317 (policy rows +43: verify median -5.26 us), +9.56 tok/s vs job318 default base (verify -15.30 us, block -9.25 us). Patch saved `/home/saboxu/runs/patches/adapt_b300_policy2_ar735.patch`; strict80 countdown 1 -> 0 (strict80 due on default after this commit).

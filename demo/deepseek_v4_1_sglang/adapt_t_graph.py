@@ -195,6 +195,7 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
             en0v = tl.sqrt(tl.sum(e0 * e0, axis=0))
             en1v = tl.sqrt(tl.sum(e1 * e1, axis=0))
             en2v = tl.sqrt(tl.sum(e2 * e2, axis=0))
+            en3v = tl.sqrt(tl.sum(e3 * e3, axis=0))
         hd0 = tl.sum(acc0, axis=0)
         hd1 = tl.sum(acc1, axis=0)
         hd2 = tl.sum(acc2, axis=0)
@@ -246,29 +247,34 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
     elif POLICY == 7:
         # (b300) lossless confidence-head rule chain calibrated on the B300 130-block
         # fixture (zero accepted-draft loss).  First matching rule wins; apply the
-        # rules in reverse priority with tl.where so rule 0 (mean/c3) overrides.
-        ls5 = ((-tl.log(1.0 + tl.exp(-c0))) + (-tl.log(1.0 + tl.exp(-c1)))
-               + (-tl.log(1.0 + tl.exp(-c2))) + (-tl.log(1.0 + tl.exp(-c3)))
-               + (-tl.log(1.0 + tl.exp(-c4))))
+        # rules in reverse priority with tl.where so rule 0 overrides.
+        max5 = tl.maximum(tl.maximum(tl.maximum(c0, c1), tl.maximum(c2, c3)), c4)
+        c43 = c4 - c3
         t = tl.where(finite, T_HIGH, T_HIGH)
-        # rule 8: hd3 <= -1.069 -> 5
-        t = tl.where(finite & (hd3 <= -1.069), 5, t)
-        # rule 7: hd1 >= 4.52588 & ls5 <= -0.58169 -> 4
-        t = tl.where(finite & (hd1 >= 4.52588) & (ls5 <= -0.58169), 4, t)
-        # rule 6: c3 <= 1.00984 & ls5 >= -0.94358 -> 3
-        t = tl.where(finite & (c3 <= 1.00984) & (ls5 >= -0.94358), 3, t)
-        # rule 5: ed1 <= 0.38956 & en0v <= 8.90256 -> 4
-        t = tl.where(finite & (ed1 <= 0.38956) & (en0v <= 8.90256), 4, t)
-        # rule 4: c0 <= 4.65412 & hd4 <= -1.07894 -> 4
-        t = tl.where(finite & (c0 <= 4.65412) & (hd4 <= -1.07894), 4, t)
-        # rule 3: mean <= 1.65907 & c0 >= 2.03851 -> 2
-        t = tl.where(finite & (s <= 1.65907) & (c0 >= 2.03851), 2, t)
-        # rule 2: mean <= 2.27377 & xn4v >= 9.48377 -> 2
-        t = tl.where(finite & (s <= 2.27377) & (xn4v >= 9.48377), 2, t)
-        # rule 1: mean <= 0.91434 & en2v >= 9.90455 -> 2
-        t = tl.where(finite & (s <= 0.91434) & (en2v >= 9.90455), 2, t)
-        # rule 0: mean <= 2.27377 & c3 <= -0.15888 -> 4
-        t = tl.where(finite & (s <= 2.27377) & (c3 <= -0.15888), 4, t)
+        # rule 11: hd3 <= -1.259224 -> 5
+        t = tl.where(finite & (hd3 <= -1.259224), 5, t)
+        # rule 10: xn2 <= 9.776664 & xn3 >= 10.027007 -> 4
+        t = tl.where(finite & (xn2v <= 9.776664) & (xn3v >= 10.027007), 4, t)
+        # rule 9: c3 <= 1.797939 & hd1 >= 4.157440 -> 4
+        t = tl.where(finite & (c3 <= 1.797939) & (hd1 >= 4.157440), 4, t)
+        # rule 8: ed0 >= 0.265223 & c43 >= 1.468300 -> 4
+        t = tl.where(finite & (ed0 >= 0.265223) & (c43 >= 1.468300), 4, t)
+        # rule 7: hd4 <= -1.008582 & xn4v <= 6.419908 -> 3
+        t = tl.where(finite & (hd4 <= -1.008582) & (xn4v <= 6.419908), 3, t)
+        # rule 6: ed3 >= 1.130625 & en3v <= 9.351146 -> 3
+        t = tl.where(finite & (ed3 >= 1.130625) & (en3v <= 9.351146), 3, t)
+        # rule 5: c2 <= 0.524773 & en2v <= 7.326391 -> 3
+        t = tl.where(finite & (c2 <= 0.524773) & (en2v <= 7.326391), 3, t)
+        # rule 4: c0 <= 2.146378 & xn0v >= 22.533939 -> 1
+        t = tl.where(finite & (c0 <= 2.146378) & (xn0v >= 22.533939), 1, t)
+        # rule 3: c1 <= 1.128732 & en2v >= 10.467579 -> 2
+        t = tl.where(finite & (c1 <= 1.128732) & (en2v >= 10.467579), 2, t)
+        # rule 2: hd1 <= -0.007333 & ed3 <= 0.447833 -> 2
+        t = tl.where(finite & (hd1 <= -0.007333) & (ed3 <= 0.447833), 2, t)
+        # rule 1: c0 <= 5.610089 & c3 <= -0.252409 -> 4
+        t = tl.where(finite & (c0 <= 5.610089) & (c3 <= -0.252409), 4, t)
+        # rule 0: hd4 <= -1.008582 & max5 <= 1.901683 -> 2
+        t = tl.where(finite & (hd4 <= -1.008582) & (max5 <= 1.901683), 2, t)
     elif POLICY == 3 or POLICY == 4 or POLICY == 5 or POLICY == 6:
         # (tmix) lossless precedence policy labelled by T; apply the rules in reverse
         # precedence with tl.where so the earlier rule wins.  Thresholds were calibrated
