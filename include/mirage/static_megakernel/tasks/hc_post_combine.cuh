@@ -49,6 +49,15 @@
 #define HCP_FOLD_LD32_ROWS 0
 #endif
 
+#ifndef HCP_FOLD_LD32
+// (C15 ar726 HCP_FOLD_LD32, default 0; env DSV41_HCP6_FOLD_LD32=1 -> -DHCP_FOLD_LD32=1) hcp_fold_send's
+// P == 1 shared-part poll uses one 32-B relaxed vector load (ld.relaxed.gpu.global.v4.u64) instead of
+// two 16-B loads (the same instruction as gemm_fp8_tile.cuh ldf8_poll32 / act_quant.cuh add_parts_ld32):
+// the same bytes, the same two validf4 half tests and the same values/order. Requires H % 8 == 0;
+// the 8-float (32-B) column offset c and the 32-B aligned fold_part keep every polled row unit aligned.
+#define HCP_FOLD_LD32 0
+#endif
+
 #include "../core.cuh"
 #include "hc_pre.cuh"
 #ifdef HCP_WRITE_XQ
@@ -324,6 +333,20 @@ __device__ __forceinline__ void hcp_ld32_rows(float const *p, float4 &a, float4 
                   __uint_as_float((uint32_t)r3), __uint_as_float((uint32_t)(r3 >> 32)));
 }
 #endif
+#if HCP_FOLD_LD32
+// (HCP_FOLD_LD32) one 32-byte relaxed poll load (unique name: this task header and gemm_fp8_tile.cuh /
+// act_quant.cuh helpers share the layer's translation unit).
+__device__ __forceinline__ void hcp_ldf8_poll32(float const *p, float4 &a, float4 &b) {
+  unsigned long long r0, r1, r2, r3;
+  asm volatile("ld.relaxed.gpu.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+               : "=l"(r0), "=l"(r1), "=l"(r2), "=l"(r3)
+               : "l"(p));
+  a = make_float4(__uint_as_float((uint32_t)r0), __uint_as_float((uint32_t)(r0 >> 32)),
+                  __uint_as_float((uint32_t)r1), __uint_as_float((uint32_t)(r1 >> 32)));
+  b = make_float4(__uint_as_float((uint32_t)r2), __uint_as_float((uint32_t)(r2 >> 32)),
+                  __uint_as_float((uint32_t)r3), __uint_as_float((uint32_t)(r3 >> 32)));
+}
+#endif
 template <size_t S_RANK, int H, int RK, int P>
 __device__ __forceinline__ void hcp_fold_send(G const &g,
                                               float const *fold_part,
@@ -337,6 +360,10 @@ __device__ __forceinline__ void hcp_fold_send(G const &g,
 #if HCP_FOLD_LD32_ROWS
   static_assert(H % 8 == 0,
                 "HCP_FOLD_LD32_ROWS: the 32-B row loads need H % 8 == 0 (row stride H * 4 a multiple of 32 B)");
+#endif
+#if HCP_FOLD_LD32
+  static_assert(P != 1 || H % 8 == 0,
+                "HCP_FOLD_LD32: the P=1 poll loads 8-float (32-B aligned) row units");
 #endif
   float4 r0[RK], r1[RK];
 #pragma unroll
@@ -353,8 +380,12 @@ __device__ __forceinline__ void hcp_fold_send(G const &g,
   if constexpr (P == 1) {
     float const *const pp = fold_part + (size_t)t * H + c;
     for (;;) {
+#if HCP_FOLD_LD32
+      hcp_ldf8_poll32(pp, v0[0], v1[0]);
+#else
       v0[0] = ldf4_poll(pp);
       v1[0] = ldf4_poll(pp + 4);
+#endif
       if ((validf4(v0[0]) && validf4(v1[0])) || !real) {
         break;
       }

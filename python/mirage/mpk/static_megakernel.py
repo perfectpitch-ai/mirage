@@ -1278,6 +1278,22 @@ class StaticMegakernel(PersistentKernel):
         if raw_share_ready:
             assert splits > 1 and (flashmla or (extra[3:] == [2] if ctensors else splits == 2))
             counters += splits
+        # (C16 ar726; default off, env DSV41_SPARSE_GROUP_RELEASE=1 -> -DSPARSE_GROUP_RELEASE=1;
+        # an explicit -DSPARSE_GROUP_RELEASE=... in DSV41_STATIC_FLAGS wins) The 60-task
+        # T=6 TP8 fp8 split sparse_attn (grid T x H/HL x splits = 6 x 2 x 5, H=8 HL=4,
+        # NC=512, fp8 o_q) counts its two head groups (grid y = 0/1, 30 tasks each) in
+        # two counter words: the kernel predicate in sparse_attn.cuh / gemm_fp8_tile.cuh
+        # uses the same fields and falls back to the single counter for every other
+        # shape (the 12-task window-only swa layers, draft, other T/TP, bf16 output).
+        _sgr = os.environ.get("DSV41_SPARSE_GROUP_RELEASE", "0") not in ("", "0")
+        for _tok in os.environ.get("DSV41_STATIC_FLAGS", "").split():
+            if _tok.split("=", 1)[0] == "-DSPARSE_GROUP_RELEASE":
+                _sgr = _tok not in ("-DSPARSE_GROUP_RELEASE=0",)
+        if (_sgr and T == 6 and H == 8 and HL == 4 and splits == 5
+                and not draft_mode and not mega_dsm and not flashmla and not output_bf16
+                and len(extra) == 3 and counters == 1 and concurrent == 2
+                and extra[:2] == [NC, CAP] and NC == 512):
+            counters = 2
         params = [H, D, W, RD, float_bits(D ** -0.5)] + extra
         if raw_share_ready:
             if len(params) == 8:

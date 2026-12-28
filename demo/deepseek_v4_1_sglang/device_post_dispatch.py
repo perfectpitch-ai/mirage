@@ -23,6 +23,61 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _SRC = os.path.join(_HERE, "device_post_dispatch.cu")
 _FLAGS = ["-O3", "-std=c++17", "-shared", "-Xcompiler=-fPIC"]
 
+# SASS6_POST_DISPATCH (default OFF; env "1" enables): inject a branchless parallel-load compare for the
+# serving ndraft==5 shape into the dispatch kernel source. Unset/0 leaves the .cu bytes, _FLAGS and the
+# build-cache key byte-identical to the baseline.
+_SASS6_POST_DISPATCH = os.environ.get("DSV41_SASS6_POST_DISPATCH", "1") not in ("", "0")
+_S6_OLD_LOOP = """  int k = 0;
+  for (int j = 0; j < ndraft; ++j) {
+    long long o = out_i64 ? (long long)((const int64_t*)out_ids)[j]
+                          : (long long)((const int32_t*)out_ids)[j];
+    long long d = (long long)((const int64_t*)draft_ids)[j];
+    if (o == d) ++k;
+    else break;
+  }
+"""
+_S6_NEW_LOOP = """  int k = 0;
+  if (ndraft == 5) {
+    long long o0, o1, o2, o3, o4, d0, d1, d2, d3, d4;
+    if (out_i64) {
+      const int64_t* oo = (const int64_t*)out_ids;
+      const int64_t* dd = (const int64_t*)draft_ids;
+      o0 = (long long)oo[0]; o1 = (long long)oo[1]; o2 = (long long)oo[2]; o3 = (long long)oo[3]; o4 = (long long)oo[4];
+      d0 = (long long)dd[0]; d1 = (long long)dd[1]; d2 = (long long)dd[2]; d3 = (long long)dd[3]; d4 = (long long)dd[4];
+    } else {
+      const int32_t* oo = (const int32_t*)out_ids;
+      const int64_t* dd = (const int64_t*)draft_ids;
+      o0 = (long long)oo[0]; o1 = (long long)oo[1]; o2 = (long long)oo[2]; o3 = (long long)oo[3]; o4 = (long long)oo[4];
+      d0 = (long long)dd[0]; d1 = (long long)dd[1]; d2 = (long long)dd[2]; d3 = (long long)dd[3]; d4 = (long long)dd[4];
+    }
+    int m = (o0 == d0) ? 1 : 0;
+    k = m;
+    m = m & ((o1 == d1) ? 1 : 0); k += m;
+    m = m & ((o2 == d2) ? 1 : 0); k += m;
+    m = m & ((o3 == d3) ? 1 : 0); k += m;
+    m = m & ((o4 == d4) ? 1 : 0); k += m;
+  } else {
+    for (int j = 0; j < ndraft; ++j) {
+      long long o = out_i64 ? (long long)((const int64_t*)out_ids)[j]
+                            : (long long)((const int32_t*)out_ids)[j];
+      long long d = (long long)((const int64_t*)draft_ids)[j];
+      if (o == d) ++k;
+      else break;
+    }
+  }
+"""
+
+
+def _source_body():
+    with open(_SRC, "rb") as f:
+        body = f.read()
+    if _SASS6_POST_DISPATCH:
+        old = _S6_OLD_LOOP.encode()
+        if body.count(old) != 1:
+            raise RuntimeError("SASS6_POST_DISPATCH: dispatch loop anchor missing/duplicated")
+        body = body.replace(old, _S6_NEW_LOOP.encode())
+    return body
+
 
 def _nvcc():
     return shutil.which("nvcc") or "/usr/local/cuda-13.5/bin/nvcc"
@@ -39,8 +94,7 @@ def _arch_flags():
 
 
 def _so_path():
-    with open(_SRC, "rb") as f:
-        body = f.read()
+    body = _source_body()
     try:
         ver = subprocess.run([_nvcc(), "--version"], capture_output=True, text=True, timeout=60).stdout
     except Exception:
@@ -70,8 +124,20 @@ def load():
         lock, need = None, True
     if need:
         tmp = path + ".%d.tmp" % os.getpid()
-        r = subprocess.run([_nvcc()] + _FLAGS + _arch_flags() + [_SRC, "-o", tmp],
+        _src_path = _SRC
+        _tmp_cu = None
+        if _SASS6_POST_DISPATCH:
+            _tmp_cu = path + ".%d.cu" % os.getpid()
+            with open(_tmp_cu, "wb") as _f:
+                _f.write(_source_body())
+            _src_path = _tmp_cu
+        r = subprocess.run([_nvcc()] + _FLAGS + _arch_flags() + [_src_path, "-o", tmp],
                            capture_output=True, text=True)
+        if _tmp_cu is not None:
+            try:
+                os.remove(_tmp_cu)
+            except OSError:
+                pass
         if r.returncode != 0:
             if lock is not None:
                 fcntl.flock(lock, fcntl.LOCK_UN)

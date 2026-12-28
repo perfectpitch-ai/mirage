@@ -46,23 +46,50 @@ __device__ __forceinline__ void gather_f32_task(G const &g,
   int idx[KV];
   uint4 u[KV];
   uint32_t todo = 0; // bit k: vector k still to land
+#if SASS6_GATHER_ADDR
+  // (SASS6_GATHER_ADDR) row r and 8-column chunk c8 of each vector are formed
+  // once here and reused by the poll, logits and argmax loops: the same exact
+  // integer division i / (N / 8), same addresses, without recomputing the
+  // compile-time-divisor magic chain in each loop.
+  int row8[KV], c8v[KV];
+#endif
 #pragma unroll
   for (int k = 0; k < KV; k++) {
     int const i = q * PER + threadIdx.x + 256 * k;
     idx[k] = i < (q + 1) * PER && i < NV ? i : -1;
     if (idx[k] >= 0) {
       todo |= 1u << k;
+#if SASS6_GATHER_ADDR
+      row8[k] = i / (N / 8);
+      c8v[k] = i - row8[k] * (N / 8);
+#endif
     }
+#if SASS6_GATHER_ADDR
+    else {
+      row8[k] = 0;
+      c8v[k] = 0;
+    }
+#endif
   }
+#if SASS6_GATHER_ADDR
+  auto at = [&](int k) {
+    return row + (size_t)row8[k] * S_RANK + (size_t)c8v[k] * 16;
+  };
+#else
   auto at = [&](int i) {
     int const r = i / (N / 8);
     return row + (size_t)r * S_RANK + (size_t)(i - r * (N / 8)) * 16;
   };
+#endif
   while (todo) { // all of this thread's loads in flight at once
 #pragma unroll
     for (int k = 0; k < KV; k++) {
       if (todo >> k & 1u) {
+#if SASS6_GATHER_ADDR
+        u[k] = ld16_poll(at(k));
+#else
         u[k] = ld16_poll(at(idx[k]));
+#endif
       }
     }
 #pragma unroll
@@ -87,7 +114,11 @@ __device__ __forceinline__ void gather_f32_task(G const &g,
       if (idx[k] >= 0) { // (a thread's columns increase with k and e: the
                          // first maximum = a strictly larger value, or the
                          // first NaN, or the first value at all)
+#if SASS6_GATHER_ADDR
+        int const r = row8[k], c8 = c8v[k];
+#else
         int const i = idx[k], r = i / (N / 8), c8 = i - r * (N / 8);
+#endif
         __nv_bfloat16 const *b = reinterpret_cast<__nv_bfloat16 const *>(&u[k]);
 #pragma unroll
         for (int e = 0; e < 8; e++) {
@@ -133,7 +164,11 @@ __device__ __forceinline__ void gather_f32_task(G const &g,
 #pragma unroll
   for (int k = 0; k < KV; k++) {
     if (idx[k] >= 0) {
+#if SASS6_GATHER_ADDR
+      int const r = row8[k], c8 = c8v[k];
+#else
       int const i = idx[k], r = i / (N / 8), c8 = i - r * (N / 8);
+#endif
       __nv_bfloat16 const *b = reinterpret_cast<__nv_bfloat16 const *>(&u[k]);
       float4 *o = reinterpret_cast<float4 *>(out + (size_t)t * GPUS * N +
                                              (size_t)r * N + 8 * c8);
@@ -142,7 +177,11 @@ __device__ __forceinline__ void gather_f32_task(G const &g,
       o[1] = make_float4(__bfloat162float(b[4]), __bfloat162float(b[5]),
                          __bfloat162float(b[6]), __bfloat162float(b[7]));
       if constexpr (REARM) {
+#if SASS6_GATHER_ADDR
+        rearm16(at(k));
+#else
         rearm16(at(i));
+#endif
       }
     }
   }

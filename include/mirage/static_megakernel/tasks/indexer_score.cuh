@@ -1002,8 +1002,14 @@ __device__ __forceinline__ void
     float x[16], amax = 0.f;
 #pragma unroll
     for (int k = 0; k < 8; k++) {
+#if SASS6_INDEXER_SCORE_BITMOVE
+      // exact bit-move widening of the two bf16 halves (same bits as
+      // __bfloat1622float2): removes the PRMT+IMAD high-half sequence
+      float2 const f = hc_bf16x2_to_f2(wd[k]);
+#else
       float2 const f =
           __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&wd[k]));
+#endif
       x[2 * k] = f.x;
       x[2 * k + 1] = f.y;
       amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
@@ -1271,8 +1277,14 @@ __device__ __forceinline__ void
     float x[16], amax = 0.f;
 #pragma unroll
     for (int k = 0; k < 8; k++) {
+#if SASS6_INDEXER_SCORE_BITMOVE
+      // exact bit-move widening of the two bf16 halves (same bits as
+      // __bfloat1622float2): removes the PRMT+IMAD high-half sequence
+      float2 const f = hc_bf16x2_to_f2(wd[k]);
+#else
       float2 const f =
           __bfloat1622float2(*reinterpret_cast<__nv_bfloat162 const *>(&wd[k]));
+#endif
       x[2 * k] = f.x;
       x[2 * k + 1] = f.y;
       amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));

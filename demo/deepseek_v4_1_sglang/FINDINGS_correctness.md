@@ -31024,3 +31024,32 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 - SASS5 other flags: `SASS5_BF16_BITMOVE` 1310.45 (-0.96, verify +6.7 us neg); `SASS5_SA_STAGE_NODIV` 1303.77 (-7.64, verify +13.0 us neg); `SASS5_SA_EARLY_GUARD` 1311.55 (+0.14 mixed); `SASS5_POLL_BRANCHLESS` 1307.26 (-4.15 neg).
 - `MKBF_PIPE3` Markov 3-buffer miss pipeline 1300.70 (-10.71, block +23.5 us, p90 +35.7 us) negative; `PROJ_SMALL_NT=64` 1310.71 (-0.70 neutral); `PROJ_SMALL_NT=32` 1298.63 (-12.77, p90 +38.9 us) negative; `EG_EPOST` 1310.83 (-0.58 neutral); `STATIC_SA_Q32` correctness failure (rc=1, run `e2e40_fmlalink_uwr3_g2c.5GpEaD`); `STATIC_POLL32EXT` 1311.49 (+0.08 neutral).
 - `FORK_SIDE_RESET_BEFORE_TAIL` 1311.19 (-0.22 neutral); `DEVPOST_FIXED` 1311.62 (+0.21 neutral/mixed; expected -8.5 us not realized); `POST_DISPATCH_HCNT` 1312.58 (+1.17, block -3.1 us, p90 -6.9 us small positive); `POST_COMBINE_SQUARE` 1311.70 (+0.29, block -4.6 us mixed); `SCORE_KSAFE` 1311.14 (-0.27 mixed); `DRAFT_MOE_FOLD_SEND_T5` 1311.55 (+0.14 mixed); `DRAFT_MOE_PAD_FEATURES_T5` 1309.50 (-1.92 neg); `micro4_ar725` (hcnt+combine_square+foldsend_t5+ksafe) 1310.73 (-0.68, block -1.8 us neutral/sub-additive); `POST_EARLY_PROJ` 1302.91 (-8.5, block +15.1 us, p90 +16.8 us negative).
+
+### 13.ar.726 SASS6 preverify/post/task micro pack + draft T5 x_q prewait + sparse group release (10 defaults ON), B-only 1324.36 tok/s; correctness 560/424/130
+
+**What was measured.** Combined default-ON patch `/home/saboxu/runs/patches/positive_sass6_combo_ar726.patch` (15 files, +588/-4) on ar725 base `43db599`; 10 selected micro flags default ON (explicit env `0` / `-D...=0` disables), all remaining SASS6/HCP6/sparse flags default OFF:
+- **SASS6_PREVERIFY_BITMOVE** (preverify_fused.py): bit-move bf16 widening in mk_tile_fused_bf16 (64 PRMT7632/slab), pv_norm_v2 (34), fallback pv_norm/pv_amax. Individual 1320.22 tok/s (+1.25), block 3.20618 ms, verify 2.81214 ms, p90 3.23873 ms.
+- **SASS6_PV_NORM** (pv_norm_v2 N=5120/HC=4 specialization: unrolled chunk iterations, hoisted null checks, bit-move widening, same reduction tree/order). Individual 1319.54 (+0.57), block 3.20798 ms, verify 2.81068 ms, p90 3.23527 ms.
+- **SASS6_MKBF** (mk_tile_fused_bf16 bit-move widening in miss path + monotonic-row branchless argmax `ss > bv`). Individual 1319.54 (+0.57), block 3.21034 ms, verify 2.81313 ms, p90 3.23455 ms.
+- **SASS6_POST_DISPATCH** (dpost_dispatch_kernel parallel loads + branchless prefix compare for ndraft==5). Individual 1319.51 (+0.54), block 3.20641 ms, verify 2.81072 ms, p90 3.23912 ms.
+- **SASS6_PACKROUND_EXT** (core.cuh s6_bf16r2; fp8_fused_act y[8], compressor CMP_GQDIV pool x[8], sparse_attn draft p2, shared_swiglu, swiglu_h, sum_store MEGA_FINALIZE). Individual 1320.83 (+1.86), block 3.20827 ms, verify 2.81002 ms, p90 3.23528 ms.
+- **SASS6_INDEXER_SCORE_BITMOVE** (indexer_score q-transform wd[8] x2 templates bit moves). Individual 1320.24 (+1.27), block 3.20245 ms, verify 2.81002 ms, p90 3.23830 ms.
+- **SASS6_GATHER_ADDR** (gather_f32 precompute row8/c8 once, reuse in poll/argmax/logits). Individual 1320.12 (+1.15), block 3.20980 ms, verify 2.81117 ms, p90 3.23900 ms.
+- **DRAFT_MOE_XQ_PREWAIT_T5** (moe/demo.py: enable XQ_PREWAIT_WARM_MOE prewait on draft T=5/E=128 MoE act_quant node8). Individual 1319.78 (+0.81), block 3.20230 ms, verify 2.81009 ms, p90 3.23805 ms.
+- **HCP6_FOLD_LD32** (hc_post_combine.cuh MoE fold P=1 fold_part one 32-B relaxed poll load). Individual 1320.05 (+1.08), block 3.20588 ms, verify 2.81138 ms, p90 3.23529 ms.
+- **SPARSE_GROUP_RELEASE** (sparse completion split into two head-group counters 30 tasks each; wo_a gemm_fp8 K parts wait only their group's 30 tasks; T6 TP8 fp8 60-task shape only, other shapes fallback). Individual 1321.17 (+2.20), block 3.20580 ms, verify 2.80675 ms, p90 3.23747 ms.
+
+**Correctness.** Combined default-on queue timing gate `positive_sass6_combo_ar726` (run `e2e40_fmlalink_flp74n9g.nFLkjW`) rc=0: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650. Env-on 10-flag combo gate `sass6_combo10_ar726` (run `e2e40_fmlalink_bl_4lxkz.A1acKn`) also passed 560/424/130 at 1322.97 tok/s. Each selected flag individually passed correctness in its timing gate on `43db599`. Strict80 countdown 2 -> 1 (not due; ar722 strict80 80/80 covers base).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar725 default (`43db599`) | 1318.9669 | 3.207519 ms | 2.811764 ms | 3.241394 ms |
+| ar726 SASS6 combo | 1324.3637 | 3.194070 ms | 2.800754 ms | 3.227649 ms |
+
++5.40 tok/s (+0.41%), block -13.45 us, verify -11.01 us, p90 -13.75 us (sub-additive vs individual sum +11.70). Patch saved `/home/saboxu/runs/patches/positive_sass6_combo_ar726.patch`.
+
+**Negatives/neutral since 13.ar.725 (reverted/off):**
+- Retests on ar725 base: `POST_DISPATCH_HCNT` 1319.42 (+0.45 neutral/mixed); `POST_COMBINE_SQUARE` 1318.80 (-0.17 neutral); `DRAFT_MOE_GATE64_T5` 1318.52 (-0.45 neutral); `DRAFT_F3_REARM_T5` 1317.63 (-1.33 negative); `HCP6_NORM_PACKROUND` 1315.65 (-3.32, block +10.6 us, verify +6.2 us negative); `HCP6_EA_HELPER_PIPE` 1318.72 (-0.25 neutral); `HCP6_FOLD_PART_PRELOAD` 1317.07 (-1.90, verify +5.3 us negative).
+- SASS6 preverify/post/task: `SASS6_ENGRAM` 1319.13 (+0.16 neutral); `SASS6_ROWSHASH` 1310.37 (-8.60, p90 +41 us negative); `SASS6_GATHER_BITMOVE` 1317.66 (-1.31 negative).
+- Sparse: `SA_HEAD_MAX_POLL` 1307.09 (-11.88, block +29.8 us, verify +28.6 us negative); `ATTN_PDL_WKV_FIRST` 1318.59 (-0.38 neutral/negative); `SPARSE_QPREP_SHARE` first compile failed (`SPLIT` undefined, fixed), then 1300.36 (-18.61, block +41.5 us, verify +43.5 us, IDs ok) strongly negative.

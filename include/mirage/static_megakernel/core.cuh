@@ -117,6 +117,31 @@ __device__ __forceinline__ bool s5_validf16(float4 const (&v)[4]) {
 }
 #endif
 
+// ---- C13 sass6 flags (all default OFF; env DSV41_SASS6_* =1 enables;
+// explicit -D<name>=... wins in the driver) ----
+#ifndef SASS6_GATHER_ADDR
+#define SASS6_GATHER_ADDR 0
+#endif
+#ifndef SASS6_INDEXER_SCORE_BITMOVE
+#define SASS6_INDEXER_SCORE_BITMOVE 0
+#endif
+#ifndef SASS6_PACKROUND_EXT
+#define SASS6_PACKROUND_EXT 0
+#endif
+#if SASS6_PACKROUND_EXT
+// two float -> bf16 RN values in one cvt.rn.bf16x2.f32
+// (F2FP.BF16.F32.PACK_AB), widened back to float by bit moves: same per-value
+// bits and fp32 order as two __bfloat162float(__float2bfloat16_rn(x)) pairs
+// (the same identity as the SASS5 helper, defined independently so this flag
+// composes with SASS5 flags off). Low half = a, high half = b.
+__device__ __forceinline__ void s6_bf16r2(float a, float b, float &ra,
+                                          float &rb) {
+  uint32_t const w = hc_f2_to_bf16x2(a, b);
+  ra = __uint_as_float(w << 16);
+  rb = __uint_as_float(w & 0xFFFF0000u);
+}
+#endif
+
 // ---- the exchange region's layout (from the layers) ----
 constexpr size_t EXCHANGE_SET = STATIC_EXCHANGE_SET,
                  EXCHANGE_HELLO = STATIC_EXCHANGE_HELLO;

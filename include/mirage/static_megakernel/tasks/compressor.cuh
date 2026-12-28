@@ -204,6 +204,9 @@ __device__ __forceinline__ void compressor_task(float const *part,
           float4 const u = a[h], v = b[h];
           float const k0[4] = {u.x, u.y, u.z, u.w};
           float const s0v[4] = {v.x, v.y, v.z, v.w};
+#if SASS6_PACKROUND_EXT
+          float xr[4];
+#endif
 #pragma unroll
           for (int j = 0; j < 4; j++) {
             int const k = 4 * h + j;
@@ -233,13 +236,30 @@ __device__ __forceinline__ void compressor_task(float const *part,
               w0 = __fdiv_rn(e0, sum);
               w1 = __fdiv_rn(e1, sum);
             }
+#if SASS6_PACKROUND_EXT
+            xr[j] = __fadd_rn(__fmul_rn(k0[j], w0),
+                              __fmul_rn(k1, w1));
+#else
             x[k] = bf16r(__fadd_rn(__fmul_rn(k0[j], w0),
                                    __fmul_rn(k1, w1)));
+#endif
+#else
+#if SASS6_PACKROUND_EXT
+            xr[j] = __fadd_rn(__fmul_rn(k0[j], __fdiv_rn(e0, sum)),
+                              __fmul_rn(k1, __fdiv_rn(e1, sum)));
 #else
             x[k] = bf16r(__fadd_rn(__fmul_rn(k0[j], __fdiv_rn(e0, sum)),
                                    __fmul_rn(k1, __fdiv_rn(e1, sum))));
 #endif
+#endif
           }
+#if SASS6_PACKROUND_EXT
+#pragma unroll
+          for (int j = 0; j < 4; j += 2) {
+            int const k = 4 * h + j;
+            s6_bf16r2(xr[j], xr[j + 1], x[k], x[k + 1]);
+          }
+#endif
         }
       }
     }

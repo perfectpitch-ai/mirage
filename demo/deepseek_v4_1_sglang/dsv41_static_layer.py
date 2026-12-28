@@ -31,6 +31,16 @@ from deepseek_v4_1_csa2 import weights as attn_weights    # noqa: E402
 from deepseek_v4_1_moe import weights as moe_weights      # noqa: E402
 
 
+def _hcp6_flags(flags: list, moe: bool = False) -> None:
+    """(C15 ar726 HCP6 micro, default OFF; env DSV41_HCP6_FOLD_LD32=1 enables; an explicit
+    -D<name>=... already in the flags wins; MoE-only macro attached to MoE builds only.)
+      DSV41_HCP6_FOLD_LD32 -> -DHCP_FOLD_LD32=1   one 32-B relaxed poll load for P=1 fold_part
+    """
+    if moe and os.environ.get("DSV41_HCP6_FOLD_LD32", "1") not in ("", "0") and not any(
+            f.split("=", 1)[0] == "-DHCP_FOLD_LD32" for f in flags):
+        flags.append("-DHCP_FOLD_LD32=1")
+
+
 def _w2_box2_on() -> bool:
     """(SWIGLU_W2_PAIR_BOX2, default ON since ar.717 combo) mirrors static_megakernel._w2_pair_box2_enabled:
     an explicit -DSWIGLU_W2_PAIR_BOX2=<0|1> in DSV41_STATIC_FLAGS / DSV41_MOE_STATIC_FLAGS wins (MOE last),
@@ -914,6 +924,29 @@ class StaticAttn(MhcMixin):
             if os.environ.get(_env, "1" if _def in ("SASS5_BF16_PACKROUND", "SASS5_TOPK_EMIT_MERGE") else "0") not in ("", "0") and not any(
                     f.split("=", 1)[0] == f"-D{_def}" for f in flags):
                 flags.append(f"-D{_def}=1")
+        # (C13 sass6 ar725; default OFF, env DSV41_SASS6_* =1 enables, explicit -D wins;
+        #  each is bit-exact, see agent_reports/sass_audit/14_sass6_ar725.md):
+        #   GATHER_ADDR:           gather_f32 row/column formed once, reused by poll/logits/argmax
+        #   INDEXER_SCORE_BITMOVE: indexer_score q-transform wd[8] widen by exact bit moves
+        #   PACKROUND_EXT:         remaining pair bf16 roundings via one cvt.rn.bf16x2.f32 + bit moves
+        for _env, _def in (
+            ("DSV41_SASS6_GATHER_ADDR", "SASS6_GATHER_ADDR"),
+            ("DSV41_SASS6_INDEXER_SCORE_BITMOVE", "SASS6_INDEXER_SCORE_BITMOVE"),
+            ("DSV41_SASS6_PACKROUND_EXT", "SASS6_PACKROUND_EXT"),
+        ):
+            if os.environ.get(_env, "1") not in ("", "0") and not any(
+                    f.split("=", 1)[0] == f"-D{_def}" for f in flags):
+                flags.append(f"-D{_def}=1")
+        # (C16 ar726; default OFF, env =1 enables, an explicit -D<name>=... already in the
+        # flags wins incl. =0 and bare -D, never duplicated; independent of the SASS6 flags above):
+        #   SPARSE_GROUP_RELEASE: the 60-task T=6 TP8 fp8 split sparse_attn's completion
+        #                         counter splits by head group (g=0/1, 30 tasks each);
+        #                         wo_a's gemm_fp8 K parts wait only their group's 30 tasks
+        #                         (sparse_attn.cuh, gemm_fp8_tile.cuh, static_megakernel.py).
+        for _env, _def in (("DSV41_SPARSE_GROUP_RELEASE", "SPARSE_GROUP_RELEASE"),):
+            if os.environ.get(_env, "1") not in ("", "0") and not any(
+                    f.split("=", 1)[0] == f"-D{_def}" for f in flags):
+                flags.append(f"-D{_def}=1")
         # the node buffers are torch tensors the kernel writes to: they must stay referenced as long as the layer runs
         rk = dict(num_gpus=tp, rank=rank, exchange_pool=exchange_pool) if exchange_pool is not None else {}
         # C16 (11-18; default off): DSV41_SA_DRY_IDX=1 turns sparse_attn's dry pass on for the index layers (full_r2,
@@ -1375,6 +1408,19 @@ class StaticMoE(MhcMixin):
             if os.environ.get(_env, "1" if _def in ("SASS5_BF16_PACKROUND", "SASS5_TOPK_EMIT_MERGE") else "0") not in ("", "0") and not any(
                     f.split("=", 1)[0] == f"-D{_def}" for f in flags):
                 flags.append(f"-D{_def}=1")
+        # (C13 sass6 ar725; default OFF, env DSV41_SASS6_* =1 enables, explicit -D wins;
+        #  each is bit-exact, see agent_reports/sass_audit/14_sass6_ar725.md):
+        #   GATHER_ADDR:           gather_f32 row/column formed once, reused by poll/logits/argmax
+        #   INDEXER_SCORE_BITMOVE: indexer_score q-transform wd[8] widen by exact bit moves
+        #   PACKROUND_EXT:         remaining pair bf16 roundings via one cvt.rn.bf16x2.f32 + bit moves
+        for _env, _def in (
+            ("DSV41_SASS6_GATHER_ADDR", "SASS6_GATHER_ADDR"),
+            ("DSV41_SASS6_INDEXER_SCORE_BITMOVE", "SASS6_INDEXER_SCORE_BITMOVE"),
+            ("DSV41_SASS6_PACKROUND_EXT", "SASS6_PACKROUND_EXT"),
+        ):
+            if os.environ.get(_env, "1") not in ("", "0") and not any(
+                    f.split("=", 1)[0] == f"-D{_def}" for f in flags):
+                flags.append(f"-D{_def}=1")
         # (C01 ar724 SASS3; default OFF, env DSV41_SASS3_* =1 enables, explicit -D wins):
         #   FRONT_CP_SF_DESC:     swiglu front cp_sf loop: one mkdesc_sf descriptor, +32 low
         #                         gdesc per 512-B chunk (same TMEM cols/order; removes address
@@ -1448,6 +1494,8 @@ class StaticMoE(MhcMixin):
         if (os.environ.get("DSV41_HCP_EA_IDLE", "1") not in ("", "0")
                 and not any(f.startswith("-DHCP_EA_IDLE=") for f in flags)):
             flags.append("-DHCP_EA_IDLE=1")
+        # (C15 ar726 HCP6 micro; default OFF, env DSV41_HCP6_FOLD_LD32=1 enables, explicit -D wins)
+        _hcp6_flags(flags, moe=True)
         if PROF_SHARE:
             flags.append("-DSTATIC_STAMP_REBIND")
         if XFLAG:

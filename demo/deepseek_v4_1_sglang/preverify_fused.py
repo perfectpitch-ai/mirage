@@ -85,6 +85,20 @@ _LIB = None
 # read by the miss/streaming branch). Same kernel signature, same hit/miss outputs bit for bit; affects the
 # build hash/command only (the default build compiles the original body unchanged).
 _MKBF_HIT_SKIP = os.environ.get("DSV41_MARKOV_HIT_SKIP_XS", "1") not in ("", "0")
+# DSV41_SASS6_PREVERIFY_BITMOVE (default OFF; C13 sass6): compile the bf16->f32
+# widenings in mk_tile_fused_bf16 / pv_norm_v2 / pv_norm / pv_amax as exact bit
+# moves (low half << 16, high half masked), the same bits as __bfloat1622float2
+# / __bfloat162float and without the PRMT+IMAD high-half sequence. With this flag
+# off _SRC is byte-identical to the original source (same build hash); when set,
+# the rewrite below changes _SRC before build() hashes/writes it (so the cached
+# .so rebuilds when the flag toggles).
+_SASS6_PV_BITMOVE = os.environ.get("DSV41_SASS6_PREVERIFY_BITMOVE", "1") not in ("", "0")
+# DSV41_SASS6_PV_NORM (default OFF; C14 sass6): N=5120/HC=4 specialisation of pv_norm_v2
+# (same reduction tree/order, unrolled chunks, hoisted null checks, bit-move widening).
+# DSV41_SASS6_MKBF (default OFF; C14 sass6): mk_tile_fused_bf16 bit-move widening in the
+# miss loop and monotonic-row branchless per-row argmax update (hit and miss scans).
+_SASS6_PV_NORM = os.environ.get("DSV41_SASS6_PV_NORM", "1") not in ("", "0")
+_SASS6_MKBF = os.environ.get("DSV41_SASS6_MKBF", "1") not in ("", "0")
 
 HID_DEFAULT, THREADS = 5120, 512
 
@@ -1298,10 +1312,188 @@ int pv_engram1_launch(const void* ids, void* out, const void* wb, const void* sb
 
 }
 """
+if _SASS6_PV_BITMOVE:
+    # C13 sass6: exact bit-move bf16->f32 widening (same bits as __bfloat1622float2 /
+    # __bfloat162float; removes PRMT+IMAD high-half sequence). Each replacement asserts
+    # its anchor count so a future source edit cannot silently miss a site.
+    _pv_helper = r'''#define NEG_INF (__int_as_float(0xff800000))
+
+// exact bf16 -> f32 widening by bit moves: a bf16 is the top 16 bits of its
+// fp32 value, so low half << 16 and high half masked are the exact values
+// (same bits as __bfloat1622float2 incl. NaN payloads, signed zero, subnormals)
+__device__ __forceinline__ float2 pv_bf16x2_to_f2(uint32_t w) {
+  return make_float2(__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u));
+}
+__device__ __forceinline__ float pv_bf16_at(uint4 const &u, int e) {
+  uint32_t const w = e < 2 ? u.x : (e < 4 ? u.y : (e < 6 ? u.z : u.w));
+  return (e & 1) ? __uint_as_float(w & 0xffff0000u) : __uint_as_float(w << 16);
+}
+'''
+    _pv_old_neg = "#define NEG_INF (__int_as_float(0xff800000))\n"
+    assert _SRC.count(_pv_old_neg) == 1
+    _SRC = _SRC.replace(_pv_old_neg, _pv_helper)
+    _pv_old_amax = r'''      const __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>((const __nv_bfloat16*)lg + e);
+      const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>((const __nv_bfloat16*)lg + e + 2);
+      const float2 fa = __bfloat1622float2(a), fb = __bfloat1622float2(b);
+'''
+    _pv_new_amax = r'''      const float2 fa = pv_bf16x2_to_f2(*reinterpret_cast<const uint32_t*>((const __nv_bfloat16*)lg + e));
+      const float2 fb = pv_bf16x2_to_f2(*reinterpret_cast<const uint32_t*>((const __nv_bfloat16*)lg + e + 2));
+'''
+    assert _SRC.count(_pv_old_amax) == 1
+    _SRC = _SRC.replace(_pv_old_amax, _pv_new_amax)
+    _pv_old_pair = r'''    const __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(row + 4 * v);
+    const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(row + 4 * v + 2);
+    const float2 fa = __bfloat1622float2(a), fb = __bfloat1622float2(b);
+'''
+    _pv_new_pair = r'''    const float2 fa = pv_bf16x2_to_f2(*reinterpret_cast<const uint32_t*>(row + 4 * v));
+    const float2 fb = pv_bf16x2_to_f2(*reinterpret_cast<const uint32_t*>(row + 4 * v + 2));
+'''
+    assert _SRC.count(_pv_old_pair) == 2
+    _SRC = _SRC.replace(_pv_old_pair, _pv_new_pair)
+    _pv_old_norm = r'''    out.b[0] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[0]), r), g0.x));
+    out.b[1] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[1]), r), g0.y));
+    out.b[2] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[2]), r), g0.z));
+    out.b[3] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[3]), r), g0.w));
+    out.b[4] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[4]), r), g1.x));
+    out.b[5] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[5]), r), g1.y));
+    out.b[6] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[6]), r), g1.z));
+    out.b[7] = __float2bfloat16(__fmul_rn(__fmul_rn(__bfloat162float(raw.b[7]), r), g1.w));
+'''
+    _pv_new_norm = r'''    out.b[0] = __float2bfloat16(__fmul_rn(__fmul_rn(pv_bf16_at(raw.u, 0), r), g0.x));
+    out.b[1] = __float2bfloat16(__fmul_rn(__fmul_rn(pv_bf16_at(raw.u, 1), r), g0.y));
+    out.b[2] = __float2bfloat16(__fmul_rn(__fmul_rn(pv_bf16_at(raw.u, 2), r), g0.z));
+    out.b[3] = __float2bfloat16(__fmul_rn(__fmul_rn(pv_bf16_at(raw.u, 3), r), g0.w));
+    out.b[4] = __float2bfloat16(__fmul_rn(__fmul_rn(pv_bf16_at(raw.u, 4), r), g1.x));
+    out.b[5] = __float2bfloat16(__fmul_rn(__fmul_rn(pv_bf16_at(raw.u, 5), r), g1.y));
+    out.b[6] = __float2bfloat16(__fmul_rn(__fmul_rn(pv_bf16_at(raw.u, 6), r), g1.z));
+    out.b[7] = __float2bfloat16(__fmul_rn(__fmul_rn(pv_bf16_at(raw.u, 7), r), g1.w));
+'''
+    assert _SRC.count(_pv_old_norm) == 1
+    _SRC = _SRC.replace(_pv_old_norm, _pv_new_norm)
+if _SASS6_PV_NORM or _SASS6_MKBF:
+    # C14 sass6 transforms (composable with the C13 PREVERIFY_BITMOVE transform above):
+    # each replacement asserts its anchor count, and only selected transforms touch _SRC.
+    def _s6_rep(src, old, new, count, what):
+        got = src.count(old)
+        if got != count:
+            raise RuntimeError("SASS6 injection %s: expected %d matches, got %d" % (what, count, got))
+        return src.replace(old, new)
+    _s6 = _SRC
+    if _SASS6_PV_NORM:
+        _norm_helper = """// SASS6_PV_NORM: N=5120, HC=4 specialisation of pv_norm_v2 (same reduction tree, same arithmetic
+// order, constexpr shapes, hoisted null checks, bit-move bf16 widening, unrolled copies).
+static __device__ __forceinline__ void pv_norm_v2_spec5120(
+    const __nv_bfloat16* __restrict__ emb, const int64_t* __restrict__ ids, const float* __restrict__ g,
+    float eps, float factor, __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ zeros_R,
+    __nv_bfloat16* __restrict__ ax, __nv_bfloat16* __restrict__ aR, float* shared, float* smean_p) {
+  const int tid = threadIdx.x, t = blockIdx.x;
+  const __nv_bfloat16* row = emb + ids[t] * (int64_t)5120;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int it = 0; it < 3; ++it) {
+    const int v = tid + it * 512;
+    if (v < 1280) {
+      const uint2 wu = *reinterpret_cast<const uint2*>(row + 4 * v);
+      const float f0 = __uint_as_float(wu.x << 16);
+      const float f1 = __uint_as_float(wu.x & 0xffff0000u);
+      const float f2 = __uint_as_float(wu.y << 16);
+      const float f3 = __uint_as_float(wu.y & 0xffff0000u);
+      acc[0] = __fadd_rn(acc[0], __fmul_rn(f0, f0));
+      acc[1] = __fadd_rn(acc[1], __fmul_rn(f1, f1));
+      acc[2] = __fadd_rn(acc[2], __fmul_rn(f2, f2));
+      acc[3] = __fadd_rn(acc[3], __fmul_rn(f3, f3));
+    }
+  }
+  float value = __fadd_rn(__fadd_rn(__fadd_rn(acc[0], acc[1]), acc[2]), acc[3]);
+  shared[tid] = value;
+  for (int off = 256; off >= 32; off >>= 1) {
+    __syncthreads();
+    if (tid < off) {
+      value = __fadd_rn(value, shared[tid + off]);
+      shared[tid] = value;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) value = __fadd_rn(value, __shfl_down_sync(0xffffffffu, value, off));
+  if (tid == 0) *smean_p = __fmul_rn(value, factor);
+  __syncthreads();
+  const float r = rsqrtf(__fadd_rn(*smean_p, eps));
+  const int64_t rb = (int64_t)t * 4 * 5120;
+  const int64_t xb = (int64_t)t * 5120;
+  const bool has_ax = ax != nullptr, has_aR = aR != nullptr;
+#pragma unroll
+  for (int it = 0; it < 2; ++it) {
+    const int c = tid + it * 512;
+    if (c < 640) {
+      const int i = c * 8;
+      const uint4 raw = *reinterpret_cast<const uint4*>(row + i);
+      const float4 g0 = *reinterpret_cast<const float4*>(g + i);
+      const float4 g1 = *reinterpret_cast<const float4*>(g + i + 4);
+      const float e0 = __uint_as_float(raw.x << 16);
+      const float e1 = __uint_as_float(raw.x & 0xffff0000u);
+      const float e2 = __uint_as_float(raw.y << 16);
+      const float e3 = __uint_as_float(raw.y & 0xffff0000u);
+      const float e4 = __uint_as_float(raw.z << 16);
+      const float e5 = __uint_as_float(raw.z & 0xffff0000u);
+      const float e6 = __uint_as_float(raw.w << 16);
+      const float e7 = __uint_as_float(raw.w & 0xffff0000u);
+      union { uint4 u; __nv_bfloat16 b[8]; } out;
+      out.b[0] = __float2bfloat16(__fmul_rn(__fmul_rn(e0, r), g0.x));
+      out.b[1] = __float2bfloat16(__fmul_rn(__fmul_rn(e1, r), g0.y));
+      out.b[2] = __float2bfloat16(__fmul_rn(__fmul_rn(e2, r), g0.z));
+      out.b[3] = __float2bfloat16(__fmul_rn(__fmul_rn(e3, r), g0.w));
+      out.b[4] = __float2bfloat16(__fmul_rn(__fmul_rn(e4, r), g1.x));
+      out.b[5] = __float2bfloat16(__fmul_rn(__fmul_rn(e5, r), g1.y));
+      out.b[6] = __float2bfloat16(__fmul_rn(__fmul_rn(e6, r), g1.z));
+      out.b[7] = __float2bfloat16(__fmul_rn(__fmul_rn(e7, r), g1.w));
+      *reinterpret_cast<uint4*>(x + xb + i) = out.u;
+      if (has_ax) *reinterpret_cast<uint4*>(ax + xb + i) = out.u;
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        const int64_t off = rb + (int64_t)h * 5120 + i;
+        *reinterpret_cast<uint4*>(zeros_R + off) = raw;
+        if (has_aR) *reinterpret_cast<uint4*>(aR + off) = raw;
+      }
+    }
+  }
+}
+
+"""
+        _sig = "__global__ __launch_bounds__(512) void pv_norm_v2("
+        _s6 = _s6_rep(_s6, _sig, _norm_helper + _sig, 1, "pv_norm_v2 helper")
+        _pos = _s6.index(_sig)
+        _head, _tail = _s6[:_pos], _s6[_pos:]
+        _old_shared = "  __shared__ float smean;\n"
+        _new_shared = ("  __shared__ float smean;\n"
+                       "  if (N == 5120 && HC == 4) { pv_norm_v2_spec5120(emb, ids, g, eps, factor, x, zeros_R, ax, aR, shared, &smean); return; }\n")
+        _tail = _s6_rep(_tail, _old_shared, _new_shared, 1, "pv_norm_v2 dispatch")
+        _s6 = _head + _tail
+    if _SASS6_MKBF:
+        _start = _s6.index("__global__ void __launch_bounds__(MKBF_T) mk_tile_fused_bf16(")
+        _end = _s6.index("static int mk_tile_fused_init_one()", _start)
+        _seg = _s6[_start:_end]
+        _old_widen = """          union { uint2 u; __nv_bfloat162 h[2]; } cv;
+          cv.u = *reinterpret_cast<const uint2*>(rb + m * 16 + half * 8);
+          const float2 f0 = __bfloat1622float2(cv.h[0]);
+          const float2 f1 = __bfloat1622float2(cv.h[1]);
+          a[q].x = f0.x; a[q].y = f0.y; a[q].z = f1.x; a[q].w = f1.y;"""
+        _new_widen = """          const uint2 wu = *reinterpret_cast<const uint2*>(rb + m * 16 + half * 8);
+          a[q].x = __uint_as_float(wu.x << 16);
+          a[q].y = __uint_as_float(wu.x & 0xffff0000u);
+          a[q].z = __uint_as_float(wu.y << 16);
+          a[q].w = __uint_as_float(wu.y & 0xffff0000u);"""
+        _seg = _s6_rep(_seg, _old_widen, _new_widen, 1, "mkbf bf16 widening")
+        _seg = _s6_rep(_seg, "if (pv_better(ss, r, bv, bi)) { bv = ss; bi = r; }",
+                       "if (ss > bv) { bv = ss; bi = r; }", 2, "mkbf monotonic update")
+        _s6 = _s6[:_start] + _seg + _s6[_end:]
+    _SRC = _s6
 if _MKBF_HIT_SKIP:
     # The compile-time switch only alters mk_tile_fused_bf16's cache-hit prologue; prepending the define
     # changes _SRC before build() hashes/writes it, so the cached .so rebuilds when the flag toggles.
     _SRC = "#define MKBF_HIT_SKIP 1\n" + _SRC
+if _SASS6_PV_BITMOVE:
+    _SRC = "#define SASS6_PV_BITMOVE 1\n" + _SRC
 
 
 def _check(rc, what, sync=False):

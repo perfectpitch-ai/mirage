@@ -586,8 +586,15 @@ __device__ __forceinline__ void add_parts4(
 #endif // HQS_PAR4
 
 __device__ __forceinline__ float shared_swiglu(float gate, float up, float limit) {
+#if SASS6_PACKROUND_EXT
+  float fg, fu;
+  s6_bf16r2(gate, up, fg, fu); // the two independent bf16 rounds in one cvt.rn.bf16x2
+  float const g = fminf(fg, limit);
+  float const u = fminf(fmaxf(fu, -limit), limit);
+#else
   float const g = fminf(bf16r(gate), limit);
   float const u = fminf(fmaxf(bf16r(up), -limit), limit);
+#endif
   return bf16r(g / (1.0f + expf(-g)) * u);
 }
 

@@ -100,6 +100,21 @@ constexpr int SA_OSLD = 512 + 8; // O's row stride (8 banks a row: no conflicts)
 #ifndef SA_HEAD_MAX_POLL
 #define SA_HEAD_MAX_POLL 0
 #endif
+#ifndef SPARSE_GROUP_RELEASE
+// (C16 ar726, default 0; env DSV41_SPARSE_GROUP_RELEASE=1 -> -DSPARSE_GROUP_RELEASE=1)
+// SPARSE_GROUP_RELEASE: for the 60-task T=6 TP8 fp8 split sparse_attn (grid
+// 6 x 2 x 5: tokens x head groups x splits, params H=8 D=512 W=128 RD=64
+// NC=512 BF16O=0 SPLIT_MODE=0), each task (t, g, s) increments the completion
+// counter word of its head group (done_cnt + tk.y, g = 0/1, 30 tasks each)
+// instead of the single word.  wo_a (gemm_fp8_tile, SELF::y=2 K parts: y = head
+// group = o_q columns [2048 y, 2048 y + 2048)) waits only word y's 30 tasks.
+// Every other shape (the 12-task window-only swa layers, draft, other T/TP,
+// bf16 output) keeps the single counter and falls back to DRAFT_TAIL-style
+// unchanged single-word completion/waits (the same grid/params predicate in
+// gemm_fp8_tile.cuh and static_megakernel.py sparse_attn_layer).  Only wait
+// granularity changes: outputs, arithmetic and order are unchanged.
+#define SPARSE_GROUP_RELEASE 0
+#endif
 // SA_TAIL_COMPACT (default on since 13.ar.619; -DSA_TAIL_COMPACT=0 restores the full PART_ROWS tail):
 // the split tail stores/polls/merges only the live HL rows and live blocks (SA_TAIL_PR=HL, SA_TAIL_NB=HL*D/128)
 // and quantizes only active quads; same arithmetic order, merge factors, quantization and output bytes.
@@ -994,8 +1009,14 @@ __device__ __noinline__ void sa_tail_split(SaTailCtx<D, NS, HL, BF16O, V4> &cx, 
 #endif
         if (real && st && r < HL) { // (a tile row past this task's heads: its bytes are not this token's)
           auto p2 = [](float a, float b) {
+#if SASS6_PACKROUND_EXT
+            // one cvt.rn.bf16x2.f32: low half = a, high half = b (same bits
+            // as the two scalar cvt.rn.bf16.f32 + byte combine)
+            return hc_f2_to_bf16x2(a, b);
+#else
             return (uint32_t)__bfloat16_as_ushort(__float2bfloat16(a)) |
                    ((uint32_t)__bfloat16_as_ushort(__float2bfloat16(b)) << 16);
+#endif
           };
           *reinterpret_cast<uint4 *>(cx.out + 2 * ((size_t)cx.t * N +
                                                 (size_t)(cx.g * HL + r) * D + c)) =
@@ -2300,7 +2321,12 @@ template <int H,
           bool STAGE_READY = false,
           bool V4 = false,
           bool RAW_SHARE_READY = false,
+#if SPARSE_GROUP_RELEASE
+          int DRAFT_TAIL = 0,
+          bool GROUP_RELEASE = false>
+#else
           int DRAFT_TAIL = 0>
+#endif
 __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
                                                  unsigned char const *cache,
                                                  int const *wrows,
@@ -3985,8 +4011,14 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
 #endif
         if (real && st && r < HL) { // (a tile row past this task's heads: its bytes are not this token's)
           auto p2 = [](float a, float b) {
+#if SASS6_PACKROUND_EXT
+            // one cvt.rn.bf16x2.f32: low half = a, high half = b (same bits
+            // as the two scalar cvt.rn.bf16.f32 + byte combine)
+            return hc_f2_to_bf16x2(a, b);
+#else
             return (uint32_t)__bfloat16_as_ushort(__float2bfloat16(a)) |
                    ((uint32_t)__bfloat16_as_ushort(__float2bfloat16(b)) << 16);
+#endif
           };
           *reinterpret_cast<uint4 *>(out + 2 * ((size_t)t * N +
                                                 (size_t)(g * HL + r) * D + c)) =
@@ -4443,6 +4475,13 @@ __device__ SA_TASK_INLINE void sparse_attn_task(float const *q,
   SA_MARK(6)
   if (tid == 0) {
     if constexpr (STAGE_READY || RAW_SHARE_READY) cnt_add(done_cnt + 1 + s, 1);
+#if SPARSE_GROUP_RELEASE
+    if constexpr (GROUP_RELEASE) {
+      static_assert(!(STAGE_READY || RAW_SHARE_READY),
+                    "SPARSE_GROUP_RELEASE: the split share counters are off");
+      cnt_add(done_cnt + g, 1); // release: the CTA's stores before (the barrier)
+    } else
+#endif
     cnt_add(done_cnt, 1); // release: the CTA's stores before (the barrier)
   }
   if constexpr (SPLIT && REARM) {
@@ -4755,6 +4794,12 @@ __device__ __forceinline__ void run_sparse_attn(Maps const &,
                      param_or0<KV, 4>() == 0),
                 "draft tail cannot use split, raw-output or V4 attention");
   static_assert(SPLIT_MODE != SA_MEGA_MODE, "dispatch Mega DSM in its dedicated stage");
+#if SPARSE_GROUP_RELEASE
+  constexpr bool SA_GROUP_RELEASE =
+      SELF::x == 6 && SELF::y == 2 && SELF::z == 5 &&
+      H == 8 && D == 512 && W == 128 && RD == 64 && NC == 512 && !BF16O &&
+      DRAFT_TAIL == 0 && SPLIT_MODE == 0 && param_or0<PARAMS, 9>() == 0;
+#endif
   static_assert(SELF::x == T && SELF::y * SA_HL<H> == H &&
                     (NS == 1 || (NC == 0 && NS == 2 && T == 1 && H == 8 && SELF::y == 1) ||
                      (NC > 0 && NS == (SPLIT_MODE == 7 ? 2 : 1) + NC / (COMPRESSED64 ? 64 : 128))),
@@ -4811,7 +4856,11 @@ __device__ __forceinline__ void run_sparse_attn(Maps const &,
   }
   __syncthreads();
   if (threadIdx.x == 0) {
+#if SPARSE_GROUP_RELEASE
+    cnt_add(g.cnt + SELF::counter + ((SA_GROUP_RELEASE && tk.y == 1) ? 1 : 0), 1);
+#else
     cnt_add(g.cnt + SELF::counter, 1);
+#endif
   }
   return;
 #endif
@@ -4852,7 +4901,12 @@ __device__ __forceinline__ void run_sparse_attn(Maps const &,
                    (SPLIT_MODE == 5),
                    (param_or0<KV, 4>() != 0),
                    (param_or0<PARAMS, 9>() == 1),
+#if SPARSE_GROUP_RELEASE
+                   DRAFT_TAIL,
+                   SA_GROUP_RELEASE>(buf_at<float const>(g, Q::buf),
+#else
                    DRAFT_TAIL>(buf_at<float const>(g, Q::buf),
+#endif
                        buf_at<unsigned char const>(g, slot_at<BUF_SLOTS, 0>()),
                        buf_at<int const>(g, slot_at<BUF_SLOTS, 4>()),
                        buf_at<int const>(g, slot_at<BUF_SLOTS, 1>()),

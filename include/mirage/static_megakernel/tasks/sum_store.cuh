@@ -207,10 +207,24 @@ __device__ __forceinline__ void sum_store_task(G const &g,
           shared.z += v[p].z;
           shared.w += v[p].w;
         }
+#if SASS6_PACKROUND_EXT
+        {
+          float sx, sy, sz, sw, hx, hy, hz, hw;
+          s6_bf16r2(s.x, s.y, sx, sy);
+          s6_bf16r2(s.z, s.w, sz, sw);
+          s6_bf16r2(shared.x, shared.y, hx, hy);
+          s6_bf16r2(shared.z, shared.w, hz, hw);
+          s.x = sx + hx;
+          s.y = sy + hy;
+          s.z = sz + hz;
+          s.w = sw + hw;
+        }
+#else
         s.x = __bfloat162float(__float2bfloat16_rn(s.x)) + __bfloat162float(__float2bfloat16_rn(shared.x));
         s.y = __bfloat162float(__float2bfloat16_rn(s.y)) + __bfloat162float(__float2bfloat16_rn(shared.y));
         s.z = __bfloat162float(__float2bfloat16_rn(s.z)) + __bfloat162float(__float2bfloat16_rn(shared.z));
         s.w = __bfloat162float(__float2bfloat16_rn(s.w)) + __bfloat162float(__float2bfloat16_rn(shared.w));
+#endif
 #else
 #pragma unroll
         for (int p = 0; p < P; p++) {

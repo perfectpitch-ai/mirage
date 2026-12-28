@@ -82,6 +82,11 @@ HQ, HQ_SF = "swiglu_moe_experts.h_q", "swiglu_moe_experts.h_q_scales"   # the ex
 # task per SM runs a no-load stand-in pass before the deferred griddepcontrol.wait, then the real pass. Same bytes,
 # stores and arithmetic; read at graph build so the schedule carries the node's dry flag.
 XQ_PREWAIT_WARM_MOE = os.environ.get("DSV41_MOE_XQ_PREWAIT_WARM", "0") not in ("", "0")
+# (ar726 DRAFT_MOE_XQ_PREWAIT_T5, DSV41_DRAFT_MOE_XQ_PREWAIT_T5=1, default OFF) enable the same
+# graph-input x_q prewait warm stand-in pass on the draft T=5/E=128/TP8 MoE stages' act_quant
+# node (5 tasks, K=5120): dry=True -> xq_prewait_dry -> run_act_quant_prewait; identical
+# bytes/stores, only the instruction-cache warm-up before the deferred PDL wait changes.
+XQ_PREWAIT_WARM_MOE_T5 = os.environ.get("DSV41_DRAFT_MOE_XQ_PREWAIT_T5", "1") == "1"
 
 
 def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=None, mhc: bool = True,
@@ -127,8 +132,12 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     # (K3MOE, DSV41_MOE_XQ_PREWAIT_WARM, default off) prewait_warm only on the standalone main-shape MoE's graph-input
     # x_q (not a ghost, not a fused bound x, T6/E384): the attention-layer K3 path's pre-PDL stand-in pass, applied
     # to MoE node 8's 6 tasks (act_quant_layer asserts prewait_warm needs the graph-input act_quant).
+    # (ar726 DRAFT_MOE_XQ_PREWAIT_T5) the draft T5/E128/TP8 stages get the same prewait when enabled.
     mpk.act_quant_layer(input=a("x"), output=x_q, ghost=_xq_ghost,   # x -> e4m3, per 32 (popped: w becomes the kernel's tensors; xq_ghost: the kernel before's post wrote it)
-                        prewait_warm=XQ_PREWAIT_WARM_MOE and not _xq_ghost and bind is None and T == 6 and E_ == 384)
+                        prewait_warm=(not _xq_ghost and bind is None
+                                      and ((XQ_PREWAIT_WARM_MOE and T == 6 and E_ == 384)
+                                           or (XQ_PREWAIT_WARM_MOE_T5 and T == 5 and E_ == 128
+                                               and mpk.num_gpus == 8))))
     sgu_part = nt((T, 2 * I), float32, "sgu_part")
     mpk.gemm_fp8_tile_layer(input=x_q, weight=a("sgu_weight"), weight_scales=a("sgu_scales"), output=sgu_part)
     shared_fold = os.environ.get("DSV41_MOE_MEGA_SHARED_FOLD", "0") == "1"

@@ -23,6 +23,18 @@
 
 namespace static_mk {
 
+#ifndef SPARSE_GROUP_RELEASE
+// (C16 ar726, default 0; env DSV41_SPARSE_GROUP_RELEASE=1 -> -DSPARSE_GROUP_RELEASE=1)
+// The 60-task T=6 TP8 fp8 split sparse_attn producer (ACT grid 6 x 2 x 5:
+// H=8 D=512 W=128 RD=64 NC=512 BF16O=0 SPLIT_MODE=0) counts head group
+// g = tk.y (0/1, 30 tasks each) in two counter words; the wo_a gemm_fp8_tile
+// task (SELF grid 8 x 2 x 1, K=4096 N=1024 GR=1, mode slots) with K part
+// y = SELF::y reads o_q columns [2048 y, +2048) and waits only word y's 30
+// tasks.  All other ACT producers/consumers and every other shape keep the
+// original single counter wait.  Wait granularity only: same arithmetic/order.
+#define SPARSE_GROUP_RELEASE 0
+#endif
+
 // (J1, default off) FP8_ACC_INTERLEAVE: interleave the two issuer banks of an accumulator tick (TW = 8: 16
 // contiguous TMEM columns: [2 TW a, 2 TW a + TW) issuer 0's, [2 TW a + TW, 2 TW a + 2 TW) issuer 1's) so the epilogue
 // drains both with ONE tcgen05.ld.x16 and adds them in the same order (v[t] = bank0[t] + bank1[t]); the total span
@@ -1099,10 +1111,20 @@ __device__ __noinline__ void
       }
     }
     }
+#if SASS6_PACKROUND_EXT
+    if constexpr (SWIGLU_I == 0) {
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        s6_bf16r2(y[2 * k], y[2 * k + 1], y[2 * k], y[2 * k + 1]); // the GEMM's bf16, paired
+      }
+    }
+#endif
     float amax = 0.f;
 #pragma unroll
     for (int k = 0; k < 8; k++) {
+#if !SASS6_PACKROUND_EXT
       if constexpr (SWIGLU_I == 0) y[k] = bf16r(y[k]); // the GEMM's bf16
+#endif
       amax = fmaxf(amax, fabsf(y[k]));
     }
     for (int d = 1; d < 4; d <<= 1) { // over the 4 threads of the group
@@ -1585,6 +1607,20 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
   static_assert(WARP_CLUSTER == 0 ||
                     (WARP_MXFP8 && (WARP_CLUSTER == 1 || WARP_CLUSTER == 2)),
                 "clustered wo_b requires warp MXFP8 and params[7] = 1 or 2");
+#if SPARSE_GROUP_RELEASE
+  constexpr bool SA_GROUP_RELEASE =
+      !FUSED && !XQ_PREV && T == 6 && GPUS == 8 &&
+      ACT::x == 6 && ACT::y == 2 && ACT::z == 5 &&
+      param_or0<ACT, 0>() == 8 && param_or0<ACT, 1>() == 512 &&
+      param_or0<ACT, 2>() == 128 && param_or0<ACT, 3>() == 64 &&
+      param_or0<ACT, 5>() == 512 && param_or0<ACT, 7>() == 0 &&
+      param_or0<ACT, 8>() == 0 && param_or0<ACT, 9>() == 0 &&
+      SELF::x == 8 && SELF::y == 2 && SELF::z == 1 &&
+      K == 4096 && N == 1024 && GR == 1 && mode == COMBINE_SLOTS &&
+      !WARP_MXFP8 && WARP_CLUSTER == 0;
+  static_assert(!SA_GROUP_RELEASE || (SELF::counter < 0 && ACT::counter >= 0),
+                "SPARSE_GROUP_RELEASE wo_a: its output in slots, the sparse counter");
+#endif
   if constexpr (WARP_CLUSTER == 2) {
     constexpr bool FP32_MAILBOX = exchange_bytes[SELF::buf] == (size_t)GPUS * N * 4;
     static_assert(T == 1 && GPUS == 8 && K == 1024 && N == SELF::x * 64 &&
@@ -1730,8 +1766,15 @@ __device__ __forceinline__ void run_gemm_fp8_tile(Maps const &maps,
                       N,
                       g.cnt + (SELF::counter < 0 ? 0 : SELF::counter),
                       tk.y,
+#if SPARSE_GROUP_RELEASE
+                      (FUSED || XQ_PREV) ? nullptr
+                                         : g.cnt + ACT::counter +
+                                               ((SA_GROUP_RELEASE && tk.y == 1) ? 1 : 0),
+                      SA_GROUP_RELEASE ? ACT::x * ACT::z : ACT::x * ACT::y * ACT::z,
+#else
                       (FUSED || XQ_PREV) ? nullptr : g.cnt + ACT::counter,
                       ACT::x * ACT::y * ACT::z,
+#endif
                       WAFTER > 0 ? g.cnt + (WAFTER - 1)
                                  : nullptr,
 #if defined(WOA_PRODUCER_QUANT) && WOA_PRODUCER_QUANT

@@ -2333,9 +2333,17 @@ __device__ __forceinline__ void run_dynamic(G const &g,
           return mega_swiglu(acc_s[row * ACC_STRIDE + tt],
                              acc_s[(64 + row) * ACC_STRIDE + tt], lim);
 #else
+#if SASS6_PACKROUND_EXT
+          float fg, fu;
+          s6_bf16r2(acc_s[row * ACC_STRIDE + tt],
+                    acc_s[(64 + row) * ACC_STRIDE + tt], fg, fu);
+          float const gt = fminf(fg, lim);
+          float const up = fminf(fmaxf(fu, -lim), lim);
+#else
           float const gt = fminf(bf16r(acc_s[row * ACC_STRIDE + tt]), lim);
           float const up =
               fminf(fmaxf(bf16r(acc_s[(64 + row) * ACC_STRIDE + tt]), -lim), lim);
+#endif
           return bf16r(gt / (1.0f + expf(-gt)) * up);
 #endif
         };
