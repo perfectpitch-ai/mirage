@@ -338,6 +338,18 @@ class PostVerifyTables:
             T=self.T, W=self.W, TP=self.TP, TW_N=self.TW_N, TW_PAD=self.TW_PAD,
             DR_N=self.DR_N, DR_PAD=self.DR_PAD, num_warps=4)
 
+    def launch_dev(self, pos_dev, pos, n_dev):
+        """DSV41_POST_FIXED_OPT: the same _pv_tables_kernel with n read from the device tensor n_dev."""
+        import torch
+        if not (isinstance(n_dev, torch.Tensor) and n_dev.dtype == torch.int32
+                and n_dev.is_contiguous() and n_dev.numel() == 1 and n_dev.device == pos.device):
+            raise ValueError("PostVerifyTables: bad n_dev")
+        _pv_tables_kernel[(self.nd,)](
+            pos_dev, pos, n_dev, self.pos_ptrs, self.wloc_ptrs, self.wrows_ptrs,
+            self.drows_ptrs, self.hlen_ptrs,
+            T=self.T, W=self.W, TP=self.TP, TW_N=self.TW_N, TW_PAD=self.TW_PAD,
+            DR_N=self.DR_N, DR_PAD=self.DR_PAD, num_warps=4)
+
 
 # ----------------------------------------------------------------------------
 # DSV41_FUSED_QD_TAIL (default off): the verify graph's tail (main_hidden mean of

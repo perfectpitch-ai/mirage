@@ -228,3 +228,45 @@ extern "C" void dpost_destroy(void* hstate) {
   if (st->graph) cudaGraphDestroy(st->graph);
   free(st);   // st->bodies is CUDA-owned (freed with the conditional node / graph)
 }
+
+
+// DSV41_POST_FIXED_OPT: tiny side-stream helper that only computes k and n = k + 1 on the device (no
+// cudaGraphSetConditional).  On the fixed post graph's side stream it feeds the draft tables and target
+// commit (which run concurrently with the projection); the projection itself derives k/n locally.
+// Same leading-equality rule and adaptive cap clamp as dpost_dispatch_kernel.
+__global__ void dpost_kn_kernel(int* k_dev, int* n_dev, const void* out_ids, int out_i64,
+                                const void* draft_ids, int ndraft, const int32_t* cap_ptr) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) return;
+  int k = 0;
+  // Keep this scan text distinct from dpost_dispatch_kernel's _S6_OLD_LOOP anchor.
+  for (int j = 0; j < ndraft; ++j) {
+    long long o = out_i64 ? (long long)((const int64_t*)out_ids)[j]
+                          : (long long)((const int32_t*)out_ids)[j];
+    long long d = (long long)((const int64_t*)draft_ids)[j];
+    if (o == d) ++k;
+    else break;
+  }
+  if (cap_ptr) {
+    int max_k = (int)cap_ptr[0] - 1;
+    if (max_k < 0) max_k = 0;
+    if (max_k > ndraft) max_k = ndraft;
+    if (k > max_k) k = max_k;
+  }
+  *k_dev = k;
+  *n_dev = k + 1;
+}
+
+// Graph-capturable launch of dpost_kn_kernel on `stream` (called inside torch.cuda.graph capture).
+extern "C" int dpost_kn_launch(void* k_dev, void* n_dev, const void* out_ids, int out_i64,
+                               const void* draft_ids, int ndraft, const void* cap_ptr,
+                               int device, void* stream) {
+  if (!k_dev || !n_dev || !out_ids || !draft_ids || ndraft <= 0) return -100;
+  if (device >= 0) {
+    cudaError_t e = cudaSetDevice(device);
+    if (e != cudaSuccess) return (int)e;
+  }
+  dpost_kn_kernel<<<1, 1, 0, (cudaStream_t)stream>>>((int*)k_dev, (int*)n_dev, out_ids,
+                                                     out_i64 ? 1 : 0, draft_ids, ndraft,
+                                                     (const int32_t*)cap_ptr);
+  return (int)cudaGetLastError();
+}

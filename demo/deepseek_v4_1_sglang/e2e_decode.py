@@ -4001,7 +4001,24 @@ _BAR_STRUCT = os.environ.get("DSV41_BARRIER_STRUCT", "0") == "1"
 # audit/temp/dump/head-in-post/barrier-struct mode); any capture/build failure logs and falls back to the host path.
 _DEVICE_DISPATCHED_POST = os.environ.get("DSV41_DEVICE_DISPATCHED_POST", "1") == "1"
 _DEV_DISPATCH = {"requested": _DEVICE_DISPATCHED_POST, "on": False, "built": False, "disabled": None,
-                 "state": None, "event": None, "queued": False}
+                 "state": None, "event": None, "queued": False, "fixed": None}
+# DSV41_POST_FIXED_OPT=1 (default off): replace the conditional-switch parent graph with ONE fixed-shape
+# device-n post graph, queued during the verify wait exactly where the parent graph was.  There is NO
+# main-stream dispatch/kn node: the dynamic projection split kernel derives k (leading accepted drafts,
+# clamped by rows_dev-1 under adaptive rows) and n = k+1 from the device argmax/draft ids itself at block
+# entry, writes the main k_dev/n_dev and advances HCNT by n from block (0,0); its body is the exact per-n
+# M = n / S = 10-if-n==6-else-8 arithmetic with proj_accum_tile_opt<M> and __launch_bounds__(128,1).
+# The side stream forks at body start: writer resets, a tiny side kn kernel + draft tables + target commit
+# run concurrently under the projection.  Main-stream combine reads main n_dev; square+mean use the fixed
+# [6,HID] shape (torch's 128x4 config, identical per-row arithmetic to per-n mean for n = 4..6); the dyn
+# epilogue reads n_dev and HCNT - n (HCNT already advanced).  Host fixup graphs (fix1 for k == 0: cuBLAS
+# projection + square + mean + dyn epilogue; fix23 for k in {1,2}: square + 256x2 mean + dyn epilogue, both
+# FIX_HCNT) replay on the main stream before the draft tail graph when the host k needs them.  Only on the
+# plain steady VWH/eager3 device-chain side-reset path (no audit/temp/dump/head-in-post/barrier-struct mode);
+# any capture/replay failure falls back to the conditional/host post path.
+_DEVPOST_FIXED = os.environ.get("DSV41_POST_FIXED_OPT", "1") == "1"
+_FIXED_POST = {"requested": _DEVPOST_FIXED, "on": False, "disabled": None, "graphs": None,
+               "apply_fixup": False}
 # DSV41_POST_WRITERS_OVERLAP_HEAD=1 (default off; audit 06 Idea 4): the prefix-KV writer launches (the ~11 us
 # fused writer tail of the post-verify graph) leave PostVerify's graphs and run on a dedicated stream concurrently
 # with the DraftHead graph. The post graph's epilogue still writes kv.xf/kv.pos (and the early writer reset stays
@@ -6251,9 +6268,10 @@ if _GEN_N > 0:
                                     _ts_post_m.prime_writers()
                                     _att0_m = _dg_m.atts[0]
                                     _pdl0_m = getattr(_att0_m, "pdl", None)
-                                    _keep_pdl0_m = bool(_PDL_WRITER_STAGE0 and getattr(_att0_m, "pdl", False))
-                                    if _pdl0_m is not None and not _keep_pdl0_m:
-                                        _att0_m.pdl = False
+                                    _wo_s0_m = os.environ.get("DSV41_DRAFT_WRITER_OVERLAP_STAGE0", "1") not in ("", "0")
+                                    _keep_pdl0_m = bool(_PDL_WRITER_STAGE0 and (_wo_s0_m or getattr(_att0_m, "pdl", False)))
+                                    if _pdl0_m is not None and bool(_pdl0_m) != _keep_pdl0_m:
+                                        _att0_m.pdl = _keep_pdl0_m
                                     try:
                                         with torch.cuda.graph(_tg):
                                             _set_ls_m()
@@ -6364,14 +6382,28 @@ if _GEN_N > 0:
         def _early_draft_launch(_P, _out, _k):
             """DSV41_SPEC_EAGER3_EARLY_DRAFT: queue this block's already-prepared next draft (the head inputs
             _head_into_post_verify writes) without waiting. The loop's bookkeeping then runs under the draft."""
+            _pre_tail = None
+            if _FIXED_POST.get("apply_fixup"):
+                _FIXED_POST["apply_fixup"] = False
+                _fg = _FIXED_POST.get("graphs")
+                if _fg is not None:
+                    if int(_k) == 0:
+                        _pre_tail = _fg["fix1"]
+                    elif int(_k) <= 2:
+                        _pre_tail = _fg["fix23"]
             _hk = globals().get("__DRAFT_HEAD")
             _dg = _draft_graph[0] if _draft_graph else None
             if _hk is None or _dg is None or getattr(_dg, "tail_graph", None) is None:
+                if _pre_tail is not None:
+                    raise RuntimeError("DSV41_POST_FIXED_OPT: early draft launch unavailable; the fixup graph "
+                                       "would never run before the draft tail graph")
                 if _POST_WRITERS_OVERLAP.get("on"):
                     raise RuntimeError("DSV41_POST_WRITERS_OVERLAP_HEAD: early draft launch unavailable; the "
                                        "prefix-KV writers skipped by the post graph would never run")
                 return False
             if _HEAD_IN_POST["on"]:
+                if _pre_tail is not None:
+                    raise RuntimeError("DSV41_POST_FIXED_OPT: incompatible with head-in-post")
                 if _POST_WRITERS_OVERLAP.get("on"):
                     raise RuntimeError("DSV41_POST_WRITERS_OVERLAP_HEAD: incompatible with head-in-post")
                 return False   # the head is already the end of the post-verify graph
@@ -6407,7 +6439,8 @@ if _GEN_N > 0:
                 _adapt_prepare_rows_for_block(int(globals().get("_s", 0)) + 1)
             _dg.run(None, None, prepared=True, tail=_tail, head=_hk.launch,
                     after_tail=_eager3_target_reset, reset_queued=_eager3_draft_reset_queued(), wait=False,
-                    writers_overlap=_wov, tail_struct=_DRAFT_TAIL_STRUCT["on"], pin_dt_copy=_pin_pair)
+                    writers_overlap=_wov, tail_struct=_DRAFT_TAIL_STRUCT["on"], pin_dt_copy=_pin_pair,
+                    pre_tail_graph=_pre_tail)
             _EARLY_DRAFT["armed"] = True
             return True
 
@@ -6432,6 +6465,7 @@ if _GEN_N > 0:
                 _k += 1
             _dd_q = bool(_DEV_DISPATCH.get("queued"))
             _DEV_DISPATCH["queued"] = False
+            _FIXED_POST["apply_fixup"] = bool(_dd_q and _FIXED_POST.get("on"))
             if _POST_SIDE_LATE:
                 _c = globals().get("_POST_SIDE_CHAIN")
                 if _c is None:
@@ -7683,6 +7717,30 @@ if _GEN_N > 0:
                     if _ts_ok else "requested (DSV41_DRAFT_TAIL_STRUCT=1) but ignored: %s"
                     % _DRAFT_TAIL_STRUCT["disabled"]))
         _adapt_activate()
+        if _DEVPOST_FIXED:
+            _fx_ok = bool(
+                _DEV_DISPATCH["on"] and _VWH_ACTIVE and _PREQ_VERIFY["on"] and _MERGE_TAIL["on"]
+                and _DRAFT_TAIL_STRUCT["on"] and _POST_WRITERS_OVERLAP["on"]
+                and _EAGER3["on"] and not _EAGER3["audit"]
+                and _DEV_CHAIN and _DEV_CHAIN_ON and _POST_SIDE_LATE
+                and not _HEAD_IN_POST["on"] and not _BAR_STRUCT
+                and _VERIFY_TAIL_SPLIT and _EARLY_DRAFT_TRIM and _HOST_TRIM
+                and _SPEC_EARLY_DRAFT and not _EAGER_GRAPHS_2
+                and T == 6 and _PIN_DT_OUT_ON
+                and os.environ.get("DSV41_P2P_BARRIER", "1") == "1"
+                and not _MOE_READY_SEND)
+            _FIXED_POST["on"] = _fx_ok
+            if not _fx_ok:
+                _FIXED_POST["disabled"] = (
+                    "requires the plain steady VWH/eager3 device-chain side-reset + prequeue/merge-reset-tail/"
+                    "draft-tail-struct/writers-overlap/pin-dt-out path (no audit/temp/dump/head-in-post/"
+                    "barrier-struct/moe-ready-send mode)")
+            if RANK == 0:
+                log("[post-fixed-opt] %s" % (
+                    "on: one fixed-shape device-n post graph replaces the conditional switch (projection derives "
+                    "k/n locally; host fixup graphs for n=1 and n=2/3)"
+                    if _fx_ok else
+                    "requested (DSV41_POST_FIXED_OPT=1) but ignored: %s" % _FIXED_POST["disabled"]))
 
         def _vwh_flush_pending():
             """DSV41_VERIFY_WAIT_HIDE: execute the pending block's deferred device-chain bookkeeping.
@@ -7777,28 +7835,53 @@ if _GEN_N > 0:
                 if _draft_dev.numel() != _pre.n_draft:
                     raise RuntimeError("draft ids length %d != n_draft %d"
                                        % (_draft_dev.numel(), _pre.n_draft))
-                _graphs = _post.capture_dev_graphs()
-                _raw = [int(_graphs[_n].raw_cuda_graph()) for _n in range(1, int(_post.mx.shape[0]) + 1)]
-                from device_post_dispatch import DevicePostDispatch
                 _dev_index = _post.pos.device.index or 0
-                # (DSV41_ADAPT_RUNTIME_ROWS) pass rows_dev as the device cap pointer: the dispatch
-                # kernel clamps k/k_dev/handle to rows_dev[0]-1 (NULL when adaptive rows are off).
+                # (DSV41_ADAPT_RUNTIME_ROWS) pass rows_dev as the device cap pointer: the dispatch/kn
+                # kernels and the dyn projection clamp k to rows_dev[0]-1 (NULL when adaptive rows are off).
                 _cap_t = _ADAPT.get("rows_dev") if _ADAPT.get("enabled", False) else None
-                _state = DevicePostDispatch(_raw, _out_dev, _draft_dev, _post.k_dev, _dev_index,
-                                            cap=_cap_t)
-                _DEV_DISPATCH["state"] = _state
+                _fixed = None
+                if _FIXED_POST.get("on"):
+                    try:
+                        from device_post_dispatch import kn_launch as _kn_launch
+                        _fixed = _post.capture_fixed_graphs(_out_dev, _draft_dev, _kn_launch, cap=_cap_t)
+                        _FIXED_POST["graphs"] = _fixed
+                        if RANK == 0:
+                            log("[post-fixed-opt] ready: one fixed-shape device-n post graph (%d/%d nodes) + fixup "
+                                "graphs fix1/fix23 (%d/%d nodes)"
+                                % (_fixed["nodes"], _fixed.get("total_nodes", -1),
+                                   _fixed.get("fix1_nodes", -1), _fixed.get("fix23_nodes", -1)))
+                    except Exception as _fe:
+                        _FIXED_POST["on"] = False
+                        _FIXED_POST["disabled"] = repr(_fe)
+                        _FIXED_POST["graphs"] = None
+                        _fixed = None
+                        if RANK == 0:
+                            log("[post-fixed-opt] build failed, keeping the conditional/host post path: %r" % (_fe,))
+                _DEV_DISPATCH["fixed"] = _fixed
+                if _fixed is not None:
+                    _DEV_DISPATCH["state"] = None
+                else:
+                    _graphs = _post.capture_dev_graphs()
+                    _raw = [int(_graphs[_n].raw_cuda_graph()) for _n in range(1, int(_post.mx.shape[0]) + 1)]
+                    from device_post_dispatch import DevicePostDispatch
+                    _state = DevicePostDispatch(_raw, _out_dev, _draft_dev, _post.k_dev, _dev_index,
+                                                cap=_cap_t)
+                    _DEV_DISPATCH["state"] = _state
+                    if RANK == 0:
+                        log("[device-dispatched-post] ready: %d device-input post graphs under a switch conditional "
+                            "node" % len(_raw))
                 _DEV_DISPATCH["event"] = torch.cuda.Event()
                 _DEV_DISPATCH["pos_pin"] = torch.zeros(1, dtype=torch.int32, pin_memory=True)
                 _DEV_DISPATCH["pos_pin_np"] = _DEV_DISPATCH["pos_pin"].numpy()
                 _DEV_DISPATCH["queued"] = False
-                if RANK == 0:
-                    log("[device-dispatched-post] ready: %d device-input post graphs under a switch conditional node"
-                        % len(_raw))
                 return True
             except Exception as _e:
                 _DEV_DISPATCH["on"] = False
                 _DEV_DISPATCH["disabled"] = repr(_e)
                 _DEV_DISPATCH["state"] = None
+                _DEV_DISPATCH["fixed"] = None
+                _FIXED_POST["on"] = False
+                _FIXED_POST["graphs"] = None
                 if RANK == 0:
                     log("[device-dispatched-post] build failed, keeping the host-dispatched post path: %r" % (_e,))
                 return False
@@ -7811,7 +7894,8 @@ if _GEN_N > 0:
             host synchronize on the copy event instead of the whole main stream.  Returns False when the feature
             is inactive/unbuilt."""
             _st = _DEV_DISPATCH.get("state")
-            if _st is None or not _DEV_DISPATCH.get("on"):
+            _fx = _DEV_DISPATCH.get("fixed") if _FIXED_POST.get("on") else None
+            if (_st is None and _fx is None) or not _DEV_DISPATCH.get("on"):
                 return False
             _ms = globals().get("_HOST_TRIM_MAIN_STREAM")
             if _ms is None:
@@ -7837,8 +7921,23 @@ if _GEN_N > 0:
             if _POST_SIDE_LATE and not _BAR_STRUCT:
                 _ms.wait_event(globals()["_RESET_SIDE_DRAFT_EVENT"])
             try:
-                _st.launch(_ms.cuda_stream)
+                if _fx is not None:
+                    with torch.cuda.stream(_ms):
+                        _fx["fixed"].replay()
+                else:
+                    _st.launch(_ms.cuda_stream)
             except Exception as _e:
+                if _fx is not None:
+                    _DEV_DISPATCH["on"] = False
+                    _DEV_DISPATCH["fixed"] = None
+                    _DEV_DISPATCH["state"] = None
+                    _DEV_DISPATCH["disabled"] = repr(_e)
+                    _FIXED_POST["on"] = False
+                    _FIXED_POST["graphs"] = None
+                    if RANK == 0:
+                        log("[post-fixed-opt] replay failed at P%d, falling back to the host post path: %r"
+                            % (_P, _e))
+                    return False
                 _DEV_DISPATCH["on"] = False
                 _DEV_DISPATCH["state"] = None
                 _DEV_DISPATCH["disabled"] = repr(_e)

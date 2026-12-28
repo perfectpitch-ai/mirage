@@ -1033,7 +1033,12 @@ __device__ __forceinline__ void kernel_begin(G const &g, KernelLocals &L) {
 // prefill and before any activation/counter read. Every other task is preceded
 // by pdl_wait_cta() (thread 0 waits, then a CTA barrier).
 __device__ __forceinline__ void pdl_wait_task() {
+#ifndef STATIC_WRITER_OVERLAP_STAGE0
+  // (ar738) the draft writer-overlap stage-0 build: tasks other than sparse_attn may run while the
+  // prefix-KV writer grid is in flight; sparse_attn keeps the CTA wait (pdl_wait_cta) before it reads
+  // the writer's window_cache rows.
   asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
 }
 __device__ __forceinline__ void pdl_wait_cta() {
   if (threadIdx.x == 0) {

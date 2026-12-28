@@ -31218,3 +31218,14 @@ Scorer cost ~+10.3 us median / -3.5 tok/s; b300 policy saves ~19-20 us median ov
 **Negatives/neutral since 13.ar.734:**
 - `sa_idle_rows_ar739` (DSV41_SA_IDLE_ROWS=1, sa_idle_rows_ar739.patch, relaxed gate): correctness PASS (run e2e40_gatadapt_ihiiphlm.nLJ978) but 1332.12 tok/s vs 1346.79 (-14.7), block 3.19658 (+38.3us), verify 2.80458 (+33.3us), p90 3.24190 (+38.4us); sparse_attn idle-row exit slower (extra code/branch in all attention layers), not committed/dropped.
 - strict80 countdown 3 -> 2.
+
+### 13.ar.736 Enable draft sd-stack + draft writer-overlap stage0 + post fixed v3 by default (combined), default B-only 1350.78 tok/s; relaxed gate 560/424/130 PASS
+
+**What was measured.** Patch `/home/saboxu/runs/patches/combo_default_ar736.patch` (12 files, ~856 lines; combined `draft_tail_ar737.patch` + `draft_writer_overlap_ar738.patch` + `post_struct_v3_ar738.patch`) on ar735 base `9324581`; defaults set ON for `DSV41_STATIC_PLAN_DRAFT_STACK`, `DSV41_DRAFT_WRITER_OVERLAP_STAGE0`, `DSV41_POST_FIXED_OPT` (env `0` still disables). Components individually neutral/mixed, combined shows a small consistent win:
+- job 335 (flags env-on): 1349.92 tok/s, median 3.148174 ms, verify 2.761531 ms, p90 3.214263 ms; relaxed gate PASS.
+- job 336 (empty-env default-on, run `/opt/dlami/nvme/saboxu_runs/e2e40_gatadapt_wdzy84mi.nhMmRF`): **1350.7772 tok/s**, median block **3.144017 ms**, verify **2.760456 ms**, p90 **3.208030 ms**. Relaxed gate `GATE_RELAXED ok=True`: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650, proposed=650, structural_errors=0, continuity_ok=True.
+- vs ar735 1349.3140: +1.46 tok/s, median -11.0 us, verify -9.2 us, p90 -3.1 us (job335 also median -6.8 us / verify -8.1 us vs ar735; two consecutive combo runs confirm the median/verify improvement).
+
+**Correctness.** Relaxed gate pass on both job335 and job336.
+
+**Notes / risks:** combined draft schedule hand-plan (40 sd tasks -> sgu/hs_q lists), draft stage-0 writer overlap (only sparse_attn waits writer; dry-prewarm/real fused path not involved), and fixed-shape post graph (projection derives k/n locally, fix1/fix23 fixups) all default ON. strict80 countdown 2 -> 1.

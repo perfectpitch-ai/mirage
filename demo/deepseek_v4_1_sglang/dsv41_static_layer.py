@@ -791,6 +791,14 @@ class StaticAttn(MhcMixin):
         self.variant = attn_weights.variant_of(cfg, layer)
         self.draft_full_context = bool(name_prefix and name_prefix.startswith("mtp.") and
                                        os.environ.get("DSV41_DRAFT_FULL_CONTEXT", "0") == "1")
+        # (ar738, default OFF) DSV41_DRAFT_WRITER_OVERLAP_STAGE0=1: the draft stage-0 attention kernel
+        # bypasses the writer->stage0 PDL wait for every node except sparse_attn (the only reader of the
+        # writer's window_cache rows), so its front runs in the writer's PDL window.  Stage 0 launches with
+        # pdl=False by default; the writer-in-tail graph captures turn atts[0].pdl True only around the writer edge.
+        _wo_stage0 = (os.environ.get("DSV41_DRAFT_WRITER_OVERLAP_STAGE0", "1") not in ("", "0")
+                      and self.draft_full_context and name_prefix == "mtp.0")
+        if _wo_stage0 and not pdl:
+            raise ValueError("DSV41_DRAFT_WRITER_OVERLAP_STAGE0 requires the draft stage-0 attention built with --pdl 1")
         ratio = cfg["compress_ratios"][layer]
         self.ratio = ratio
         csrc = layer == cfg["candidate_source_layer"]
@@ -1036,6 +1044,9 @@ class StaticAttn(MhcMixin):
         # (DSV41_STATIC_QUANT_IN_COMBINE) this attention's post writes the MoE's x (mHC): it offers x_q; its own act_quant of
         # x goes when the MoE before offered x_q
         _xq_from = _xq_prepare(w, "attn", xq_next=bool(mhc), name_prefix=name_prefix, dev=dev)
+        _wo_saved = os.environ.get("DSV41__WO_STAGE0_BUILD")
+        if _wo_stage0:
+            os.environ["DSV41__WO_STAGE0_BUILD"] = "1"
         try:
             xk = dict(x_flag=True, x_flag_prefill=XFLAG_PREFILL) if XFLAG_ATTN else {}   # (stage B: the attention reads)
             self.sk, self.bufs, self.info, self.shared = _build_shared(attn_demo.build, [w], self.variant, ratio, csrc, 64 // tp,
@@ -1046,10 +1057,22 @@ class StaticAttn(MhcMixin):
                 os.environ.pop("SA_DRY", None)
             else:
                 os.environ["SA_DRY"] = sa_dry
+            if _wo_stage0:
+                if _wo_saved is None:
+                    os.environ.pop("DSV41__WO_STAGE0_BUILD", None)
+                else:
+                    os.environ["DSV41__WO_STAGE0_BUILD"] = _wo_saved
+                print("[draft-writer-overlap] stage0 (mtp.0) built with writer-overlap codegen: only sparse_attn waits the prefix-KV writer", flush=True)
         self.w = w
         _xq_link(self, "attn", _xq_from, w)
         self.exchange_view = getattr(exchange_pool, "last_view", None)   # (DSV41_E2E_HOP: the sum_store exchange)
         self.out, self.flags, self.csrc = out, flags, csrc   # (StaticFusedLayer builds its graph from these)
+        if _wo_stage0:
+            # (ar738) every launch that is NOT preceded by the prefix-KV writer (self.graph, tail_graph, audit /
+            # refill direct runs) must stay full-completion stream-ordered: keep pdl False by default. The
+            # writer-in-tail captures set atts[0].pdl True only around the writer edge (draft_stage_graph /
+            # e2e_decode MERGE_RESET_TAIL capture) and restore it afterwards.
+            self.pdl = False
         if SHARE:
             self._init_binds(w, self.shared)
         if self.engram:   # the gathered kv's multicast address (the stand-in's slot)

@@ -102,12 +102,16 @@ class DraftStageGraph:
         return self.moes[-1].w['logits']
 
     def run(self,x,R,prepared=False,tail=None,head=None,after_tail=None,reset_queued=False,wait=True,
-            writers_overlap=None, tail_struct=False, pin_dt_copy=None):
+            writers_overlap=None, tail_struct=False, pin_dt_copy=None, pre_tail_graph=None):
         # DSV41_DRAFT_TAIL_STRUCT (default off): replay the DraftHead graph on a side stream concurrently
         # with the post-verify graph and capture the prefix-KV writer launch as the first node of a second
         # draft-tail graph (tail_graph_w), so the steady block has no raw writer launch and no writer
         # events. The first (block-0) tail_graph stays writer-free; tail_graph_w is captured once at block 0
         # (capture-only, nothing executed) and replayed from the first post-verify early draft on.
+        # DSV41_POST_FIXED_OPT: pre_tail_graph is an optional host fixup graph (n <= 3 post corrections) replayed
+        # on the main stream after the post graph and before the draft tail graph, so the tail (writer +
+        # stages) waits the fixed output bits; with tail_struct it is queued before the head completion
+        # wait so the head graph on its side stream overlaps the fixup.
         # pin_dt_copy=(pinned_tensor, dt_tensor) queues the 40 B draft-id D2H copy on a side stream behind
         # the tail graph event (DSV41_PIN_DT_OUT_OF_GRAPH) instead of capturing it inside the graph.
         # wait=False (DSV41_SPEC_EAGER3_EARLY_DRAFT): queue the head/tail and after_tail but do not
@@ -142,6 +146,12 @@ class DraftStageGraph:
             # kept for the DSV41_MERGE_RESET_TAIL composition: the combined tail+reset graph capture in
             # e2e_decode._eager3_target_reset replays this callback first (writer -> stages -> tail -> reset).
             self._ts_writers = writers_overlap
+        _pre_tail_done = False
+        if pre_tail_graph is not None and not _ts_valid:
+            # Non-tail_struct fallback (head/writer run serially on the main/wo streams): run the fixup
+            # before the head graph and before the writer pre-event so the writers see the fixed kv.xf/pos.
+            pre_tail_graph.replay()
+            _pre_tail_done = True
         if head is not None:
             if getattr(self,"head_graph",None) is None:
                 from dsv41_static_layer import set_launch_stream
@@ -170,6 +180,9 @@ class DraftStageGraph:
                 with torch.cuda.stream(self._hs_stream):
                     self.head_graph.replay()
                     self._head_done.record(self._hs_stream)
+                if pre_tail_graph is not None:
+                    pre_tail_graph.replay()
+                    _pre_tail_done = True
                 _cur.wait_event(self._head_done)
             elif _dh_side:
                 _sev = _hobj.side_copy()
@@ -249,9 +262,10 @@ class DraftStageGraph:
                         _att0 = self.atts[0]
                         _pdl0 = getattr(_att0,"pdl",None)
                         _tw = torch.cuda.CUDAGraph(keep_graph=_MERGE_TAIL_ENV)
-                        _keep_pdl0 = bool(_PDL_WRITER_STAGE0 and getattr(_att0, "pdl", False))
-                        if _pdl0 is not None and not _keep_pdl0:
-                            _att0.pdl = False
+                        _wo_s0 = os.environ.get("DSV41_DRAFT_WRITER_OVERLAP_STAGE0", "1") not in ("", "0")
+                        _keep_pdl0 = bool(_PDL_WRITER_STAGE0 and (_wo_s0 or getattr(_att0, "pdl", False)))
+                        if _pdl0 is not None and bool(_pdl0) != _keep_pdl0:
+                            _att0.pdl = _keep_pdl0
                         try:
                             with torch.cuda.graph(_tw):
                                 _sls_ts()
@@ -281,6 +295,9 @@ class DraftStageGraph:
             #   captured or if the combined capture fell back.
             # - tail_graph is the plain draft tail graph.
             # _tail_reset_replayed tells _eager3_target_reset that the reset body was already in the replay.
+            if pre_tail_graph is not None and not _pre_tail_done:
+                pre_tail_graph.replay()
+                _pre_tail_done = True
             _use_tail_w = bool(_ts_valid and not _tail_was_none and getattr(self,"tail_graph_w",None) is not None)
             _mg=getattr(self,"tail_reset_graph",None)
             if _mg is not None:

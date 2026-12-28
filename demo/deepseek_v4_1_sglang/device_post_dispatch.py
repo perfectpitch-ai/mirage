@@ -161,8 +161,33 @@ def load():
     lib.dpost_destroy.argtypes = [ctypes.c_void_p]
     lib.dpost_error_string.restype = ctypes.c_char_p
     lib.dpost_error_string.argtypes = [ctypes.c_int]
+    if hasattr(lib, "dpost_kn_launch"):
+        lib.dpost_kn_launch.restype = ctypes.c_int
+        lib.dpost_kn_launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                                        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                                        ctypes.c_int, ctypes.c_void_p]
     _lib = lib
     return lib
+
+
+def kn_launch(k_dev, n_dev, out_ids, draft_ids, cap, device, stream):
+    import torch
+    # DSV41_POST_FIXED_OPT: launch dpost_kn_kernel on `stream` (graph-capturable) to fill k_dev / n_dev.
+    lib = load()
+    if not hasattr(lib, "dpost_kn_launch"):
+        raise RuntimeError("device_post_dispatch: dpost_kn_launch unavailable")
+    if cap is not None and (not isinstance(cap, torch.Tensor) or cap.dtype != torch.int32
+                            or not cap.is_contiguous() or cap.numel() < 1):
+        raise ValueError("kn_launch: cap must be a contiguous int32 tensor (>=1 elem)")
+    out_i64 = 1 if out_ids.dtype == torch.int64 else 0
+    cap_ptr = ctypes.c_void_p(int(cap.data_ptr())) if cap is not None else ctypes.c_void_p(0)
+    rc = lib.dpost_kn_launch(ctypes.c_void_p(int(k_dev.data_ptr())), ctypes.c_void_p(int(n_dev.data_ptr())),
+                             ctypes.c_void_p(int(out_ids.data_ptr())), out_i64,
+                             ctypes.c_void_p(int(draft_ids.data_ptr())), int(draft_ids.numel()),
+                             cap_ptr, int(device), ctypes.c_void_p(int(stream)))
+    if rc != 0:
+        msg = lib.dpost_error_string(rc).decode("utf-8", "replace")
+        raise RuntimeError("dpost_kn_launch failed rc=%d: %s" % (rc, msg))
 
 
 class DevicePostDispatch:

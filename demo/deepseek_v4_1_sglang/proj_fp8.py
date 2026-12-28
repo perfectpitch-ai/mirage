@@ -103,6 +103,12 @@ def load():
     if hasattr(lib, "proj_launch_opt"):
         lib.proj_launch_opt.restype = ctypes.c_int
         lib.proj_launch_opt.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+    if hasattr(lib, "proj_launch_dyn"):
+        lib.proj_launch_dyn.restype = ctypes.c_int
+        lib.proj_launch_dyn.argtypes = (
+            [ctypes.c_void_p] * 5 + [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+            + [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            + [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p])
     if hasattr(lib, "proj_prepare"):
         lib.proj_prepare.restype = ctypes.c_int
         lib.proj_prepare.argtypes = []
@@ -215,6 +221,48 @@ class ProjFp8:
         if rc != 0:
             raise RuntimeError("proj_fp8 launch failed: %d" % rc)
 
+    def dyn_supported(self):
+        # DSV41_POST_FIXED_OPT: the fixed-shape device-n launch needs the default per-n split kernel semantics
+        # (the warp-specialised / CB / tile-major variants are separate env experiments).
+        return bool(hasattr(self.lib, "proj_launch_dyn") and not self.use_ws
+                    and self.ws_cb == 1 and not self.ws_tm)
+
+    def run_dyn(self, q, out_ids, draft_ids, cap, hcnt, k_dev, n_dev, partial, out, stream):
+        """DSV41_POST_FIXED_OPT: fixed launch (grid (R/128, 10), max shmem).  The split kernel derives
+        k (leading accepted drafts, clamped to cap[0]-1 when cap is not None) and n = k+1 from the
+        device argmax / draft ids itself (same rule as dpost_dispatch_kernel), writes k_dev/n_dev and
+        advances HCNT by n from block (0,0).  Bit-identical to run(q, n, ...) for n = 2..6 and a no-op
+        for n < 2; partial layout is per-n (partial[(split*n + i)*R + j]).  q [>=6][C] fp32, out >=6xR."""
+        import torch
+        for _t, _name in ((hcnt, "hcnt"), (k_dev, "k_dev"), (n_dev, "n_dev")):
+            if not (isinstance(_t, torch.Tensor) and _t.is_contiguous() and _t.numel() == 1
+                    and _t.device == q.device):
+                raise ValueError("proj_fp8: bad %s" % _name)
+        if hcnt.dtype != torch.int64 or k_dev.dtype != torch.int32 or n_dev.dtype != torch.int32:
+            raise ValueError("proj_fp8: bad dyn scalar dtypes")
+        if out_ids.dtype not in (torch.int32, torch.int64) or not out_ids.is_contiguous():
+            raise ValueError("proj_fp8: bad out_ids")
+        if draft_ids.dtype != torch.int64 or not draft_ids.is_contiguous():
+            raise ValueError("proj_fp8: bad draft_ids")
+        if cap is not None and not (isinstance(cap, torch.Tensor) and cap.dtype == torch.int32
+                                    and cap.is_contiguous() and cap.numel() >= 1 and cap.device == q.device):
+            raise ValueError("proj_fp8: bad cap")
+        if q.stride(-1) != 1 or q.stride(0) != self.C or partial.stride(-1) != 1 or out.stride(-1) != 1:
+            raise ValueError("proj_fp8: bad layout q %s partial %s out %s" %
+                             (q.stride(), partial.stride(), out.stride()))
+        if q.shape[0] < 6 or out.shape[0] < 6:
+            raise ValueError("proj_fp8: dyn launch needs 6-row q/out buffers")
+        out_i64 = 1 if out_ids.dtype == torch.int64 else 0
+        cap_ptr = ctypes.c_void_p(int(cap.data_ptr())) if cap is not None else ctypes.c_void_p(0)
+        rc = self.lib.proj_launch_dyn(q.data_ptr(), self.w16.data_ptr(), self.sp.data_ptr(),
+                                      partial.data_ptr(), out.data_ptr(),
+                                      out_ids.data_ptr(), out_i64, draft_ids.data_ptr(),
+                                      int(draft_ids.numel()), cap_ptr,
+                                      hcnt.data_ptr(), k_dev.data_ptr(), n_dev.data_ptr(),
+                                      self.R, self.C, NT, int(stream))
+        if rc != 0:
+            raise RuntimeError("proj_fp8 dyn launch failed: %d" % rc)
+
 
 if __name__ == "__main__":
     import torch
@@ -247,6 +295,48 @@ if __name__ == "__main__":
             if not torch.equal(out, q @ W.t()):
                 bad += int((out != q @ W.t()).sum().item())
                 print("MISMATCH input %d n=%d" % (ii, n), flush=True)
+    if "--dyn" in sys.argv:
+        # DSV41_POST_FIXED_OPT unit: fixed-shape dyn launch (grid (R/128, 10), max shmem, local k/n)
+        # vs cuBLAS for every n = 2..6 (full [n, R] tensor identical) and n = 1 no-op, plus the HCNT add.
+        bad_d = 0
+        dt_d = torch.tensor([11, 22, 33, 44, 55], dtype=torch.int64, device=dev)
+        for ii, x in enumerate(inputs):
+            q6 = x[:6].contiguous()
+            for n in range(2, 7):
+                out_ids = torch.tensor([11, 22, 33, 44, 55, 66], dtype=torch.int32, device=dev)
+                out_ids[:n - 1] = dt_d[:n - 1]
+                if n - 1 < 5:
+                    out_ids[n - 1] = 999          # first mismatch at index n-1 -> k = n-1
+                hcnt = torch.tensor([100], dtype=torch.int64, device=dev)
+                k_dev = torch.zeros(1, dtype=torch.int32, device=dev)
+                n_dev = torch.zeros(1, dtype=torch.int32, device=dev)
+                out_d = torch.empty((6, R), device=dev)
+                part_d = torch.empty((10 * 6, R), device=dev)
+                P.run_dyn(q6, out_ids, dt_d, None, hcnt, k_dev, n_dev, part_d, out_d, stream)
+                torch.cuda.synchronize()
+                ref = q6[:n] @ W.t()
+                if (not torch.equal(out_d[:n], ref) or int(k_dev.item()) != n - 1
+                        or int(n_dev.item()) != n or int(hcnt.item()) != 100 + n):
+                    bad_d += 1
+                    print("DYN MISMATCH input %d n=%d k=%d n=%d hcnt=%d" % (
+                        ii, n, int(k_dev), int(n_dev), int(hcnt)), flush=True)
+        out_ids = torch.tensor([99, 99, 99, 99, 99, 99], dtype=torch.int32, device=dev)
+        n_dev = torch.zeros(1, dtype=torch.int32, device=dev)
+        k_dev = torch.zeros(1, dtype=torch.int32, device=dev)
+        hcnt = torch.tensor([100], dtype=torch.int64, device=dev)
+        q6 = inputs[0][:6].contiguous()
+        out_s = torch.full((6, R), 7.0, device=dev)
+        part_s = torch.full((10 * 6, R), 3.0, device=dev)
+        P.run_dyn(q6, out_ids, dt_d, None, hcnt, k_dev, n_dev, part_s, out_s, stream)
+        torch.cuda.synchronize()
+        if not torch.equal(out_s, torch.full((6, R), 7.0, device=dev)):
+            bad_d += int((out_s != 7.0).sum().item())
+        if not torch.equal(part_s, torch.full((10 * 6, R), 3.0, device=dev)):
+            bad_d += int((part_s != 3.0).sum().item())
+        if int(n_dev.item()) != 1 or int(k_dev.item()) != 0 or int(hcnt.item()) != 101:
+            bad_d += 1
+        print("DYN inputs %d n=2..6 + n=1 noop TOTAL_BAD %d" % (len(inputs), bad_d), flush=True)
+        bad += bad_d
     print("inputs %d n=2..6 TOTAL_BAD %d" % (len(inputs), bad), flush=True)
     opt_bad = 0
     if hasattr(P.lib, "proj_launch_opt"):

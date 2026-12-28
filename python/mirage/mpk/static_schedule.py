@@ -62,6 +62,14 @@ NO_DRY_TASKS = frozenset(t for t in os.environ.get('NODRY',
 
 
 # ---------------- schedule file ----------------
+def _writer_overlap_stage0_build() -> bool:
+    """(ar738, DSV41_DRAFT_WRITER_OVERLAP_STAGE0) StaticAttn scopes DSV41__WO_STAGE0_BUILD=1 around the
+    draft stage-0 (mtp.0) attention build: codegen then makes every task except sparse_attn bypass the
+    deferred griddepcontrol.wait, so the stage-0 front runs in the prefix-KV writer's PDL window (only
+    sparse_attn reads the writer's window_cache rows and keeps the wait)."""
+    return os.environ.get("DSV41__WO_STAGE0_BUILD", "0") not in ("", "0")
+
+
 def check_deadlock_free(all_tasks: List[dict], queues: List[List[int]], groups: List[List[int]] = ()) -> None:
     """Raise unless every task can run.
       1. every task is in exactly one SM's list
@@ -269,6 +277,8 @@ def header_code(pk, nodes: Dict[str, dict], num_gpus: int, num_lists: int, profi
             f"#define STATIC_MIN_BLOCKS {int(os.environ.get('DSV41_STATIC_MIN_BLOCKS', '1'))}"] + (
             ["#define STATIC_DEFER_PDL_WAIT 1   // deferred griddepcontrol.wait behind weight prefill",
              ""] if os.environ.get("DSV41_DEFER_PDL_WAIT", "1") not in ("", "0") else [""]) + (
+            ["#define STATIC_WRITER_OVERLAP_STAGE0 1   // ar738: stage-0 draft attn skips the writer PDL wait except sparse_attn",
+             ""] if _writer_overlap_stage0_build() else []) + (
             ["#define STATIC_DEFER_PDL_GT_SAFE 1   // graph-input gemm_tile weight prefill before the PDL wait",
              ""] if (os.environ.get("DSV41_DEFER_PDL_WAIT", "1") not in ("", "0")
                     and os.environ.get("DSV41_DEFER_PDL_GT_SAFE", "1") not in ("", "0")) else []) + (
@@ -436,7 +446,9 @@ def _pdl_first_rank(node: dict, keep_hs_q: bool = False, demote_hc_mix: bool = F
     p = node.get("params") or []
     grid = node.get("grid") or [1, 1, 1]
     if name == "q_norm":
-        return (1, 0)
+        # (ar738) the writer-overlap stage-0 build skips the node's PDL wait and needs its critical-path CTA
+        # resident in the writer's PDL window, so keep q_norm lists in the early (rank 0) dispatch order.
+        return (0, 0) if _writer_overlap_stage0_build() else (1, 0)
     if name == "act_quant" and len(p) != 1:
         # (M3) DSV41_EG_GATE_DEDICATED=1 on the Engram-gate MoE layers only (pdl_order_schedules sets keep_hs_q):
         # keep the hs_q lists at their base blockIdx so the 24 routed-expert CTAs past SWIGLU_CTA_CAP=sms-24 (the
@@ -623,18 +635,29 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_ke
               for idx, node in sorted(nodes.items(), key=lambda kv: int(kv[0])) if node["dry"]]
     defer_pdl = os.environ.get("DSV41_DEFER_PDL_WAIT", "1") not in ("", "0")
     if defer_pdl:
-        safe = [idx for idx, node in nodes.items() if pdl_prewait_safe(node)]
-        lines += ["  // nodes whose task body calls pdl_wait_task() after its weight prefill",
-                  "  auto pdl_wait_needed = [](int node) {",
-                  "    switch (node) {"]
-        if safe:
-            for i in safe:
-                if xq_prewait_dry(nodes[i]):
-                    lines += [f"      case {i}:", "#if defined(STATIC_X_FLAG)", "        return true;",
-                              "#else", "        return false;", "#endif"]
-                else:
-                    lines.append(f"      case {i}: return false;")
-        lines += ["      default: return true;", "    }", "  };"]
+        if _writer_overlap_stage0_build():
+            wait_nodes = sorted(int(i) for i, nd in nodes.items() if nd.get("name") == "sparse_attn")
+            if not wait_nodes:
+                raise ValueError("DSV41_DRAFT_WRITER_OVERLAP_STAGE0: layer has no sparse_attn node to guard the writer wait")
+            lines += ["  // (ar738) draft writer-overlap stage0: only sparse_attn reads the writer's window_cache rows;",
+                      "  // every other task may run in the writer's PDL window (its node counters still order it).",
+                      "  auto pdl_wait_needed = [](int node) {",
+                      "    switch (node) {"]
+            lines += [f"      case {i}: return true;" for i in wait_nodes]
+            lines += ["      default: return false;", "    }", "  };"]
+        else:
+            safe = [idx for idx, node in nodes.items() if pdl_prewait_safe(node)]
+            lines += ["  // nodes whose task body calls pdl_wait_task() after its weight prefill",
+                      "  auto pdl_wait_needed = [](int node) {",
+                      "    switch (node) {"]
+            if safe:
+                for i in safe:
+                    if xq_prewait_dry(nodes[i]):
+                        lines += [f"      case {i}:", "#if defined(STATIC_X_FLAG)", "        return true;",
+                                  "#else", "        return false;", "#endif"]
+                    else:
+                        lines.append(f"      case {i}: return false;")
+            lines += ["      default: return true;", "    }", "  };"]
     lines += [
              "  for (int ti = 0; ti < static_mk::MAX_TASKS_PER_SM; ti++) {",
              "    StaticTask const tk = my[ti];",

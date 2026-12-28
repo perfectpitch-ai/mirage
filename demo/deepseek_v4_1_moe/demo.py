@@ -523,6 +523,46 @@ def hand_plan(mpk: StaticMegakernel, sms: int) -> dict:
         for sm, lst in enumerate(lists):
             ours = [tk[1][0] for tk in lst if tk[0] == idx]
             assert 0 not in ours or ours[0] == 0, f"topk_route COPY0: row 0's task after row {ours[0]}'s on SM {sm}"
+    # (ar737; H100 draft-schedule-next port; default OFF) DSV41_STATIC_PLAN_DRAFT_STACK=1: draft T=5/E=128/TP8
+    # MoE shared-down stack.  Schedule-only: same tasks, grids, params, deps and kernel bytes.  Move the 40
+    # slot-0 sd_part gemm_fp8 tasks off their 40 [sd, swiglu, ...] lists onto the 25 sgu + 5 hs_q lists just
+    # before swiglu (10 sgu lists get 2), so the freed 40 SMs run swiglu from the route gate instead of after
+    # the sgu->hs_q->sd chain.  Bit-exact (placement only); deadlock-free (sgu is slot0 on its lists and hs_q
+    # waits all sgu; sd waits all hs_q and sits after sgu / hs_q on its targets).
+    if (os.environ.get("DSV41_STATIC_PLAN_DRAFT_STACK", "1") not in ("", "0")
+            and T == 5 and _E == 128 and HID == 5120 and sms == 148 and not eg and not _sd_late):
+        _sd_idx = next((i for i, nm in names.items() if nm == "sd_part"), None)
+        _sgu_idx = next((i for i, nm in names.items() if nm == "sgu_part"), None)
+        _hsq_idx = next((i for i, nm in names.items() if nm == "hs_q"), None)
+        _sd_t = list(tasks("sd_part")) if _sd_idx is not None else []
+        _sgu_t = list(tasks("sgu_part")) if _sgu_idx is not None else []
+        _hsq_t = list(tasks("hs_q")) if _hsq_idx is not None else []
+        if len(_sd_t) == 40 and len(_sgu_t) == 25 and len(_hsq_t) == 5:
+            _sd_set = set(_sd_t)
+            _sgu_sms = [sm for sm, lst in enumerate(lists) if lst and lst[0] in set(_sgu_t)]
+            _hsq_sms = [sm for sm, lst in enumerate(lists) if lst and lst[0] in set(_hsq_t)]
+            _sd_sms = [sm for sm, lst in enumerate(lists) if lst and lst[0] in _sd_set]
+            if (len(_sgu_sms) == 25 and len(_hsq_sms) == 5 and len(_sd_sms) == 40
+                    and not (set(_sgu_sms) & set(_sd_sms)) and not (set(_hsq_sms) & set(_sd_sms))):
+                _targets = sorted(_sgu_sms) + sorted(_hsq_sms)
+                _assign = {}
+                for _k, _tk in enumerate(sorted(_sd_t, key=lambda x: (tuple(x[1]), x[0]))):
+                    _assign.setdefault(_targets[_k % len(_targets)], []).append(_tk)
+                _out = [[tk for tk in lst if tk not in _sd_set] for lst in lists]
+                _ok = True
+                for _sm, _tks in _assign.items():
+                    _q = _out[_sm]
+                    _pos = next((i for i, tk in enumerate(_q) if tk[0] == ex), None)
+                    if _pos is None:
+                        _ok = False
+                        break
+                    _q[_pos:_pos] = sorted(_tks, key=lambda x: (tuple(x[1]), x[0]))
+                if _ok and sorted(tk for q_ in _out for tk in q_) == sorted(tk for q_ in lists for tk in q_):
+                    lists = _out
+                    print(f"[plan] draft moe sd stack: {len(_sd_t)} sd tasks -> {len(_targets)} sgu/hs_q lists "
+                          f"({len(_sd_t) - len(_targets)} doubled)", flush=True)
+                else:
+                    print("[plan] draft moe sd stack skipped (layout check)", flush=True)
     # parts_split_over_gpus nodes: each GPU's lists keep only its owned grid-y positions (compiler.gpu_tasks
     # computes the same ranges via owned_row_blocks); the base lists carry every grid position once.
     split_nodes = {n.graph_idx for n in nodes if n.info.get("parts_split_over_gpus")}

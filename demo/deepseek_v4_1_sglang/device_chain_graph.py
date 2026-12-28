@@ -12,6 +12,37 @@ arithmetic is the eager arithmetic; only the host dispatch disappears.
 import os
 
 import torch
+
+
+def _graph_kernel_node_count(graph):
+    """(kernel nodes, total nodes) of a keep_graph CUDAGraph; stream-capture event/wait nodes are excluded."""
+    import ctypes
+    lib = ctypes.CDLL("libcudart.so.13")
+    lib.cudaGraphGetNodes.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)]
+    lib.cudaGraphGetNodes.restype = ctypes.c_int
+    lib.cudaGraphNodeGetType.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    lib.cudaGraphNodeGetType.restype = ctypes.c_int
+    h = ctypes.c_void_p(graph.raw_cuda_graph())
+    n = ctypes.c_size_t(0)
+    rc = lib.cudaGraphGetNodes(h, None, ctypes.byref(n))
+    if rc != 0:
+        raise RuntimeError("cudaGraphGetNodes failed with %d" % rc)
+    tot = int(n.value)
+    if tot == 0:
+        return 0, 0
+    arr = (ctypes.c_void_p * tot)()
+    rc = lib.cudaGraphGetNodes(h, arr, ctypes.byref(n))
+    if rc != 0:
+        raise RuntimeError("cudaGraphGetNodes failed with %d" % rc)
+    k = 0
+    for i in range(tot):
+        t = ctypes.c_int(-1)
+        rc = lib.cudaGraphNodeGetType(arr[i], ctypes.byref(t))
+        if rc != 0:
+            raise RuntimeError("cudaGraphNodeGetType failed with %d" % rc)
+        if t.value == 0:   # cudaGraphNodeTypeKernel
+            k += 1
+    return k, tot
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
@@ -77,6 +108,44 @@ def _pc_epilogue_kernel(MEAN, PROD, MN_W, MX, XF, HIST, HCNT, KV_XF, KV_POS, POS
             tl.store(TICKET, (old - (GRID_TOTAL - 1)).to(tl.int32))
 
 
+
+@triton.jit
+def _pc_epilogue_dyn_kernel(MEAN, PROD, MN_W, MX, XF, HIST, HCNT, KV_XF, KV_POS, POS_DEV, N_PTR,
+                            T: tl.constexpr, HID: tl.constexpr, BLOCK: tl.constexpr,
+                            HIST_ROWS: tl.constexpr, EPS: tl.constexpr, KV_COPY: tl.constexpr,
+                            FIX_HCNT: tl.constexpr):
+    # DSV41_POST_FIXED_OPT: fixed-shape epilogue whose row count n is read from device memory (N_PTR),
+    # identical per-element arithmetic to _pc_epilogue_kernel with N = n.  The fixed graph's projection
+    # block (0,0) already added n to HCNT, so every epilogue (fixed body and host fixups) uses
+    # FIX_HCNT=True to recover the pre-increment hcnt as HCNT - n: the history ring index equals the
+    # original graph value bit for bit.
+    t = tl.program_id(0)
+    b = tl.program_id(1)
+    n = tl.load(N_PTR)
+    offs = b * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < HID
+    rs = tl.minimum(t, n - 1)
+    mean = tl.load(MEAN + rs)
+    inv = libdevice.rsqrt(mean + EPS)
+    v = tl.load(PROD + rs * HID + offs, mask=mask, other=0.0)
+    w = tl.load(MN_W + offs, mask=mask, other=0.0)
+    y = ((v * inv) * w).to(tl.bfloat16)
+    tl.store(XF + t * HID + offs, y, mask=mask)
+    if KV_COPY:
+        tl.store(KV_XF + t * HID + offs, y, mask=mask)
+        if b == 0:
+            p = tl.load(POS_DEV)
+            tl.store(KV_POS + t, p + rs)
+    # t < n as a store mask (no runtime scalar branch): identical guard to the constexpr per-n kernel.
+    mrow = mask & (t < n)
+    tl.store(MX + t * HID + offs, y, mask=mrow)
+    hc = tl.load(HCNT)
+    if FIX_HCNT:
+        hc = hc - n.to(tl.int64)
+    idx = ((hc + t) % HIST_ROWS).to(tl.int32)
+    tl.store(HIST + idx * HID + offs, y, mask=mrow)
+
+
 class PostCommitFused:
     """Descriptor plan for the fused post-projection epilogue (DSV41_POST_COMMIT_FUSED)."""
 
@@ -135,6 +204,30 @@ class PostCommitFused:
             EPS=self.eps, KV_COPY=self.kv_copy, FUSE_HCNT=self.fuse_hcnt,
             GRID_TOTAL=self.grid_total, num_warps=self.NUM_WARPS)
 
+
+
+    def launch_dyn(self, prod, mean, n_dev, fix_hcnt=False):
+        """DSV41_POST_FIXED_OPT: fixed-shape epilogue reading N_PTR (n_dev, int32 device [1]).  prod may be
+        the full [T,HID] proj_out or a [>=1,HID] matrix (fixup n=1); mean numel in 1..T; the kernel only
+        reads rows/means with index min(t, n-1) < n, exactly the original per-n epilogue operands."""
+        import torch
+        if not (isinstance(prod, torch.Tensor) and prod.dtype == torch.float32 and prod.is_contiguous()
+                and prod.ndim == 2 and prod.shape[1] == self.HID
+                and 1 <= prod.shape[0] <= self.T):
+            raise ValueError("PostCommitFused: bad prod for dyn")
+        if not (isinstance(mean, torch.Tensor) and mean.dtype == torch.float32 and mean.is_contiguous()
+                and 1 <= mean.numel() <= self.T):
+            raise ValueError("PostCommitFused: bad mean for dyn")
+        if not (isinstance(n_dev, torch.Tensor) and n_dev.dtype == torch.int32 and n_dev.is_contiguous()
+                and n_dev.numel() == 1 and n_dev.device == prod.device):
+            raise ValueError("PostCommitFused: bad n_dev")
+        if not self.kv_copy:
+            raise ValueError("PostCommitFused: dyn epilogue requires kv_copy")
+        _pc_epilogue_dyn_kernel[(self.T, self.HID // self.BLOCK)](
+            mean, prod, self.mn_w, self.mx, self.xf, self.hist, self.hcnt,
+            self.kv_xf, self.kv_pos, self.pos_dev, n_dev,
+            T=self.T, HID=self.HID, BLOCK=self.BLOCK, HIST_ROWS=self.hist_rows,
+            EPS=self.eps, KV_COPY=self.kv_copy, FIX_HCNT=bool(fix_hcnt), num_warps=self.NUM_WARPS)
 
 class PreVerify:
     def __init__(self, spec_eg, eg_emb, n_layers, mw1, mw2, logits, n_rows, prep, pos_dev):
@@ -248,6 +341,13 @@ class PostVerify:
         self.pos = torch.zeros(rows, dtype=torch.int32, device=dev)
         self.pos_dev = torch.zeros(1, dtype=torch.int32, device=dev)
         self.k_dev = torch.zeros(1, dtype=torch.int32, device=dev)
+        # DSV41_POST_FIXED_OPT: main k_dev/n_dev = k/k+1 written by the fixed graph's projection block (0,0);
+        # read by combine/epilogue/fixups.  side_k_dev/side_n_dev are written by the side-stream kn kernel
+        # for the draft tables/commit that run concurrently with the projection.
+        self.n_dev = torch.zeros(1, dtype=torch.int32, device=dev)
+        self.side_k_dev = torch.zeros(1, dtype=torch.int32, device=dev)
+        self.side_n_dev = torch.zeros(1, dtype=torch.int32, device=dev)
+        self.fixed_graphs = None
         self.hist = torch.empty(256, w_proj.shape[0], dtype=torch.bfloat16, device=dev)
         self.hcnt = torch.zeros(1, dtype=torch.int64, device=dev)
         self.graphs = {}
@@ -423,6 +523,170 @@ class PostVerify:
         self._project_rows(n)
         cur.wait_stream(side)
         self._run_writers()
+
+    def _launch_fixed_body(self, kn_fn, out_ids, draft_ids, cap):
+        """DSV41_POST_FIXED_OPT: captured body of the single fixed-shape device-n post graph.
+        No main-stream kn/dispatch kernel: the projection split kernel itself derives k/n from the
+        device argmax/draft ids (same capped leading-match rule), writes the main k_dev/n_dev and
+        advances HCNT by n from block (0,0); combine, square, mean and the dyn epilogue follow on the
+        main stream.  The side stream forks at body start and runs writer reset, a tiny kn kernel,
+        the draft tables and the target commit concurrently under the projection.  The prefix-KV
+        writers stay out (writer_overlap) as in the device-input per-n bodies."""
+        dev = self.pos.device
+        cur = torch.cuda.current_stream(dev)
+        stream = cur.cuda_stream
+        side = self.side_stream
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            if self.writer_reset_early:
+                sst = torch.cuda.current_stream(dev).cuda_stream
+                for w in self.writers:
+                    w.sk.reset_state_mode(sst, 0)
+            # device = -1: the current CUDA device is validated in capture_fixed_graphs (no
+            # cudaSetDevice inside the graph capture).
+            kn_fn(self.side_k_dev, self.side_n_dev, out_ids, draft_ids, cap, -1,
+                  torch.cuda.current_stream(dev).cuda_stream)
+            self.tables_plan.launch_dev(self.pos_dev, self.pos, self.side_n_dev)
+            self.commit.run_device(self.pos_dev, self.side_k_dev)
+        self.proj.run_dyn(self.qd6, out_ids, draft_ids, cap, self.hcnt,
+                          self.k_dev, self.n_dev, self.proj_part, self.proj_out, stream)
+        sq = self.proj_out.square()
+        mean = sq.mean(-1, keepdim=True)
+        self.pc_plan.launch_dyn(self.proj_out, mean, self.n_dev, fix_hcnt=True)
+        self._fixed_sq_ref = sq
+        self._fixed_mean_ref = mean
+        cur.wait_stream(side)
+
+    def capture_fixed_graphs(self, out_ids, draft_ids, kn_fn, cap=None):
+        """DSV41_POST_FIXED_OPT: capture the fixed-shape device-n post graph and the two host fixup graphs.
+
+        Fixed graph (replaces the CUDA conditional parent graph): no main kn node; the projection
+        split kernel derives k (with the adaptive cap clamp) and n from out_ids/draft_ids itself and
+        writes k_dev/n_dev/HCNT, then exact per-n arithmetic in one fixed shape:
+          - proj_split_dyn (M = n body using proj_accum_tile_opt<M> with __launch_bounds__(128,1),
+            S = 10 for n == 6 else 8, fixed grid (R/128, 10)) + proj_combine_dyn, bit-identical to
+            ProjFp8.run for n = 2..6 and a no-op for n < 2;
+          - square over [T,HID] and mean over [6,HID] (torch kernels with the 128x4 config, identical
+            per-row arithmetic to the per-n mean for n = 4, 5, 6);
+          - _pc_epilogue_dyn_kernel with n_dev and FIX_HCNT=True (HCNT already advanced by proj;
+            identical to the per-n epilogue for every n);
+          - side stream: writer resets + side kn (k_dev/n_dev) + draft tables + target commit.
+        Fixup graphs (enqueued on the main stream before the draft tail graph when the host k needs them):
+          - fix1  (n == 1, k == 0): the original cuBLAS n=1 projection + square + mean + dyn epilogue
+            (FIX_HCNT) into the same outputs; overwrites the fixed graph outputs with the exact cuBLAS bits;
+          - fix23 (n in {2,3}, k in {1,2}): square over proj_out[:3] + mean (256x2 config) + dyn epilogue
+            (FIX_HCNT); per-row arithmetic identical to the torch mean for n = 2 and n = 3.
+        Any validation/capture/node-count failure raises; the caller falls back to the conditional parent graph.
+        """
+        import torch
+        dev = self.pos.device
+        if self.fixed_graphs is not None:
+            return self.fixed_graphs
+        rows, hid = int(self.mx.shape[0]), int(self.mx.shape[1])
+        if rows != 6 or hid != 5120:
+            raise RuntimeError("capture_fixed_graphs: requires rows=6 HID=5120, got %dx%d" % (rows, hid))
+        if self.proj is None or not hasattr(self.proj, "dyn_supported") or not self.proj.dyn_supported():
+            raise RuntimeError("capture_fixed_graphs: ProjFp8 dyn launch unavailable or non-default variant on")
+        if self.qd6.shape != (rows, self.proj.C) or not self.qd6.is_contiguous():
+            raise RuntimeError("capture_fixed_graphs: bad qd6 %s" % (tuple(self.qd6.shape),))
+        if self.w_proj.dtype != torch.float32 or self.w_proj.shape[1] != self.proj.C:
+            raise RuntimeError("capture_fixed_graphs: bad w_proj")
+        if self.pc_plan is None or not self.pc_plan.kv_copy or self.pc_plan.T != rows:
+            raise RuntimeError("capture_fixed_graphs: requires the fused post epilogue with kv_copy")
+        if self.tables_plan is None:
+            raise RuntimeError("capture_fixed_graphs: requires the fused post tables")
+        if not (self.side_on and self.writer_reset_early and self.writer_overlap and self.kv_direct):
+            raise RuntimeError("capture_fixed_graphs: requires side stream + early writer reset + writer overlap + kv_direct")
+        if not (isinstance(out_ids, torch.Tensor) and out_ids.dtype in (torch.int32, torch.int64)
+                and out_ids.is_contiguous() and out_ids.numel() == rows):
+            raise RuntimeError("capture_fixed_graphs: bad out_ids")
+        if not (isinstance(draft_ids, torch.Tensor) and draft_ids.dtype == torch.int64
+                and draft_ids.is_contiguous() and draft_ids.numel() == rows - 1):
+            raise RuntimeError("capture_fixed_graphs: bad draft_ids")
+        if cap is not None and not (isinstance(cap, torch.Tensor) and cap.dtype == torch.int32
+                                    and cap.is_contiguous() and cap.numel() >= 1
+                                    and int(cap.device.index or 0) == int(dev.index or 0)):
+            raise RuntimeError("capture_fixed_graphs: bad cap tensor")
+        if int(out_ids.device.index or 0) != int(dev.index or 0):
+            raise RuntimeError("capture_fixed_graphs: out_ids on another device")
+        if int(torch.cuda.current_device()) != int(dev.index or 0):
+            raise RuntimeError("capture_fixed_graphs: current CUDA device differs from the post device")
+        # keep the kn/proj inputs alive for the captured graph nodes
+        self._fixed_out_ids_ref = out_ids
+        self._fixed_draft_ids_ref = draft_ids
+        self._fixed_cap_ref = cap
+        # Warm up the dyn epilogue Triton kernel (FIX_HCNT=True) on dummy buffers outside capture,
+        # so no JIT compilation happens inside a CUDA graph capture.
+        n6 = torch.full((1,), 6, dtype=torch.int32, device=dev)
+        T, H = rows, hid
+        def _z(shape, dtype):
+            return torch.zeros(shape, dtype=dtype, device=dev)
+        prod_d = _z((T, H), torch.float32)
+        mean_d = _z((T,), torch.float32)
+        mn_d = _z((H,), torch.float32)
+        mx_d = _z((T, H), torch.bfloat16)
+        xf_d = _z((T, H), torch.bfloat16)
+        hist_d = _z((self.hist.shape[0], H), torch.bfloat16)
+        hcnt_d = torch.full((1,), 1024, dtype=torch.int64, device=dev)
+        kxf_d = _z((T, H), torch.bfloat16)
+        kpos_d = _z((T,), torch.int32)
+        posd_d = _z((1,), torch.int32)
+        _pc_epilogue_dyn_kernel[(T, H // self.pc_plan.BLOCK)](
+            mean_d, prod_d, mn_d, mx_d, xf_d, hist_d, hcnt_d, kxf_d, kpos_d, posd_d, n6,
+            T=T, HID=H, BLOCK=self.pc_plan.BLOCK, HIST_ROWS=self.pc_plan.hist_rows,
+            EPS=self.pc_plan.eps, KV_COPY=True, FIX_HCNT=True, num_warps=self.pc_plan.NUM_WARPS)
+        torch.cuda.synchronize(dev)
+        del prod_d, mean_d, mn_d, mx_d, xf_d, hist_d, hcnt_d, kxf_d, kpos_d, posd_d, n6
+        # Fixed-shape device-n post graph.
+        torch.cuda.synchronize(dev)
+        g_fixed = torch.cuda.CUDAGraph(keep_graph=True)
+        self._dev_inputs = True
+        try:
+            with torch.cuda.graph(g_fixed):
+                self._launch_fixed_body(kn_fn, out_ids, draft_ids, cap)
+        finally:
+            self._dev_inputs = False
+        torch.cuda.synchronize(dev)
+        k_fixed, n_fixed = _graph_kernel_node_count(g_fixed)
+        n_expect = 8 + len(self.writers)
+        if k_fixed != n_expect:
+            raise RuntimeError("capture_fixed_graphs: fixed graph has %d kernel nodes (of %d), expected %d "
+                               "(proj 2 + square 1 + mean 1 + epilogue 1 + tables 1 + commit 1 + side kn 1 + "
+                               "writer resets %d)" % (k_fixed, n_fixed, n_expect, len(self.writers)))
+        # n == 1 fixup: exact cuBLAS projection + square + mean + dyn epilogue (FIX_HCNT reads HCNT - 1).
+        g_fix1 = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g_fix1):
+            mx1 = self.qd6[:1] @ self.w_proj.t()
+            sq1 = mx1.square()
+            mean1 = sq1.mean(-1, keepdim=True)
+            self.pc_plan.launch_dyn(mx1, mean1, self.n_dev, fix_hcnt=True)
+        torch.cuda.synchronize(dev)
+        k_fix1, n_fix1 = _graph_kernel_node_count(g_fix1)
+        # cuBLAS's M=1 matmul may be 1 or more kernel nodes (observed 2 on B300 => 5 total with
+        # square/mean/epilogue); accept the matmul-plus-tail range instead of a single count.
+        if not (4 <= k_fix1 <= 8):
+            raise RuntimeError("capture_fixed_graphs: fix1 graph has %d kernel nodes (of %d), expected 4..8"
+                               % (k_fix1, n_fix1))
+        self._fix1_refs = (mx1, sq1, mean1)
+        # n in {2,3} fixup: exact 256x2 mean over proj_out[:3] + dyn epilogue (FIX_HCNT reads HCNT - n).
+        g_fix23 = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g_fix23):
+            sq3 = self.proj_out[:3].square()
+            mean3 = sq3.mean(-1, keepdim=True)
+            self.pc_plan.launch_dyn(self.proj_out, mean3, self.n_dev, fix_hcnt=True)
+        torch.cuda.synchronize(dev)
+        k_fix23, n_fix23 = _graph_kernel_node_count(g_fix23)
+        if not (3 <= k_fix23 <= 6):
+            raise RuntimeError("capture_fixed_graphs: fix23 graph has %d kernel nodes (of %d), expected 3..6"
+                               % (k_fix23, n_fix23))
+        self._fix23_refs = (sq3, mean3)
+        self.fixed_graphs = {"fixed": g_fixed, "fix1": g_fix1, "fix23": g_fix23,
+                             "nodes": k_fixed, "total_nodes": n_fixed,
+                             "fix1_nodes": k_fix1, "fix23_nodes": k_fix23}
+        if os.environ.get("DSV41_POST_FIXED_OPT_LOG", "0") == "1":
+            print("[post-fixed-opt] node counts fixed=%d/%d fix1=%d/%d fix23=%d/%d"
+                  % (k_fixed, n_fixed, k_fix1, n_fix1, k_fix23, n_fix23), flush=True)
+        return self.fixed_graphs
 
     def capture_dev_graphs(self):
         """DSV41_DEVICE_DISPATCHED_POST: capture one device-inputs graph per accepted count n = 1..T.

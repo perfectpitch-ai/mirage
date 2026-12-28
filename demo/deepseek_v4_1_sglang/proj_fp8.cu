@@ -670,3 +670,184 @@ extern "C" int proj_launch_ws2(const float *q, const uint8_t *w16, const float *
   proj_combine_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, M, S, R);
   return (int)cudaGetLastError();
 }
+
+
+// ---------------------------------------------------------------------------
+// DSV41_POST_FIXED_OPT: fixed-shape device-n projection for the single fixed-shape post graph.
+// One launch grid (R/128, 10) and fixed shared-memory size (max over n) serve every n = 2..6:
+// every block derives k (leading accepted drafts, capped by cap_ptr when non-null) and n = k+1
+// from the device argmax / draft ids at kernel entry (no separate kn/dispatch kernel), picks
+// S = 10 for n == 6 else 8 (exactly splits(n)), exits immediately for n < 2 and for splits >= S,
+// and runs the exact per-n template body (M = n) with runtime S.  The case bodies use
+// proj_accum_tile_opt<M> (the default ar718 opt path, bit-identical to proj_accum_tile) and the
+// kernel keeps proj_split_kernel_opt's __launch_bounds__(NT,1), so each partial bit and the
+// sequential combine order are identical to the per-n projection.  Block (0,0) also writes
+// k_dev/n_dev and advances HCNT by n; every main-stream kernel after proj reads the outputs
+// (epilogue reads HCNT - n for the pre-increment history index).
+template <int M, int NT>
+__device__ __forceinline__ void proj_split_body_dyn(const float *__restrict__ q,
+                                                    const uint8_t *__restrict__ w16,
+                                                    const float *__restrict__ sp,
+                                                    float *__restrict__ partial,
+                                                    int R, int C, int S,
+                                                    float *const qsh) {
+  int const tid = threadIdx.x;
+  int const split = blockIdx.y;
+  int const chunk = C / S;              // multiple of 16
+  int const j = (int)blockIdx.x * NT + tid; // output column (one per thread)
+  int const chunk4 = chunk >> 2;
+  for (int idx = tid; idx < M * chunk4; idx += NT) {
+    int const r = idx / chunk4, c4 = idx - r * chunk4;
+    float4 const v = *reinterpret_cast<float4 const *>(
+        q + (size_t)r * C + (size_t)split * chunk + (size_t)4 * c4);
+    *reinterpret_cast<float4 *>(qsh + (size_t)r * chunk + (size_t)4 * c4) = v;
+  }
+  __syncthreads();
+  float acc[M];
+#pragma unroll
+  for (int i = 0; i < M; i++) acc[i] = 0.f;
+  int const jb = j >> 5;                 // scale row block
+  float const *const sprow = sp + (size_t)jb * (C / 32);
+  int const kt0 = split * (chunk >> 4), nkt = chunk >> 4;
+#ifdef PROJ_NO_PREFETCH
+#pragma unroll 1
+  for (int t = 0; t < nkt; t++) {
+    int const kt = kt0 + t;
+    uint4 const v = *reinterpret_cast<uint4 const *>(
+        w16 + ((size_t)kt * R + j) * 16);
+    float const scale = sprow[kt >> 1];
+    proj_accum_tile_opt<M>(qsh, acc, v, scale, chunk, t * 16);
+  }
+#else
+  int t = 0;
+#pragma unroll 1
+  for (; t + 4 <= nkt; t += 4) {
+    int const kt = kt0 + t;
+    uint4 const v0 = *reinterpret_cast<uint4 const *>(w16 + ((size_t)(kt + 0) * R + j) * 16);
+    uint4 const v1 = *reinterpret_cast<uint4 const *>(w16 + ((size_t)(kt + 1) * R + j) * 16);
+    uint4 const v2 = *reinterpret_cast<uint4 const *>(w16 + ((size_t)(kt + 2) * R + j) * 16);
+    uint4 const v3 = *reinterpret_cast<uint4 const *>(w16 + ((size_t)(kt + 3) * R + j) * 16);
+    float const s0 = sprow[(kt + 0) >> 1];
+    float const s1 = sprow[(kt + 1) >> 1];
+    float const s2 = sprow[(kt + 2) >> 1];
+    float const s3 = sprow[(kt + 3) >> 1];
+    proj_accum_tile_opt<M>(qsh, acc, v0, s0, chunk, (t + 0) * 16);
+    proj_accum_tile_opt<M>(qsh, acc, v1, s1, chunk, (t + 1) * 16);
+    proj_accum_tile_opt<M>(qsh, acc, v2, s2, chunk, (t + 2) * 16);
+    proj_accum_tile_opt<M>(qsh, acc, v3, s3, chunk, (t + 3) * 16);
+  }
+#pragma unroll 1
+  for (; t < nkt; ++t) {
+    int const kt = kt0 + t;
+    uint4 const v = *reinterpret_cast<uint4 const *>(
+        w16 + ((size_t)kt * R + j) * 16);
+    float const scale = sprow[kt >> 1];
+    proj_accum_tile_opt<M>(qsh, acc, v, scale, chunk, t * 16);
+  }
+#endif
+#pragma unroll
+  for (int i = 0; i < M; i++) {
+    partial[((size_t)split * M + i) * R + j] = acc[i];
+  }
+}
+
+// Same leading-equality scan and adaptive-row cap as dpost_dispatch_kernel/dpost_kn_kernel.
+__device__ __forceinline__ int dpost_k_local(const void *__restrict__ out_ids, int out_i64,
+                                             const void *__restrict__ draft_ids, int ndraft,
+                                             const int32_t *__restrict__ cap_ptr) {
+  int k = 0;
+  for (int j = 0; j < ndraft; ++j) {
+    long long o = out_i64 ? (long long)((const int64_t *)out_ids)[j]
+                          : (long long)((const int32_t *)out_ids)[j];
+    long long d = (long long)((const int64_t *)draft_ids)[j];
+    if (o == d) ++k;
+    else break;
+  }
+  if (cap_ptr) {
+    int max_k = (int)cap_ptr[0] - 1;
+    if (max_k < 0) max_k = 0;
+    if (max_k > ndraft) max_k = ndraft;
+    if (k > max_k) k = max_k;
+  }
+  return k;
+}
+
+template <int NT>
+__global__ void __launch_bounds__(NT, 1) proj_split_dyn_kernel(
+    const float *__restrict__ q, const uint8_t *__restrict__ w16,
+    const float *__restrict__ sp, float *__restrict__ partial,
+    const void *__restrict__ out_ids, int out_i64,
+    const void *__restrict__ draft_ids, int ndraft,
+    const int32_t *__restrict__ cap_ptr, int64_t *__restrict__ hcnt,
+    int *__restrict__ k_dev, int *__restrict__ n_dev,
+    int R, int C) {
+  extern __shared__ float qsh[];
+  __shared__ int s_n;
+  if (threadIdx.x == 0) {
+    int const k = dpost_k_local(out_ids, out_i64, draft_ids, ndraft, cap_ptr);
+    int const n = k + 1;
+    if (blockIdx.x == 0 && blockIdx.y == 0) {
+      *k_dev = k;
+      *n_dev = n;
+      *hcnt = *hcnt + (int64_t)n;
+    }
+    s_n = n;
+  }
+  __syncthreads();
+  int const n = s_n;
+  if (n < 2 || n > 6) return;
+  int const S = (n == 6) ? 10 : 8;
+  if ((int)blockIdx.y >= S) return;
+  switch (n) {
+    case 2: proj_split_body_dyn<2, NT>(q, w16, sp, partial, R, C, S, qsh); break;
+    case 3: proj_split_body_dyn<3, NT>(q, w16, sp, partial, R, C, S, qsh); break;
+    case 4: proj_split_body_dyn<4, NT>(q, w16, sp, partial, R, C, S, qsh); break;
+    case 5: proj_split_body_dyn<5, NT>(q, w16, sp, partial, R, C, S, qsh); break;
+    default: proj_split_body_dyn<6, NT>(q, w16, sp, partial, R, C, S, qsh); break;
+  }
+}
+
+__global__ void proj_combine_dyn_kernel(const float *__restrict__ partial,
+                                        float *__restrict__ out,
+                                        const int *__restrict__ n_dev, int R) {
+  int const n = *n_dev;
+  if (n < 2 || n > 6) return;
+  int const M = n;
+  int const S = (n == 6) ? 10 : 8;
+  int const idx = (int)((size_t)blockIdx.x * blockDim.x + threadIdx.x);
+  if (idx >= M * R) return;
+  int const j = idx % R, i = idx / R;
+  float acc = partial[(size_t)i * R + j];
+  for (int s = 1; s < S; s++) {
+    acc = __fadd_rn(acc, partial[((size_t)s * M + i) * R + j]);
+  }
+  out[(size_t)i * R + j] = acc;
+}
+
+// Fixed launch shape: grid (R/nt, 10), nt = 128, shmem = max over n of M*chunk(n)*4.
+// Partial layout matches the per-n split kernel: partial[((split*n + i)*R + j)].
+extern "C" int proj_launch_dyn(const float *q, const uint8_t *w16, const float *sp,
+                               float *partial, float *out,
+                               const void *out_ids, int out_i64,
+                               const void *draft_ids, int ndraft,
+                               const int32_t *cap_ptr, int64_t *hcnt,
+                               int *k_dev, int *n_dev,
+                               int R, int C, int nt, void *stream) {
+  if (!q || !w16 || !sp || !partial || !out || !out_ids || !draft_ids ||
+      !hcnt || !k_dev || !n_dev) return -100;
+  if (nt != 128 || R % nt != 0 || C % 16 != 0) return -2;
+  if ((C / 8) % 16 != 0 || (C / 10) % 16 != 0) return -2;
+  if (ndraft <= 0 || ndraft > 5) return -100;
+  size_t const shmem8 = (size_t)5 * (size_t)(C / 8) * sizeof(float);
+  size_t const shmem10 = (size_t)6 * (size_t)(C / 10) * sizeof(float);
+  size_t const shmem = shmem8 > shmem10 ? shmem8 : shmem10;
+  if (shmem > 48 * 1024) return -3;
+  cudaStream_t st = (cudaStream_t)stream;
+  dim3 const grid(R / nt, 10);
+  proj_split_dyn_kernel<128><<<grid, 128, shmem, st>>>(q, w16, sp, partial, out_ids, out_i64,
+                                                      draft_ids, ndraft, cap_ptr, hcnt,
+                                                      k_dev, n_dev, R, C);
+  int const total = 6 * R;
+  proj_combine_dyn_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, n_dev, R);
+  return (int)cudaGetLastError();
+}
