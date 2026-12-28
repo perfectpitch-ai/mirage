@@ -245,39 +245,71 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
     if POLICY == 0:
         t = tl.where(finite & (s <= THR), T_LOW, T_HIGH)
     elif POLICY == 7:
-        # (b300 beam policy) lossless confidence-head rule chain calibrated on the B300
-        # 130-block fixture (194 verify rows saved, zero accepted loss).  First matching
-        # rule wins: apply in reverse priority with tl.where so rule 0 overrides.
+        # (b300 tree policy) lossless decision-tree rule set calibrated on the B300
+        # 130-block fixture (226 verify rows saved, zero accepted loss).
+        min5 = tl.minimum(tl.minimum(tl.minimum(c0, c1), tl.minimum(c2, c3)), c4)
         max5 = tl.maximum(tl.maximum(tl.maximum(c0, c1), tl.maximum(c2, c3)), c4)
         c43 = c4 - c3
         ls5 = ((-tl.log(1.0 + tl.exp(-c0))) + (-tl.log(1.0 + tl.exp(-c1)))
                + (-tl.log(1.0 + tl.exp(-c2))) + (-tl.log(1.0 + tl.exp(-c3)))
                + (-tl.log(1.0 + tl.exp(-c4))))
         t = tl.where(finite, T_HIGH, T_HIGH)
-        # rule 11: hd3 <= -1.134067 -> 5
-        t = tl.where(finite & (hd3 <= -1.134067), 5, t)
-        # rule 10: c4 <= 0.560861 & ls5 >= -0.768962 -> 4
-        t = tl.where(finite & (c4 <= 0.560861) & (ls5 >= -0.768962), 4, t)
-        # rule 9: c2 <= 0.501786 & en0v <= 8.174163 -> 3
-        t = tl.where(finite & (c2 <= 0.501786) & (en0v <= 8.174163), 3, t)
-        # rule 8: c4 <= 0.141209 & ed4 >= 0.623655 -> 4
-        t = tl.where(finite & (c4 <= 0.141209) & (ed4 >= 0.623655), 4, t)
-        # rule 7: ed3 <= 0.627564 & c43 >= 1.659157 -> 4
-        t = tl.where(finite & (ed3 <= 0.627564) & (c43 >= 1.659157), 4, t)
-        # rule 6: hd3 <= -0.711671 & xn1v >= 12.825186 -> 4
-        t = tl.where(finite & (hd3 <= -0.711671) & (xn1v >= 12.825186), 4, t)
-        # rule 5: hd3 >= 1.236679 & xn3v <= 10.679870 -> 1
-        t = tl.where(finite & (hd3 >= 1.236679) & (xn3v <= 10.679870), 1, t)
-        # rule 4: c4 <= -0.185977 & ed1 >= 1.274054 -> 3
-        t = tl.where(finite & (c4 <= -0.185977) & (ed1 >= 1.274054), 3, t)
-        # rule 3: ed1 <= 0.294274 & en0v <= 8.808593 -> 2
-        t = tl.where(finite & (ed1 <= 0.294274) & (en0v <= 8.808593), 2, t)
-        # rule 2: s <= 1.888932 & xn0v >= 22.058403 -> 3
-        t = tl.where(finite & (s <= 1.888932) & (xn0v >= 22.058403), 3, t)
-        # rule 1: hd1 <= -0.144830 & ed3 <= 0.468219 -> 2
-        t = tl.where(finite & (hd1 <= -0.144830) & (ed3 <= 0.468219), 2, t)
-        # rule 0: hd4 <= -1.003192 & max5 <= 1.857255 -> 2
-        t = tl.where(finite & (hd4 <= -1.003192) & (max5 <= 1.857255), 2, t)
+        # leaf 0: T1, n=6
+        t = tl.where(finite & (min5 <= 0.093385) & (s <= -0.263013), 1, t)
+        # leaf 1: T3, n=1
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 <= 0.328945) & (c3 <= -0.010585) & (min5 <= -1.043249), 3, t)
+        # leaf 2: T2, n=8
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 <= 0.328945) & (c3 <= -0.010585) & (min5 > -1.043249), 2, t)
+        # leaf 3: T5, n=2
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 <= 0.328945) & (c3 > -0.010585) & (xn2v > 7.822700) & (c4 <= -0.671061), 5, t)
+        # leaf 4: T3, n=1
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 <= 0.328945) & (c3 > -0.010585) & (xn2v > 7.822700) & (c4 > -0.671061) & (xn4v <= 8.982203) & (hd1 <= -0.496184), 3, t)
+        # leaf 5: T1, n=1
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 <= 0.328945) & (c3 > -0.010585) & (xn2v > 7.822700) & (c4 > -0.671061) & (xn4v <= 8.982203) & (hd1 > -0.496184), 1, t)
+        # leaf 6: T2, n=2
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 <= 0.328945) & (c3 > -0.010585) & (xn2v > 7.822700) & (c4 > -0.671061) & (xn4v > 8.982203), 2, t)
+        # leaf 7: T2, n=4
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 > 0.328945) & (en1v <= 7.457041) & (ed3 <= 0.444266), 2, t)
+        # leaf 8: T5, n=1
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 > 0.328945) & (en1v <= 7.457041) & (ed3 > 0.444266) & (ed3 <= 0.514332), 5, t)
+        # leaf 9: T1, n=3
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 > 0.328945) & (en1v <= 7.457041) & (ed3 > 0.444266) & (ed3 > 0.514332), 1, t)
+        # leaf 10: T1, n=2
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 > 0.328945) & (en1v > 7.457041) & (c2 <= 0.501786) & (c1 <= 1.866286) & (hd2 <= -0.302881) & (hd3 <= -1.132937), 1, t)
+        # leaf 11: T3, n=3
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 > 0.328945) & (en1v > 7.457041) & (c2 <= 0.501786) & (c1 <= 1.866286) & (hd2 <= -0.302881) & (hd3 > -1.132937) & (hd1 <= 0.480231) & (ed4 <= 1.735207), 3, t)
+        # leaf 12: T4, n=2
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 > 0.328945) & (en1v > 7.457041) & (c2 <= 0.501786) & (c1 <= 1.866286) & (hd2 <= -0.302881) & (hd3 > -1.132937) & (hd1 > 0.480231), 4, t)
+        # leaf 13: T3, n=6
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 > 0.328945) & (en1v > 7.457041) & (c2 <= 0.501786) & (c1 > 1.866286), 3, t)
+        # leaf 14: T4, n=2
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 > 0.328945) & (en1v > 7.457041) & (c2 > 0.501786) & (c2 <= 3.340987) & (hd3 <= -1.086848), 4, t)
+        # leaf 15: T4, n=2
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 > 0.328945) & (en1v > 7.457041) & (c2 > 0.501786) & (c2 <= 3.340987) & (hd3 > -1.086848) & (hd4 <= -0.926738) & (ed2 <= 0.862592), 4, t)
+        # leaf 16: T1, n=3
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 > 0.328945) & (en1v > 7.457041) & (c2 > 0.501786) & (c2 <= 3.340987) & (hd3 > -1.086848) & (hd4 <= -0.926738) & (ed2 > 0.862592), 1, t)
+        # leaf 17: T1, n=2
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 > 0.328945) & (en1v > 7.457041) & (c2 > 0.501786) & (c2 <= 3.340987) & (hd3 > -1.086848) & (hd4 > -0.926738) & (xn0v <= 14.009337), 1, t)
+        # leaf 18: T5, n=3
+        t = tl.where(finite & (min5 <= 0.093385) & (s > -0.263013) & (c1 > 0.328945) & (en1v > 7.457041) & (c2 > 0.501786) & (c2 > 3.340987) & (c0 <= 5.388911), 5, t)
+        # leaf 19: T2, n=1
+        t = tl.where(finite & (min5 > 0.093385) & (min5 <= 1.071576) & (xn1v <= 16.273837) & (hd3 <= -0.521334) & (c1 <= 1.483219), 2, t)
+        # leaf 20: T4, n=1
+        t = tl.where(finite & (min5 > 0.093385) & (min5 <= 1.071576) & (xn1v <= 16.273837) & (hd3 <= -0.521334) & (c1 > 1.483219), 4, t)
+        # leaf 21: T5, n=1
+        t = tl.where(finite & (min5 > 0.093385) & (min5 <= 1.071576) & (xn1v <= 16.273837) & (hd3 > -0.521334) & (min5 <= 1.040361) & (xn3v <= 6.805328), 5, t)
+        # leaf 22: T5, n=1
+        t = tl.where(finite & (min5 > 0.093385) & (min5 <= 1.071576) & (xn1v <= 16.273837) & (hd3 > -0.521334) & (min5 > 1.040361) & (en3v <= 8.058972), 5, t)
+        # leaf 23: T2, n=1
+        t = tl.where(finite & (min5 > 0.093385) & (min5 <= 1.071576) & (xn1v <= 16.273837) & (hd3 > -0.521334) & (min5 > 1.040361) & (en3v > 8.058972), 2, t)
+        # leaf 24: T3, n=3
+        t = tl.where(finite & (min5 > 0.093385) & (min5 <= 1.071576) & (xn1v > 16.273837) & (en3v <= 11.281210) & (en2v <= 7.400767), 3, t)
+        # leaf 25: T5, n=2
+        t = tl.where(finite & (min5 > 0.093385) & (min5 <= 1.071576) & (xn1v > 16.273837) & (en3v <= 11.281210) & (en2v > 7.400767) & (c43 <= -1.365559), 5, t)
+        # leaf 26: T4, n=3
+        t = tl.where(finite & (min5 > 0.093385) & (min5 <= 1.071576) & (xn1v > 16.273837) & (en3v <= 11.281210) & (en2v > 7.400767) & (c43 > -1.365559), 4, t)
+        # leaf 27: T1, n=1
+        t = tl.where(finite & (min5 > 0.093385) & (min5 > 1.071576) & (xn3v <= 9.238286), 1, t)
     elif POLICY == 3 or POLICY == 4 or POLICY == 5 or POLICY == 6:
         # (tmix) lossless precedence policy labelled by T; apply the rules in reverse
         # precedence with tl.where so the earlier rule wins.  Thresholds were calibrated

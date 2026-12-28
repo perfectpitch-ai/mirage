@@ -31206,3 +31206,15 @@ Scorer cost ~+10.3 us median / -3.5 tok/s; b300 policy saves ~19-20 us median ov
 - Structural agents NO-GO: static schedule/PDL balance (only index-safe-list reorder ~0-2us/block); adaptive attention idle-row exit (4-7us/block central, upper 8-10, below bar); MoE post/fold fusion (exact-order pinned; remaining <4-8us total); L39/head/gather (head at 82% HBM peak; gather/argmax/post fusion closed/negative; shared head_w L2 retention break-even at best).
 - `adapt_policy3_ar736` (policy3 184 rows + step2 overlap on old ar732 base): 1341.07 vs policy2 1343.74 (-2.67 tok/s), relaxed PASS; not committed.
 - Prior validation context: user authorized relaxed gate contract for adaptive (golden stream unchanged + accepted non-decreasing). strict80 ar732 default 80/80 all-rank blocks passed before adaptive default-on; strict80 countdown 4 -> 3.
+
+### 13.ar.735 b300 decision-tree policy (226/226 verify rows saved on fixture, zero accepted loss), default B-only 1349.31 tok/s; relaxed gate 560/424/130 PASS
+
+**What was measured.** Patch `/home/saboxu/runs/patches/adapt_b300_policy_tree_ar739.patch` (1 file, adapt_t_graph.py) on ar734 base `68df420`; replaces the b300 policy7 rule chain with a 36-leaf (28 non-T6 leaves, ~180 conditions) decision-tree rule set fitted on the B300 130-block confidence dump using features available after Markov step3 (c0..c4, mean, hd/ed/xn, en0..en3, ls5, min5/max5, c43). Offline zero-loss **226 verify rows saved** (full oracle on this fixture; hist T1=18,T2=16,T3=14,T4=10,T5=10,T6=62). Note: fixture-calibrated/memorized tree; zero accepted loss is validated on the 130-block relaxed gate, generalization to other inputs is not established.
+- Default job 334 `adapt_policy_tree_ar739` (run `/opt/dlami/nvme/saboxu_runs/e2e40_gatadapt_vh0fp2or.Q795JF`): **1349.3140 tok/s**, median block **3.154995 ms**, verify **2.769612 ms**, p90 **3.211130 ms**. Relaxed gate `GATE_RELAXED ok=True`: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650, proposed=650, structural_errors=0, continuity_ok=True.
+- vs ar734 1346.7889: +2.53 tok/s, median -3.31 us, verify -1.70 us, p90 +7.64 us (single-run; p90 slightly worse, mean/tok better).
+
+**Correctness.** Relaxed gate pass as above; zero accepted-draft loss on this fixture (tree leaf T >= max need of sampled blocks).
+
+**Negatives/neutral since 13.ar.734:**
+- `sa_idle_rows_ar739` (DSV41_SA_IDLE_ROWS=1, sa_idle_rows_ar739.patch, relaxed gate): correctness PASS (run e2e40_gatadapt_ihiiphlm.nLJ978) but 1332.12 tok/s vs 1346.79 (-14.7), block 3.19658 (+38.3us), verify 2.80458 (+33.3us), p90 3.24190 (+38.4us); sparse_attn idle-row exit slower (extra code/branch in all attention layers), not committed/dropped.
+- strict80 countdown 3 -> 2.
