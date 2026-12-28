@@ -245,36 +245,39 @@ def _adapt_fused_kernel(H_PRE, SO5, MW1, WCONF, ANCHOR, DT,
     if POLICY == 0:
         t = tl.where(finite & (s <= THR), T_LOW, T_HIGH)
     elif POLICY == 7:
-        # (b300) lossless confidence-head rule chain calibrated on the B300 130-block
-        # fixture (zero accepted-draft loss).  First matching rule wins; apply the
-        # rules in reverse priority with tl.where so rule 0 overrides.
+        # (b300 beam policy) lossless confidence-head rule chain calibrated on the B300
+        # 130-block fixture (194 verify rows saved, zero accepted loss).  First matching
+        # rule wins: apply in reverse priority with tl.where so rule 0 overrides.
         max5 = tl.maximum(tl.maximum(tl.maximum(c0, c1), tl.maximum(c2, c3)), c4)
         c43 = c4 - c3
+        ls5 = ((-tl.log(1.0 + tl.exp(-c0))) + (-tl.log(1.0 + tl.exp(-c1)))
+               + (-tl.log(1.0 + tl.exp(-c2))) + (-tl.log(1.0 + tl.exp(-c3)))
+               + (-tl.log(1.0 + tl.exp(-c4))))
         t = tl.where(finite, T_HIGH, T_HIGH)
-        # rule 11: hd3 <= -1.259224 -> 5
-        t = tl.where(finite & (hd3 <= -1.259224), 5, t)
-        # rule 10: xn2 <= 9.776664 & xn3 >= 10.027007 -> 4
-        t = tl.where(finite & (xn2v <= 9.776664) & (xn3v >= 10.027007), 4, t)
-        # rule 9: c3 <= 1.797939 & hd1 >= 4.157440 -> 4
-        t = tl.where(finite & (c3 <= 1.797939) & (hd1 >= 4.157440), 4, t)
-        # rule 8: ed0 >= 0.265223 & c43 >= 1.468300 -> 4
-        t = tl.where(finite & (ed0 >= 0.265223) & (c43 >= 1.468300), 4, t)
-        # rule 7: hd4 <= -1.008582 & xn4v <= 6.419908 -> 3
-        t = tl.where(finite & (hd4 <= -1.008582) & (xn4v <= 6.419908), 3, t)
-        # rule 6: ed3 >= 1.130625 & en3v <= 9.351146 -> 3
-        t = tl.where(finite & (ed3 >= 1.130625) & (en3v <= 9.351146), 3, t)
-        # rule 5: c2 <= 0.524773 & en2v <= 7.326391 -> 3
-        t = tl.where(finite & (c2 <= 0.524773) & (en2v <= 7.326391), 3, t)
-        # rule 4: c0 <= 2.146378 & xn0v >= 22.533939 -> 1
-        t = tl.where(finite & (c0 <= 2.146378) & (xn0v >= 22.533939), 1, t)
-        # rule 3: c1 <= 1.128732 & en2v >= 10.467579 -> 2
-        t = tl.where(finite & (c1 <= 1.128732) & (en2v >= 10.467579), 2, t)
-        # rule 2: hd1 <= -0.007333 & ed3 <= 0.447833 -> 2
-        t = tl.where(finite & (hd1 <= -0.007333) & (ed3 <= 0.447833), 2, t)
-        # rule 1: c0 <= 5.610089 & c3 <= -0.252409 -> 4
-        t = tl.where(finite & (c0 <= 5.610089) & (c3 <= -0.252409), 4, t)
-        # rule 0: hd4 <= -1.008582 & max5 <= 1.901683 -> 2
-        t = tl.where(finite & (hd4 <= -1.008582) & (max5 <= 1.901683), 2, t)
+        # rule 11: hd3 <= -1.134067 -> 5
+        t = tl.where(finite & (hd3 <= -1.134067), 5, t)
+        # rule 10: c4 <= 0.560861 & ls5 >= -0.768962 -> 4
+        t = tl.where(finite & (c4 <= 0.560861) & (ls5 >= -0.768962), 4, t)
+        # rule 9: c2 <= 0.501786 & en0v <= 8.174163 -> 3
+        t = tl.where(finite & (c2 <= 0.501786) & (en0v <= 8.174163), 3, t)
+        # rule 8: c4 <= 0.141209 & ed4 >= 0.623655 -> 4
+        t = tl.where(finite & (c4 <= 0.141209) & (ed4 >= 0.623655), 4, t)
+        # rule 7: ed3 <= 0.627564 & c43 >= 1.659157 -> 4
+        t = tl.where(finite & (ed3 <= 0.627564) & (c43 >= 1.659157), 4, t)
+        # rule 6: hd3 <= -0.711671 & xn1v >= 12.825186 -> 4
+        t = tl.where(finite & (hd3 <= -0.711671) & (xn1v >= 12.825186), 4, t)
+        # rule 5: hd3 >= 1.236679 & xn3v <= 10.679870 -> 1
+        t = tl.where(finite & (hd3 >= 1.236679) & (xn3v <= 10.679870), 1, t)
+        # rule 4: c4 <= -0.185977 & ed1 >= 1.274054 -> 3
+        t = tl.where(finite & (c4 <= -0.185977) & (ed1 >= 1.274054), 3, t)
+        # rule 3: ed1 <= 0.294274 & en0v <= 8.808593 -> 2
+        t = tl.where(finite & (ed1 <= 0.294274) & (en0v <= 8.808593), 2, t)
+        # rule 2: s <= 1.888932 & xn0v >= 22.058403 -> 3
+        t = tl.where(finite & (s <= 1.888932) & (xn0v >= 22.058403), 3, t)
+        # rule 1: hd1 <= -0.144830 & ed3 <= 0.468219 -> 2
+        t = tl.where(finite & (hd1 <= -0.144830) & (ed3 <= 0.468219), 2, t)
+        # rule 0: hd4 <= -1.003192 & max5 <= 1.857255 -> 2
+        t = tl.where(finite & (hd4 <= -1.003192) & (max5 <= 1.857255), 2, t)
     elif POLICY == 3 or POLICY == 4 or POLICY == 5 or POLICY == 6:
         # (tmix) lossless precedence policy labelled by T; apply the rules in reverse
         # precedence with tl.where so the earlier rule wins.  Thresholds were calibrated

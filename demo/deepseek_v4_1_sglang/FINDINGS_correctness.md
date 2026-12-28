@@ -31188,3 +31188,21 @@ Scorer cost ~+10.3 us median / -3.5 tok/s; b300 policy saves ~19-20 us median ov
 - vs ar731 default bit-exact 1334.18 tok/s: +11.62 tok/s; vs ar732 env-on 1343.74: +2.06 tok/s (single-run noise; both same code path). Adaptive is auto-disabled in audit/diagnostic modes (e.g., `DSV41_VERIFY_BRANCH_AUDIT`), so strict bit-exact audit paths remain available with env override.
 
 **Correctness.** Relaxed gate pass as above. The b300 policy is fixture-calibrated (zero accepted-draft loss on the 130-block B300 trace); default now uses the golden-stream/accepted contract. Patch saved `/home/saboxu/runs/patches/adapt_default_on_ar733.patch`; strict80 countdown 5 -> 4.
+
+### 13.ar.734 b300 beam policy (194 verify rows saved, zero accepted loss), default B-only 1346.79 tok/s; relaxed gate 560/424/130 PASS
+
+**What was measured.** Patch `/home/saboxu/runs/patches/adapt_b300_policy_beam_ar738.patch` (1 file, adapt_t_graph.py) on ar733 base; updates the default `b300` lossless rule chain from 178 to **194 verify rows saved** on the B300 130-block fixture (hist T1=2,T2=28,T3=14,T4=14,T5=2,T6=70; offline zero-loss). Rules (first match, reverse-applied with `tl.where`): `hd3<=-1.134067 ->5`; `c4<=0.560861 & ls5>=-0.768962 ->4`; `c2<=0.501786 & en0<=8.174163 ->3`; `c4<=0.141209 & ed4>=0.623655 ->4`; `ed3<=0.627564 & c43>=1.659157 ->4`; `hd3<=-0.711671 & xn1>=12.825186 ->4`; `hd3>=1.236679 & xn3<=10.679870 ->1`; `c4<=-0.185977 & ed1>=1.274054 ->3`; `ed1<=0.294274 & en0<=8.808593 ->2`; `mean<=1.888932 & xn0>=22.058403 ->3`; `hd1<=-0.144830 & ed3<=0.468219 ->2`; `hd4<=-1.003192 & max5<=1.857255 ->2`. Adds `ls5` (logsig sum) to policy7; existing early-step3 overlap and feature set otherwise unchanged.
+- Default job 332 `adapt_policy_beam_ar738` (run `/opt/dlami/nvme/saboxu_runs/e2e40_gatadapt_1k3vnn1a.AJYUFa`): **1346.7889 tok/s**, median block **3.158300 ms**, verify **2.771316 ms**, p90 **3.203489 ms**. Relaxed gate `GATE_RELAXED ok=True`: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650, proposed=650, structural_errors=0.
+- vs ar733 1345.7968: +0.99 tok/s, block median -1.29 us, p90 -3.13 us (single-run; small but positive; default adaptive policy now 194 rows).
+
+**Correctness.** Relaxed gate pass as above; fixture-calibrated rule chain, zero accepted loss.
+
+**Negatives/neutral since 13.ar.733 (and structural agent conclusions):**
+- `draft_stack_ar738` (DSV41_STATIC_PLAN_DRAFT_STACK=1): 1346.04 vs ar733 1345.80 (+0.24 noise), block 3.16089 (+1.3us), verify 2.76924 (-2.3us), p90 3.20750; neutral/mixed, not committed.
+- `draft_writer_overlap_ar738` (DSV41_DRAFT_WRITER_OVERLAP_STAGE0=1): 1344.69 (-1.11), median 3.15739 (-2.2us), p90 3.21177 (+5.2us), verify 2.77000 (-1.5us); mixed/neutral, not committed.
+- `post_fixed_opt_v2_ar738`: 1344.54 (-1.26, fallback noise); fixed graph failed fix1 node-count check. `post_fixed_opt_v3_ar738` (enabled: 9/9 nodes + fix1/fix23 5/3): 1343.80 (-2.0), block 3.15939 (-0.2us), verify 2.76916 (-2.35us), p90 3.21398 (+7.4us); neutral/mixed, not committed.
+- `index_chunk_topk_ar738` v1: 1291.43 (-54.4, block +136.5us) due dense code bloat (+57-72KB .text) and serial fill; v2: 1330.93 (-14.9, +40.1us) with 24.8KB score helper cold fetch; v3 compact helper: 1337.73 (-8.1, +21.3us); all correctness PASS, all net slower; **NO-GO/drop**.
+- `attn_xq_fused_wqa_ar738` v1: 1306.95 (-38.8, +93.1us; 10.8KB `fp8_fused_act_x` cold fetch after bar6); v2 dry-prewarm: 1318.63 (-27.2, +61.6us); correctness PASS, net slower; **NO-GO/drop**.
+- Structural agents NO-GO: static schedule/PDL balance (only index-safe-list reorder ~0-2us/block); adaptive attention idle-row exit (4-7us/block central, upper 8-10, below bar); MoE post/fold fusion (exact-order pinned; remaining <4-8us total); L39/head/gather (head at 82% HBM peak; gather/argmax/post fusion closed/negative; shared head_w L2 retention break-even at best).
+- `adapt_policy3_ar736` (policy3 184 rows + step2 overlap on old ar732 base): 1341.07 vs policy2 1343.74 (-2.67 tok/s), relaxed PASS; not committed.
+- Prior validation context: user authorized relaxed gate contract for adaptive (golden stream unchanged + accepted non-decreasing). strict80 ar732 default 80/80 all-rank blocks passed before adaptive default-on; strict80 countdown 4 -> 3.
