@@ -76,6 +76,25 @@ def _w13_mt4_tma1_on() -> bool:
                for _en in ("DSV41_SWIGLU_W13_MT4_TMA1", "DSV41_MOE_W13_MT4_TMA1"))
 
 
+def _w2_tail_tma1_on() -> bool:
+    """(SWIGLU_W2_TAIL_TMA1, default OFF) mirrors
+    static_megakernel._w2_tail_tma1_enabled: an explicit
+    -DSWIGLU_W2_TAIL_TMA1=<0|1> in DSV41_STATIC_FLAGS / DSV41_MOE_STATIC_FLAGS
+    wins (MOE last), else env DSV41_SWIGLU_W2_TAIL_TMA1=1 (alias
+    DSV41_MOE_W2_TAIL_TMA1=1) enables. StaticMoE's build flags add
+    -DSWIGLU_W2_TAIL_TMA1=1 so the C++ macro (default 0) agrees with the
+    builder's two w2tail maps."""
+    explicit = None
+    for _env in ("DSV41_STATIC_FLAGS", "DSV41_MOE_STATIC_FLAGS"):
+        for _tok in os.environ.get(_env, "").split():
+            if _tok.startswith("-DSWIGLU_W2_TAIL_TMA1="):
+                explicit = int(_tok.split("=", 1)[1]) != 0
+    if explicit is not None:
+        return explicit
+    return any(os.environ.get(_en, "1") not in ("", "0")
+               for _en in ("DSV41_SWIGLU_W2_TAIL_TMA1", "DSV41_MOE_W2_TAIL_TMA1"))
+
+
 def _load_copy(path: str, name: str, tokens: int):
     """(11-21) the module at path as sys.modules[name], executed with STATIC_TOKENS = tokens: the demos' and this module's T is
     a module constant, so a process with layers of several T (DSV41_STATIC_T) has one copy of each per T > 8"""
@@ -1357,6 +1376,11 @@ class StaticMoE(MhcMixin):
         # builder's w13mt4 map append in static_megakernel.swiglu_moe_experts_layer.
         if _w13_mt4_tma1_on() and not any(f.startswith("-DSWIGLU_W13_MT4_TMA1=") for f in flags):
             flags.append("-DSWIGLU_W13_MT4_TMA1=1")
+        # (SWIGLU_W2_TAIL_TMA1, default OFF): MoE builds include
+        # -DSWIGLU_W2_TAIL_TMA1=1 unless disabled (explicit -D...=0) or env unset;
+        # matches the builder's two w2tail maps (standard TP8 pad shape only).
+        if _w2_tail_tma1_on() and not any(f.startswith("-DSWIGLU_W2_TAIL_TMA1=") for f in flags):
+            flags.append("-DSWIGLU_W2_TAIL_TMA1=1")
         # (native_expert_tail) DSV41_STATIC_EXPERT_TWO_RANGE=1: the expert node's W2 entries cut evenly over every CTA
         # (tasks/swiglu_moe_experts.cuh SWIGLU_EXPERT_TWO_RANGE, default off). This build only: the MoE kernels read
         # the header, the attention builds do not get the flag.
@@ -1598,6 +1622,8 @@ class StaticMoE(MhcMixin):
         if os.environ.get("MIRAGE_BUILD_TIMING") == "1":
             print(f"[moe-ph] L{layer}: weights {_T1 - _T0:5.2f}s  shared-build {_T2 - _T1:5.2f}s", flush=True)
         self.w, self.out, self.flags, self.dev_index = w, out, flags, dev.index   # (rows_variant builds with these)
+        if "w2_tail" in w and "w2_tail" not in self.weight_keys:   # (SWIGLU_W2_TAIL_TMA1) share across T/rows variants
+            self.weight_keys.append("w2_tail")
         self.build_kw, self.variants = dict(num_gpus=tp, rank=rank), {}
         if SHARE:
             self._init_binds(w, self.shared)

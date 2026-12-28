@@ -62,14 +62,16 @@ import torch
 from mirage.core import bfloat16, float32, int64, uint8
 from mirage.mpk import compiler
 from mirage.mpk.static_harness import Harness
-from mirage.mpk.static_megakernel import StaticMegakernel, _flag_int, _w2_pair_box2_enabled, _w13_mt4_tma1_enabled
+from mirage.mpk.static_megakernel import StaticMegakernel, _flag_int, _w2_pair_box2_enabled, _w13_mt4_tma1_enabled, _w2_tail_tma1_enabled
 
 try:
     from .weights import (checkpoint_reader, download_layer, layer_tensors, model_config, routed_tensors, unpack_pieces,
-                          mega_w13_pack_enabled, mega_w2_pack_enabled, mega_w2_logical_rows, mega_finalize_enabled)
+                          w2_tail_tma, mega_w13_pack_enabled, mega_w2_pack_enabled, mega_w2_logical_rows,
+                          mega_finalize_enabled)
 except ImportError:   # as a script
     from weights import (checkpoint_reader, download_layer, layer_tensors, model_config, routed_tensors, unpack_pieces,
-                         mega_w13_pack_enabled, mega_w2_pack_enabled, mega_w2_logical_rows, mega_finalize_enabled)
+                         w2_tail_tma, mega_w13_pack_enabled, mega_w2_pack_enabled, mega_w2_logical_rows,
+                         mega_finalize_enabled)
 
 T = int(os.environ.get("STATIC_TOKENS", "8"))   # tokens (rows) per step: the kernel's T (8, 16, 32 or 64)
 HID, E, K, INTER = 5120, 384, 6, 2304   # dim, routed experts, experts per token, expert intermediate
@@ -97,11 +99,11 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
     bind, mhc (fusing an attention and this MoE into one kernel, FINDINGS 12.49): bind(k, w[k]) -> a DTensor (the tensor is
     a graph tensor, e.g. this layer's x produced by that attention's post; None falls back to attach_input), and mhc=False
     leaves the residual's post to the caller (the fused graph has one mHC post per layer, not one per sublayer)."""
-    if _w2_pair_box2_enabled() or _w13_mt4_tma1_enabled():
+    if _w2_pair_box2_enabled() or _w13_mt4_tma1_enabled() or _w2_tail_tma1_enabled():
         # (SWIGLU_W2_PAIR_BOX2, default ON since ar.717 combo; explicit -D...=0 or
         # DSV41_SWIGLU_W2_PAIR_BOX2=0 disables) the two extra W2 tile-pair maps (node map slots 15, 16) push
         # moe39's graph from 31 to 33 map slots, past config.cuh's default 32; the optional w13mt4 map
-        # (SWIGLU_W13_MT4_TMA1) adds one more.
+        # (SWIGLU_W13_MT4_TMA1) adds one more and the two w2tail maps (SWIGLU_W2_TAIL_TMA1) two more.
         mpk.max_maps = max(getattr(mpk, "max_maps", 32), 36)
     t = {}
     def a(k):   # one tensor per name: writers and readers
@@ -166,9 +168,22 @@ def build_graph(mpk: StaticMegakernel, w: dict, valid_rows: int = None, bind=Non
         _IP = -(-_I_real // 64) * 64
         if int(w["w13"].shape[1]) // 2 == _IP and _IP - _I_real == 32:
             _pad_features = _IP - _I_real
+    # (SWIGLU_W2_TAIL_TMA1, default OFF) derived UINT8 W2 residual tensor: built
+    # once per weights dict (w["w2_tail"]), standard TP8 pad shape only; passed
+    # as the optional w2_tail graph input so the builder adds its two maps.
+    _w2_tail_dt = None
+    if _w2_tail_tma1_enabled() and _pad_features == 32 and not mega_w2_pack:
+        _IP = int(w["w13"].shape[1]) // 2
+        _L = int(w["w2"].shape[1])
+        _IRP = -(-_IP // 128) * 128
+        _KT2 = _IRP // 128
+        if _IP == 320 and _KT2 == 3 and _IP - _pad_features - (_KT2 - 1) * 128 == 32:
+            if "w2_tail" not in w:
+                w["w2_tail"] = w2_tail_tma(w["w2"])
+            _w2_tail_dt = a("w2_tail")
     mpk.swiglu_moe_experts_layer(x_q=x_q, pairs=pairs, w13=a("w13"), w13_scales=a("w13_scales"), w2=a("w2"),
                                  w2_scales=a("w2_scales"), output=routed, swiglu_limit=SWIGLU_LIMIT,
-                                 mega_w2_pack=mega_w2_pack, pad_features=_pad_features)
+                                 mega_w2_pack=mega_w2_pack, pad_features=_pad_features, w2_tail=_w2_tail_dt)
     if mhc and "streams" in w and "h_comb" not in w:     # the sublayer's end in the kernel: the sums land in mHC's post (StaticMegakernel.dsv41_mhc_nodes)
         # (FINDINGS 12.59.2) the head layer too: with NO_MOE_POST its post is the HOP's and its head_nodes move to a
         # standalone StaticHead kernel after the hop (the guard kept head_w on the static post and, with it, the barrier).
@@ -582,6 +597,10 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
     if mpk.moe_stage_slot and (x_flag or "-DSTATIC_RESET_IN_KERNEL" not in (extra_flags or [])):
         raise ValueError("a dedicated MoE stage requires in-kernel resets and XFLAG off")
     build_graph(mpk, w, valid_rows=valid_rows, mega_w2_pack=mega_w2_pack_enabled(extra_flags or []))
+    if "w2_tail" in w:   # (SWIGLU_W2_TAIL_TMA1) every GPU's gpu_tensors needs the derived tensor
+        for wg in ws:
+            if "w2_tail" not in wg:
+                wg["w2_tail"] = w2_tail_tma(wg["w2"])
     mpk._la_w = w  # (13.ar.213) lookahead prefetch sees _la_experts
     if split:
         # The Lamport mailbox is read by mHC (or by an explicit graph
@@ -634,6 +653,11 @@ def build(ws: list, out: str, profile: bool = False, extra_flags: list = None, p
     if (_w13_mt4_tma1_enabled()
             and not any(f.startswith("-DSWIGLU_W13_MT4_TMA1=") for f in _compile_flags)):
         _compile_flags.append("-DSWIGLU_W13_MT4_TMA1=1")
+    # (SWIGLU_W2_TAIL_TMA1, default OFF): include -DSWIGLU_W2_TAIL_TMA1=1 when
+    # enabled unless the CLI flags already name it (e.g. =0).
+    if (_w2_tail_tma1_enabled()
+            and not any(f.startswith("-DSWIGLU_W2_TAIL_TMA1=") for f in _compile_flags)):
+        _compile_flags.append("-DSWIGLU_W2_TAIL_TMA1=1")
     try:
         sk = mpk.compile_static(paths, gpu_tensors=[{**wg, **bg} for wg, bg in zip(ws, bufs)], out_dir=os.path.join(out, "build"),
                                 extra_flags=_compile_flags, profile=profile, device=device,

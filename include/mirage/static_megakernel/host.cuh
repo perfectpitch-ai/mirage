@@ -18,7 +18,7 @@
 //       wblk8 <pieces> <box pieces> | mega_w2 <experts> <rows> <K> <box pieces> |
 //       sf <chunks> <box chunks> | w2pair <tiles> <KT2> | w2pairsf <tiles> <KT2> |
 //       act8 <K bytes> <rows> | act8kt <K bytes> <rows> <K tiles> |
-//       w8kt <K bytes> <rows> <K tiles> | w13mt4 <pieces>
+//       w8kt <K bytes> <rows> <K tiles> | w13mt4 <pieces> | w2tail <tiles> <box tiles>
 // The node output buffers are allocated first, then the scratch buffers, then
 // the counters and the time stamps. Keep this order: the buffers' addresses
 // decide where they fall in L2, and a different order makes the layer slower.
@@ -245,6 +245,37 @@ static void map_w13_mt4(CUtensorMap *m, void *base, uint64_t pieces) {
 }
 #endif
 #if !SWIGLU_W13_MT4_TMA1
+#line 221
+#endif
+// (SWIGLU_W2_TAIL_TMA1) derived UINT8 view of the W2 residual K tile:
+// [E*OT2 tiles][128 rows][32 B], row = two 16-B chunks (8 B payload + 8 B zero
+// gap) for the 32 real MXFP4 K values. gd={32,128,tiles}, gs={32,4096},
+// box={128,128,bt} (bt=1 single / 2 tile pair), swizzle 128 B, OOB_FILL_NONE:
+// bytes 32..127 of each 128-B row are zero-filled, matching the
+// 16U4_ALIGN16B expanded SMEM image; logical tx is 16,384 B per boxed tile.
+#if SWIGLU_W2_TAIL_TMA1
+static void map_w2_tail(CUtensorMap *m, void *base, uint64_t tiles, uint32_t bt = 1) {
+  cuuint64_t gd[3] = {32, 128, tiles};
+  cuuint64_t gs[2] = {32, 4096};
+  cuuint32_t bd[3] = {128, 128, bt}, es[3] = {1, 1, 1};
+  MKS_CU(cuTensorMapEncodeTiled(m,
+                                CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                                3,
+                                base,
+                                gd,
+                                gs,
+                                bd,
+                                es,
+                                CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                CU_TENSOR_MAP_SWIZZLE_128B,
+                                CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+}
+#endif
+#if !SWIGLU_W2_TAIL_TMA1 && SWIGLU_W13_MT4_TMA1
+#line 246
+#endif
+#if !SWIGLU_W2_TAIL_TMA1 && !SWIGLU_W13_MT4_TMA1
 #line 221
 #endif
 // FlashInfer W2: [expert][shuffled output row][K/2]. The 4-D box
@@ -696,6 +727,13 @@ static void build_map(Maps &maps,
 #if SWIGLU_W13_MT4_TMA1
   } else if (kind == "w13mt4" && m.size() == 3) {
     map_w13_mt4(&maps.m[i], p, u(2));
+#endif
+#if SWIGLU_W2_TAIL_TMA1
+  } else if (kind == "w2tail" && m.size() == 4) {
+    map_w2_tail(&maps.m[i], p, u(2), (uint32_t)u(3));
+#endif
+#if !SWIGLU_W2_TAIL_TMA1 && SWIGLU_W13_MT4_TMA1
+#line 699
 #endif
 #if !SWIGLU_W13_MT4_TMA1
 #line 667

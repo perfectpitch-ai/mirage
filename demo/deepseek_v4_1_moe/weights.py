@@ -164,6 +164,29 @@ def routed_tensors(read, layer: int, tp: int, ranks, device="cuda", experts: int
     return out
 
 
+def w2_tail_tma(w2: torch.Tensor) -> torch.Tensor:
+    """(SWIGLU_W2_TAIL_TMA1) Derived UINT8 W2 residual tensor for the TMA view.
+
+    w2 is the packed [E, L, IRP/2] uint8 tensor in the piece order
+    [E][OT2=L/128][KT2=IRP/128][128 rows][64 B] (routed_tensors). Returns uint8
+    [E, OT2, 128, 32]: for every output tile, the last K tile's (kt = KT2-1) 64-B
+    rows reduced to the 16 real bytes (32 MXFP4 K values) of the TP8 residual and
+    expanded to the 16U4_ALIGN16B SMEM image: two 16-B chunks, each 8 B payload
+    followed by an 8-B zero gap (32 B/row, 4096 B/tile instead of 8192 B). The
+    host UINT8 map w2tail reads its 32-B global rows with box dim0 = 128 and
+    zero-fills bytes 32..127 (OOB), reproducing the baseline 16U4_ALIGN16B
+    128-B SMEM row exactly."""
+    E, L, half = w2.shape
+    ot2, kt2 = L // 128, (2 * half) // 128
+    assert w2.dtype == torch.uint8 and kt2 >= 1 and L % 128 == 0 and (2 * half) % 128 == 0
+    w2c = w2.contiguous()
+    p = w2c.view(E, ot2, kt2, 128, 64)[:, :, kt2 - 1, :, :16]
+    out = torch.zeros(E, ot2, 128, 32, dtype=torch.uint8, device=w2.device)
+    out[..., 0:8] = p[..., 0:8]
+    out[..., 16:24] = p[..., 8:16]
+    return out
+
+
 def unpack_pieces(w: torch.Tensor, chunks: torch.Tensor) -> torch.Tensor:
     """Packed pieces back to values: bytes [..., 128, 64] (e2m1 pairs, low nibble first) and their 512-B chunks [..., 512] ->
     fp64 [..., 128, 128] (a check of the packing: the demo's references)."""

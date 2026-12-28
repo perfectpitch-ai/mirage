@@ -31075,3 +31075,26 @@ Single B-only result: +1.52 tok/s vs ar707 best (+0.13%), block -1.8 us, verify 
 - C18 small flags: `SWIGLU_CHQ_SPREAD` 1323.35 (-1.01, p90 +9.5 us mixed/negative); `HCP_SKIP_DEAD_END` 1321.46 (-2.90, block +10.7 us, verify +3.1 us negative); `HC_GATHER_PIPE` 1304.77 (-19.59, block +47.9 us, verify +52.9 us strongly negative).
 - SASS7 other flags: `KEEP_PACKED` 1317.67 (-6.69, block +17.3 us, verify +16.1 us negative); `IT_SELECT_BAR` 1323.48 (-0.88, block +6.8 us negative); `IT_SEL_PRED` fail_timing (ids_ok False, correctness gate failure); `IT_MASK_OR` 1324.09 (-0.27 neutral).
 - Expert pad feasibility (B10): pad truly read 557,056,000 B/block at n_live=32; prior trims negative; A' is the only new untested scheme and it measured positive above.
+
+### 13.ar.728 W2 residual pre-expanded UINT8 TMA (default ON), B-only 1331.84 tok/s env-on / 1329.14 default-gate (median block -6.8 us); correctness 560/424/130
+
+**What was measured.** Patch `/home/saboxu/runs/patches/positive_w2_tma1_ar728.patch` (7 files, +422/-8) on ar727 base `27b7cb0`; `SWIGLU_W2_TAIL_TMA1` default ON (explicit env/flag `0` disables):
+- Derived uint8 tensor `w2_tail_tma(w2)` -> `[E][OT2][128][32 B]` (60 MiB/layer/rank, built once per weights dict, existing `w2` untouched) plus 3-D UINT8 maps `gd={32,128,15360}`, `gs={32,4096}`, box `{128,128,1}` / `{128,128,2}`, swizzle 128 B, OOB zero-fill. The tail residual K tile (`kt=2`) uses the tail map in single stage 1 (`na=1`) and pair stage `s=2`; stage-specialized expect bytes pair residual 18,944 -> 35,328 and single stage1 10,240 -> 18,432, single stage0 20,480 unchanged. Scale maps, TMA issue counts, SMEM writes (all 15,360 residual tile SMEM images byte-identical), ring/MMA/epilogue arithmetic unchanged; saves 209,715,200 B/block HBM pad reads.
+- Env-on isolated `w2_tail_tma1_ar728` (run `e2e40_fmlalink_1kp059pp.whHSww`): 1331.84 tok/s (+1.75 vs ar727 1330.09), block 3.17688 ms (-7.1 us), verify 2.78547 ms (-1.7 us), p90 3.20938 ms (-6.8 us); block wall mean 3.1475 ms (ar727 3.1517 ms), max 3.309 ms.
+- Default-on gate `positive_w2_tma1_ar728` (run `e2e40_fmlalink_tsilspfz.KFMtaC`): 1329.14 tok/s raw (single 3.521 ms outlier pulled the 96-block mean; median block 3.17720 ms (-6.8 us), verify 2.78517 ms (-2.0 us), p90 3.21064 ms (-5.6 us), mean block 3.1511 ms). Two runs agree on the structural improvement; tok_s noise is outlier-driven.
+
+**Correctness.** Default-on queue timing gate `positive_w2_tma1_ar728` rc=0: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650. Env-on gate also passed 560/424/130. Strict80 countdown 5 -> 4 (not due; ar727 strict80 80/80 passed run `e2e40_fmlalink_strict727.9Cc4ua`).
+
+**Timing (B-only, empty board, no A).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar727 default (`0c42c20`) | 1330.0877 | 3.184002 ms | 2.787145 ms | 3.216211 ms |
+| W2 env-on | 1331.8372 | 3.176877 ms | 2.785471 ms | 3.209384 ms |
+| W2 default-on gate | 1329.1355 | 3.177199 ms | 2.785170 ms | 3.210635 ms |
+
+Patch saved `/home/saboxu/runs/patches/positive_w2_tma1_ar728.patch`.
+
+**Negatives/neutral since 13.ar.727 (reverted/off):**
+- `L39_GATHER_EARLY` (paced early gather poll, `DSV41_L39_GATHER_EARLY=1`): 1329.28 (-0.81, block 3.18230 ms -1.7 us, p90 -2.3 us) neutral/mixed. Audit confirmed gather_f32 has no counter wait and L39/draft moe2 already place 21 gather tasks on head-free SMs during head GEMM; moving other 99 is deadlock/2nd-wave hazard, only safe residue implemented.
+- `SWIGLU_WARP2_CNT_E` (rebased A06 4b, `DSV41_SWIGLU_WARP2_CNT_E=1`): 1328.67 (-1.42, block 3.18261 ms, verify 2.78799 ms, p90 +2.0 us) negative/mixed.
+- Untried-flag audit: remaining default-OFF standalone items only already-wired schedule/hidden flags (`PDL_DEMOTE_SA`, `PDL_HC_MIX_DEMOTE`, `HC_MIX_LOCAL48`); rest closed/on.

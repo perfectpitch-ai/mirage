@@ -25,6 +25,12 @@
 #ifndef SWIGLU_W13_MT4_TMA1
 #define SWIGLU_W13_MT4_TMA1 0
 #endif
+// (SWIGLU_W2_TAIL_TMA1, default OFF) derived UINT8 view of the W2 residual K
+// tile; the MoE builders add -DSWIGLU_W2_TAIL_TMA1=1 when
+// DSV41_SWIGLU_W2_TAIL_TMA1=1.
+#ifndef SWIGLU_W2_TAIL_TMA1
+#define SWIGLU_W2_TAIL_TMA1 0
+#endif
 
 namespace static_mk {
 

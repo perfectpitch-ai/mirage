@@ -80,6 +80,25 @@ def _w13_mt4_tma1_enabled() -> bool:
                for _en in ("DSV41_SWIGLU_W13_MT4_TMA1", "DSV41_MOE_W13_MT4_TMA1"))
 
 
+def _w2_tail_tma1_enabled() -> bool:
+    """(SWIGLU_W2_TAIL_TMA1, default OFF) True when enabled: an explicit
+    -DSWIGLU_W2_TAIL_TMA1=<0|1> in DSV41_STATIC_FLAGS or DSV41_MOE_STATIC_FLAGS wins
+    (MOE last), else env DSV41_SWIGLU_W2_TAIL_TMA1=1 (alias
+    DSV41_MOE_W2_TAIL_TMA1=1) enables. The MoE builders (StaticMoE / demo.build)
+    add -DSWIGLU_W2_TAIL_TMA1=1 so the C++ macro (default 0) agrees, and
+    swiglu_moe_experts_layer appends the two w2tail maps for the standard
+    pad_features=32 TP8 shape only."""
+    explicit = None
+    for _env in ("DSV41_STATIC_FLAGS", "DSV41_MOE_STATIC_FLAGS"):
+        for _tok in os.environ.get(_env, "").split():
+            if _tok.startswith("-DSWIGLU_W2_TAIL_TMA1="):
+                explicit = int(_tok.split("=", 1)[1]) != 0
+    if explicit is not None:
+        return explicit
+    return any(os.environ.get(_en, "1") not in ("", "0")
+               for _en in ("DSV41_SWIGLU_W2_TAIL_TMA1", "DSV41_MOE_W2_TAIL_TMA1"))
+
+
 def ring_stages(tokens: int) -> int:
     """The GEMM weight ring's stages (config.cuh SMAX) at T tokens: 5, 4 at T = 32, 3 at T = 64 (the activation's T x 256 B
     a stage). STATIC_RING_STAGES_T16 overrides the T <= 16 depth on the C++ side, so the mirror follows it here."""
@@ -1985,7 +2004,7 @@ class StaticMegakernel(PersistentKernel):
         output: DTensor,    # R [T x K, L] fp32: this GPU's routed rows, one per (token, routed expert k)
         swiglu_limit: float,   # the SwiGLU clamp (model.py Expert: up to [-L, L], gate to <= L)
         block_dim: tuple = (256, 1, 1),
-        *, mega_w2_pack: bool = False, pad_features: int = 0,
+        *, mega_w2_pack: bool = False, pad_features: int = 0, w2_tail: DTensor = None,
     ):
         """Declare DeepSeek-V4.1's routed experts (tasks/swiglu_moe_experts.cuh): moe_experts' queue, table and roles, with
         h = bf16(silu(gate) up) after gate and up are rounded to bf16 and clamped, act_quant's formula for h_q, W2 through the
@@ -2078,7 +2097,28 @@ class StaticMegakernel(PersistentKernel):
             assert pieces == E * (I // 64) * (L // 128), \
                 "swiglu_moe_experts_layer: SWIGLU_W13_MT4_TMA1 needs the standard [E][2 I][L/2] w13 layout"
             maps += [self._map("w13mt4", ("t", w13), (pieces,))]
+        # (SWIGLU_W2_TAIL_TMA1, default OFF) two UINT8 maps over the derived
+        # [E][OT2][128 rows][32 B] W2 residual tensor: gd={32,128,E*OT2},
+        # gs={32,4096}, boxes {128,128,1} (single) / {128,128,2} (tile pair);
+        # bytes 32..127 of each 128-B SMEM row are OOB zero-filled, matching the
+        # baseline 16U4_ALIGN16B SMEM image. Appended after the optional w13mt4
+        # map: node map slot 15/17/18 depending on the pair and w13 flags (C++
+        # W2TailSlots). Only the standard TP8 pad shape (PAD=32, I=320, KT2=3).
+        w2_tail_on = (_w2_tail_tma1_enabled() and pad_features == 32 and not mega_w2_pack
+                      and I == 320 and IRP // 128 == 3)
+        if w2_tail_on:
+            assert w2_tail is not None, \
+                "swiglu_moe_experts_layer: SWIGLU_W2_TAIL_TMA1 needs the derived w2_tail tensor"
+            assert w2_tail.dtype == uint8 and dims(w2_tail) == (E, L // 128, 128, 32), \
+                "swiglu_moe_experts_layer: w2_tail must be uint8 [E, L/128, 128, 32]"
+            assert (L // 128) % 2 == 0, \
+                "swiglu_moe_experts_layer: SWIGLU_W2_TAIL_TMA1 pairs consecutive W2 output tiles (even L/128)"
+            ntiles = E * (L // 128)
+            maps += [self._map("w2tail", ("t", w2_tail), (ntiles, 1)),
+                     self._map("w2tail", ("t", w2_tail), (ntiles, 2))]
         tensors = [x_q, pairs, w13, w2, output]
+        if w2_tail_on:
+            tensors.append(w2_tail)
         # (DSV41_MOE_SLOT) the node's own launch: grid = the plan's entry upper bound, min(E, T K) experts x (MT13 + OT2)
         # entries -- a bound from the routing's shape, as Mega's max_ctas is, not from the SM count. Without the flag the
         # node stays in the resident kernel, one task per SM. See tasks/swiglu_moe_experts.cuh moe_stage_kernel.

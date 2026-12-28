@@ -311,6 +311,25 @@
 #define SWIGLU_W13_MT4_TMA1 0
 #endif
 
+#ifndef SWIGLU_W2_TAIL_TMA1
+// (w2_tail_tma1, default OFF; builder env DSV41_SWIGLU_W2_TAIL_TMA1=1 adds
+// -DSWIGLU_W2_TAIL_TMA1=1 and the two w2tail UINT8 maps) 1: the W2 residual K
+// tile (kt = KT2 - 1: for TP8 I=288,IRP=384 the 32 real K features of kt=2) is
+// read from a derived UINT8 tensor [E][OT2][128 rows][32 B] (the 16 real bytes
+// of each row expanded to two 16-B chunks: 8 B payload + 8 B zero gap) instead
+// of the 8-KB 16U4 piece. The UINT8 maps have gd={32,128,E*OT2},
+// gs={32,4096}, box={128,128,1} (single) / {128,128,2} (tile pair), swizzle
+// 128 B, OOB_FILL_NONE: bytes 32..127 of each 128-B SMEM row are zero-filled,
+// reproducing the 16U4_ALIGN16B SMEM image, tile offsets (+0/+16384), swizzle
+// phase and 32 KB per pair / 16 KB per single. The scale maps are unchanged.
+// The box's logical tx bytes are 16,384 per tile (128 B x 128 rows, including
+// OOB zeros), so the stage expect is specialized: pair residual stage
+// 18,944 -> 35,328 B, single tail stage 1 10,240 -> 18,432 B; the TMA issue
+// count, ring, SMEM writes, MMA and arithmetic are unchanged. Gated to the
+// standard TP8 32-feature pad shape (PAD=32, I=320, KT2=3).
+#define SWIGLU_W2_TAIL_TMA1 0
+#endif
+
 #ifndef MOE_SLEEP_NS
 // (13.ar.175) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every expert task, before its SM counts
 // its rows. 13.ar.173 measured that sum_store ends every MoE launch after waiting on this node's counter, and the task
@@ -550,6 +569,24 @@ struct Slots : ExpertSlots<HQ_,
                 "at least 2 stages (both issuers get one)");
 };
 
+#if SWIGLU_W2_TAIL_TMA1
+// (SWIGLU_W2_TAIL_TMA1) wrapper adding the derived W2 residual map slots
+// (box1 single / box2 pair) to a Slots type without changing Slots' own
+// parameters (so the flag-off preprocessed source is unchanged). The
+// shape gate matches the builder map append: standard TP8 pad shape only
+// (PAD=32, I=320, KT2=3, residual K tile kt=2 with 32 real features).
+template <class Base, int W2T_, int W2T2_>
+struct W2TailSlots : Base {
+  static constexpr int W2TAIL = W2T_, W2TAIL2 = W2T2_;
+  static constexpr bool W2TAIL_ON =
+      Base::PAD == 32 && Base::I == 320 && Base::KT2 == 3 &&
+      !Base::MEGA_W2_PACK && !Base::MEGA_ROUTE && !Base::MEGA_GEMM2_PIPE;
+  static_assert(!W2TAIL_ON || (W2T_ >= 0 && W2T2_ >= 0),
+                "swiglu_moe_experts: SWIGLU_W2_TAIL_TMA1 needs the w2tail maps "
+                "(pad_features 32 standard layout)");
+};
+#endif
+
 // ---- shared memory after the ring (offsets from the dynamic base) ----
 // TMEM columns: a W2 stage's h_q scales from TM_HQ (272; T = 64: past the
 // weight scales at TM_W13_SF = 256), x_q's first scale chunk at TM_ZQ (T = 8:
@@ -669,6 +706,56 @@ __device__ __forceinline__ void build_route_record(int group) {
   }
 }
 
+#if SWIGLU_W2_TAIL_TMA1
+// (SWIGLU_W2_TAIL_TMA1) stage-specialized bytes for the W2 residual K tile
+// (kt = KT2 - 1). With the derived UINT8 map the weight box {128,128,1/2}
+// counts 16,384 logical tx bytes per tile (128 B x 128 rows, OOB zeros
+// included) instead of 8,192 per 16U4 piece; scale and activation bytes are
+// unchanged. Shape gate: standard TP8 pad shape (KT2=3, residual stage s=1 of
+// the single-tile loader is na=1; pair stage s=KT2-1=2 holds both tiles).
+template <class RES>
+__device__ __forceinline__ int w2_tail_expect_single(int na, int s) {
+  constexpr int H_BYTES = TW * 128 + SF_CHUNK;
+  if constexpr (RES::W2TAIL_ON) {
+    if (na == 1 && 2 * s == RES::KT2 - 1) {
+      return 16384 + SF_CHUNK + H_BYTES;
+    }
+  }
+  return na * ((8192 + SF_CHUNK) + H_BYTES);
+}
+template <class RES>
+__device__ __forceinline__ int w2_tail_expect_pair(int s) {
+  constexpr int H_BYTES = TW * 128 + SF_CHUNK;
+  if constexpr (RES::W2TAIL_ON) {
+    if (s == RES::KT2 - 1) {
+      return 2 * 16384 + 2 * SF_CHUNK + H_BYTES;
+    }
+  }
+  return 2 * (8192 + SF_CHUNK) + H_BYTES;
+}
+// single-tile loader weight TMA: residual stage -> the w2tail box1 map at the
+// derived tile index ex*OT2+ot; otherwise the baseline W2/W2X2 box.
+template <class RES>
+__device__ __forceinline__ void w2_tail_weight_tma(Maps const &maps,
+                                                   CUtensorMap const *wmap,
+                                                   uint32_t full,
+                                                   uint32_t dst,
+                                                   int ex,
+                                                   int ot,
+                                                   int p0,
+                                                   int s,
+                                                   int na) {
+  if constexpr (RES::W2TAIL_ON) {
+    if (na == 1 && 2 * s == RES::KT2 - 1) {
+      tma3(&maps.m[RES::W2TAIL], full, dst, 0, 0,
+           ex * RES::OT2 + ot, EVICT_FIRST);
+      return;
+    }
+  }
+  tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+}
+#endif
+
 // Legacy W2 loaders split by stage parity. The Mega pipe instead assigns
 // every stage's weights/scales to warp 0 and activations/scales to warp 7.
 // Both pipe producers turn over the same ring slots and each contributes
@@ -727,10 +814,18 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
       int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2;
       uint32_t const full = rt.full0 + 8 * sts, dst = base + sts * FSTAGE;
       if (one) {
+#if SWIGLU_W2_TAIL_TMA1
+        mbar_expect(full, w2_tail_expect_single<RES>(na, s));
+#else
         mbar_expect(full, na * (W_BYTES + H_BYTES));
+#endif
         uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
         auto const *wmap = &maps.m[na == 2 ? RES::W2X2 : RES::W2];
+#if SWIGLU_W2_TAIL_TMA1
+        w2_tail_weight_tma<RES>(maps, wmap, full, dst, ex, ot, p0, s, na);
+#else
         tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+#endif
         tma3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF],
              full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
       }
@@ -767,10 +862,18 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
 #endif
         }
         if (one) {
+#if SWIGLU_W2_TAIL_TMA1
+          mbar_expect(full, w2_tail_expect_single<RES>(na, s));
+#else
           mbar_expect(full, na * (W_BYTES + H_BYTES));
+#endif
           uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
           auto const *wmap = &maps.m[na == 2 ? RES::W2X2 : RES::W2];
+#if SWIGLU_W2_TAIL_TMA1
+          w2_tail_weight_tma<RES>(maps, wmap, full, dst, ex, ot, p0, s, na);
+#else
           tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+#endif
           tma3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF],
                full, sf_dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
         }
@@ -813,7 +916,15 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
       // The paired arrivals also prevent completion if either producer is
       // delayed, even when the other's TMA transactions have all landed.
       if (one) {
+#if SWIGLU_W2_TAIL_TMA1
+        if constexpr (RES::W2TAIL_ON) {
+          mbar_expect(full, w2_tail_expect_single<RES>(na, s));
+        } else {
+          mbar_expect(full, na * ((WEIGHTS ? W_BYTES : 0) + (ACTS ? H_BYTES : 0)));
+        }
+#else
         mbar_expect(full, na * ((WEIGHTS ? W_BYTES : 0) + (ACTS ? H_BYTES : 0)));
+#endif
       }
       if constexpr (WEIGHTS) {
         uint32_t const sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK;
@@ -822,7 +933,11 @@ __device__ __forceinline__ void load_w2_job(Maps const &maps,
           if constexpr (RES::MEGA_W2_PACK) {
             tma4(wmap, full, dst, 0, ot * 128, 2 * s, ex, EVICT_FIRST);
           } else {
+#if SWIGLU_W2_TAIL_TMA1
+            w2_tail_weight_tma<RES>(maps, wmap, full, dst, ex, ot, p0, s, na);
+#else
             tma3(wmap, full, dst, 0, 0, p0 + 2 * s, EVICT_FIRST);
+#endif
           }
           // W2 scales keep the flat piece coordinate with either weight layout.
           tma3(&maps.m[na == 2 ? RES::W2SFX2 : RES::W2SF],
@@ -882,12 +997,33 @@ __device__ __forceinline__ void tma_w2_pair_weights(Maps const &maps,
   if constexpr (!RES::MEGA_W2_PACK && !RES::MEGA_ROUTE &&
                 !RES::MEGA_GEMM2_PIPE) {
     int const tile0 = ex * RES::OT2 + ot;
+#if SWIGLU_W2_TAIL_TMA1
+    if constexpr (RES::W2TAIL_ON) {
+      if (s == RES::KT2 - 1) { // W2 residual: derived UINT8 pair box
+        tma3(&maps.m[RES::W2TAIL2], full, dst, 0, 0, tile0, EVICT_FIRST);
+        tma4(&maps.m[RES::W2PSF], full, sf_dst, 0, 0, s, tile0, EVICT_FIRST);
+        return;
+      }
+    }
+#endif
     tma4(&maps.m[RES::W2P], full, dst, 0, 0, s, tile0, EVICT_FIRST);
     tma4(&maps.m[RES::W2PSF], full, sf_dst, 0, 0, s, tile0, EVICT_FIRST);
   } else
 #endif
   {
     int const p0 = ex * (RES::OT2 * RES::KT2) + ot * RES::KT2;
+#if SWIGLU_W2_TAIL_TMA1
+    if constexpr (RES::W2TAIL_ON) {
+      if (s == RES::KT2 - 1) { // W2 residual: derived UINT8 pair box
+        tma3(&maps.m[RES::W2TAIL2], full, dst, 0, 0,
+             ex * RES::OT2 + ot, EVICT_FIRST);
+        tma3(&maps.m[RES::W2SF], full, sf_dst, 0, 0, p0 + s, EVICT_FIRST);
+        tma3(&maps.m[RES::W2SF], full, sf_dst + SF_CHUNK, 0, 0,
+             p0 + RES::KT2 + s, EVICT_FIRST);
+        return;
+      }
+    }
+#endif
     tma3(&maps.m[RES::W2], full, dst, 0, 0, p0 + s, EVICT_FIRST);
     tma3(&maps.m[RES::W2], full, dst + 16384, 0, 0, p0 + RES::KT2 + s, EVICT_FIRST);
     tma3(&maps.m[RES::W2SF], full, sf_dst, 0, 0, p0 + s, EVICT_FIRST);
@@ -948,7 +1084,11 @@ __device__ __forceinline__ void load_w2_pair_job(Maps const &maps,
       }
       uint32_t const full = rt.full0 + 8 * sts, dst = base + sts * FSTAGE;
       if (one) {
+#if SWIGLU_W2_TAIL_TMA1
+        mbar_expect(full, w2_tail_expect_pair<RES>(s));
+#else
         mbar_expect(full, M_BYTES);
+#endif
         uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
         tma_w2_pair_weights<RES>(maps, full, dst, sf_dst, ex, ot, s);
       }
@@ -985,7 +1125,11 @@ __device__ __forceinline__ void load_w2_pair_job(Maps const &maps,
 #endif
         }
         if (one) {
+#if SWIGLU_W2_TAIL_TMA1
+          mbar_expect(full, w2_tail_expect_pair<RES>(s));
+#else
           mbar_expect(full, M_BYTES);
+#endif
           uint32_t const sf_dst = base + OFF_WSF + sts * 2 * SF_CHUNK;
           tma_w2_pair_weights<RES>(maps, full, dst, sf_dst, ex, ot, s);
         }
@@ -1017,7 +1161,11 @@ __device__ __forceinline__ void load_w2_pair_job(Maps const &maps,
     }
     uint32_t const full = rt.full0 + 8 * st, dst = base + st * FSTAGE;
     if (one) {
+#if SWIGLU_W2_TAIL_TMA1
+      mbar_expect(full, w2_tail_expect_pair<RES>(s));
+#else
       mbar_expect(full, M_BYTES);
+#endif
       uint32_t const sf_dst = base + OFF_WSF + st * 2 * SF_CHUNK;
       tma_w2_pair_weights<RES>(maps, full, dst, sf_dst, ex, ot, s);
     }
@@ -1516,6 +1664,15 @@ __device__ __forceinline__ void prefetch_w2_weights(Maps const &maps, int ex, in
     }
     int const na = (KT2 - 2 * s < 2) ? KT2 - 2 * s : 2, ot = ot0 + i;
     int const p0 = ex * (RES::OT2 * KT2) + ot * KT2;
+#if SWIGLU_W2_TAIL_TMA1
+    if constexpr (RES::W2TAIL_ON) {
+      if (na == 1 && 2 * s == KT2 - 1) {
+        tma_prefetch3(&maps.m[RES::W2TAIL], 0, 0, ex * RES::OT2 + ot);
+      } else {
+        tma_prefetch3(&maps.m[na == 2 ? RES::W2X2 : RES::W2], 0, 0, p0 + 2 * s);
+      }
+    } else
+#endif
     if constexpr (RES::MEGA_W2_PACK) {
       asm volatile("cp.async.bulk.prefetch.tensor.4d.L2.global [%0, {%1, %2, %3, %4}];"
                    :: "l"((uint64_t)&maps.m[na == 2 ? RES::W2X2 : RES::W2]), "r"(0), "r"(ot * 128),
@@ -1813,6 +1970,12 @@ __device__ __forceinline__ void run_dynamic(G const &g,
 #if SWIGLU_W2_PAIR_BOX2
           if constexpr (RES::W2P >= 0) prefetch_tmap(&maps.m[RES::W2P]);
           if constexpr (RES::W2PSF >= 0) prefetch_tmap(&maps.m[RES::W2PSF]);
+#endif
+#if SWIGLU_W2_TAIL_TMA1
+          if constexpr (RES::W2TAIL_ON) {
+            prefetch_tmap(&maps.m[RES::W2TAIL]);
+            prefetch_tmap(&maps.m[RES::W2TAIL2]);
+          }
 #endif
 #if HOP_MOE_TRIM
           prefetch_tmap(&maps.m[RES::W2T]);
@@ -2661,6 +2824,81 @@ __device__ __forceinline__ void phase_switch(unsigned long long const *pairs,
 // scale chunks, h_q x2 K tiles, h_q's scales, h_q one K tile, h_q's scales x2),
 // its counter, the sizes: NE and K from topk_route's params (PAIRS), LAT from
 // act_quant's (XQ), I, clamp bits, and optional W2 layout in its own params
+#if SWIGLU_W2_TAIL_TMA1
+template <class SELF,
+          class PARAMS,
+          class BUF_SLOTS,
+          class MAP_SLOTS,
+          class XQ,
+          class PAIRS>
+using SwigluSlotsBase = swiglu_moe::Slots<slot_at<BUF_SLOTS, 0>(),
+                                        slot_at<BUF_SLOTS, 1>(),
+                                        SELF::counter,
+                                        slot_at<MAP_SLOTS, 0>(),
+                                        slot_at<MAP_SLOTS, 1>(),
+                                        slot_at<MAP_SLOTS, 2>(),
+                                        slot_at<MAP_SLOTS, 3>(),
+                                        slot_at<MAP_SLOTS, 4>(),
+                                        slot_at<MAP_SLOTS, 5>(),
+                                        slot_at<MAP_SLOTS, 6>(),
+                                        slot_at<MAP_SLOTS, 7>(),
+                                        slot_at<MAP_SLOTS, 8>(),
+                                        slot_at<MAP_SLOTS, 9>(),
+                                        slot_at<MAP_SLOTS, 10>(),
+                                        slot_at<MAP_SLOTS, 11>(),
+                                        slot_at<MAP_SLOTS, 12>(),
+                                        slot_at<MAP_SLOTS, 13>(),
+                                        slot_at<MAP_SLOTS, 14>(),
+                                        PAIRS::v[0],
+                                        PAIRS::v[1],
+                                        XQ::v[0],
+                                        PARAMS::v[0],
+                                        PARAMS::v[1],
+                                        param_or0<PARAMS, 2>() != 0,
+                                        param_or0<PARAMS, 3>(),
+                                        // (SWIGLU_W2_PAIR_BOX2) the pair maps, appended by the builder at slots 15, 16
+#if SWIGLU_W13_MT4_TMA1
+                                        slot_or<MAP_SLOTS, 15, -1>(),
+                                        slot_or<MAP_SLOTS, 16, -1>(),
+                                        // (SWIGLU_W13_MT4_TMA1) the w13mt4 map, appended after the pair maps
+#if SWIGLU_W2_PAIR_BOX2
+                                        slot_or<MAP_SLOTS, 17, -1>()
+#else
+                                        slot_or<MAP_SLOTS, 15, -1>()
+#endif
+                                        >;
+#else
+                                        slot_or<MAP_SLOTS, 15, -1>(),
+                                        slot_or<MAP_SLOTS, 16, -1>()>;
+#endif
+
+template <class SELF,
+          class PARAMS,
+          class BUF_SLOTS,
+          class MAP_SLOTS,
+          class XQ,
+          class PAIRS>
+using SwigluSlotsOf = swiglu_moe::W2TailSlots<
+    SwigluSlotsBase<SELF, PARAMS, BUF_SLOTS, MAP_SLOTS, XQ, PAIRS>,
+#if SWIGLU_W2_PAIR_BOX2
+#if SWIGLU_W13_MT4_TMA1
+    slot_or<MAP_SLOTS, 18, -1>(),
+    slot_or<MAP_SLOTS, 19, -1>()
+#else
+    slot_or<MAP_SLOTS, 17, -1>(),
+    slot_or<MAP_SLOTS, 18, -1>()
+#endif
+#else
+#if SWIGLU_W13_MT4_TMA1
+    slot_or<MAP_SLOTS, 16, -1>(),
+    slot_or<MAP_SLOTS, 17, -1>()
+#else
+    slot_or<MAP_SLOTS, 15, -1>(),
+    slot_or<MAP_SLOTS, 16, -1>()
+#endif
+#endif
+    >;
+#else
 template <class SELF,
           class PARAMS,
           class BUF_SLOTS,
@@ -2708,6 +2946,7 @@ using SwigluSlotsOf = swiglu_moe::Slots<slot_at<BUF_SLOTS, 0>(),
                                         slot_or<MAP_SLOTS, 16, -1>()>;
 #endif
 
+#endif
 // swiglu_moe_experts task (one per SM, task x on SM x): wait for x_q (its
 // node's counter: all of act_quant's tasks), phase switch, routing table, then
 // the queue -> the routed rows [T][K][LAT] in the node's output buffer; its
@@ -2814,6 +3053,12 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
 #if SWIGLU_W2_PAIR_BOX2
     if constexpr (RES::W2P >= 0) prefetch_tmap(&maps.m[RES::W2P]);
     if constexpr (RES::W2PSF >= 0) prefetch_tmap(&maps.m[RES::W2PSF]);
+#endif
+#if SWIGLU_W2_TAIL_TMA1
+    if constexpr (RES::W2TAIL_ON) {
+      prefetch_tmap(&maps.m[RES::W2TAIL]);
+      prefetch_tmap(&maps.m[RES::W2TAIL2]);
+    }
 #endif
 #if HOP_MOE_TRIM
     prefetch_tmap(&maps.m[RES::W2T]);
@@ -2972,6 +3217,12 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
       if constexpr (RES::W2P >= 0) prefetch_tmap(&maps.m[RES::W2P]);
       if constexpr (RES::W2PSF >= 0) prefetch_tmap(&maps.m[RES::W2PSF]);
 #endif
+#if SWIGLU_W2_TAIL_TMA1
+      if constexpr (RES::W2TAIL_ON) {
+        prefetch_tmap(&maps.m[RES::W2TAIL]);
+        prefetch_tmap(&maps.m[RES::W2TAIL2]);
+      }
+#endif
 #if HOP_MOE_TRIM
       prefetch_tmap(&maps.m[RES::W2T]);
 #endif
@@ -3011,6 +3262,12 @@ __device__ __forceinline__ void run_swiglu_moe_experts(Maps const &maps,
 #if SWIGLU_W2_PAIR_BOX2
       if constexpr (RES::W2P >= 0) prefetch_tmap(&maps.m[RES::W2P]);
       if constexpr (RES::W2PSF >= 0) prefetch_tmap(&maps.m[RES::W2PSF]);
+#endif
+#if SWIGLU_W2_TAIL_TMA1
+      if constexpr (RES::W2TAIL_ON) {
+        prefetch_tmap(&maps.m[RES::W2TAIL]);
+        prefetch_tmap(&maps.m[RES::W2TAIL2]);
+      }
 #endif
 #if HOP_MOE_TRIM
       prefetch_tmap(&maps.m[RES::W2T]);
