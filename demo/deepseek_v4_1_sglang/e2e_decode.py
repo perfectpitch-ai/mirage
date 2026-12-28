@@ -791,7 +791,7 @@ STEP_GEN_OFF = None   # (12.59.10) the gate's own counter when DSV41_E2E_GATE_GE
 # replace the host plan later without touching the kernel or graph plumbing.
 # =====================================================================================
 _ADAPT = {
-    "on": os.environ.get("DSV41_ADAPT_RUNTIME_ROWS", "0") == "1",
+    "on": os.environ.get("DSV41_ADAPT_RUNTIME_ROWS", "1") == "1",
     "pre_ok": False, "enabled": False, "err": None,
     "rows_dev": None, "rows_dev_value": None,
     "plan": [], "force": 0, "t_cur": int(T),
@@ -4144,11 +4144,11 @@ def _adapt_env_int(_name, _default):
         return int(os.environ.get(_name, str(_default)))
     except Exception:
         return _default
-_ADAPT_SCORE_RAW = os.environ.get("DSV41_ADAPT_SCORE", "0").strip().lower()
+_ADAPT_SCORE_RAW = os.environ.get("DSV41_ADAPT_SCORE", "1").strip().lower()
 _ADAPT_SCORE_ON = _ADAPT_SCORE_RAW not in ("", "0", "off", "false", "no")
 _ADAPT_SCORE_MODE = (_ADAPT_SCORE_RAW if _ADAPT_SCORE_RAW in ("conf3", "conf_min03", "conf_mean03")
                      else os.environ.get("DSV41_ADAPT_SCORE_MODE", "conf_mean03").strip().lower())
-_ADAPT_POLICY = (os.environ.get("DSV41_ADAPT_POLICY", "legacy") or "legacy").strip().lower()
+_ADAPT_POLICY = (os.environ.get("DSV41_ADAPT_POLICY", "b300") or "b300").strip().lower()
 _ADAPT_POLICY_IDS = {"legacy": 0, "t4": 1, "t2t4": 2, "tmix": 3, "tmix4": 4, "tmix4s": 5, "tmix5": 6,
                      "b300": 7}
 _ADAPT_POLICY_ID = _ADAPT_POLICY_IDS.get(_ADAPT_POLICY, -1)

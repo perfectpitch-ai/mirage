@@ -31180,3 +31180,11 @@ Scorer cost ~+10.3 us median / -3.5 tok/s; b300 policy saves ~19-20 us median ov
 | ar732 policy2 (on ar731 base, job 319) | **1343.7359** | **3.166165 ms** | **2.767892 ms** | 3.209554 ms |
 
 +4.89 tok/s vs job317 (policy rows +43: verify median -5.26 us), +9.56 tok/s vs job318 default base (verify -15.30 us, block -9.25 us). Patch saved `/home/saboxu/runs/patches/adapt_b300_policy2_ar735.patch`; strict80 countdown 1 -> 0 (strict80 due on default after this commit).
+
+### 13.ar.733 Enable adaptive runtime rows + b300 policy by default (relaxed gate contract), default B-only 1345.80 tok/s; relaxed gate 560/424/130 PASS
+
+**What was measured.** Patch `/home/saboxu/runs/patches/adapt_default_on_ar733.patch` on ar732 base `786c60b`: defaults changed so empty env runs adaptive runtime rows + fused confidence scorer + `b300` policy: `DSV41_ADAPT_RUNTIME_ROWS` default `1`, `DSV41_ADAPT_SCORE` default `1`, `DSV41_ADAPT_POLICY` default `b300`. Explicit `DSV41_ADAPT_RUNTIME_ROWS=0` / `DSV41_ADAPT_SCORE=0` / `DSV41_ADAPT_POLICY=...` still override. Per user instruction, the relaxed gate contract (golden output token stream unchanged + total accepted non-decreasing; per-block trace grouping may differ) is the correctness criterion for adaptive, matching H100.
+- Empty-env default job 321 `adapt_default_ar733` (run `e2e40_gatadapt_tjv9arue.keueS9`): **1345.80 tok/s**, block median **3.159590 ms**, verify median **2.771514 ms**, p90 **3.206623 ms**. Relaxed gate `GATE_RELAXED ok=True`: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650, proposed=650, structural_errors=0, continuity_ok=True.
+- vs ar731 default bit-exact 1334.18 tok/s: +11.62 tok/s; vs ar732 env-on 1343.74: +2.06 tok/s (single-run noise; both same code path). Adaptive is auto-disabled in audit/diagnostic modes (e.g., `DSV41_VERIFY_BRANCH_AUDIT`), so strict bit-exact audit paths remain available with env override.
+
+**Correctness.** Relaxed gate pass as above. The b300 policy is fixture-calibrated (zero accepted-draft loss on the 130-block B300 trace); default now uses the golden-stream/accepted contract. Patch saved `/home/saboxu/runs/patches/adapt_default_on_ar733.patch`; strict80 countdown 5 -> 4.
