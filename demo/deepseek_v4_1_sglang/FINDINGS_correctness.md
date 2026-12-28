@@ -31135,3 +31135,18 @@ Scorer cost ~+10.3 us median / -3.5 tok/s; b300 policy saves ~19-20 us median ov
 - `mkbf_step0_prefetch_ar730` 1331.45 (3.17725, 2.78444) neutral/mixed; `mkbf_fused5_ar730` 1324.67 (-7.17, block +17.2 us) negative; `mkbf_step0_prefetch_v2_ar730` 1321.12 (-10.72, block +9.2 us) negative; `idx_wk_ikp_fuse_ar730` 1328.81 (-3.03, verify +9.5 us) negative.
 - SASS9: `RT_HOIST` **correctness failure** reference mismatch block71 offset336 row1 actual305 expected1055 (IDs=337/72 blocks; reject; related C3 finding: ptxas unrolled issue_job UTCHMMA 16->40 exposing timing race); `RT_HOIST_FP8` 1330.90 negative (+ same soundness concern); `RT_HOIST_MOE` 1334.56 (+2.72 env-on, block 3.17353, verify 2.77782) held pending clean default-on evidence though C3 judged statically sound; `HC_COEF_SLIM` 1331.27 neutral/mixed; `IS_POLL_PEND` 1330.87 neutral/mixed.
 - Adaptive bring-up: pre-fix oracle plan job297 diverged block99 row0 20006 vs 37665 (D7/D9 race, fixed); jobs305/306 single-block probes passed; scorer forced T6 job old patch 1324.30 / block 3.19523 / verify 2.79298; H100 tmix5 and legacy0.74 failed acceptance on B300; legacy forced T6 scorer old patch 1320.83 (block 3.20233, verify 2.79402) passed.
+
+### 13.ar.730 Early Markov overlap of adaptive scorer (env-gated b300 policy), env-on B-only 1338.84 tok/s; relaxed gate 560/424/130
+
+**What was measured.** Patch `/home/saboxu/runs/patches/adapt_early_overlap_ar734.patch` (2 files, +53) on ar729 base `1705832`. Adaptive stays **default OFF**; enable with `DSV41_ADAPT_RUNTIME_ROWS=1 DSV41_ADAPT_SCORE=1 DSV41_ADAPT_POLICY=b300` as in ar729. Policy `b300` (id 7) reads only `dt[0..3]` (never `DT+4`), so `PreVerifyFused._markov_pair` now launches the fused scorer/decision kernel on a side stream after Markov step `j==3` via an event fork (`adapt_ev.record(cur)`, `adapt_stream.wait_event`, `with torch.cuda.stream(adapt_stream): scorer.launch()`), overlapping Markov step 4 and the rest-fused tail; `launch()` joins `cur.wait_stream(adapt_stream)` before the tail graph ends so the verify graph still sees the completed `rows_dev` write. Guarded by `early_adapt_ready()` (`markov_kernel==3`, `rest_fused`, `fast`, `n_draft>=4`) and `_ADAPT_POLICY_ID == 7`; otherwise the ar729 appended-after-tail scorer path remains. Streams/events are created before tail-graph capture inside `set_early_adapt` called from `_preverify_fused_launch` once the scorer exists.
+- Job 317 `adapt_early_b300_ar734` (run `e2e40_gatadapt_zskkyira.Qu7Leo`): log confirms `[adapt-score] early Markov overlap on` and `[device-dispatched-post] on`; relaxed gate `GATE_RELAXED ok=True`: IDs=560, serial prefix equal=True, blocks=130, accepted=424/650, proposed=650, structural_errors=0, continuity_ok=True.
+
+**Correctness.** Relaxed gate pass as above (golden token stream unchanged, total accepted equal 424). Default path unchanged (adaptive code inactive when env off); early overlap only enters the b300 policy7 path.
+
+**Timing (B-only, empty board, no A; references are earlier single runs, not paired).**
+| run | tok/s | block median | verify median | p90 |
+| --- | ---: | ---: | ---: | ---: |
+| ar729 b300 policy post-tail scorer (job 316) | 1335.6932 | 3.171626 ms | 2.773413 ms | 3.216271 ms |
+| ar730 b300 policy + early overlap (job 317) | **1338.8435** | **3.163187 ms** | **2.773149 ms** | **3.208289 ms** |
+
++3.15 tok/s, block median -8.44 us, verify -0.26 us, p90 -7.98 us vs job316: hides ~7.5 us of the ~10.3 us scorer cost (remaining ~2.8 us exposed), net vs ar728 env-on reference 1331.837 +7.0 tok/s. Patch saved `/home/saboxu/runs/patches/adapt_early_overlap_ar734.patch`; strict80 countdown 3 -> 2.

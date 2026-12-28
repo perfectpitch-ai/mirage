@@ -7199,6 +7199,10 @@ if _GEN_N > 0:
                     _tail_base = _c.pre._launch   # DSV41_SPEC_EAGER_GRAPHS: the draft graph's head (DraftHead) writes these inputs
                 _adapt_sc = getattr(_c, "adapt_scorer", None)
                 if _adapt_sc is not None:
+                    if globals().get("__PV_EARLY_ADAPT", False):
+                        # scorer is enqueued inside PreVerifyFused._markov_pair after Markov step 3
+                        globals()["__PV_ADAPT_LAUNCH"] = lambda _base=_tail_base: _base()
+                        return globals()["__PV_ADAPT_LAUNCH"]
                     # DSV41_ADAPT_SCORE: the fused scorer+decision kernel is appended to the tail work (captured in
                     # the draft tail graph after the draft stages and the pre-verify work; same stream order).
                     def _tail_adapt(_base=_tail_base, _sc=_adapt_sc):
@@ -7220,6 +7224,14 @@ if _GEN_N > 0:
                 _f = PreVerifyFused(_c.pre, rest_fused=_SPEC_PREVERIFY_FUSED, markov_kernel=_SPEC_MARKOV_KERNEL,
                                     pin_dt_out_of_graph=_PIN_DT_OUT_ON)
                 globals()["__PV_FUSED"] = _f
+                _asc = getattr(_c, "adapt_scorer", None)
+                if (_asc is not None and _ADAPT_POLICY_ID == 7
+                        and _f.early_adapt_ready()):
+                    _f.set_early_adapt(_asc.launch)
+                    globals()["__PV_EARLY_ADAPT"] = True
+                    if RANK == 0:
+                        log("[adapt-score] early Markov overlap on: scorer launches on a side stream after "
+                            "Markov step 3, joined before the tail graph ends")
                 log("[preverify-fused] markov kernel %s; rest fused %s: the tail graph's pre-verify work is %s"
                     % (("on (DSV41_SPEC_MARKOV_KERNEL=%d), torch.mv's order: the product by mk_pair, then one kernel "
                         "a step for the rest" % _f.markov_kernel) if _f.markov_kernel == 3 else

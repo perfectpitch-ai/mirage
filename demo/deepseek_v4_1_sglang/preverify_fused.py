@@ -1621,6 +1621,13 @@ class PreVerifyFused:
         self.blocks = 16
         self.part = torch.empty(pre.n_draft, self.blocks, 12, dtype=torch.uint8, device=dev)   # {v, i, n}
         self.ticket = torch.zeros(pre.n_draft, dtype=torch.int32, device=dev)
+        # DSV41_ADAPT_EARLY_MARKOV (policy b300): the adaptive scorer only reads dt[0..3], so it can
+        # be launched on a side stream right after Markov step 3 and joined at the tail end, hiding the
+        # ~10 us scorer kernel under Markov step 4 and the rest-fused tail.
+        self.adapt_early = None
+        self.adapt_stream = None
+        self.adapt_ev = None
+        self._adapt_early_armed = False
         self.launches = 0
         self.mk_blocks = 0
         self.markov_fused = False
@@ -1771,6 +1778,36 @@ class PreVerifyFused:
     def _p(t):
         return ctypes.c_void_p(t.data_ptr() if torch.is_tensor(t) else t)
 
+    def set_early_adapt(self, fn):
+        """Install the adaptive scorer launch callable on a side stream after Markov step 3."""
+        self.adapt_early = fn
+        if fn is None:
+            return
+        if self.adapt_stream is None:
+            self.adapt_stream = torch.cuda.Stream(device=self.pre.dt.device)
+            self.adapt_ev = torch.cuda.Event()
+
+    def early_adapt_ready(self):
+        """True when the five-step Markov path reaches step 3 before the scorer inputs are complete."""
+        return (self.markov_kernel == 3 and self.rest_fused and self.fast
+                and int(self.pre.n_draft) >= 4)
+
+    def _early_adapt_after_step(self, j):
+        if j != 3 or self.adapt_early is None:
+            return
+        cur = torch.cuda.current_stream()
+        self.adapt_ev.record(cur)
+        self.adapt_stream.wait_event(self.adapt_ev)
+        self._adapt_early_armed = True
+        with torch.cuda.stream(self.adapt_stream):
+            self.adapt_early()
+
+    def _early_adapt_join(self):
+        if self._adapt_early_armed:
+            cur = torch.cuda.current_stream()
+            cur.wait_stream(self.adapt_stream)
+            self._adapt_early_armed = False
+
     def _markov_kernel(self):
         """DSV41_SPEC_MARKOV_KERNEL: five launches, one a step."""
         pre, lib = self.pre, self.lib
@@ -1821,6 +1858,7 @@ class PreVerifyFused:
                         self._p(pre.dt[j:j + 1]), ctypes.c_void_p(0), self._p(self.mkey[j:j + 1]),
                         self._p(self.mticket[j:j + 1]), V, K, self.mk_blocks, self.lg_f32, stream), "markov fused")
                 idx = pre.dt[j:j + 1]
+                self._early_adapt_after_step(j)
                 continue
             if self.markov_tile:
                 _check(lib.mk_tile_launch(self._p(pre.mw2), self._p(pre.mw1), self._p(idx), self._p(self.mv), V,
@@ -1837,6 +1875,7 @@ class PreVerifyFused:
                 self._p(self.part[j]), self._p(self.ticket[j:j + 1]), V, K, blocks, self.lg_f32, stream),
                 "add/argmax/gather")
             idx = pre.dt[j:j + 1]
+            self._early_adapt_after_step(j)
 
     def _markov_torch_mv(self):
         """The default path's five steps with torch.mv unchanged; the cast, add, argmax and the next step's row
@@ -1993,6 +2032,7 @@ class PreVerifyFused:
 
     def launch(self):
         """Replaces PreVerify._launch inside the tail graph."""
+        self._adapt_early_armed = False
         if self.fast:
             # verify tables depend only on pos_dev (written by the draft head graph): start them on side1
             # after the stages queued on cur, so they run under the Markov chain
@@ -2015,6 +2055,7 @@ class PreVerifyFused:
                 self._rest_fused()
         else:
             self._rest_torch()
+        self._early_adapt_join()
         if self.pin_dt_out_of_graph and self.pin_dt_copy_enqueued:
             raise RuntimeError("DSV41_PIN_DT_OUT_OF_GRAPH: the in-graph draft-id copy was queued")
         self.launches += 1
