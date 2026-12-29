@@ -2122,3 +2122,12 @@ User accepted golden-gated policy: draft bit-exact not required; target output g
 ### Round 181: rows-work agent — adaptive runtime rows maxed, no >=10us lever; golden pinned
 - Only topk_route (idle rows copy row0 weight0) and sparse_attn (idle zero/exit) consume rows_dev; all gemm/most per-token nodes fixed T=6 grids. Fresh nsys_optPM2 regression: verify span slope +140.8us/T (R2 0.972), 40-layer MoE raw +138.9us/T (R2 0.973, unique-expert HBM streaming at 3.0-3.3 TB/s roof), attention raw -7.1us/T (T-invariant ~2.31ms). tmix5 T hist {1:5,2:16,3:5,4:7,5:7,6:40} = 355 rows vs oracle 349: only 6 slack rows (b08/b62/b63/b64/b77 T2->T1, b10 T5->T4), max ~4.1us/block even if free, rules already closed. spec_blocks pins all 6 row outputs incl idle rows, so T/rows are golden-pinned. _adapt_fused_kernel 20.9us overlapped with pvf (terminal excess 0.06us); no separate decision kernel; D2H 40B hidden. Negative, no patch.
 - Best unchanged: pinned FUSED_P=6 REL=0, mean 990.12 / peak 990.88, steady ~4.439-4.446ms, golden exact.
+
+### Round 182: l39-tail patch (L2PF_N=6 + XQ_INLINE + VERIFY_QD_TAIL_HEAD) — golden exact/CLEAN but no steady gain vs patched-tree control; rejected
+- l39-tail 01_l39_tail_overlap.patch applied on HEAD 095c32e, fresh static_cache_r530 (header flag change). All arms golden exact 354/3b6f/269 and CLEAN (logs confirmed xq_inline=1 l2pf=6 and [verify-qd-head] retargeted M39->qd6):
+  - optL39A0 control (patched tree, envs unset, r530): 989.52 / median 4.517 / steady 4.4435
+  - optL39A3 (XQ_INLINE + QD_TAIL_HEAD): 989.19 / 4.524 / steady 4.4452 (slightly slower)
+  - optL39T (A4 all three: XQ+QD+L2PF_N=6): 989.62 / 4.516 / steady 4.4435 (equal to A0)
+  - Note r530 A0 steady 4.4435 vs r468 baseline 4.439-4.441 (~2-4us lower; within run variance/codegen drift).
+- Net: removing hx_q wait + hiding qv tail + bounded head L2 prefetch did not translate to wall improvement (head exposed span likely bounded by GEMM streaming ~1.85-2.0 TB/s; freed 5 SMs qd overlap hidden under head shadow). Rejected/reverted to clean HEAD; no code change kept.
+- Best unchanged: pinned FUSED_P=6 REL=0 (cache r468), 3-run mean 990.12 tok/s, peak 990.88, steady ~4.439-4.446ms, golden exact 354/3b6bf73ef631ee7baffbe48d536d6ae7/acc269.
