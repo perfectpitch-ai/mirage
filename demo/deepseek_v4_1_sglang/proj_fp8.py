@@ -139,6 +139,20 @@ def load():
         lib.post_rms_epilogue_launch.argtypes = ([ctypes.c_void_p] * 7
                                                  + [ctypes.c_int] * 3 + [ctypes.c_float]
                                                  + [ctypes.c_int] + [ctypes.c_void_p])
+    if hasattr(lib, "proj_launch_mma_split_pf"):
+        lib.proj_launch_mma_split_pf.restype = ctypes.c_int
+        lib.proj_launch_mma_split_pf.argtypes = ([ctypes.c_void_p] * 4 + [ctypes.c_int] * 5
+                                                 + [ctypes.c_void_p])
+    if hasattr(lib, "proj_combine_push_mc_rel_launch"):
+        lib.proj_combine_push_mc_rel_launch.restype = ctypes.c_int
+        lib.proj_combine_push_mc_rel_launch.argtypes = ([ctypes.c_void_p] * 4
+                                                        + [ctypes.c_int] * 12
+                                                        + [ctypes.c_void_p])
+    if hasattr(lib, "proj_mma_split_push_launch"):
+        lib.proj_mma_split_push_launch.restype = ctypes.c_int
+        lib.proj_mma_split_push_launch.argtypes = ([ctypes.c_void_p] * 7
+                                                   + [ctypes.c_int] * 12
+                                                   + [ctypes.c_void_p])
     lib._path = path
     _lib = lib
     return lib
@@ -269,7 +283,7 @@ class ProjFp8:
 
     def run_shard_push(self, q, n, partial, out_local, peer_ptrs, epoch_ctr,
                        my_rank, world, rows, stream, sync_mode=1,
-                       push_style=None, push_threads=None, mc_va=None):
+                       push_style=None, push_threads=None, mc_va=None, ctr_va=None):
         """DSV41_PROJ_MMA_SHARD graph path: split-only local MMA projection
         (R = R_local = 640, same per-column arithmetic and split order as the full
         R=5120 launch) followed by proj_combine_push_kernel, which combines the S
@@ -303,6 +317,15 @@ class ProjFp8:
                     "multicast": "proj_combine_push_mc_par_launch"}.get(push_style)
             if _par is not None and hasattr(self.lib, _par):
                 _push_fn = getattr(self.lib, _par)
+        _rel_mode = 0
+        _rel_env = os.environ.get("DSV41_PROJ_PUSH_REL", "0").strip().lower()
+        if push_style == "multicast" and _rel_env not in ("", "0", "off"):
+            if not hasattr(self.lib, "proj_combine_push_mc_rel_launch"):
+                raise RuntimeError("proj_fp8 shard: DSV41_PROJ_PUSH_REL requested but the "
+                                   "mc_rel symbol is missing from %s"
+                                   % getattr(self.lib, "_path", "?"))
+            _push_fn = self.lib.proj_combine_push_mc_rel_launch
+            _rel_mode = 2 if _rel_env in ("2", "counter") else 1
         if _push_fn is None:
             raise RuntimeError("proj_fp8 shard: %s push kernel missing from %s"
                                % (push_style, getattr(self.lib, "_path", "?")))
@@ -322,23 +345,62 @@ class ProjFp8:
         if int(world) != self.shard_world or int(my_rank) < 0 or int(my_rank) >= int(world):
             raise ValueError("proj_fp8 shard: bad rank/world %d/%d (shard world %d)"
                              % (int(my_rank), int(world), self.shard_world))
+        if os.environ.get("DSV41_PROJ_MMA_SHARD_FUSED", "0") == "1":
+            if not mc_va:
+                raise RuntimeError("proj_fp8 shard: fused split+push requested but the symmetric "
+                                   "allocation has no NVLS multicast address (multicast_ptr=0)")
+            if ctr_va is None:
+                raise RuntimeError("proj_fp8 shard: fused split+push needs the ProjShard ctr "
+                                   "buffer (target_commit_gpu.ProjShard.ctr_va)")
+            if not hasattr(self.lib, "proj_mma_split_push_launch"):
+                raise RuntimeError("proj_fp8 shard: fused kernel missing from %s"
+                                   % getattr(self.lib, "_path", "?"))
+            _fp = int(os.environ.get("DSV41_PROJ_MMA_SHARD_FUSED_P", "4") or 4)
+            _mcf = (1 if os.environ.get("DSV41_PROJ_MMA_SHARD_MC_FENCE", "gpu") == "sys" else 0)
+            rc = self.lib.proj_mma_split_push_launch(
+                q.data_ptr(), self.wm.data_ptr(), self.sp.data_ptr(), partial.data_ptr(),
+                int(ctr_va), int(mc_va), out_local.data_ptr(),
+                n, S, self.R, self.R_global, self.C, int(my_rank) * self.R, int(my_rank),
+                int(world), int(rows), int(sync_mode), int(_fp), int(_mcf), stream)
+            if rc != 0:
+                raise RuntimeError("proj_fp8 shard fused split+push launch failed: %d" % rc)
+            return
         _split16 = (os.environ.get("DSV41_PROJ_MMA_SHARD_SPLIT16", "0") == "1"
                     and hasattr(self.lib, "proj_launch_mma16_split"))
+        _pf_env = os.environ.get("DSV41_PROJ_MMA_SHARD_PF", "0").strip().lower()
+        if _pf_env in ("", "0", "off"):
+            _pf_env = None
         if _split16:
             _pf = int(os.environ.get("DSV41_PROJ_MMA_SHARD_PREFETCH", "4") or 4)
             rc = self.lib.proj_launch_mma16_split(q.data_ptr(), self.wm.data_ptr(),
                                                   self.sp.data_ptr(), partial.data_ptr(),
                                                   n, S, self.R, self.C, _pf, stream)
+        elif _pf_env is not None:
+            if not hasattr(self.lib, "proj_launch_mma_split_pf"):
+                raise RuntimeError("proj_fp8 shard: DSV41_PROJ_MMA_SHARD_PF requested but the "
+                                   "split_pf symbol is missing from %s"
+                                   % getattr(self.lib, "_path", "?"))
+            _pfv = 4 if _pf_env in ("1", "on") else int(_pf_env)
+            rc = self.lib.proj_launch_mma_split_pf(q.data_ptr(), self.wm.data_ptr(),
+                                                   self.sp.data_ptr(), partial.data_ptr(),
+                                                   n, S, self.R, self.C, _pfv, stream)
         else:
             rc = self.lib.proj_launch_mma_split(q.data_ptr(), self.wm.data_ptr(), self.sp.data_ptr(),
                                                 partial.data_ptr(), n, S, self.R, self.C, stream)
         if rc != 0:
             raise RuntimeError("proj_fp8 shard split launch failed: %d" % rc)
         if push_style == "multicast":
-            rc = _push_fn(
-                partial.data_ptr(), _push_arg2, out_local.data_ptr(), epoch_ctr.data_ptr(),
-                n, S, self.R, self.R_global, int(my_rank) * self.R, int(my_rank), int(world),
-                int(rows), int(sync_mode), int(push_threads), int(_mc_fence_sys), stream)
+            if _rel_mode:
+                rc = _push_fn(
+                    partial.data_ptr(), _push_arg2, out_local.data_ptr(), epoch_ctr.data_ptr(),
+                    n, S, self.R, self.R_global, int(my_rank) * self.R, int(my_rank), int(world),
+                    int(rows), int(sync_mode), int(push_threads), int(_rel_mode),
+                    int(_mc_fence_sys), stream)
+            else:
+                rc = _push_fn(
+                    partial.data_ptr(), _push_arg2, out_local.data_ptr(), epoch_ctr.data_ptr(),
+                    n, S, self.R, self.R_global, int(my_rank) * self.R, int(my_rank), int(world),
+                    int(rows), int(sync_mode), int(push_threads), int(_mc_fence_sys), stream)
         else:
             rc = _push_fn(
                 partial.data_ptr(), peer_ptrs.data_ptr(), out_local.data_ptr(), epoch_ctr.data_ptr(),

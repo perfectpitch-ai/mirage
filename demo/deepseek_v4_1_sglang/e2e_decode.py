@@ -48,6 +48,68 @@ if _MOE_READY_SEND:
     if any(os.environ.get(k, "0") != "0" for k in _ready_bypass):
         raise ValueError("MoE ready-send forbids extra/direct replay, recapture, shared modules and fused builds")
 
+# DSV41_HOST_CPU_PIN (default off, "1" enables): pin each rank's host process to its own physical
+# core (both SMT siblings of one core on the NUMA node the process starts on).  The measured decode
+# block is gated by the slowest rank's host loop (the exposed ~48 us early_draft gap): in ~1/3 of
+# un-pinned runs two rank processes land on SMT siblings of the same Xeon physical core and their
+# pure-Python host spans double (~5 us -> ~9 us draft_forward_including_refill), adding ~+40 us/block
+# to every rank (measured in optFUSEDb / optREL1b).  Pinning distinct physical cores removes the
+# cross-rank SMT sharing.  Runs before the NUMA policy block so set_mempolicy still picks the pinned
+# core's node.  Nothing here touches arithmetic or the device chain; default off is a no-op.
+_host_pin = os.environ.get("DSV41_HOST_CPU_PIN", "0").strip().lower()
+if _host_pin not in ("", "0", "off") and hasattr(os, "sched_setaffinity") and os.path.exists("/sys/devices/system/cpu"):
+    try:
+        _hp_libc = ctypes.CDLL(None)
+        _hp_cpu = int(_hp_libc.sched_getcpu())
+        _hp_node = None
+        for _hp_n in sorted(x for x in os.listdir("/sys/devices/system/node") if x.startswith("node")):
+            _hp_list = open("/sys/devices/system/node/%s/cpulist" % _hp_n).read().strip()
+            _hp_cpus = set()
+            for _hp_r in _hp_list.split(","):
+                _hp_r = _hp_r.strip()
+                if not _hp_r:
+                    continue
+                if "-" in _hp_r:
+                    _hp_a, _hp_b = _hp_r.split("-")
+                    _hp_cpus.update(range(int(_hp_a), int(_hp_b) + 1))
+                else:
+                    _hp_cpus.add(int(_hp_r))
+            if _hp_cpu in _hp_cpus:
+                _hp_node = _hp_n
+                break
+        if _hp_node is None:
+            raise RuntimeError("NUMA node of cpu %d not found" % _hp_cpu)
+        _hp_allowed = set(os.sched_getaffinity(0))
+        _hp_cores = []
+        _hp_seen = set()
+        for _hp_c in sorted(_hp_cpus):
+            if _hp_c not in _hp_allowed:
+                continue
+            _hp_top = "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list" % _hp_c
+            _hp_sib = set()
+            for _hp_r in open(_hp_top).read().strip().split(","):
+                _hp_r = _hp_r.strip()
+                if not _hp_r:
+                    continue
+                if "-" in _hp_r:
+                    _hp_a, _hp_b = _hp_r.split("-")
+                    _hp_sib.update(range(int(_hp_a), int(_hp_b) + 1))
+                else:
+                    _hp_sib.add(int(_hp_r))
+            _hp_sib &= _hp_allowed
+            _hp_key = tuple(sorted(_hp_sib))
+            if _hp_key and _hp_key not in _hp_seen:
+                _hp_seen.add(_hp_key)
+                _hp_cores.append(_hp_key)
+        _hp_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")))
+        _hp_pick = _hp_cores[_hp_rank % len(_hp_cores)] if _hp_cores else ()
+        if _hp_pick:
+            os.sched_setaffinity(0, set(_hp_pick))
+            print("[host-cpu-pin] rank %d pinned to cpu(s) %s (node %s, %d cores; was cpu %d)"
+                  % (_hp_rank, ",".join(str(c) for c in _hp_pick), _hp_node, len(_hp_cores), _hp_cpu), flush=True)
+    except Exception as _hp_e:
+        print("[host-cpu-pin] WARNING pin failed: %s" % (_hp_e,), flush=True)
+
 # Automatic NUMA balancing (kernel.numa_balancing is 1 on this host) marks this process's pages and moves
 # them while the decode loop runs. On this machine that cost one rank's host thread 12-15 ms about once
 # every 16 blocks (FINDINGS 13.ar.546). An explicit memory policy keeps the balancer out of the process.

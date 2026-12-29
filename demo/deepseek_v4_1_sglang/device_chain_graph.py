@@ -463,7 +463,8 @@ class PostVerify:
                                      int(self.proj_shard.rows),
                                      torch.cuda.current_stream(dev).cuda_stream,
                                      self._proj_sync_mode,
-                                     mc_va=getattr(self.proj_shard, "mc", 0))
+                                     mc_va=getattr(self.proj_shard, "mc", 0),
+                                     ctr_va=getattr(self.proj_shard, "ctr_va", None))
             if self._proj_sync_mode == 0:
                 self.proj_shard.barrier()
             mx = self.proj_out[:n]

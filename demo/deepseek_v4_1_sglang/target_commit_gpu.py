@@ -789,6 +789,16 @@ class ProjShard:
                                       dtype=torch.int64, device=device)
         self.local = self.buf[:data_bytes].view(torch.float32).view(self.rows, self.R_global)
         self.epoch_ctr = torch.zeros(1, dtype=torch.int32, device=device)
+        # DSV41_PROJ_MMA_SHARD_FUSED: monotone per-rank counters for the fused split+push
+        # kernel, one 128-B cache line (32 u32) per counter: [0, NG)*32 jg arrivals for S=8,
+        # [NG, 2*NG)*32 for S=10, rank_done at 2*NG*32, rank_epoch at 2*NG*32+32
+        # (NG = R_local/32 = 20 -> 1345/4096 ints used).  Zeroed with the buffer before the
+        # init barrier; not part of the precapture snapshot restore (monotone across replays).
+        self.ctr = None
+        self.ctr_va = None
+        if os.environ.get("DSV41_PROJ_MMA_SHARD_FUSED", "0") == "1":
+            self.ctr = torch.zeros(4096, dtype=torch.int32, device=device)
+            self.ctr_va = int(self.ctr.data_ptr())
         self.buf.zero_()
         torch.cuda.synchronize(device)
         # Every rank's buffer must be zeroed (data + flags) before any rank can push
