@@ -41,6 +41,17 @@ def _hcp6_flags(flags: list, moe: bool = False) -> None:
         flags.append("-DHCP_FOLD_LD32=1")
 
 
+def _hc_ssq_pad_flag(flags: list) -> None:
+    """(ar742/ar739 HC_SSQ_PAD, default ON; env DSV41_HC_SSQ_PAD=0 disables; an explicit
+    -DHC_SSQ_PAD=... already in the flags wins): hc_post_combine's per-token sums of
+    squares get their own 128-B line in hc_ssq (tasks/hc_post_combine.cuh SSQ_STRIDE,
+    mirrored scratch size in static_megakernel.py). Bit-exact: same words and order.
+    """
+    if (os.environ.get("DSV41_HC_SSQ_PAD", "1") not in ("", "0")
+            and not any(f.split("=", 1)[0] == "-DHC_SSQ_PAD" for f in flags)):
+        flags.append("-DHC_SSQ_PAD=1")
+
+
 def _w2_box2_on() -> bool:
     """(SWIGLU_W2_PAIR_BOX2, default ON since ar.717 combo) mirrors static_megakernel._w2_pair_box2_enabled:
     an explicit -DSWIGLU_W2_PAIR_BOX2=<0|1> in DSV41_STATIC_FLAGS / DSV41_MOE_STATIC_FLAGS wins (MOE last),
@@ -863,6 +874,7 @@ class StaticAttn(MhcMixin):
             # GPU's sum before its wait for the sums (tasks/hc_post_combine.cuh HCP_EPI_EARLY; the same
             # multiply and add operations in the same order, only earlier)
             flags.append("-DHCP_EPI_EARLY=1")
+        _hc_ssq_pad_flag(flags)
         if self.draft_full_context:
             flags.append("-DDSV41_DRAFT_FULL_CONTEXT=1")
         # the index layers' scores by tcgen05 MMAs (tasks/indexer_score.cuh IS_TCGEN05, from mirage-opt: the same y bits, 1.4 to
@@ -1273,6 +1285,7 @@ class StaticAttnTail(MhcMixin):
         if os.environ.get("DSV41_STATIC_SERVING", "1") != "0":
             flags.insert(0, "-DSTATIC_RESET_IN_KERNEL")
             tpb_flag(flags, tp, pdl, "the attn_tail build")
+        _hc_ssq_pad_flag(flags)
         rk = dict(num_gpus=tp, rank=rank, exchange_pool=exchange_pool) if exchange_pool is not None else {}
         def _build_tail(ws, out, **kw):
             return attn_demo.build_attn_tail(ws, heads, out, **kw)
@@ -1320,6 +1333,7 @@ class StaticAttnPost(MhcMixin):
         if os.environ.get("DSV41_STATIC_SERVING", "1") != "0":
             flags.insert(0, "-DSTATIC_RESET_IN_KERNEL")
             tpb_flag(flags, tp, pdl, "the attn_post build")
+        _hc_ssq_pad_flag(flags)
         rk = dict(num_gpus=tp, rank=rank, exchange_pool=exchange_pool) if exchange_pool is not None else {}
         self.sk, self.bufs, self.info, self.shared = _build_shared(
             attn_demo.build_attn_post, [w], out, extra_flags=flags, device=dev.index, profile=TIMING, **rk)
@@ -1648,6 +1662,7 @@ class StaticMoE(MhcMixin):
         if (os.environ.get("DSV41_HCP_EA_IDLE", "1") not in ("", "0")
                 and not any(f.startswith("-DHCP_EA_IDLE=") for f in flags)):
             flags.append("-DHCP_EA_IDLE=1")
+        _hc_ssq_pad_flag(flags)
         # (C15 ar726 HCP6 micro; default OFF, env DSV41_HCP6_FOLD_LD32=1 enables, explicit -D wins)
         _hcp6_flags(flags, moe=True)
         if PROF_SHARE:

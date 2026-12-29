@@ -30,6 +30,15 @@
 #ifndef HCP_VPOLL
 #define HCP_VPOLL 1
 #endif
+// (HC_SSQ_PAD, default ON since ar739; env DSV41_HC_SSQ_PAD=0 or -DHC_SSQ_PAD=0 disables): pad each
+// token's Q sums of squares to its own 128-B line (32 floats) in the hc_ssq
+// scratch (the buffer size is mirrored in static_megakernel.py). The Q tasks
+// of one token still exchange their Q words in one 16-B vector; the tasks of
+// different tokens no longer store and spin-poll one shared line. Same words,
+// same sentinel checks, same part-order sum: bit-identical.
+#ifndef HC_SSQ_PAD
+#define HC_SSQ_PAD 1
+#endif
 
 #ifndef HCP_SLEEP_NS
 // (13.ar.172) DIAGNOSTIC ONLY, never a default: a pure delay at the end of every hc_post_combine task. The node owns
@@ -485,6 +494,12 @@ __device__ HC_TASK_INLINE void
   constexpr size_t S_RANK = (size_t)T * H * ELEM_BYTES;
   constexpr int COLS = H / Q, CB = HC * HC;
   constexpr int NV = COLS / 8;
+#if HC_SSQ_PAD
+  constexpr int SSQ_STRIDE = ((Q + 31) / 32) * 32; // one 128-B line per token
+#else
+  constexpr int SSQ_STRIDE = Q;
+#endif
+  static_assert(SSQ_STRIDE >= Q, "hc_post_combine: ssq row stride holds the Q parts");
   static_assert(COLS * Q == H && COLS % 8 == 0 && NV <= 256,
                 "hc_post_combine: whole 8-column vectors, one per thread");
 #if DSV41_HCP_ROLL_EA
@@ -1139,16 +1154,16 @@ __device__ HC_TASK_INLINE void
         uint32_t wa = 0xFFFFFFFFu, wb = 0xFFFFFFFFu; // round A's word of part lane; round B's of part lane - Q
         uint32_t up[Q];
         if (lane < Q) { // round A, at once: the other parts' words on their way while lane 0 stores its own
-          wa = cnt_ld(reinterpret_cast<uint32_t const *>(ssq + (size_t)t * Q + lane));
+          wa = cnt_ld(reinterpret_cast<uint32_t const *>(ssq + (size_t)t * SSQ_STRIDE + lane));
         }
         if (lane == 0)
 #endif
         {
 #if defined(HCP_SSQ) && HCP_SSQ == 2 // measurement: the store as an atomic exchange
-        atomicExch(reinterpret_cast<unsigned *>(ssq + (size_t)t * Q + q),
+        atomicExch(reinterpret_cast<unsigned *>(ssq + (size_t)t * SSQ_STRIDE + q),
                    __float_as_uint(tot));
 #else
-        ssq[(size_t)t * Q + q] = tot;
+        ssq[(size_t)t * SSQ_STRIDE + q] = tot;
 #endif
 #if defined(HCP_SSQ) && HCP_SSQ == 1 // measurement: a fence after the store
         __threadfence();
@@ -1159,7 +1174,7 @@ __device__ HC_TASK_INLINE void
         hcp_spin<HCP_SS_SPIN>();
         for (;;) {
           if (lane >= Q && lane < 2 * Q) { // round B
-            wb = cnt_ld(reinterpret_cast<uint32_t const *>(ssq + (size_t)t * Q + (lane - Q)));
+            wb = cnt_ld(reinterpret_cast<uint32_t const *>(ssq + (size_t)t * SSQ_STRIDE + (lane - Q)));
           }
           bool done = true;
 #pragma unroll
@@ -1173,7 +1188,7 @@ __device__ HC_TASK_INLINE void
             break;
           }
           if (lane < Q) { // round A again, now: its result is tested after round B's issue
-            wa = cnt_ld(reinterpret_cast<uint32_t const *>(ssq + (size_t)t * Q + lane));
+            wa = cnt_ld(reinterpret_cast<uint32_t const *>(ssq + (size_t)t * SSQ_STRIDE + lane));
           }
           hcp_spin<HCP_SS_SPIN>();
         }
@@ -1195,7 +1210,7 @@ __device__ HC_TASK_INLINE void
 #pragma unroll
           for (int p = 0; p < Q / 4; p++) {
             u4[p] = ld16_poll(reinterpret_cast<unsigned char const *>(
-                ssq + (size_t)t * Q + 4 * p));
+                ssq + (size_t)t * SSQ_STRIDE + 4 * p));
           }
 #pragma unroll
           for (int p = 0; p < Q / 4; p++) {
@@ -1225,7 +1240,7 @@ __device__ HC_TASK_INLINE void
         do {
 #pragma unroll
           for (int p = 0; p < Q; p++) {
-            ub[p] = cnt_ld(reinterpret_cast<uint32_t const *>(ssq + (size_t)t * Q + p));
+            ub[p] = cnt_ld(reinterpret_cast<uint32_t const *>(ssq + (size_t)t * SSQ_STRIDE + p));
           }
           okb = true;
 #pragma unroll
@@ -1240,7 +1255,7 @@ __device__ HC_TASK_INLINE void
 #else
         for (int p = 0; p < Q; p++) { // in part order: the same on every GPU
           uint32_t const *b =
-              reinterpret_cast<uint32_t const *>(ssq + (size_t)t * Q + p);
+              reinterpret_cast<uint32_t const *>(ssq + (size_t)t * SSQ_STRIDE + p);
           uint32_t u = cnt_ld(b);
           while (u == 0xFFFFFFFFu) {
             u = cnt_ld(b);

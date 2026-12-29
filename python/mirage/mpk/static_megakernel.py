@@ -2886,7 +2886,17 @@ class StaticMegakernel(PersistentKernel):
         slots = [self._tensor_slot(residual), self._tensor_slot(output)]
         if norm:
             self._dtypes("hc_post_combine_layer", x=(x, bfloat16), gamma=(gamma, bfloat16))
-            slots += [self._tensor_slot(gamma), self._tensor_slot(x), self._scratch("hc_ssq", T * parts * 4, reset=0xFF)]
+            # (ar742/ar739 HC_SSQ_PAD, default ON; env DSV41_HC_SSQ_PAD=0 or -DHC_SSQ_PAD=0 disables; an explicit
+            # -DHC_SSQ_PAD=... in the build flag envs wins): one 128-B line per token's Q sums of
+            # squares (tasks/hc_post_combine.cuh SSQ_STRIDE; bit-exact).
+            _ssq_pad = os.environ.get("DSV41_HC_SSQ_PAD", "1") not in ("", "0")
+            for _tok in (os.environ.get("DSV41_STATIC_FLAGS", "").split()
+                         + os.environ.get("DSV41_MOE_STATIC_FLAGS", "").split()):
+                if _tok.split("=", 1)[0] == "-DHC_SSQ_PAD":
+                    _ssq_pad = _tok == "-DHC_SSQ_PAD" or _tok.split("=", 1)[1] not in ("", "0")
+            _ssq_stride = (((parts + 31) // 32) * 32) if _ssq_pad else parts
+            slots += [self._tensor_slot(gamma), self._tensor_slot(x),
+                      self._scratch("hc_ssq", T * _ssq_stride * 4, reset=0xFF)]
             if xq is not None:
                 assert xq.num_dims == 1 and xq.dim(0) == zq_bytes(T, H), "hc_post_combine_layer: xq is act_quant's layout of x"
                 self._dtypes("hc_post_combine_layer", xq_out=(xq, uint8))
