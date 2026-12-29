@@ -102,7 +102,8 @@ class DraftStageGraph:
         return self.moes[-1].w['logits']
 
     def run(self,x,R,prepared=False,tail=None,head=None,after_tail=None,reset_queued=False,wait=True,
-            writers_overlap=None, tail_struct=False, pin_dt_copy=None, pre_tail_graph=None):
+            writers_overlap=None, tail_struct=False, pin_dt_copy=None, pre_tail_graph=None,
+            rows_copy=None):
         # DSV41_DRAFT_TAIL_STRUCT (default off): replay the DraftHead graph on a side stream concurrently
         # with the post-verify graph and capture the prefix-KV writer launch as the first node of a second
         # draft-tail graph (tail_graph_w), so the steady block has no raw writer launch and no writer
@@ -114,6 +115,8 @@ class DraftStageGraph:
         # wait so the head graph on its side stream overlaps the fixup.
         # pin_dt_copy=(pinned_tensor, dt_tensor) queues the 40 B draft-id D2H copy on a side stream behind
         # the tail graph event (DSV41_PIN_DT_OUT_OF_GRAPH) instead of capturing it inside the graph.
+        # rows_copy=(pinned_rows, rows_dev) queues the scorer's 4 B T_ACTIVE D2H copy on the same side stream
+        # behind the same tail event (DSV41_ADAPT_PIN_ROWS_SIDE), ordered by the same completion event.
         # wait=False (DSV41_SPEC_EAGER3_EARLY_DRAFT): queue the head/tail and after_tail but do not
         # synchronize here; wait_draft() later waits for the draft graph alone (the same event).
         # reset_queued (DSV41_SPEC_EAGER_GRAPHS=3): the caller already put this block's reset fill and its
@@ -124,6 +127,7 @@ class DraftStageGraph:
         # replayed first, so the order on the stream is the host path's: head, reset, stage launches. It is
         # NOT put in front of the stages inside their graph: measured, the draft logits are then all NaN
         # although every input the head writes is bit-equal to the host path's (DSV41_SPEC_EAGER_GRAPHS).
+        self._rows_side_copy = False
         _hobj = getattr(head, "__self__", None) if head is not None else None
         if _EARLY_DRAFT_TRIM:
             _dh_side = (_DH_SIDE_COPY_ENV and _DH_FUSED_ENV
@@ -309,7 +313,8 @@ class DraftStageGraph:
             else:
                 self.tail_graph.replay()
                 self._tail_reset_replayed=False
-            if pin_dt_copy is not None and getattr(self,"_pin_dt_out_stream",None) is None:
+            if ((pin_dt_copy is not None or rows_copy is not None)
+                    and getattr(self,"_pin_dt_out_stream",None) is None):
                 self._pin_dt_out_stream = torch.cuda.Stream(device=self.device)
                 self._pin_dt_out_done = torch.cuda.Event()
             if after_tail is None:
@@ -323,11 +328,16 @@ class DraftStageGraph:
                 if getattr(self,"_e3_ev",None) is None:
                     self._e3_ev=torch.cuda.Event()
                 self._e3_ev.record(torch.cuda.current_stream(self.device))
-                if pin_dt_copy is not None:
-                    _pin_t, _dt_t = pin_dt_copy
+                if pin_dt_copy is not None or rows_copy is not None:
                     self._pin_dt_out_stream.wait_event(self._e3_ev)
                     with torch.cuda.stream(self._pin_dt_out_stream):
-                        _pin_t.copy_(_dt_t, non_blocking=True)
+                        if pin_dt_copy is not None:
+                            _pin_t, _dt_t = pin_dt_copy
+                            _pin_t.copy_(_dt_t, non_blocking=True)
+                        if rows_copy is not None:
+                            _rows_p, _rows_d = rows_copy
+                            _rows_p.copy_(_rows_d, non_blocking=True)
+                            self._rows_side_copy = True
                     self._pin_dt_out_done.record(self._pin_dt_out_stream)
                 after_tail()
                 if wait:

@@ -801,6 +801,11 @@ _ADAPT = {
     # rows_dev tensor; a pinned int32 host copy is queued after the verify replay for the host cap.
     "scorer_rows": False, "pin_rows": None, "pin_rows_np": None,
 }
+# DSV41_ADAPT_PIN_ROWS_SIDE (default ON): in scorer_rows mode queue the pinned rows_dev D2H copy on the
+# draft-tail pin_dt side stream (ordered behind the tail graph event, same as the draft-id copy) instead of
+# the main stream after the verify replay.  The host read then follows the existing pin_dt event synchronize.
+# Explicit env "0" restores the main-stream copy (ar736 behaviour).
+_ADAPT_PIN_SIDE = os.environ.get("DSV41_ADAPT_PIN_ROWS_SIDE", "1") not in ("", "0")
 
 
 def _adapt_parse_rows():
@@ -6431,16 +6436,26 @@ if _GEN_N > 0:
                 raise RuntimeError("DSV41_POST_WRITERS_OVERLAP_HEAD: post chain lacks the writer overlap callback; "
                                    "the prefix-KV writers skipped by the post graph would never run")
             _pin_pair = None
+            _rows_copy = None
             if _PIN_DT_OUT_ON:
                 _pc_ts = globals().get("_DEV_CHAIN_OBJ")
                 if _pc_ts is not None and _pc_ts.pre.pin_dt is not None:
                     _pin_pair = (_pc_ts.pre.pin_dt, _pc_ts.pre.dt)
-            if _ADAPT.get("enabled", False) and int(globals().get("_s", 0)) + 1 < _SPEC_N:
+                    if (_ADAPT_PIN_SIDE and _ADAPT.get("scorer_rows", False)
+                            and _ADAPT.get("pin_rows") is not None and _ADAPT.get("rows_dev") is not None):
+                        # The scorer kernel inside this draft tail graph writes rows_dev (next block's
+                        # verify rows).  Queue its 4-B D2H copy behind the tail's pin_dt side-stream event
+                        # like the draft-id copy; the existing _pdev.synchronize() before the next host
+                        # read orders it, and removing it from the main stream unblocks the <= verify-end
+                        # wake event by one serialized memcpy (~8 us/block).
+                        _rows_copy = (_ADAPT["pin_rows"], _ADAPT["rows_dev"])
+            if (_ADAPT.get("enabled", False) and not _ADAPT.get("scorer_rows", False)
+                    and int(globals().get("_s", 0)) + 1 < _SPEC_N):
                 _adapt_prepare_rows_for_block(int(globals().get("_s", 0)) + 1)
             _dg.run(None, None, prepared=True, tail=_tail, head=_hk.launch,
                     after_tail=_eager3_target_reset, reset_queued=_eager3_draft_reset_queued(), wait=False,
                     writers_overlap=_wov, tail_struct=_DRAFT_TAIL_STRUCT["on"], pin_dt_copy=_pin_pair,
-                    pre_tail_graph=_pre_tail)
+                    pre_tail_graph=_pre_tail, rows_copy=_rows_copy)
             _EARLY_DRAFT["armed"] = True
             return True
 
@@ -6656,7 +6671,10 @@ if _GEN_N > 0:
                     # 24-byte argmax D2H copy, queued on the main stream after the side reset's completion
                     # event so the side chain starts at the verify kernels' end, not after this copy.
                     _EAGER_ARGMAX[2].copy_(_EAGER_ARGMAX[1], non_blocking=True)
-                if _ADAPT.get("scorer_rows", False):
+                if (_ADAPT.get("scorer_rows", False)
+                        and not (_ADAPT_PIN_SIDE
+                                 and getattr(_draft_graph[0] if _draft_graph else None,
+                                             "_rows_side_copy", False))):
                     # DSV41_ADAPT_SCORE + DSV41_ADAPT_RUNTIME_ROWS: async D2H copy of the device-written
                     # rows_dev (the scorer's T_ACTIVE, written in this block's draft tail graph before the
                     # verify replay on the same stream) into a pinned int32 host scalar.  Same stream
@@ -6664,6 +6682,9 @@ if _GEN_N > 0:
                     # synchronize below waits for it, so _eager3_post_verify reads the pinned value with
                     # no extra sync.  The verify graph's topk_route RT_ROWS reads rows_dev on device after
                     # the tail graph's scorer write (stream order, no host round trip).
+                    # With DSV41_ADAPT_PIN_ROWS_SIDE the copy already ran on the pin_dt side stream behind
+                    # the previous block's draft tail graph (DraftStageGraph.run rows_copy), so this
+                    # main-stream copy would only delay the argmax-copy wait event by ~8 us/block.
                     _ADAPT["pin_rows"].copy_(_ADAPT["rows_dev"], non_blocking=True)
                 if _DEV_DISPATCH["requested"] or _DEV_DISPATCH["on"]:
                     _DEV_DISPATCH["queued"] = False
@@ -7219,6 +7240,12 @@ if _GEN_N > 0:
         def _device_chain_prepare(_P):
             """Merged draft + pre-verify graph: inputs of the pre-verify work, set
             before the draft replay. Returns the work to capture after the draft."""
+            # Steady early-adapt mode: the tail callable is built once (cached closure wrapping the
+            # stable PreVerifyFused.launch) and has no per-block host work, so return it directly
+            # instead of re-running the graph/chain/lambda setup on every block.
+            _la0 = globals().get("__PV_EARLY_ADAPT_LAUNCH")
+            if _la0 is not None:
+                return _la0
             _pg = globals().get("_VERIFY_PREP_GRAPH")
             if _pg is None:
                 from verify_prep_graph import VerifyPrepGraph
@@ -7234,9 +7261,14 @@ if _GEN_N > 0:
                 _adapt_sc = getattr(_c, "adapt_scorer", None)
                 if _adapt_sc is not None:
                     if globals().get("__PV_EARLY_ADAPT", False):
-                        # scorer is enqueued inside PreVerifyFused._markov_pair after Markov step 3
-                        globals()["__PV_ADAPT_LAUNCH"] = lambda _base=_tail_base: _base()
-                        return globals()["__PV_ADAPT_LAUNCH"]
+                        # scorer is enqueued inside PreVerifyFused._markov_pair after Markov step 3;
+                        # the wrapped bound _f.launch is stable, so build the closure once per run.
+                        _la = globals().get("__PV_EARLY_ADAPT_LAUNCH")
+                        if _la is None:
+                            _la = lambda _base=_tail_base: _base()
+                            globals()["__PV_EARLY_ADAPT_LAUNCH"] = _la
+                            globals()["__PV_ADAPT_LAUNCH"] = _la
+                        return _la
                     # DSV41_ADAPT_SCORE: the fused scorer+decision kernel is appended to the tail work (captured in
                     # the draft tail graph after the draft stages and the pre-verify work; same stream order).
                     def _tail_adapt(_base=_tail_base, _sc=_adapt_sc):
@@ -8106,7 +8138,7 @@ if _GEN_N > 0:
                 if _decode_prof is not None:
                     _decode_prof.begin_block(_s)
                 _stall_begin(_s)
-                if _ADAPT.get("enabled", False):
+                if _ADAPT.get("enabled", False) and not _ADAPT.get("scorer_rows", False):
                     _adapt_prepare_rows_for_block(_s)
                 _P = _p0 + 1                                      # the block's first row position
                 if _DEV_CHAIN:
@@ -8254,15 +8286,19 @@ if _GEN_N > 0:
                     _branch_input_snapshot = {"positions": positions.detach().cpu()}
                     _branch_input_snapshot["compressor_state0"] = {str(_li): _sa.w["cmp_state"][0].detach().cpu() for _li,_sa in enumerate(attn) if "cmp_state" in _sa.w}
                 _out = _block_launch(None if _DEV_CHAIN else _bt, _P)
-                if _ADAPT.get("scorer_rows", False):
-                    # Pinned device-scorer decision is ready (the verify synchronize in _block_launch
-                    # waited the D2H copy); sets _ADAPT["t_cur"] for the cap and the post graph.
-                    _adapt_score_read_pin()
                 if _PIN_DT_OUT_ON and _DEV_CHAIN:
                     _dg_p = _draft_graph[0] if _draft_graph else None
                     _pdev = getattr(_dg_p, "_pin_dt_out_done", None) if _dg_p is not None else None
                     if _pdev is not None:
                         _pdev.synchronize()
+                if _ADAPT.get("scorer_rows", False):
+                    # Pinned device-scorer decision is ready (the verify synchronize in _block_launch
+                    # waited the D2H copy; with DSV41_ADAPT_PIN_ROWS_SIDE the pin_dt event synchronize
+                    # above also orders the rows_dev copy from the previous block's tail).  In the steady
+                    # EAGER3 path _eager3_post_verify reads it at entry (after that sync); elsewhere
+                    # (audit / eager3 off) read it here.
+                    if not (_EAGER3["on"] and not _EAGER3["audit"]):
+                        _adapt_score_read_pin()
                 # Snapshot this block before early-draft can overwrite the shared
                 # pinned IDs with the next block. Acceptance and trace own this list.
                 if _POST_SIDE_LATE and _DEV_CHAIN and _EAGER_GRAPHS_DRAFT:
