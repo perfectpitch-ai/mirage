@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -774,6 +775,164 @@ extern "C" int proj_launch_mma(const float *q, const uint8_t *wm, const float *s
 }
 
 // ---------------------------------------------------------------------------
+// DSV41_POST_CHAIN_FUSE (default off): fused post-projection RMS epilogue.
+// Replaces the torch square + mean kernels of `mx.square().mean(-1, keepdim=True)`
+// AND the Triton `_pc_epilogue_kernel` with ONE CUDA kernel that reproduces
+// both bit-exactly.
+//
+// (1) mean == ATen's CUDA reduce_kernel for the contiguous [n, 5120] fp32
+//     last-dim mean (MeanOps<float,float,float,float>, vt0 = input_vec_size =
+//     4, vectorize_input = true; the mangled symbol in libtorch_cuda.so is
+//     ...MeanOpsI...Lj...Li4ELi4E...).  For n = 1..6 the derived and observed
+//     launch config is: block_width W = 512 (n = 1), 256 (n = 2, 3), 128
+//     (n = 4, 5, 6); input_mult[0] = 1, step_input = W; no block_y_reduce and
+//     no global_reduce (split_across_warps is false for all n <= 6).  Per row:
+//       - thread tx in [0, W): value_list[0..3] accumulate the 4 lanes of the
+//         float4 at element 4*(tx + k*W), k ascending while tx + k*W < 1280
+//         (the square is rounded to fp32 before the add: no FMA contraction);
+//       - value = ((v0 + v1) + v2) + v3  (all __fadd_rn);
+//       - shared-memory tree: for off = W/2 .. 32: sh[tx] += sh[tx + off];
+//       - warp-0 __shfl_down_sync tree offsets 16, 8, 4, 2, 1 (__fadd_rn);
+//       - project: mean = __fmul_rn(lane0_sum, factor),
+//         factor = (float)n / (float)(n * 5120)  (= 0x394ccccd for n = 1..6).
+// (2) epilogue, bit-identical to the Triton kernel's math:
+//       inv = libdevice.rsqrt(mean + EPS) == __nv_rsqrtf == rsqrt.approx.f32
+//             (libdevice.10.bc is byte-identical between Triton and CUDA;
+//             normal inputs give the same bits for the ftz/non-ftz branch);
+//       y   = ((v * inv) * w).to(tl.bfloat16)
+//           == cvt.rn.bf16.f32(__fmul_rn(__fmul_rn(v, inv), w));
+//     stores XF[t], KV_XF[t] (all t < T), KV_POS[t] = pos_dev[0] + min(t,n-1)
+//     when kv_copy, and MX[t] for t < n; rows t >= n reuse row n-1 as the
+//     Triton (T, HID/512) grid did.
+// Grid: T blocks (block t = output row t).  blockDim = 512 threads: the mean
+// tree uses the first W(n) threads (whole warps, mirroring ATen's
+// block_width), the epilogue all 512 (2-3 float4 per thread).
+// No synchronization change: launched on the same stream where the torch
+// square + mean + Triton epilogue ran; no PDL attributes involved.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float post_rms_rsqrt_approx(float x) {
+  float r;
+  asm("rsqrt.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
+template <int W>
+__global__ void __launch_bounds__(512) post_rms_epilogue_kernel(
+    const float *__restrict__ prod, const float *__restrict__ mn_w,
+    const int *__restrict__ pos_dev, __nv_bfloat16 *__restrict__ mx,
+    __nv_bfloat16 *__restrict__ xf, __nv_bfloat16 *__restrict__ kv_xf,
+    int *__restrict__ kv_pos, int const n, int const T, float const eps,
+    int const kv_copy) {
+  constexpr int HID = 5120;
+  constexpr int NV4 = HID / 4;  // 1280 float4 chunks
+  constexpr int BLOCK = 512;
+  int const tx = (int)threadIdx.x;
+  int const t = (int)blockIdx.x;
+  int const rs = t < n ? t : n - 1;
+  __shared__ float sh[BLOCK];
+  float val = 0.f;
+  if (tx < W) {
+    float const *const src = prod + (size_t)rs * HID;
+    float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+#pragma unroll
+    for (int it = 0; it < (NV4 + W - 1) / W; ++it) {
+      int const idx = tx + it * W;
+      if (idx < NV4) {
+        float4 const x = *reinterpret_cast<float4 const *>(src + 4 * idx);
+        v0 = __fadd_rn(v0, __fmul_rn(x.x, x.x));
+        v1 = __fadd_rn(v1, __fmul_rn(x.y, x.y));
+        v2 = __fadd_rn(v2, __fmul_rn(x.z, x.z));
+        v3 = __fadd_rn(v3, __fmul_rn(x.w, x.w));
+      }
+    }
+    val = __fadd_rn(__fadd_rn(__fadd_rn(v0, v1), v2), v3);
+    sh[tx] = val;
+  }
+#pragma unroll
+  for (int off = W / 2; off >= 32; off >>= 1) {
+    __syncthreads();
+    if (tx < off) {
+      float const other = sh[tx + off];
+      val = __fadd_rn(val, other);
+      sh[tx] = val;
+    }
+  }
+  __syncthreads();
+  if (tx < 32) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float const other = __shfl_down_sync(0xffffffffu, val, off);
+      val = __fadd_rn(val, other);
+    }
+  }
+  if (tx == 0) {
+    float const factor = __fdiv_rn((float)n, (float)((long long)n * HID));
+    float const mean = __fmul_rn(val, factor);
+    sh[0] = post_rms_rsqrt_approx(__fadd_rn(mean, eps));
+  }
+  __syncthreads();
+  float const inv = sh[0];
+  float const *const prow = prod + (size_t)rs * HID;
+  __nv_bfloat16 *const xf_row = xf + (size_t)t * HID;
+  __nv_bfloat16 *const kv_row = kv_xf + (size_t)t * HID;
+  __nv_bfloat16 *const mx_row = mx + (size_t)t * HID;
+  bool const do_mx = t < n;
+#pragma unroll
+  for (int it = 0; it < (NV4 + BLOCK - 1) / BLOCK; ++it) {
+    int const idx = tx + it * BLOCK;
+    if (idx < NV4) {
+      float4 const v = *reinterpret_cast<float4 const *>(prow + 4 * idx);
+      float4 const w = *reinterpret_cast<float4 const *>(mn_w + 4 * idx);
+      __nv_bfloat16 const y0 =
+          __float2bfloat16_rn(__fmul_rn(__fmul_rn(v.x, inv), w.x));
+      __nv_bfloat16 const y1 =
+          __float2bfloat16_rn(__fmul_rn(__fmul_rn(v.y, inv), w.y));
+      __nv_bfloat16 const y2 =
+          __float2bfloat16_rn(__fmul_rn(__fmul_rn(v.z, inv), w.z));
+      __nv_bfloat16 const y3 =
+          __float2bfloat16_rn(__fmul_rn(__fmul_rn(v.w, inv), w.w));
+      uint2 const pack = make_uint2(
+          (uint32_t)__bfloat16_as_ushort(y0) |
+              ((uint32_t)__bfloat16_as_ushort(y1) << 16),
+          (uint32_t)__bfloat16_as_ushort(y2) |
+              ((uint32_t)__bfloat16_as_ushort(y3) << 16));
+      *reinterpret_cast<uint2 *>(xf_row + 4 * idx) = pack;
+      if (kv_copy) *reinterpret_cast<uint2 *>(kv_row + 4 * idx) = pack;
+      if (do_mx) *reinterpret_cast<uint2 *>(mx_row + 4 * idx) = pack;
+    }
+  }
+  if (tx == 0 && kv_copy) {
+    kv_pos[t] = pos_dev[0] + rs;
+  }
+}
+
+extern "C" int post_rms_epilogue_launch(
+    const float *prod, const float *mn_w, const int *pos_dev, void *mx,
+    void *xf, void *kv_xf, int *kv_pos, int n, int T, int HID, float eps,
+    int kv_copy, void *stream) {
+  if (HID != 5120 || T < 1 || T > 1024 || n < 1 || n > 6) return -2;
+  if ((uintptr_t)prod % 16u || (uintptr_t)mn_w % 16u) return -3;
+  if ((uintptr_t)mx % 8u || (uintptr_t)xf % 8u || (uintptr_t)kv_xf % 8u) return -3;
+  if ((uintptr_t)kv_pos % 4u || (uintptr_t)pos_dev % 4u) return -3;
+  cudaStream_t const st = (cudaStream_t)stream;
+  dim3 const grid((unsigned int)T);
+  __nv_bfloat16 *const mo = reinterpret_cast<__nv_bfloat16 *>(mx);
+  __nv_bfloat16 *const xo = reinterpret_cast<__nv_bfloat16 *>(xf);
+  __nv_bfloat16 *const ko = reinterpret_cast<__nv_bfloat16 *>(kv_xf);
+  if (n == 1) {
+    post_rms_epilogue_kernel<512><<<grid, 512, 0, st>>>(
+        prod, mn_w, pos_dev, mo, xo, ko, kv_pos, n, T, eps, kv_copy);
+  } else if (n <= 3) {
+    post_rms_epilogue_kernel<256><<<grid, 512, 0, st>>>(
+        prod, mn_w, pos_dev, mo, xo, ko, kv_pos, n, T, eps, kv_copy);
+  } else {
+    post_rms_epilogue_kernel<128><<<grid, 512, 0, st>>>(
+        prod, mn_w, pos_dev, mo, xo, ko, kv_pos, n, T, eps, kv_copy);
+  }
+  return (int)cudaGetLastError();
+}
+
+// ---------------------------------------------------------------------------
 // DSV41_PROJ_MMA_SHARD (default off): TP8 column shard of the post-verify MMA
 // projection.  Each rank runs proj_mma_kernel<M> with R = R_local = 640 on its
 // own packed weight slice ([j16_local][k32][lane][16 B]: byte-identical to the
@@ -1220,6 +1379,210 @@ extern "C" int proj_combine_push_mc_launch(const float *partial,
   if (mc == nullptr) return -3;
   cudaStream_t const st = (cudaStream_t)stream;
   proj_combine_push_mc_kernel<<<1, (unsigned int)threads, 0, st>>>(
+      partial, mc, out_local, epoch_ctr, M, S, R_local, R_global, col_off,
+      my_rank, world, rows, sync_mode, fence_sys);
+  return (int)cudaGetLastError();
+}
+
+
+// ---------------------------------------------------------------------------
+// DSV41_PROJ_PUSH_FLAG_PAR (default off): parallel flag loads for the sharded
+// push kernels.  Both accepted push kernels poll their local flags with
+// `for (r = 0; r < world; r++) while (ld.acquire...flag[r] != epoch) {}` --
+// one acquire load per destination, each followed by its own branch, so the
+// world = 8 acquire round trips serialize on the single CTA that gates the
+// kernel's completion on every rank (the latest rank's push is ~10-13 us for
+// 15 KB/rank, mostly fences + these loads).  These variants keep the whole
+// kernel body, the combine chain, the stores, the epoch/atomic scheme and the
+// final fence identical, and change ONLY the spin to issue all `world`
+// acquire loads back-to-back into registers before checking them: one
+// memory round trip instead of `world`.  Every load keeps its original
+// acquire scope (.sys for the unicast dest kernel; .gpu/.sys by fence_sys for
+// the multicast kernel), so the release/acquire pairing is unchanged.
+__global__ void proj_combine_push_dest_par_kernel(const float *__restrict__ partial,
+                                                  const long long *__restrict__ peer_ptrs,
+                                                  float *__restrict__ out_local,
+                                                  int *__restrict__ epoch_ctr,
+                                                  int M, int S, int R_local, int R_global,
+                                                  int col_off, int my_rank, int world,
+                                                  int rows, int sync_mode) {
+  int const dest = (int)blockIdx.x;
+  uint8_t *const dest_bytes = (dest == my_rank)
+      ? reinterpret_cast<uint8_t *>(out_local)
+      : reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(peer_ptrs[dest]));
+  float *const dest_f = reinterpret_cast<float *>(dest_bytes);
+  int const R4 = R_local >> 2;
+  int const total4 = M * R4;
+  bool wrote = false;
+  for (int idx = (int)threadIdx.x; idx < total4; idx += (int)blockDim.x) {
+    int const i = idx / R4;
+    int const j = (idx - i * R4) << 2;
+    float4 acc = *reinterpret_cast<float4 const *>(partial + (size_t)i * R_local + j);
+    for (int s = 1; s < S; s++) {
+      float4 const p = *reinterpret_cast<float4 const *>(
+          partial + ((size_t)s * M + i) * R_local + j);
+      acc.x = __fadd_rn(acc.x, p.x);
+      acc.y = __fadd_rn(acc.y, p.y);
+      acc.z = __fadd_rn(acc.z, p.z);
+      acc.w = __fadd_rn(acc.w, p.w);
+    }
+    size_t const dst_off = (size_t)i * R_global + col_off + j;
+    *reinterpret_cast<float4 *>(dest_f + dst_off) = acc;
+    wrote = true;
+  }
+  if (wrote) __threadfence_system();
+  __syncthreads();
+  if (sync_mode != 0 && threadIdx.x == 0) {
+    uint32_t const slot = atomicAdd(reinterpret_cast<unsigned int *>(epoch_ctr), 1u);
+    uint32_t const epoch = slot / (uint32_t)world + 1u;
+    uint8_t *const flags_bytes = dest_bytes + (size_t)rows * R_global * 4u;
+    proj_shard_st_release_u32(
+        reinterpret_cast<uint32_t *>(flags_bytes) + my_rank, epoch);
+    if (dest == my_rank) {
+      uint32_t *const local_flags = reinterpret_cast<uint32_t *>(flags_bytes);
+      uint32_t v[8];
+      for (;;) {
+        bool all = true;
+#pragma unroll
+        for (int r = 0; r < 8; r++) {
+          if (r < world) {
+            uint32_t x;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                         : "=r"(x) : "l"(local_flags + r));
+            v[r] = x;
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < 8; r++) {
+          if (r < world && v[r] != epoch) all = false;
+        }
+        if (all) break;
+      }
+      asm volatile("fence.acq_rel.sys;" ::: "memory");
+    }
+  }
+}
+
+extern "C" int proj_combine_push_dest_par_launch(const float *partial,
+                                                 const long long *peer_ptrs,
+                                                 float *out_local, int *epoch_ctr,
+                                                 int M, int S, int R_local, int R_global,
+                                                 int col_off, int my_rank, int world,
+                                                 int rows, int sync_mode, int threads,
+                                                 void *stream) {
+  if (M < 1 || M > 6 || S < 1 || R_local <= 0 || (R_local & 3) != 0) return -2;
+  if (world < 1 || world > 8 || my_rank < 0 || my_rank >= world) return -2;
+  if (col_off != my_rank * R_local || R_global != world * R_local) return -2;
+  if (rows < M || rows <= 0) return -2;
+  if (sync_mode != 0 && sync_mode != 1) return -2;
+  if (threads < 32 || threads > 1024 || (threads & 31) != 0) return -2;
+  cudaStream_t const st = (cudaStream_t)stream;
+  proj_combine_push_dest_par_kernel<<<dim3((unsigned int)world), (unsigned int)threads, 0, st>>>(
+      partial, peer_ptrs, out_local, epoch_ctr, M, S, R_local, R_global, col_off,
+      my_rank, world, rows, sync_mode);
+  return (int)cudaGetLastError();
+}
+
+template <bool SYS>
+__device__ __forceinline__ void proj_shard_mc_spin_flags(uint32_t const *local_flags,
+                                                         int world, uint32_t epoch) {
+  uint32_t v[8];
+  for (;;) {
+    bool all = true;
+#pragma unroll
+    for (int r = 0; r < 8; r++) {
+      if (r < world) {
+        uint32_t x;
+        if (SYS) {
+          asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
+                       : "=r"(x) : "l"(local_flags + (size_t)r * 4u));
+        } else {
+          asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                       : "=r"(x) : "l"(local_flags + (size_t)r * 4u));
+        }
+        v[r] = x;
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; r++) {
+      if (r < world && v[r] != epoch) all = false;
+    }
+    if (all) break;
+  }
+}
+
+__global__ void proj_combine_push_mc_par_kernel(const float *__restrict__ partial,
+                                                const uint8_t *__restrict__ mc,
+                                                float *__restrict__ out_local,
+                                                int *__restrict__ epoch_ctr,
+                                                int M, int S, int R_local, int R_global,
+                                                int col_off, int my_rank, int world,
+                                                int rows, int sync_mode, int fence_sys) {
+  int const R4 = R_local >> 2;
+  int const total4 = M * R4;
+  bool wrote = false;
+  for (int idx = (int)threadIdx.x; idx < total4; idx += (int)blockDim.x) {
+    int const i = idx / R4;
+    int const j = (idx - i * R4) << 2;
+    float4 acc = *reinterpret_cast<float4 const *>(partial + (size_t)i * R_local + j);
+    for (int s = 1; s < S; s++) {
+      float4 const p = *reinterpret_cast<float4 const *>(
+          partial + ((size_t)s * M + i) * R_local + j);
+      acc.x = __fadd_rn(acc.x, p.x);
+      acc.y = __fadd_rn(acc.y, p.y);
+      acc.z = __fadd_rn(acc.z, p.z);
+      acc.w = __fadd_rn(acc.w, p.w);
+    }
+    size_t const byte_off = ((size_t)i * R_global + col_off + j) * 4u;
+    proj_shard_mc_st_f4(mc, byte_off, acc);
+    wrote = true;
+  }
+  if (fence_sys) {
+    if (wrote) __threadfence_system();
+  } else {
+    if (wrote) proj_shard_fence_acq_rel_gpu();
+  }
+  __syncthreads();
+  if (sync_mode != 0 && threadIdx.x == 0) {
+    int const epoch = *epoch_ctr + 1;
+    *epoch_ctr = epoch;
+    size_t const flags_off = (size_t)rows * R_global * 4u;
+    float const fe = __uint_as_float((uint32_t)epoch);
+    uint8_t const *const mc_flag = mc + flags_off + (size_t)my_rank * 16u;
+    uint32_t const *const local_flags = reinterpret_cast<uint32_t const *>(
+        reinterpret_cast<uint8_t const *>(out_local) + flags_off);
+    if (fence_sys) {
+      __threadfence_system();
+      asm volatile("multimem.st.weak.global.v4.f32 [%0], {%1, %2, %3, %4};"
+                   :: "l"(mc_flag), "f"(fe), "f"(fe), "f"(fe), "f"(fe) : "memory");
+      proj_shard_mc_spin_flags<true>(local_flags, world, (uint32_t)epoch);
+      asm volatile("fence.acq_rel.sys;" ::: "memory");
+    } else {
+      proj_shard_fence_acq_rel_gpu();
+      asm volatile("multimem.st.weak.global.v4.f32 [%0], {%1, %2, %3, %4};"
+                   :: "l"(mc_flag), "f"(fe), "f"(fe), "f"(fe), "f"(fe) : "memory");
+      proj_shard_mc_spin_flags<false>(local_flags, world, (uint32_t)epoch);
+      proj_shard_fence_acq_rel_gpu();
+    }
+  }
+}
+
+extern "C" int proj_combine_push_mc_par_launch(const float *partial,
+                                               const uint8_t *mc,
+                                               float *out_local, int *epoch_ctr,
+                                               int M, int S, int R_local, int R_global,
+                                               int col_off, int my_rank, int world,
+                                               int rows, int sync_mode, int threads,
+                                               int fence_sys, void *stream) {
+  if (M < 1 || M > 6 || S < 1 || R_local <= 0 || (R_local & 3) != 0) return -2;
+  if (world < 1 || world > 8 || my_rank < 0 || my_rank >= world) return -2;
+  if (col_off != my_rank * R_local || R_global != world * R_local) return -2;
+  if (rows < M || rows <= 0) return -2;
+  if (sync_mode != 0 && sync_mode != 1) return -2;
+  if (threads < 32 || threads > 1024 || (threads & 31) != 0) return -2;
+  if (mc == nullptr) return -3;
+  cudaStream_t const st = (cudaStream_t)stream;
+  proj_combine_push_mc_par_kernel<<<1, (unsigned int)threads, 0, st>>>(
       partial, mc, out_local, epoch_ctr, M, S, R_local, R_global, col_off,
       my_rank, world, rows, sync_mode, fence_sys);
   return (int)cudaGetLastError();

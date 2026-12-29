@@ -11,6 +11,25 @@ from mirage.mpk import compiler, plan_gen
 from mirage.mpk.static_megakernel import StaticMegakernel
 
 
+def _writer_extra_flags(flags):
+    """DSV41_DRAFT_KV_WRITER_EXTRA_FLAGS (default 0): the writer module is built
+    outside dsv41_static_layer's flag helper and keeps only -DSTATIC_* from the
+    stage flags, so the bit-exact codegen switches the attention/GEMM builds get
+    through DSV41_STATIC_FLAGS (EXTRA) are dropped here: FP8_ISSUER_FREE (round
+    21: a parity warp waits only for its own ring stages), DSV41_EPI_T_UNROLL
+    (round 151), DSV41_FP8_POLL_RELAXED, DSV41_FP8_LOADER_ROLL.  "1" adds the
+    default set, a "-D..." string adds literal flags, 0 leaves the build as is."""
+    v = os.environ.get("DSV41_DRAFT_KV_WRITER_EXTRA_FLAGS", "0").strip()
+    if not v or v == "0":
+        return
+    want = (["-DFP8_ISSUER_FREE=1", "-DDSV41_EPI_T_UNROLL=1",
+             "-DDSV41_FP8_POLL_RELAXED=1", "-DDSV41_FP8_LOADER_ROLL=1"]
+            if v == "1" else v.split())
+    for f in want:
+        if f not in flags:
+            flags.append(f)
+
+
 class DraftKvWriter:
     def __init__(self, stage, out, device):
         self.w = {k:stage.w[k] for k in ('x','wkv_weight','wkv_scales','kv_norm_weight','positions','freqs_cis','window_cache','window_loc')}
@@ -93,6 +112,7 @@ class DraftKvWriter:
         if os.environ.get("DSV41_DRAFT_KV_PLANE", "0") == "1":
             flags.append("-DKV_PLANE_DRAFT=1")
         flags += [f for f in stage.flags if f.startswith('-DSTATIC_') and not f.startswith('-DSTATIC_EXCHANGE_') and not f.startswith('-DSTATIC_RESET_IN_KERNEL')]
+        _writer_extra_flags(flags)
         self.sk = mpk.compile_static(paths,gpu_tensors=[self.w],out_dir=str(Path(out)/'build'),extra_flags=flags,device=device.index)
         self.bufs = [{}]
         self.info = dict(info,mpk=mpk,plan=plan)
@@ -246,6 +266,7 @@ class FusedDraftKvWriter:
         _sflags = list(getattr(self.stages[0], "flags", []))
         flags += [f for f in _sflags if f.startswith("-DSTATIC_") and not f.startswith("-DSTATIC_EXCHANGE_")
                   and not f.startswith("-DSTATIC_RESET_IN_KERNEL")]
+        _writer_extra_flags(flags)
         self.sk = mpk.compile_static(paths, gpu_tensors=[self.w], out_dir=str(Path(out) / "build"),
                                      extra_flags=flags, device=device.index)
         self.bufs = [{}]

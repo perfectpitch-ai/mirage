@@ -98,6 +98,36 @@ class PostCommitFused:
             N=n, T=self.T, HID=self.HID, BLOCK=self.BLOCK,
             EPS=self.eps, KV_COPY=self.kv_copy, num_warps=self.NUM_WARPS)
 
+    def fused_eligible(self, prod, n):
+        """DSV41_POST_CHAIN_FUSE: True when the fused CUDA post-RMS epilogue
+        (proj_fp8.cu post_rms_epilogue_launch) accepts this input (fp32
+        contiguous [n,5120], aligned as its float4/uint2 accesses require)."""
+        if not self.kv_copy or self.HID != 5120 or not (1 <= int(n) <= 6):
+            return False
+        if not (isinstance(prod, torch.Tensor) and prod.dtype == torch.float32
+                and prod.is_contiguous() and tuple(prod.shape) == (n, self.HID)):
+            return False
+        ptrs = (prod.data_ptr(), self.mn_w.data_ptr(), self.pos_dev.data_ptr(),
+                self.mx.data_ptr(), self.xf.data_ptr(), self.kv_xf.data_ptr(),
+                self.kv_pos.data_ptr())
+        if ptrs[0] % 16 or ptrs[1] % 16 or any(p % 8 for p in ptrs[3:6]) \
+                or ptrs[6] % 4 or ptrs[2] % 4:
+            return False
+        import proj_fp8 as _pf
+        return getattr(_pf.load(), "post_rms_epilogue_launch", None) is not None
+
+    def launch_fused(self, prod, n, stream):
+        """DSV41_POST_CHAIN_FUSE: one CUDA kernel replacing
+        `mx.square().mean(-1, keepdim=True)` and this plan's epilogue
+        bit-exactly (ATen mean tree + rsqrt.approx.f32 + cvt.rn.bf16)."""
+        import proj_fp8 as _pf
+        rc = _pf.load().post_rms_epilogue_launch(
+            prod.data_ptr(), self.mn_w.data_ptr(), self.pos_dev.data_ptr(),
+            self.mx.data_ptr(), self.xf.data_ptr(), self.kv_xf.data_ptr(),
+            self.kv_pos.data_ptr(), int(n), int(self.T), int(self.HID),
+            float(self.eps), 1, int(stream))
+        return rc == 0
+
 
 class PreVerify:
     def __init__(self, spec_eg, eg_emb, n_layers, mw1, mw2, logits, n_rows, prep, pos_dev,
@@ -356,6 +386,12 @@ class PostVerify:
                                            self.kv.xf, self.kv.pos, self.pos_dev, self.mn_w,
                                            self.eps, self.mx.shape[0], self.mx.shape[1],
                                            kv_copy=not self.side_on)
+        # DSV41_POST_CHAIN_FUSE (default off): the fused CUDA post-RMS epilogue
+        # replaces torch square+mean and the Triton _pc_epilogue_kernel with one
+        # kernel, bit-exactly (same stream / no synchronization change; works with
+        # the writer in the post graph or in the draft tail graph).
+        self._chain_fuse = (os.environ.get("DSV41_POST_CHAIN_FUSE", "0") == "1"
+                            and self.pc_plan is not None)
         # DSV41_FUSED_TABLES_COMMIT=1: one launch for the draft pos/window tables and the target commit
         # (target_commit_gpu.FusedTablesCommit: the same values, K = n - 1 read from n_vals[n]).
         self.fc_plan = None
@@ -443,6 +479,12 @@ class PostVerify:
         else:
             mx = self.qd6[:n] @ self.w_proj.t()
         if self.pc_plan is not None:
+            if self._chain_fuse and self.pc_plan.fused_eligible(mx, n):
+                cur = torch.cuda.current_stream(dev)
+                if side_wait is not None:
+                    side_wait()
+                if self.pc_plan.launch_fused(mx, n, cur.cuda_stream):
+                    return
             mean = mx.square().mean(-1, keepdim=True)
             if side_wait is not None:
                 side_wait()

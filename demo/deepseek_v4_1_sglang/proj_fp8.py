@@ -101,6 +101,16 @@ def load():
         lib.proj_launch_mma_split.restype = ctypes.c_int
         lib.proj_launch_mma_split.argtypes = ([ctypes.c_void_p] * 4 + [ctypes.c_int] * 4
                                               + [ctypes.c_void_p])
+    if hasattr(lib, "proj_combine_push_dest_par_launch"):
+        lib.proj_combine_push_dest_par_launch.restype = ctypes.c_int
+        lib.proj_combine_push_dest_par_launch.argtypes = ([ctypes.c_void_p] * 4
+                                                          + [ctypes.c_int] * 10
+                                                          + [ctypes.c_void_p])
+    if hasattr(lib, "proj_combine_push_mc_par_launch"):
+        lib.proj_combine_push_mc_par_launch.restype = ctypes.c_int
+        lib.proj_combine_push_mc_par_launch.argtypes = ([ctypes.c_void_p] * 4
+                                                        + [ctypes.c_int] * 11
+                                                        + [ctypes.c_void_p])
     if hasattr(lib, "proj_combine_push_launch"):
         lib.proj_combine_push_launch.restype = ctypes.c_int
         lib.proj_combine_push_launch.argtypes = ([ctypes.c_void_p] * 4 + [ctypes.c_int] * 10
@@ -124,6 +134,11 @@ def load():
         lib.proj_prepare.restype = ctypes.c_int
         lib.proj_prepare.argtypes = []
         lib.proj_prepare()
+    if hasattr(lib, "post_rms_epilogue_launch"):
+        lib.post_rms_epilogue_launch.restype = ctypes.c_int
+        lib.post_rms_epilogue_launch.argtypes = ([ctypes.c_void_p] * 7
+                                                 + [ctypes.c_int] * 3 + [ctypes.c_float]
+                                                 + [ctypes.c_int] + [ctypes.c_void_p])
     lib._path = path
     _lib = lib
     return lib
@@ -283,6 +298,11 @@ class ProjFp8:
         _push_fn = {"multi": getattr(self.lib, "proj_combine_push_dest_launch", None),
                     "single": getattr(self.lib, "proj_combine_push_launch", None),
                     "multicast": getattr(self.lib, "proj_combine_push_mc_launch", None)}[push_style]
+        if os.environ.get("DSV41_PROJ_PUSH_FLAG_PAR", "0") == "1":
+            _par = {"multi": "proj_combine_push_dest_par_launch",
+                    "multicast": "proj_combine_push_mc_par_launch"}.get(push_style)
+            if _par is not None and hasattr(self.lib, _par):
+                _push_fn = getattr(self.lib, _par)
         if _push_fn is None:
             raise RuntimeError("proj_fp8 shard: %s push kernel missing from %s"
                                % (push_style, getattr(self.lib, "_path", "?")))
