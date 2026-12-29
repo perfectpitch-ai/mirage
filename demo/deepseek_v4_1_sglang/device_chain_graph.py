@@ -198,8 +198,29 @@ class PreVerify:
 
 class PostVerify:
     def __init__(self, commit, drafts, writers, kv_buffers, w_proj, mn_w, eps, rows, width, qd6=None, sources=None,
-                 pinned=False, proj=None, postn=None, pos_src=None):
-        dev = w_proj.device
+                 pinned=False, proj=None, postn=None, pos_src=None, proj_shard=None):
+        # DSV41_PROJ_MMA_SHARD (proj.shard True, proj_shard=ProjShard): w_proj may be None
+        # (no rank holds the full fp32 weight); the full [rows, 5120] fp32 output lives in
+        # the TP-group symmetric proj_shard.local buffer and every rank still sees the
+        # same widths/allocations as the full path.
+        self._proj_sharded = bool(proj is not None and getattr(proj, "shard", False))
+        if self._proj_sharded:
+            if proj_shard is None:
+                raise ValueError("PostVerify: sharded proj needs proj_shard")
+            if (proj_shard.rows != rows or proj_shard.R_local != proj.R
+                    or proj_shard.R_global != proj.R_global):
+                raise ValueError("PostVerify: proj_shard shape (%d, %d, %d) != (%d, %d, %d)"
+                                 % (proj_shard.rows, proj_shard.R_local, proj_shard.R_global,
+                                    rows, proj.R, proj.R_global))
+            _R_DIM = int(proj_shard.R_global)
+            dev = proj_shard.device
+            self._proj_sync_mode = (0 if os.environ.get("DSV41_PROJ_MMA_SHARD_SYNC", "flag") == "barrier"
+                                    else 1)
+        else:
+            _R_DIM = int(w_proj.shape[0])
+            dev = w_proj.device
+            self._proj_sync_mode = 1
+        self.proj_shard = proj_shard
         self.commit, self.drafts, self.writers, self.kv = commit, drafts, writers, kv_buffers
         self.w_proj, self.mn_w, self.eps, self.width = w_proj, mn_w, eps, width
         # DSV41_STATIC_PROJ_FP8 (e2e_decode.py; default on since 13.ar.635): proj is a proj_fp8.ProjFp8 whose n >= 2 product is
@@ -209,15 +230,17 @@ class PostVerify:
         self.proj_n1 = os.environ.get("DSV41_PROJ_FP8_N1", "0") == "1"
         self.proj_part = self.proj_out = None
         if proj is not None:
-            self.proj_part = torch.empty((max((proj.splits(n) for n in range(2, rows + 1)), default=0) * rows, w_proj.shape[0]),
+            self.proj_part = torch.empty((max((proj.splits(n) for n in range(2, rows + 1)), default=0) * rows,
+                                          (proj.R if self._proj_sharded else w_proj.shape[0])),
                                          dtype=torch.float32, device=dev)
-            self.proj_out = torch.empty((rows, w_proj.shape[0]), dtype=torch.float32, device=dev)
-        self.qd6 = qd6 if qd6 is not None else torch.empty(rows, 3 * w_proj.shape[0], dtype=torch.float32, device=dev)
+            self.proj_out = (proj_shard.local if self._proj_sharded
+                             else torch.empty((rows, w_proj.shape[0]), dtype=torch.float32, device=dev))
+        self.qd6 = qd6 if qd6 is not None else torch.empty(rows, 3 * _R_DIM, dtype=torch.float32, device=dev)
         self.sources = sources            # layer outputs 36..38, for the in-graph main_hidden
         # True: the verify graph's tail already filled qd6 (it is stale after a
         # same-state serial replay, so audits recompute it here instead).
         self.precomputed = qd6 is not None
-        self.mx = torch.empty(rows, w_proj.shape[0], dtype=torch.bfloat16, device=dev)
+        self.mx = torch.empty(rows, _R_DIM, dtype=torch.bfloat16, device=dev)
         self.xf = torch.empty_like(self.mx)
         self.pos = torch.zeros(rows, dtype=torch.int32, device=dev)
         # DSV41_POSTN_DEV (postn not None): the device state kernel writes [P, k] into the two int32
@@ -246,7 +269,7 @@ class PostVerify:
         # and no memcpy-node launch/join latency inside the graph.
         self._pin_precopy = (os.environ.get("DSV41_POST_PIN_PRECOPY", "0") == "1"
                              and self.pin is not None and not self.keep_graph)
-        self.hist = torch.empty(256, w_proj.shape[0], dtype=torch.bfloat16, device=dev)
+        self.hist = torch.empty(256, _R_DIM, dtype=torch.bfloat16, device=dev)
         self.hcnt = torch.zeros(1, dtype=torch.int64, device=dev)
         self.graphs = {}
         # DSV41_POSTVERIFY_SIDE_STREAM (default off): the draft tables and the target commit do not read
@@ -351,7 +374,22 @@ class PostVerify:
     def _project_rows(self, n, side_wait=None):
         """Accepted-row main_x: the cuBLAS large-K GEMM plus RMS in the eager path order."""
         dev = self.pos.device
-        if self.proj is not None and (n >= 2 or getattr(self, "proj_n1", False)):
+        if self._proj_sharded:
+            # DSV41_PROJ_MMA_SHARD: local [n, 640] MMA slice (same per-column arithmetic
+            # and split order as the full-R launch) + push-combine into the symmetric
+            # [rows, 5120] proj_out, ordered by the in-kernel release/acquire flag epoch
+            # (sync_mode 1) or the symmetric hdl.barrier (sync_mode 0).  Every rank's
+            # proj_out[:n] then holds all 5120 columns, bit-identical to baseline.
+            self.proj.run_shard_push(self.qd6, n, self.proj_part, self.proj_out,
+                                     self.proj_shard.peer_ptrs, self.proj_shard.epoch_ctr,
+                                     int(self.proj_shard.rank), int(self.proj_shard.world),
+                                     int(self.proj_shard.rows),
+                                     torch.cuda.current_stream(dev).cuda_stream,
+                                     self._proj_sync_mode)
+            if self._proj_sync_mode == 0:
+                self.proj_shard.barrier()
+            mx = self.proj_out[:n]
+        elif self.proj is not None and (n >= 2 or getattr(self, "proj_n1", False)):
             # The fp8 split-K product in cuBLAS's accumulation order: the same fp32 bits as the GEMM above, which
             # the fused epilogue below (pc_plan) or the eager RMS then consumes.
             # DSV41_PROJ_FP8_N1=1 also uses it for n == 1: main_x feeds only the draft KV ring (proposals),

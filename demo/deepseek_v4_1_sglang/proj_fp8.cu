@@ -772,3 +772,216 @@ extern "C" int proj_launch_mma(const float *q, const uint8_t *wm, const float *s
   proj_combine_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, M, S, R);
   return (int)cudaGetLastError();
 }
+
+// ---------------------------------------------------------------------------
+// DSV41_PROJ_MMA_SHARD (default off): TP8 column shard of the post-verify MMA
+// projection.  Each rank runs proj_mma_kernel<M> with R = R_local = 640 on its
+// own packed weight slice ([j16_local][k32][lane][16 B]: byte-identical to the
+// corresponding rows of the full [R_global/16] layout) into local partials
+// [S*M][R_local].  proj_launch_mma_split launches the split kernel only (no
+// combine).  proj_combine_push_launch combines the S partials in the exact
+// ascending-s __fadd_rn order of proj_combine_kernel (per-element bits equal to
+// the full-R proj_mma_kernel + proj_combine_kernel output for those columns)
+// and pushes the combined [M][R_local] slice into every rank's symmetric
+// [rows][R_global] buffer at col_off = rank*R_local via P2P-mapped pointers.
+//
+// Ordering: sync_mode == 1 uses an in-kernel release/acquire flag epoch:
+// after all data stores every thread issues __threadfence_system() and the CTA
+// syncs; thread 0 takes a monotone epoch (this rank's device counter bumped
+// once per launch -- every rank runs the same launch sequence, including the
+// startup precapture warm-ups), publishes it with st.release.sys to
+// flags[my_rank] in its own and every peer buffer, spins with ld.acquire.sys
+// on the local flags[0..world-1] until all equal the epoch, then
+// fence.acq_rel.sys.  sync_mode == 0 only pushes; the caller orders ranks with
+// the symmetric hdl.barrier (opt451 pattern).
+__device__ __forceinline__ void proj_shard_st_release_u32(uint32_t *p, uint32_t v) {
+  asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ uint32_t proj_shard_ld_acquire_u32(const uint32_t *p) {
+  uint32_t v;
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+
+__global__ void proj_combine_push_kernel(const float *__restrict__ partial,
+                                         const long long *__restrict__ peer_ptrs,
+                                         float *__restrict__ out_local,
+                                         int *__restrict__ epoch_ctr,
+                                         int M, int S, int R_local, int R_global,
+                                         int col_off, int my_rank, int world,
+                                         int rows, int sync_mode) {
+  int const R4 = R_local >> 2;
+  int const total4 = M * R4;
+  for (int idx = (int)threadIdx.x; idx < total4; idx += (int)blockDim.x) {
+    int const i = idx / R4;
+    int const j = (idx - i * R4) << 2;
+    float4 acc = *reinterpret_cast<float4 const *>(partial + (size_t)i * R_local + j);
+    for (int s = 1; s < S; s++) {
+      float4 const p = *reinterpret_cast<float4 const *>(
+          partial + ((size_t)s * M + i) * R_local + j);
+      acc.x = __fadd_rn(acc.x, p.x);
+      acc.y = __fadd_rn(acc.y, p.y);
+      acc.z = __fadd_rn(acc.z, p.z);
+      acc.w = __fadd_rn(acc.w, p.w);
+    }
+    size_t const dst_off = (size_t)i * R_global + col_off + j;
+    *reinterpret_cast<float4 *>(out_local + dst_off) = acc;
+    for (int r = 0; r < world; r++) {
+      if (r == my_rank) continue;
+      float *dp = reinterpret_cast<float *>(static_cast<uintptr_t>(peer_ptrs[r])) + dst_off;
+      *reinterpret_cast<float4 *>(dp) = acc;
+    }
+  }
+  __threadfence_system();
+  __syncthreads();
+  if (sync_mode != 0 && threadIdx.x == 0) {
+    int const epoch = *epoch_ctr + 1;
+    *epoch_ctr = epoch;
+    size_t const flags_off = (size_t)rows * R_global * 4u;
+    uint8_t *const local_bytes = reinterpret_cast<uint8_t *>(out_local);
+    for (int r = 0; r < world; r++) {
+      uint8_t *base = (r == my_rank) ? local_bytes
+          : reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(peer_ptrs[r]));
+      proj_shard_st_release_u32(
+          reinterpret_cast<uint32_t *>(base + flags_off) + my_rank, (uint32_t)epoch);
+    }
+    uint32_t *const local_flags = reinterpret_cast<uint32_t *>(local_bytes + flags_off);
+    for (int r = 0; r < world; r++) {
+      while (proj_shard_ld_acquire_u32(local_flags + r) != (uint32_t)epoch) { }
+    }
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+  }
+}
+
+extern "C" int proj_launch_mma_split(const float *q, const uint8_t *wm, const float *sp,
+                                     float *partial, int M, int S, int R, int C,
+                                     void *stream) {
+  if (M < 1 || M > 6) return -2;
+  if (R <= 0 || (R & 31) != 0 || C <= 0 || (C & 31) != 0) return -2;
+  int const K32 = C >> 5;
+  if (S < 1 || (K32 % S) != 0) return -4;
+  int const nkt = K32 / S;
+  if (nkt < 2 || (nkt & 1) != 0) return -4;
+  cudaStream_t const st = (cudaStream_t)stream;
+  dim3 const grid(R >> 5, S);
+  switch (M) {
+    case 1: proj_mma_kernel<1><<<grid, 32, 0, st>>>(q, wm, sp, partial, R, C, S); break;
+    case 2: proj_mma_kernel<2><<<grid, 32, 0, st>>>(q, wm, sp, partial, R, C, S); break;
+    case 3: proj_mma_kernel<3><<<grid, 32, 0, st>>>(q, wm, sp, partial, R, C, S); break;
+    case 4: proj_mma_kernel<4><<<grid, 32, 0, st>>>(q, wm, sp, partial, R, C, S); break;
+    case 5: proj_mma_kernel<5><<<grid, 32, 0, st>>>(q, wm, sp, partial, R, C, S); break;
+    default: proj_mma_kernel<6><<<grid, 32, 0, st>>>(q, wm, sp, partial, R, C, S); break;
+  }
+  return (int)cudaGetLastError();
+}
+
+extern "C" int proj_combine_push_launch(const float *partial,
+                                        const long long *peer_ptrs,
+                                        float *out_local, int *epoch_ctr,
+                                        int M, int S, int R_local, int R_global,
+                                        int col_off, int my_rank, int world,
+                                        int rows, int sync_mode, int threads, void *stream) {
+  if (M < 1 || M > 6 || S < 1 || R_local <= 0 || (R_local & 3) != 0) return -2;
+  if (world < 1 || world > 8 || my_rank < 0 || my_rank >= world) return -2;
+  if (col_off != my_rank * R_local || R_global != world * R_local) return -2;
+  if (rows < M || rows <= 0) return -2;
+  if (sync_mode != 0 && sync_mode != 1) return -2;
+  if (threads < 32 || threads > 1024 || (threads & 31) != 0) return -2;
+  cudaStream_t const st = (cudaStream_t)stream;
+  proj_combine_push_kernel<<<1, threads, 0, st>>>(partial, peer_ptrs, out_local, epoch_ctr,
+                                                  M, S, R_local, R_global, col_off, my_rank,
+                                                  world, rows, sync_mode);
+  return (int)cudaGetLastError();
+}
+
+// ---------------------------------------------------------------------------
+// DSV41_PROJ_MMA_SHARD fast push (v2, default when DSV41_PROJ_MMA_SHARD_PUSH=multi):
+// one CTA per destination rank d = blockIdx.x (grid = world = 8 CTAs), 256-512
+// threads, all launched on the same stream.  CTA d combines this rank's local
+// partials (same bit-exact ascending-s chain) and writes the [M][R_local] slice
+// into destination d's buffer (out_local for d == my_rank, peer_ptrs[d]
+// otherwise) at col_off = my_rank * R_local; so the 7 outbound P2P slices are
+// written in parallel from 7 SMs instead of serially from one CTA, and each
+// CTA's __threadfence_system() drains only its single destination's stores.
+//
+// Flags: CTA d publishes flags[my_rank] = epoch in destination d's flag area
+// with st.release.sys (after its data stores + per-thread threadfence_system +
+// __syncthreads).  Only destination d == my_rank's local CTA spins on the local
+// flags[0..world-1] with ld.acquire.sys until all equal epoch, then
+// fence.acq_rel.sys; its kernel completion orders the epilogue.  Epoch is
+// derived without inter-CTA sync from one atomicAdd per CTA on the rank-local
+// counter: slot = atomicAdd(epoch_ctr, 1); epoch = slot / world + 1.  Every
+// launch has exactly world CTAs, so all get slots [k*world, k*world+world-1]
+// and the same epoch k+1 (starts at 1 against the zeroed flags, works across
+// CUDA graph replays and the precapture warm-up launches).
+// sync_mode == 0 pushes only (no atomic/flags); caller orders via hdl.barrier.
+__global__ void proj_combine_push_dest_kernel(const float *__restrict__ partial,
+                                              const long long *__restrict__ peer_ptrs,
+                                              float *__restrict__ out_local,
+                                              int *__restrict__ epoch_ctr,
+                                              int M, int S, int R_local, int R_global,
+                                              int col_off, int my_rank, int world,
+                                              int rows, int sync_mode) {
+  int const dest = (int)blockIdx.x;
+  uint8_t *const dest_bytes = (dest == my_rank)
+      ? reinterpret_cast<uint8_t *>(out_local)
+      : reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(peer_ptrs[dest]));
+  float *const dest_f = reinterpret_cast<float *>(dest_bytes);
+  int const R4 = R_local >> 2;
+  int const total4 = M * R4;
+  bool wrote = false;
+  for (int idx = (int)threadIdx.x; idx < total4; idx += (int)blockDim.x) {
+    int const i = idx / R4;
+    int const j = (idx - i * R4) << 2;
+    float4 acc = *reinterpret_cast<float4 const *>(partial + (size_t)i * R_local + j);
+    for (int s = 1; s < S; s++) {
+      float4 const p = *reinterpret_cast<float4 const *>(
+          partial + ((size_t)s * M + i) * R_local + j);
+      acc.x = __fadd_rn(acc.x, p.x);
+      acc.y = __fadd_rn(acc.y, p.y);
+      acc.z = __fadd_rn(acc.z, p.z);
+      acc.w = __fadd_rn(acc.w, p.w);
+    }
+    size_t const dst_off = (size_t)i * R_global + col_off + j;
+    *reinterpret_cast<float4 *>(dest_f + dst_off) = acc;
+    wrote = true;
+  }
+  if (wrote) __threadfence_system();
+  __syncthreads();
+  if (sync_mode != 0 && threadIdx.x == 0) {
+    uint32_t const slot = atomicAdd(reinterpret_cast<unsigned int *>(epoch_ctr), 1u);
+    uint32_t const epoch = slot / (uint32_t)world + 1u;
+    uint8_t *const flags_bytes =
+        dest_bytes + (size_t)rows * R_global * 4u;
+    proj_shard_st_release_u32(
+        reinterpret_cast<uint32_t *>(flags_bytes) + my_rank, epoch);
+    if (dest == my_rank) {
+      uint32_t *const local_flags = reinterpret_cast<uint32_t *>(flags_bytes);
+      for (int r = 0; r < world; r++) {
+        while (proj_shard_ld_acquire_u32(local_flags + r) != epoch) { }
+      }
+      asm volatile("fence.acq_rel.sys;" ::: "memory");
+    }
+  }
+}
+
+extern "C" int proj_combine_push_dest_launch(const float *partial,
+                                             const long long *peer_ptrs,
+                                             float *out_local, int *epoch_ctr,
+                                             int M, int S, int R_local, int R_global,
+                                             int col_off, int my_rank, int world,
+                                             int rows, int sync_mode, int threads,
+                                             void *stream) {
+  if (M < 1 || M > 6 || S < 1 || R_local <= 0 || (R_local & 3) != 0) return -2;
+  if (world < 1 || world > 8 || my_rank < 0 || my_rank >= world) return -2;
+  if (col_off != my_rank * R_local || R_global != world * R_local) return -2;
+  if (rows < M || rows <= 0) return -2;
+  if (sync_mode != 0 && sync_mode != 1) return -2;
+  if (threads < 32 || threads > 1024 || (threads & 31) != 0) return -2;
+  cudaStream_t const st = (cudaStream_t)stream;
+  proj_combine_push_dest_kernel<<<dim3((unsigned int)world), (unsigned int)threads, 0, st>>>(
+      partial, peer_ptrs, out_local, epoch_ctr, M, S, R_local, R_global, col_off,
+      my_rank, world, rows, sync_mode);
+  return (int)cudaGetLastError();
+}

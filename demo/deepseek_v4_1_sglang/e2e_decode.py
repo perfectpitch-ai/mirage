@@ -2031,28 +2031,80 @@ for L in range(a.layers):
 
         # (13.ar.296) THE PREFIX KV: main_proj/main_norm dequantized once; the projected rows go through each draft
         # stage's own kernel (x = main_x) so its kv_post writes the exact K rows into the ring at p % W.
-        with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_proj.weight"]), "pt") as _h:
-            _wp_u = _h.get_slice("mtp.0.main_proj.weight")[:].view(torch.float8_e4m3fn).float()
-        with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_proj.scale"]), "pt") as _h:
-            _sp = _h.get_slice("mtp.0.main_proj.scale")[:].float()
-        _R, _C = _wp_u.shape
-        W_PROJ = (_wp_u.view(_R // 32, 32, _C // 32, 32) * _sp[:, None, :, None]).reshape(_R, _C).to(dev)
-        del _wp_u
-        # DSV41_STATIC_PROJ_FP8 (default on since 13.ar.635, 0 disables): the accepted rows' projection (n >= 2) on the checkpoint's
-        # e4m3 weight and per-32x32 scales with the cuBLAS accumulation order for this shape (proj_fp8.py/.cu), so
-        # the fp32 product is bit-identical to qd6[:n] @ W_PROJ.t() (checked on real weights, n = 2..6); n == 1
-        # stays on cuBLAS, and W_PROJ above stays for it and for the eager audit. The fp8 copy is 78.6 MB.
-        PROJ_FP8 = None
-        if os.environ.get("DSV41_STATIC_PROJ_FP8", "1") == "1" and (_R, _C) == (5120, 15360):
+        # DSV41_PROJ_MMA_SHARD=1 (default off): TP8 column shard of the current MMA
+        # proj_mma post-verify projection.  Each rank loads/holds only its 640-row slice of
+        # mtp.0.main_proj.weight (9.83 MB) + its 20 scale rows, packs the identical
+        # [40][480] mma A-fragment layout, computes its local [n, 640] slice with the same
+        # per-column arithmetic and split order, then pushes/combines into every rank's
+        # symmetric [rows, 5120] buffer via ProjShard (release/acquire flag epoch, or
+        # DSV41_PROJ_MMA_SHARD_SYNC=barrier for the hdl.barrier path).  All ranks end with
+        # the full [n, 5120] mx bit-identical to the full-R MMA baseline.  Guards mirror
+        # the accepted stack: WORLD=8, HID=5120, T<=6, PROJ_FP8_MMA=1, PROJ_FP8_N1=1, TM=0,
+        # no POSTN_DEV / audits / dumps / STEP_GEN_PIN; else fall back to the full path.
+        _PROJ_MMA_SHARD_REQ = os.environ.get("DSV41_PROJ_MMA_SHARD", "0") == "1"
+        _PROJ_MMA_SHARD = bool(_PROJ_MMA_SHARD_REQ and WORLD == 8 and HID == 5120 and T <= 6
+                               and os.environ.get("DSV41_STATIC_PROJ_FP8", "1") == "1"
+                               and os.environ.get("DSV41_PROJ_FP8_MMA", "0") == "1"
+                               and os.environ.get("DSV41_PROJ_FP8_N1", "0") == "1"
+                               and os.environ.get("DSV41_PROJ_FP8_TM", "0") != "1"
+                               and os.environ.get("DSV41_POSTN_DEV", "0") != "1"
+                               and os.environ.get("DSV41_E2E_STEP_GEN_PIN", "0") == "0"
+                               and os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1") == "-1"
+                               and os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") != "1"
+                               and os.environ.get("DSV41_DRAFT_AUDIT", "0") != "1"
+                               and os.environ.get("DSV41_PRECAPTURE_AUDIT", "0") != "1"
+                               and not os.environ.get("DSV41_E2E_DUMPS"))
+        PROJ_SHARD = None
+        if _PROJ_MMA_SHARD:
+            _R_GLOBAL, _R_LOCAL = 5120, 640
             from proj_fp8 import ProjFp8
+            from target_commit_gpu import ProjShard
             with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_proj.weight"]), "pt") as _h:
-                _w8 = _h.get_slice("mtp.0.main_proj.weight")[:].view(torch.uint8)
+                _w8 = _h.get_slice("mtp.0.main_proj.weight")[RANK * _R_LOCAL:(RANK + 1) * _R_LOCAL].view(torch.uint8)
             with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_proj.scale"]), "pt") as _h:
-                _s8 = _h.get_slice("mtp.0.main_proj.scale")[:].float()
-            PROJ_FP8 = ProjFp8(_w8, _s8, dev)
+                _s8 = _h.get_slice("mtp.0.main_proj.scale")[RANK * (_R_LOCAL // 32):(RANK + 1) * (_R_LOCAL // 32)].float()
+            if tuple(_w8.shape) != (_R_LOCAL, 3 * HID) or tuple(_s8.shape) != (_R_LOCAL // 32, (3 * HID) // 32):
+                raise RuntimeError("DSV41_PROJ_MMA_SHARD: main_proj slice shapes %s / %s != (%d, %d) / (%d, %d)"
+                                   % (tuple(_w8.shape), tuple(_s8.shape), _R_LOCAL, 3 * HID,
+                                      _R_LOCAL // 32, (3 * HID) // 32))
+            W_PROJ = None                      # no rank holds the full fp32 314 MB tensor on this path
+            PROJ_FP8 = ProjFp8(_w8, _s8, dev, shard_rank=RANK, shard_world=WORLD, R_global=_R_GLOBAL)
             del _w8, _s8
+            PROJ_SHARD = ProjShard(T, _R_LOCAL, _R_GLOBAL, dev, GROUP)
             if RANK == 0:
-                log("[draft] main_proj fp8 projection: %s" % os.path.basename(PROJ_FP8.lib._path))
+                log("[proj-mma-shard] on: rank %d holds main_proj rows [%d:%d] (%d fp8 rows, %.2f MB + %.2f MB scales); "
+                    "local proj_mma R=%d grid (20,S) -> push-combine TP8 symmetric -> [n,%d], sync=%s [%s]"
+                    % (RANK, RANK * _R_LOCAL, (RANK + 1) * _R_LOCAL, _R_LOCAL,
+                       _R_LOCAL * (3 * HID) / 1e6, (_R_LOCAL // 32) * ((3 * HID) // 32) * 4 / 1e6,
+                       _R_LOCAL, _R_GLOBAL, os.environ.get("DSV41_PROJ_MMA_SHARD_SYNC", "flag"),
+                       os.path.basename(PROJ_FP8.lib._path)))
+        else:
+            if _PROJ_MMA_SHARD_REQ and RANK == 0:
+                log("[proj-mma-shard] requested but configuration conflicts (need WORLD=8 HID=5120 T<=6 "
+                    "STATIC_PROJ_FP8=1 PROJ_FP8_MMA=1 PROJ_FP8_N1=1 TM=0, no POSTN_DEV/audit/dumps/STEP_GEN_PIN); "
+                    "falling back to full main_proj")
+            with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_proj.weight"]), "pt") as _h:
+                _wp_u = _h.get_slice("mtp.0.main_proj.weight")[:].view(torch.float8_e4m3fn).float()
+            with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_proj.scale"]), "pt") as _h:
+                _sp = _h.get_slice("mtp.0.main_proj.scale")[:].float()
+            _R, _C = _wp_u.shape
+            W_PROJ = (_wp_u.view(_R // 32, 32, _C // 32, 32) * _sp[:, None, :, None]).reshape(_R, _C).to(dev)
+            del _wp_u
+            # DSV41_STATIC_PROJ_FP8 (default on since 13.ar.635, 0 disables): the accepted rows' projection (n >= 2) on the checkpoint's
+            # e4m3 weight and per-32x32 scales with the cuBLAS accumulation order for this shape (proj_fp8.py/.cu), so
+            # the fp32 product is bit-identical to qd6[:n] @ W_PROJ.t() (checked on real weights, n = 2..6); n == 1
+            # stays on cuBLAS, and W_PROJ above stays for it and for the eager audit. The fp8 copy is 78.6 MB.
+            PROJ_FP8 = None
+            if os.environ.get("DSV41_STATIC_PROJ_FP8", "1") == "1" and (_R, _C) == (5120, 15360):
+                from proj_fp8 import ProjFp8
+                with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_proj.weight"]), "pt") as _h:
+                    _w8 = _h.get_slice("mtp.0.main_proj.weight")[:].view(torch.uint8)
+                with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_proj.scale"]), "pt") as _h:
+                    _s8 = _h.get_slice("mtp.0.main_proj.scale")[:].float()
+                PROJ_FP8 = ProjFp8(_w8, _s8, dev)
+                del _w8, _s8
+                if RANK == 0:
+                    log("[draft] main_proj fp8 projection: %s" % os.path.basename(PROJ_FP8.lib._path))
         with safe_open(os.path.join(a.checkpoint, idx["mtp.0.main_norm.weight"]), "pt") as _h:
             MN_W = _h.get_slice("mtp.0.main_norm.weight")[:].float().to(dev)
 
@@ -2076,7 +2128,23 @@ for L in range(a.layers):
             _m = _z.view(*_z.shape[:-1], _z.shape[-1] // 32, 32)
             _s = torch.exp2(torch.ceil(torch.log2(_m.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448.0)))
             _qd = ((_m / _s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * _s).reshape(_z.shape)
-            _mx = _qd @ W_PROJ.t()
+            if PROJ_FP8 is not None and getattr(PROJ_FP8, "shard", False):
+                # DSV41_PROJ_MMA_SHARD eager path (warm-up / context seeding): local columns +
+                # TP8 allgather in rank order, bit-identical to the full-R projection.  Outside
+                # graph capture; syncs once per call.
+                _n = int(_qd.shape[0])
+                if not 1 <= _n <= 6:
+                    raise ValueError("proj shard: row count %d outside 1..6" % _n)
+                _st = torch.cuda.current_stream(dev).cuda_stream
+                _part = torch.empty((PROJ_FP8.splits(_n) * _n, PROJ_FP8.R), dtype=torch.float32, device=dev)
+                _loc = torch.empty((_n, PROJ_FP8.R), dtype=torch.float32, device=dev)
+                PROJ_FP8.run(_qd.contiguous(), _n, _part, _loc, _st)
+                torch.cuda.synchronize(dev)
+                _parts = [torch.empty_like(_loc) for _ in range(WORLD)]
+                dist.all_gather(_parts, _loc, group=GROUP)
+                _mx = torch.cat(_parts, dim=1)
+            else:
+                _mx = _qd @ W_PROJ.t()
             return (_mx * torch.rsqrt(_mx.square().mean(-1, keepdim=True) + cfg["norm_eps"]) * MN_W).bfloat16()
 
         # (13.ar.350) THE PROCESSED-POSITION HISTORY: (position, main_x row) for every position the target has
@@ -7845,7 +7913,8 @@ if _GEN_N > 0:
             _post = PostVerify(_gpu_commit, _DRAFT_KV_TABLES, _DRAFT_KV_WRITERS, _kv, W_PROJ, MN_W, cfg["norm_eps"],
                                T, _W_TAB, globals().get("_QD6_BUF"), _sources, pinned=_EAGER_GRAPHS_ON,
                                proj=globals().get("PROJ_FP8"), postn=_postn,
-                               pos_src=(positions if os.environ.get("DSV41_POST_POS_FROM_VERIFY", "0") == "1" else None))
+                               pos_src=(positions if os.environ.get("DSV41_POST_POS_FROM_VERIFY", "0") == "1" else None),
+                               proj_shard=globals().get("PROJ_SHARD"))
             _c = SimpleNamespace(pre=_pre, post=_post)
             globals()["_DEV_CHAIN_OBJ"] = _c
             log("[device-chain] ready: precompute=%s" % (_DEV_CHAIN_ON,))

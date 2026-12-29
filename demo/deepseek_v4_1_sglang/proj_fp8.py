@@ -97,6 +97,18 @@ def load():
         if hasattr(lib, _fn):
             getattr(lib, _fn).restype = ctypes.c_int
             getattr(lib, _fn).argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+    if hasattr(lib, "proj_launch_mma_split"):
+        lib.proj_launch_mma_split.restype = ctypes.c_int
+        lib.proj_launch_mma_split.argtypes = ([ctypes.c_void_p] * 4 + [ctypes.c_int] * 4
+                                              + [ctypes.c_void_p])
+    if hasattr(lib, "proj_combine_push_launch"):
+        lib.proj_combine_push_launch.restype = ctypes.c_int
+        lib.proj_combine_push_launch.argtypes = ([ctypes.c_void_p] * 4 + [ctypes.c_int] * 10
+                                                 + [ctypes.c_void_p])
+    if hasattr(lib, "proj_combine_push_dest_launch"):
+        lib.proj_combine_push_dest_launch.restype = ctypes.c_int
+        lib.proj_combine_push_dest_launch.argtypes = ([ctypes.c_void_p] * 4 + [ctypes.c_int] * 10
+                                                      + [ctypes.c_void_p])
     if hasattr(lib, "proj_launch_ws2"):
         lib.proj_launch_ws2.restype = ctypes.c_int
         lib.proj_launch_ws2.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 7 + [ctypes.c_void_p]
@@ -113,9 +125,25 @@ class ProjFp8:
     """The fp8 weight layouts plus the launch. w_u8: e4m3 weight viewed as uint8 [R, C] (any device);
     scale: the [R//32, C//32] e8m0 block scales (any device)."""
 
-    def __init__(self, w_u8, scale, dev):
+    def __init__(self, w_u8, scale, dev, shard_rank=None, shard_world=None, R_global=None):
         R, C = w_u8.shape
-        if (R, C) != SHAPE:
+        # DSV41_PROJ_MMA_SHARD (e2e_decode.py): shard_rank/shard_world/R_global select the
+        # TP8 column-sharded MMA form: w_u8/scale hold only this rank's R_local = R_global/world
+        # rows (640) and R/32 scale rows (20) of the [5120, 15360] weight; wm packing below
+        # is the same [j16][k32][lane][16 B] view of those rows, byte-identical to the slice
+        # of the full layout.  Default None keeps the full-shape path unchanged.
+        self.shard = (shard_rank is not None or shard_world is not None or R_global is not None)
+        if self.shard:
+            if shard_rank is None or shard_world is None or R_global is None:
+                raise ValueError("proj_fp8: shard needs shard_rank, shard_world and R_global")
+            self.shard_rank, self.shard_world, self.R_global = int(shard_rank), int(shard_world), int(R_global)
+            if (self.R_global, C) != SHAPE or self.R_global != self.shard_world * R or (R % 32) != 0:
+                raise ValueError("proj_fp8 shard: (R_local=%d, C=%d, R_global=%d, world=%d) inconsistent with %s"
+                                 % (R, C, self.R_global, self.shard_world, SHAPE))
+            if tuple(scale.shape) != (R // 32, C // 32):
+                raise ValueError("proj_fp8 shard: scale shape %s != (%d, %d)"
+                                 % (tuple(scale.shape), R // 32, C // 32))
+        elif (R, C) != SHAPE:
             raise ValueError("proj_fp8: shape %s is not the measured %s" % ((R, C), SHAPE))
         self.lib = load()
         # DSV41_PROJ_FP8_WS=1: the warp-specialised producer/consumer split kernel
@@ -151,6 +179,8 @@ class ProjFp8:
         # Needs its own packed weight layout (built below) and only touches proj_fp8.so.
         self.use_mma = (os.environ.get("DSV41_PROJ_FP8_MMA", "0") == "1"
                         and hasattr(self.lib, "proj_launch_mma"))
+        if self.shard and not self.use_mma:
+            raise ValueError("proj_fp8 shard: requires DSV41_PROJ_FP8_MMA=1 and proj_launch_mma")
         self.R, self.C = R, C
         self.wm = None
         if self.use_mma:
@@ -213,6 +243,60 @@ class ProjFp8:
                                       out.data_ptr(), n, S, self.R, self.C, NT, stream)
         if rc != 0:
             raise RuntimeError("proj_fp8 launch failed: %d" % rc)
+
+    def run_shard_push(self, q, n, partial, out_local, peer_ptrs, epoch_ctr,
+                       my_rank, world, rows, stream, sync_mode=1,
+                       push_style=None, push_threads=None):
+        """DSV41_PROJ_MMA_SHARD graph path: split-only local MMA projection
+        (R = R_local = 640, same per-column arithmetic and split order as the full
+        R=5120 launch) followed by proj_combine_push_kernel, which combines the S
+        partials in proj_combine_kernel's ascending-s __fadd_rn order and writes
+        rank's [n, R_local] slice into every rank's symmetric [rows, R_global]
+        buffer at col_off = my_rank * R_local.  sync_mode=1 publishes/waits on
+        the release/acquire flag epoch inside the kernel; sync_mode=0 pushes only
+        and the caller orders ranks with the symmetric hdl.barrier."""
+        if not self.shard:
+            raise ValueError("proj_fp8.run_shard_push: ProjFp8 is not column-sharded")
+        if not self.use_mma:
+            raise ValueError("proj_fp8.run_shard_push: requires the MMA path")
+        if q.stride(-1) != 1 or q.stride(0) != self.C or partial.stride(-1) != 1:
+            raise ValueError("proj_fp8 shard: bad q/partial layout %s %s" % (q.stride(), partial.stride()))
+        if out_local.stride(-1) != 1 or out_local.stride(0) != self.R_global:
+            raise ValueError("proj_fp8 shard: bad out_local layout %s" % (out_local.stride(),))
+        if not hasattr(self.lib, "proj_launch_mma_split"):
+            raise RuntimeError("proj_fp8 shard: shard kernels missing from %s"
+                               % getattr(self.lib, "_path", "?"))
+        if push_style is None:
+            push_style = os.environ.get("DSV41_PROJ_MMA_SHARD_PUSH", "multi").strip() or "multi"
+        if push_threads is None:
+            push_threads = int(os.environ.get("DSV41_PROJ_MMA_SHARD_PUSH_THREADS", "256") or 256)
+        if push_style not in ("multi", "single"):
+            raise ValueError("proj_fp8 shard: bad push style %r" % (push_style,))
+        _push_fn = (self.lib.proj_combine_push_dest_launch if push_style == "multi"
+                    else self.lib.proj_combine_push_launch)
+        if push_style == "multi" and not hasattr(self.lib, "proj_combine_push_dest_launch"):
+            raise RuntimeError("proj_fp8 shard: multi-dest push kernel missing from %s"
+                               % getattr(self.lib, "_path", "?"))
+        if push_style == "single" and not hasattr(self.lib, "proj_combine_push_launch"):
+            raise RuntimeError("proj_fp8 shard: single push kernel missing from %s"
+                               % getattr(self.lib, "_path", "?"))
+        S = self.splits(n)
+        if partial.numel() < S * n * self.R:
+            raise ValueError("proj_fp8 shard: partial has %d < %d elements"
+                             % (partial.numel(), S * n * self.R))
+        if int(world) != self.shard_world or int(my_rank) < 0 or int(my_rank) >= int(world):
+            raise ValueError("proj_fp8 shard: bad rank/world %d/%d (shard world %d)"
+                             % (int(my_rank), int(world), self.shard_world))
+        rc = self.lib.proj_launch_mma_split(q.data_ptr(), self.wm.data_ptr(), self.sp.data_ptr(),
+                                            partial.data_ptr(), n, S, self.R, self.C, stream)
+        if rc != 0:
+            raise RuntimeError("proj_fp8 shard split launch failed: %d" % rc)
+        rc = _push_fn(
+            partial.data_ptr(), peer_ptrs.data_ptr(), out_local.data_ptr(), epoch_ctr.data_ptr(),
+            n, S, self.R, self.R_global, int(my_rank) * self.R, int(my_rank), int(world),
+            int(rows), int(sync_mode), int(push_threads), stream)
+        if rc != 0:
+            raise RuntimeError("proj_fp8 shard combine_push launch failed: %d" % rc)
 
 
 if __name__ == "__main__":

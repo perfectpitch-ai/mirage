@@ -742,6 +742,58 @@ def get_p2p_barrier(group, device):
     return b
 
 # ----------------------------------------------------------------------------
+# DSV41_PROJ_MMA_SHARD (default off; e2e_decode.py / proj_fp8.py / device_chain_graph.py):
+# TP-group symmetric full-mx buffer + push-combine epoch flags.  Every rank owns an
+# identical symmetric allocation of rows * R_global fp32 (the full [rows, 5120] mx)
+# followed by `world` int32 flags.  Rank r's proj_combine_push_kernel writes its
+# combined [n, R_local=640] column slice into every rank's buffer at col_off =
+# r * 640 via the P2P-mapped peer_ptrs, then (flag mode) publishes epoch to
+# flags[r] in every peer with st.release.sys and spins on its local flags[0..7]
+# with ld.acquire.sys until all equal the epoch.  `epoch_ctr` is a per-rank
+# device int32 bumped once per launch inside the push kernel; ranks execute identical
+# launch sequences (block loop, precapture warm-ups), so the epochs stay aligned
+# without host involvement (valid inside CUDA graph replay).  sync_mode=0 keeps
+# only the push and orders ranks with hdl.barrier(channel) (opt451 pattern).
+# Allocated/prepared in __init__ outside graph capture, collectively in the same
+# order on every rank.
+class ProjShard:
+    def __init__(self, rows, R_local, R_global, device, group, channel=0):
+        from torch._C._distributed_c10d import _SymmetricMemory
+        self.rows, self.R_local, self.R_global = int(rows), int(R_local), int(R_global)
+        self.device, self.channel = device, int(channel)
+        self.world = int(group.size())
+        if self.world != 8 or self.R_global != self.R_local * self.world:
+            raise ValueError("ProjShard: need WORLD=8 and R_global = 8 * R_local, got %d / %d / %d"
+                             % (self.world, self.R_global, self.R_local))
+        data_bytes = self.rows * self.R_global * 4
+        self.data_bytes = data_bytes
+        self.flags_off = data_bytes
+        nbytes = data_bytes + self.world * 4 + 16
+        self.buf = _SymmetricMemory.empty_strided_p2p((nbytes,), (1,), torch.uint8, device,
+                                                      group.group_name)
+        self.hdl = _SymmetricMemory.rendezvous(self.buf)
+        if int(self.hdl.world_size) != self.world:
+            raise RuntimeError("ProjShard: symmetric world %d != %d" % (int(self.hdl.world_size), self.world))
+        self.rank = int(self.hdl.rank)
+        # Keep the remote views alive: peer_ptrs holds the P2P-mapped device addresses of
+        # all ranks' buffers (get_buffer(rank) works for the local rank too).
+        self._remote = [self.hdl.get_buffer(r, (nbytes,), torch.uint8) for r in range(self.world)]
+        self.peer_ptrs = torch.tensor([int(t.data_ptr()) for t in self._remote],
+                                      dtype=torch.int64, device=device)
+        self.local = self.buf[:data_bytes].view(torch.float32).view(self.rows, self.R_global)
+        self.epoch_ctr = torch.zeros(1, dtype=torch.int32, device=device)
+        self.buf.zero_()
+        torch.cuda.synchronize(device)
+        # Every rank's buffer must be zeroed (data + flags) before any rank can push
+        # into a peer (precapture warm-ups run at startup and may be skewed).
+        import torch.distributed as _dist
+        if _dist.is_initialized():
+            _dist.barrier(group=group)
+
+    def barrier(self):
+        self.hdl.barrier(self.channel)
+
+# ----------------------------------------------------------------------------
 # DSV41_DRAFT_HEAD_FUSED (default on since 13.ar.623; 0 restores the torch path): the draft head graph's integer tables, ids
 # and pre-verify inputs as one Triton kernel instead of 17 torch elementwise
 # kernels + ~10 small D2D copies.  Values are identical to DraftHead.launch's torch
