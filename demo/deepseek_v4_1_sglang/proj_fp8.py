@@ -105,6 +105,14 @@ def load():
         lib.proj_combine_push_launch.restype = ctypes.c_int
         lib.proj_combine_push_launch.argtypes = ([ctypes.c_void_p] * 4 + [ctypes.c_int] * 10
                                                  + [ctypes.c_void_p])
+    if hasattr(lib, "proj_launch_mma16_split"):
+        lib.proj_launch_mma16_split.restype = ctypes.c_int
+        lib.proj_launch_mma16_split.argtypes = ([ctypes.c_void_p] * 4 + [ctypes.c_int] * 5
+                                                + [ctypes.c_void_p])
+    if hasattr(lib, "proj_combine_push_mc_launch"):
+        lib.proj_combine_push_mc_launch.restype = ctypes.c_int
+        lib.proj_combine_push_mc_launch.argtypes = ([ctypes.c_void_p] * 4 + [ctypes.c_int] * 11
+                                                    + [ctypes.c_void_p])
     if hasattr(lib, "proj_combine_push_dest_launch"):
         lib.proj_combine_push_dest_launch.restype = ctypes.c_int
         lib.proj_combine_push_dest_launch.argtypes = ([ctypes.c_void_p] * 4 + [ctypes.c_int] * 10
@@ -246,7 +254,7 @@ class ProjFp8:
 
     def run_shard_push(self, q, n, partial, out_local, peer_ptrs, epoch_ctr,
                        my_rank, world, rows, stream, sync_mode=1,
-                       push_style=None, push_threads=None):
+                       push_style=None, push_threads=None, mc_va=None):
         """DSV41_PROJ_MMA_SHARD graph path: split-only local MMA projection
         (R = R_local = 640, same per-column arithmetic and split order as the full
         R=5120 launch) followed by proj_combine_push_kernel, which combines the S
@@ -270,16 +278,23 @@ class ProjFp8:
             push_style = os.environ.get("DSV41_PROJ_MMA_SHARD_PUSH", "multi").strip() or "multi"
         if push_threads is None:
             push_threads = int(os.environ.get("DSV41_PROJ_MMA_SHARD_PUSH_THREADS", "256") or 256)
-        if push_style not in ("multi", "single"):
+        if push_style not in ("multi", "single", "multicast"):
             raise ValueError("proj_fp8 shard: bad push style %r" % (push_style,))
-        _push_fn = (self.lib.proj_combine_push_dest_launch if push_style == "multi"
-                    else self.lib.proj_combine_push_launch)
-        if push_style == "multi" and not hasattr(self.lib, "proj_combine_push_dest_launch"):
-            raise RuntimeError("proj_fp8 shard: multi-dest push kernel missing from %s"
-                               % getattr(self.lib, "_path", "?"))
-        if push_style == "single" and not hasattr(self.lib, "proj_combine_push_launch"):
-            raise RuntimeError("proj_fp8 shard: single push kernel missing from %s"
-                               % getattr(self.lib, "_path", "?"))
+        _push_fn = {"multi": getattr(self.lib, "proj_combine_push_dest_launch", None),
+                    "single": getattr(self.lib, "proj_combine_push_launch", None),
+                    "multicast": getattr(self.lib, "proj_combine_push_mc_launch", None)}[push_style]
+        if _push_fn is None:
+            raise RuntimeError("proj_fp8 shard: %s push kernel missing from %s"
+                               % (push_style, getattr(self.lib, "_path", "?")))
+        _push_arg2 = None
+        _mc_fence_sys = 0
+        if push_style == "multicast":
+            if not mc_va:
+                raise RuntimeError("proj_fp8 shard: multicast push requested but the symmetric "
+                                   "allocation has no NVLS multicast address (multicast_ptr=0)")
+            _push_arg2 = int(mc_va)
+            _mc_fence_sys = (1 if os.environ.get("DSV41_PROJ_MMA_SHARD_MC_FENCE", "gpu") == "sys"
+                             else 0)
         S = self.splits(n)
         if partial.numel() < S * n * self.R:
             raise ValueError("proj_fp8 shard: partial has %d < %d elements"
@@ -287,14 +302,28 @@ class ProjFp8:
         if int(world) != self.shard_world or int(my_rank) < 0 or int(my_rank) >= int(world):
             raise ValueError("proj_fp8 shard: bad rank/world %d/%d (shard world %d)"
                              % (int(my_rank), int(world), self.shard_world))
-        rc = self.lib.proj_launch_mma_split(q.data_ptr(), self.wm.data_ptr(), self.sp.data_ptr(),
-                                            partial.data_ptr(), n, S, self.R, self.C, stream)
+        _split16 = (os.environ.get("DSV41_PROJ_MMA_SHARD_SPLIT16", "0") == "1"
+                    and hasattr(self.lib, "proj_launch_mma16_split"))
+        if _split16:
+            _pf = int(os.environ.get("DSV41_PROJ_MMA_SHARD_PREFETCH", "4") or 4)
+            rc = self.lib.proj_launch_mma16_split(q.data_ptr(), self.wm.data_ptr(),
+                                                  self.sp.data_ptr(), partial.data_ptr(),
+                                                  n, S, self.R, self.C, _pf, stream)
+        else:
+            rc = self.lib.proj_launch_mma_split(q.data_ptr(), self.wm.data_ptr(), self.sp.data_ptr(),
+                                                partial.data_ptr(), n, S, self.R, self.C, stream)
         if rc != 0:
             raise RuntimeError("proj_fp8 shard split launch failed: %d" % rc)
-        rc = _push_fn(
-            partial.data_ptr(), peer_ptrs.data_ptr(), out_local.data_ptr(), epoch_ctr.data_ptr(),
-            n, S, self.R, self.R_global, int(my_rank) * self.R, int(my_rank), int(world),
-            int(rows), int(sync_mode), int(push_threads), stream)
+        if push_style == "multicast":
+            rc = _push_fn(
+                partial.data_ptr(), _push_arg2, out_local.data_ptr(), epoch_ctr.data_ptr(),
+                n, S, self.R, self.R_global, int(my_rank) * self.R, int(my_rank), int(world),
+                int(rows), int(sync_mode), int(push_threads), int(_mc_fence_sys), stream)
+        else:
+            rc = _push_fn(
+                partial.data_ptr(), peer_ptrs.data_ptr(), out_local.data_ptr(), epoch_ctr.data_ptr(),
+                n, S, self.R, self.R_global, int(my_rank) * self.R, int(my_rank), int(world),
+                int(rows), int(sync_mode), int(push_threads), stream)
         if rc != 0:
             raise RuntimeError("proj_fp8 shard combine_push launch failed: %d" % rc)
 

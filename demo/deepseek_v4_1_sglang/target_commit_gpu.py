@@ -768,13 +768,20 @@ class ProjShard:
         data_bytes = self.rows * self.R_global * 4
         self.data_bytes = data_bytes
         self.flags_off = data_bytes
-        nbytes = data_bytes + self.world * 4 + 16
+        # 16-byte flag slots: the multicast push publishes one v4.f32 {epoch x4} per
+        # source rank (stride 16); the unicast v2 push uses word 0 of slots at
+        # data_bytes + rank*4 (inside the same 16*8-byte area).
+        nbytes = data_bytes + self.world * 16 + 16
         self.buf = _SymmetricMemory.empty_strided_p2p((nbytes,), (1,), torch.uint8, device,
                                                       group.group_name)
         self.hdl = _SymmetricMemory.rendezvous(self.buf)
         if int(self.hdl.world_size) != self.world:
             raise RuntimeError("ProjShard: symmetric world %d != %d" % (int(self.hdl.world_size), self.world))
         self.rank = int(self.hdl.rank)
+        try:
+            self.mc = int(getattr(self.hdl, "multicast_ptr", 0) or 0)
+        except Exception:
+            self.mc = 0
         # Keep the remote views alive: peer_ptrs holds the P2P-mapped device addresses of
         # all ranks' buffers (get_buffer(rank) works for the local rank too).
         self._remote = [self.hdl.get_buffer(r, (nbytes,), torch.uint8) for r in range(self.world)]
