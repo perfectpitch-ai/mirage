@@ -1454,6 +1454,11 @@ class StaticMoE(MhcMixin):
         #   DSV41_STATIC_TR_BIAS_HOIST=0  -> no -DTR_BIAS_HOIST (bias load before router poll)
         #   DSV41_STATIC_TR_MERGE_TAIL=0  -> no -DTR_MERGE_TAIL (guard+wsel one barrier)
         # An explicit -DTR_*=... already in the flags wins (e.g. -DTR_GROUP64=0 disables it).
+        # (ar741/ar737) DSV41_STATIC_TR_IDLE_DIRECT=1 (default ON; explicit 0 disables) -> -DTR_IDLE_DIRECT=1:
+        # topk_route RT_ROWS row-0 task publishes the idle rows' COPY0 pairs itself.
+        if (os.environ.get("DSV41_STATIC_TR_IDLE_DIRECT", "1") not in ("", "0")
+                and not any(f.split("=", 1)[0] == "-DTR_IDLE_DIRECT" for f in flags)):
+            flags.append("-DTR_IDLE_DIRECT=1")
         for _env, _def in (("DSV41_STATIC_TR_GROUP64", "TR_GROUP64"),
                            ("DSV41_STATIC_TR_BIAS_HOIST", "TR_BIAS_HOIST"),
                            ("DSV41_STATIC_TR_MERGE_TAIL", "TR_MERGE_TAIL")):

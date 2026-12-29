@@ -98,6 +98,16 @@ namespace static_mk {
 // by default since ar718 combo (DSV41_STATIC_TR_MERGE_TAIL=0 or -DTR_MERGE_TAIL=0 disables).
 #define TR_MERGE_TAIL 0
 #endif
+#ifndef TR_IDLE_DIRECT
+// (ar741/ar737) RT_ROWS adaptive rows, default ON (env DSV41_STATIC_TR_IDLE_DIRECT=0 or -DTR_IDLE_DIRECT=0 disables; explicit -D wins)
+// -> -DTR_IDLE_DIRECT=1; an explicit -DTR_IDLE_DIRECT=... wins): the row-0
+// task writes the idle rows' COPY0 pair words (row 0's expert ids at weight
+// +0.0f) in the same real-pass store wave as row 0's own pairs, and the idle
+// rows' topk_route tasks return immediately. Same pair words at the same
+// positions, bit-identical; removes the idle tasks' poll-row0 -> store ->
+// swiglu poll global read-after-write round trip on blocks with live < T.
+#define TR_IDLE_DIRECT 1
+#endif
 #if TR_STAGE1_REDUX
 __device__ __forceinline__ uint32_t tr_warp_max_u32(uint32_t v) {
   uint32_t r;
@@ -234,6 +244,9 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
   __syncthreads(); // the scratch below is in the ring area: the previous tile's
                    // epilogue must have read every landed stage
   static_assert(ROWS >= 1 && ROWS <= T, "topk_route: 1 .. T live rows");
+#if TR_IDLE_DIRECT
+  int live_rows = T; // RT_ROWS live-row count, for the row-0 writer
+#endif
   if constexpr (RT_ROWS) {
     // (DSV41_ADAPT_RUNTIME_ROWS) the live rows from the device scalar; rows past
     // them take the COPY0 branch (row 0's experts, weight 0). This is kept as
@@ -243,6 +256,12 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
     int live = rows_ptr ? (int)rows_ptr[0] : T;
     if (live < 1) live = 1;
     if (live > T) live = T;
+#if TR_IDLE_DIRECT
+    // (TR_IDLE_DIRECT) idle rows publish their pairs from the row-0 task
+    // below; an idle row's own task has nothing left to do.
+    live_rows = live;
+    if (t >= live) return;
+#else
     if (t >= live) {
       if (threadIdx.x < K * DUP) {
         unsigned long long r0;
@@ -258,6 +277,7 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
       }
       return;
     }
+#endif
   } else if constexpr (ROWS < T) {
     if (t >= ROWS) { // an idle row (the header comment): no expert of its own
       if constexpr (COPY0) {
@@ -800,6 +820,26 @@ __device__ __forceinline__ void topk_route_task(float const *bias,
                << 32) |
               (unsigned long long)__float_as_uint(w);
         }
+#if TR_IDLE_DIRECT
+        if constexpr (RT_ROWS) {
+          // (TR_IDLE_DIRECT) row 0's task publishes every idle row's COPY0
+          // pair (the same expert id, weight +0.0f) right after row 0's own
+          // word, in the same store wave: identical words and positions to the
+          // idle tasks' poll-copy above, with no second round trip.
+          if (t == 0 && live_rows < T) {
+#pragma unroll
+            for (int j = 0; j < DUP; j++) {
+              unsigned long long const w0 =
+                  ((unsigned long long)(unsigned)(sel_s[threadIdx.x] * DUP + j)
+                   << 32) |
+                  (unsigned long long)__float_as_uint(0.f);
+              for (int tt = live_rows; tt < T; tt++) {
+                pairs[tt * (K * DUP + SHARED) + at * DUP + j] = w0;
+              }
+            }
+          }
+        }
+#endif
       }
     }
     if constexpr (SHARED > 0) { // the shared bank experts, weight 1
