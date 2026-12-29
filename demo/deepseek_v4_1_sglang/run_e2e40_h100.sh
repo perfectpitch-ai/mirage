@@ -151,7 +151,7 @@ export DSV41_E2E_TEARDOWN_S=30 DSV41_HEAD_FP8=${DSV41_HEAD_FP8:-0} DSV41_HEAD_FP
 # The attention slot no longer needs a cluster: with cluster widths 1 the launch is 148 independent CTAs and the
 # 40-layer step measures 3965.9 us median (FINDINGS 13.ar.7), against 4070.9 us at 120 CTAs and cluster 8.
 # The three cluster widths are separate flags, so CLUSTER=1 restores the cluster-8 arrangement for comparison.
-export STATIC_FREE_SMS_ATTN=${SMS:-0} STATIC_FREE_SMS_MOE=0
+export STATIC_FREE_SMS_ATTN=${SMS:-${STATIC_FREE_SMS_ATTN:-0}} STATIC_FREE_SMS_MOE=${STATIC_FREE_SMS_MOE:-0}
 export DSV41_WOA_CLUSTER=${CLUSTER:-0} DSV41_WOB_CLUSTER=${CLUSTER:-0} DSV41_ATTN_HCP_CLUSTER=${CLUSTER:-0}
 export DSV41_MEGA_PV_MODE=${PV:-warp}
 export DSV41_WOA_LEGACY_O_ROUND=${WOA:-1} DSV41_MOE_MEGA_SWIGLU=${SWIGLU:-1}
