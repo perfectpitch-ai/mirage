@@ -999,6 +999,22 @@ class StaticAttn(MhcMixin):
         #                              grids, the writers): golden-gated (kv_post adds 5 parts vs 2)
         _go_old = os.environ.get("GRID_OVERRIDE")
         _wp_old = os.environ.get("WKV_PARTS")
+        # DSV41_DRAFT_ATTN0_PDL_FRONT=1 (default off; used with DSV41_PV_WRITER_IN_TAIL, which it implies):
+        # draft attention 0's tasks that do not read the writer's window_cache history rows skip the deferred
+        # PDL wait, so they run on the SMs the writer leaves free while it streams; sparse_attn (the only
+        # reader of the writer's rows) keeps the wait.  The matching -DSTATIC_SKIP_TASK_PDL_WAIT removes the
+        # pdl_wait_task() inside the prefill-safe GEMM bodies, and DSV41_STATIC_PLAN_DRAFT_FRONT packs the
+        # front chain onto the first 54 blockIdx lists (the CTAs the PDL edge launches first).
+        # Placement/codegen only: same tasks, same arithmetic, same values.
+        _at0_front = (self.draft and self.draft_stage == 0 and self.draft_full_context
+                      and os.environ.get("DSV41_DRAFT_ATTN0_PDL_FRONT", "0") == "1")
+        _pdlk_old = _pfront_old = None
+        if _at0_front:
+            flags.append("-DSTATIC_SKIP_TASK_PDL_WAIT")
+            _pdlk_old = os.environ.get("DSV41_PDL_WAIT_ONLY_KINDS")
+            os.environ["DSV41_PDL_WAIT_ONLY_KINDS"] = "sparse_attn"
+            _pfront_old = os.environ.get("DSV41_STATIC_PLAN_DRAFT_FRONT")
+            os.environ["DSV41_STATIC_PLAN_DRAFT_FRONT"] = "1"
         if self.draft_full_context:
             if os.environ.get("DSV41_DRAFT_WOA_16X2", "0") == "1":
                 _go = (_go_old + ";" if _go_old else "") + "wo_a_part=16,2"
@@ -1021,6 +1037,15 @@ class StaticAttn(MhcMixin):
                                                                        profile=_timing_profile(name_prefix),
                                                                        **rk, **xk)
         finally:
+            if _pdlk_old is not None or _at0_front:
+                if _pdlk_old is None:
+                    os.environ.pop("DSV41_PDL_WAIT_ONLY_KINDS", None)
+                else:
+                    os.environ["DSV41_PDL_WAIT_ONLY_KINDS"] = _pdlk_old
+                if _pfront_old is None:
+                    os.environ.pop("DSV41_STATIC_PLAN_DRAFT_FRONT", None)
+                else:
+                    os.environ["DSV41_STATIC_PLAN_DRAFT_FRONT"] = _pfront_old
             if _draft_build_old is None:
                 os.environ.pop("DSV41_ATTN_DRAFT_BUILD", None)
             else:

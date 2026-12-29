@@ -531,11 +531,19 @@ def kernel_code(nodes: Dict[str, dict], profile: bool = False, *, name="layer_ke
               for idx, node in sorted(nodes.items(), key=lambda kv: int(kv[0])) if node["dry"]]
     defer_pdl = os.environ.get("DSV41_DEFER_PDL_WAIT", "") not in ("", "0")
     if defer_pdl:
+        only = [s.strip() for s in os.environ.get("DSV41_PDL_WAIT_ONLY_KINDS", "").split(",") if s.strip()]
         safe = [idx for idx, node in nodes.items() if pdl_prewait_safe(node)]
         lines += ["  // (attn-persist) nodes whose task body calls pdl_wait_task() after its weight prefill",
                   "  auto pdl_wait_needed = [](int node) {",
                   "    switch (node) {"]
-        if safe:
+        if only:
+            # (DSV41_DRAFT_ATTN0_PDL_FRONT) wait only before the listed node kinds; the others may enter
+            # before the previous grid drains (their producer/inputs are earlier graphs' outputs or, for
+            # the draft attention 0 build, only sparse_attn reads the prefix-KV writer's window_cache).
+            _names = set(only)
+            lines += [f"      case {i}: return {'true' if node['name'] in _names else 'false'};"
+                      for i, node in sorted(nodes.items(), key=lambda kv: int(kv[0]))]
+        elif safe:
             lines += [f"      case {i}: return false;" for i in safe]
         lines += ["      default: return true;", "    }", "  };"]
     lines += [

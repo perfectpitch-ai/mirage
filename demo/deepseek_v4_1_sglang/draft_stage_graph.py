@@ -87,7 +87,7 @@ class DraftStageGraph:
             x=moe.w['x_out'];R=moe.w['streams_out'].view(moe.T,4,5120)
         return self.moes[-1].w['logits']
 
-    def run(self,x,R,prepared=False,tail=None,head=None,after_tail=None,reset_queued=False,wait=True):
+    def run(self,x,R,prepared=False,tail=None,head=None,after_tail=None,reset_queued=False,wait=True,pre=None):
         # wait=False (DSV41_SPEC_EAGER3_EARLY_DRAFT): queue the head/tail and after_tail but do not
         # synchronize here; wait_draft() later waits for the draft graph alone (the same event).
         # reset_queued (DSV41_SPEC_EAGER_GRAPHS=3): the caller already put this block's reset fill and its
@@ -173,7 +173,34 @@ class DraftStageGraph:
                     self._launch();tail()
                 torch.cuda.synchronize(self.device)
                 self.reset()
-            self.tail_graph.replay()
+            if pre is not None and getattr(self,"pre_tail_graph",None) is None:
+                # (DSV41_PV_WRITER_IN_TAIL) steady tail graph with the prefix-KV writer as its first
+                # node: a programmatic edge to draft attention 0 lets attention-0 CTAs launch on the
+                # SMs the writer leaves free and (with DSV41_DRAFT_ATTN0_PDL_FRONT) run the packed front
+                # chain while the writer streams.  Captured without a warm execution: the writer's
+                # inputs kv.xf / kv.pos are produced by the post-verify graph replayed ahead of this
+                # graph in stream order; pre(True) binds the writer's buffers host-side so the capture
+                # bakes the stable kv.xf / kv.pos addresses.  pre is passed only by the early-draft
+                # launch (which runs after the post graph); the first block's direct call passes
+                # pre=None and uses tail_graph, whose ring is warm/refill-seeded (no post graph has
+                # populated kv.xf / kv.pos yet -- running the writer then would read uninitialized
+                # positions and index the RoPE table out of bounds).
+                from dsv41_static_layer import set_launch_stream
+                pre(True)
+                _g=torch.cuda.CUDAGraph()
+                with torch.cuda.graph(_g):
+                    set_launch_stream()
+                    if self.graph_reset:self.reset()
+                    pre()
+                    self._launch();tail()
+                torch.cuda.synchronize(self.device)
+                self.pre_tail_graph=_g
+                self.reset()
+            _pg=getattr(self,"pre_tail_graph",None)
+            if pre is None or _pg is None:
+                self.tail_graph.replay()
+            else:
+                _pg.replay()
             if after_tail is None:
                 if wait:
                     torch.cuda.synchronize(self.device)

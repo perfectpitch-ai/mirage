@@ -1,0 +1,431 @@
+"""Opt-in device chain around speculative verify (default off).
+
+PreVerify: Markov walk -> verify-row ids -> Engram lookup -> verify input
+preparation, in one CUDA Graph. The draft ids stay on the device; the host
+supplies only the anchor token, the n-1 hash-prefix tokens and the position.
+
+PostVerify: target commit -> accepted-row main_x -> draft history append ->
+draft KV tables -> three prefix-KV writers, one CUDA Graph per accepted-row
+count (1..6). Every operator keeps the eager path's shape and order, so the
+arithmetic is the eager arithmetic; only the host dispatch disappears.
+"""
+import os
+
+import torch
+import triton
+import triton.language as tl
+from triton.language.extra import libdevice
+
+# DSV41_POST_COMMIT_FUSED (default ON since 13.ar.634): the post-projection RMS epilogue, the
+# mx/xf copies, the history append and the KV buffer copies as one Triton kernel
+# instead of ~12 torch elementwise kernels + D2D copies.  The square and mean
+# stay torch's own kernels (their reduction order is torch's), and the kernel
+# evaluates ((prod * rsqrt(mean + eps)) * mn_w).bfloat16() in the same fp32
+# order; all outputs are bit-identical to the torch path.
+@triton.jit
+def _pc_epilogue_kernel(MEAN, PROD, MN_W, MX, XF, KV_XF, KV_POS, POS_DEV,
+                        N: tl.constexpr, T: tl.constexpr, HID: tl.constexpr,
+                        BLOCK: tl.constexpr, EPS: tl.constexpr,
+                        KV_COPY: tl.constexpr):
+    t = tl.program_id(0)
+    b = tl.program_id(1)
+    offs = b * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < HID
+    rs = tl.minimum(t, N - 1)
+    mean = tl.load(MEAN + rs)
+    inv = libdevice.rsqrt(mean + EPS)
+    v = tl.load(PROD + rs * HID + offs, mask=mask, other=0.0)
+    w = tl.load(MN_W + offs, mask=mask, other=0.0)
+    y = ((v * inv) * w).to(tl.bfloat16)
+    tl.store(XF + t * HID + offs, y, mask=mask)
+    if KV_COPY:
+        tl.store(KV_XF + t * HID + offs, y, mask=mask)
+        if b == 0:
+            p = tl.load(POS_DEV)
+            tl.store(KV_POS + t, p + rs)
+    if t < N:
+        tl.store(MX + t * HID + offs, y, mask=mask)
+
+
+class PostCommitFused:
+    """Descriptor plan for the fused post-projection epilogue (DSV41_POST_COMMIT_FUSED)."""
+
+    BLOCK = 512
+    NUM_WARPS = 4
+
+    def __init__(self, mx, xf, hist, hcnt, kv_xf, kv_pos, pos_dev, mn_w, eps, T, HID, kv_copy=True):
+        T, HID = int(T), int(HID)
+        def ok(t, dtype, shape):
+            return (isinstance(t, torch.Tensor) and t.dtype == dtype and t.is_contiguous()
+                    and tuple(t.shape) == tuple(shape))
+        if not ok(mx, torch.bfloat16, (T, HID)) or not ok(xf, torch.bfloat16, (T, HID)):
+            raise ValueError("PostCommitFused: bad mx/xf")
+        if not (isinstance(hist, torch.Tensor) and hist.dtype == torch.bfloat16 and hist.is_contiguous()
+                and hist.ndim == 2 and hist.shape[1] == HID and hist.shape[0] > 0):
+            raise ValueError("PostCommitFused: bad hist")
+        if not ok(hcnt, torch.int64, (1,)):
+            raise ValueError("PostCommitFused: bad hcnt")
+        if not ok(mn_w, torch.float32, (HID,)):
+            raise ValueError("PostCommitFused: bad mn_w")
+        if not ok(pos_dev, torch.int32, (1,)):
+            raise ValueError("PostCommitFused: bad pos_dev")
+        if kv_copy:
+            if not ok(kv_xf, torch.bfloat16, (T, HID)) or not ok(kv_pos, torch.int32, (T,)):
+                raise ValueError("PostCommitFused: bad kv buffers")
+        if HID % self.BLOCK:
+            raise ValueError("PostCommitFused: HID not a multiple of BLOCK")
+        self.T, self.HID = T, HID
+        self.mx, self.xf, self.hist, self.hcnt = mx, xf, hist, hcnt
+        self.kv_xf, self.kv_pos, self.pos_dev = kv_xf, kv_pos, pos_dev
+        self.mn_w = mn_w
+        self.eps = float(eps)
+        self.hist_rows = int(hist.shape[0])
+        self.kv_copy = bool(kv_copy)
+
+    def launch(self, prod, mean, n):
+        n = int(n)
+        if not 1 <= n <= self.T:
+            raise ValueError("PostCommitFused: n out of range")
+        if not (isinstance(prod, torch.Tensor) and prod.dtype == torch.float32 and prod.is_contiguous()
+                and tuple(prod.shape) == (n, self.HID)):
+            raise ValueError("PostCommitFused: bad prod")
+        if not (isinstance(mean, torch.Tensor) and mean.dtype == torch.float32 and mean.is_contiguous()
+                and mean.numel() == n):
+            raise ValueError("PostCommitFused: bad mean")
+        _pc_epilogue_kernel[(self.T, self.HID // self.BLOCK)](
+            mean, prod, self.mn_w, self.mx, self.xf,
+            self.kv_xf, self.kv_pos, self.pos_dev,
+            N=n, T=self.T, HID=self.HID, BLOCK=self.BLOCK,
+            EPS=self.eps, KV_COPY=self.kv_copy, num_warps=self.NUM_WARPS)
+
+
+class PreVerify:
+    def __init__(self, spec_eg, eg_emb, n_layers, mw1, mw2, logits, n_rows, prep, pos_dev,
+                 mw1_bf=None, mw2_bf=None):
+        dev = logits.device
+        self.spec_eg, self.eg_emb, self.n_layers, self.prep = spec_eg, eg_emb, n_layers, prep
+        self.mw1, self.mw2, self.logits = mw1, mw2, logits
+        # DSV41_SPEC_MARKOV_BF16: the checkpoint's bf16 markov weights for preverify_fused's bf16 kernel; the fp32
+        # tensors above stay untouched for the fallback, audit and diagnostic paths.
+        self.mw1_bf, self.mw2_bf = mw1_bf, mw2_bf
+        self.pos_dev = pos_dev
+        self.n_draft = n_rows - 1
+        self.ngram = spec_eg.layout.max_ngram_size
+        self.anchor = torch.zeros(1, dtype=torch.int64, device=dev)
+        self.prefix = torch.zeros(max(self.ngram - 1, 1), dtype=torch.int64, device=dev)
+        self.pin_prefix = torch.zeros(self.prefix.numel(), dtype=torch.int64, pin_memory=True)
+        # DSV41_FAST_PIN_WRITES (default 1): write the pinned prefix through a cached numpy view
+        # (same int64 words, no torch.as_tensor allocation / zero_ kernel).
+        self._fast_pin = os.environ.get("DSV41_FAST_PIN_WRITES", "1") == "1"
+        self._pin_prefix_np = None
+        self.plen = torch.zeros(1, dtype=torch.int64, device=dev)
+        self.dt = torch.zeros(self.n_draft, dtype=torch.int64, device=dev)
+        self.slog = torch.empty(self.n_draft, logits.shape[-1], dtype=torch.float32, device=dev)
+        self.graph = None
+        # DSV41_SPEC_EAGER_GRAPHS: the draft ids also go to a pinned host buffer inside the graph, so the
+        # host reads them after the draft graph without a launch and a synchronising copy.
+        self.pin_dt = None
+
+    def set_inputs(self, anchor, hash_prefix):
+        assert 0 <= len(hash_prefix) <= self.prefix.numel()
+        self.anchor.fill_(int(anchor))
+        self.pin_prefix.zero_()
+        if hash_prefix:
+            self.pin_prefix[self.prefix.numel() - len(hash_prefix):] = torch.as_tensor(hash_prefix, dtype=torch.int64)
+        self.prefix.copy_(self.pin_prefix, non_blocking=True)
+        self.plen.fill_(len(hash_prefix))
+
+    def _launch(self):
+        dev = self.dt.device
+        prev = self.anchor
+        for j in range(self.n_draft):
+            torch.add(self.logits[j].float(),
+                      torch.mv(self.mw2, self.mw1.index_select(0, prev).squeeze(0)), out=self.slog[j])
+            torch.argmax(self.slog[j], dim=0, keepdim=True, out=self.dt[j:j + 1])
+            prev = self.dt[j:j + 1]
+        parts = [self.anchor, self.dt]
+        if self.n_draft + 1 < self.prep.ids.numel():
+            parts.append(self.dt[-1:].expand(self.prep.ids.numel() - 1 - self.n_draft))
+        rows = torch.cat(parts)
+        self.prep.ids.copy_(rows)
+        n, count = self.ngram, rows.numel()
+        off = torch.arange(n, device=dev)[None, :]
+        pos = self.plen[:, None] + torch.arange(count, device=dev)[:, None]
+        idx = pos - off
+        valid = idx >= 0
+        gather = torch.where(valid & (idx < self.plen), idx, idx - self.plen + (n - 1)).clamp(0, n - 1 + count)
+        full = torch.cat([self.prefix, rows])
+        tokens = torch.where(valid, full[gather], torch.zeros((), dtype=torch.int64, device=dev))
+        hashes, _ = self.spec_eg.hasher.hash_windows(tokens, ~valid)
+        for i, layer in enumerate(self.spec_eg.layout.layer_ids):
+            host = int(layer) - 1
+            if host in self.eg_emb and host < self.n_layers:
+                self.eg_emb[host][:count].copy_(
+                    self.spec_eg.tables[layer].lookup(hashes[:, i].contiguous()).reshape(count, -1))
+        self.prep.pos.copy_(self.pos_dev)
+        self.prep._launch()
+        if self.pin_dt is not None:
+            self.pin_dt.copy_(self.dt, non_blocking=True)
+
+    def set_inputs_host(self, anchor, hash_prefix):
+        """DSV41_SPEC_EAGER_GRAPHS: only the host half of set_inputs. The graph copies the pinned prefix to the
+        device and fills anchor / plen from the pinned staging buffer (DraftHead)."""
+        if self._fast_pin:
+            pn = self._pin_prefix_np
+            if pn is None:
+                pn = self.pin_prefix.numpy()
+                self._pin_prefix_np = pn
+            pn[:] = 0
+            n = len(hash_prefix)
+            if n:
+                pn[pn.shape[0] - n:] = hash_prefix
+            return
+        self.pin_prefix.zero_()
+        if hash_prefix:
+            self.pin_prefix[self.prefix.numel() - len(hash_prefix):] = torch.as_tensor(hash_prefix, dtype=torch.int64)
+
+    def run(self):
+        if self.graph is None:
+            self._launch()               # real work for this block, and the capture warm-up
+            torch.cuda.synchronize(self.dt.device)
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph):
+                self._launch()
+            torch.cuda.synchronize(self.dt.device)
+            return
+        self.graph.replay()
+
+
+class PostVerify:
+    def __init__(self, commit, drafts, writers, kv_buffers, w_proj, mn_w, eps, rows, width, qd6=None, sources=None,
+                 pinned=False, proj=None):
+        dev = w_proj.device
+        self.commit, self.drafts, self.writers, self.kv = commit, drafts, writers, kv_buffers
+        self.w_proj, self.mn_w, self.eps, self.width = w_proj, mn_w, eps, width
+        # DSV41_STATIC_PROJ_FP8 (e2e_decode.py; default on since 13.ar.635): proj is a proj_fp8.ProjFp8 whose n >= 2 product is
+        # bit-identical to qd6[:n] @ w_proj.t(). n == 1 stays on cuBLAS. Fixed workspaces so the per-n graph
+        # capture records their addresses.
+        self.proj = proj
+        self.proj_n1 = os.environ.get("DSV41_PROJ_FP8_N1", "0") == "1"
+        self.proj_part = self.proj_out = None
+        if proj is not None:
+            self.proj_part = torch.empty((max((proj.splits(n) for n in range(2, rows + 1)), default=0) * rows, w_proj.shape[0]),
+                                         dtype=torch.float32, device=dev)
+            self.proj_out = torch.empty((rows, w_proj.shape[0]), dtype=torch.float32, device=dev)
+        self.qd6 = qd6 if qd6 is not None else torch.empty(rows, 3 * w_proj.shape[0], dtype=torch.float32, device=dev)
+        self.sources = sources            # layer outputs 36..38, for the in-graph main_hidden
+        # True: the verify graph's tail already filled qd6 (it is stale after a
+        # same-state serial replay, so audits recompute it here instead).
+        self.precomputed = qd6 is not None
+        self.mx = torch.empty(rows, w_proj.shape[0], dtype=torch.bfloat16, device=dev)
+        self.xf = torch.empty_like(self.mx)
+        self._mean = torch.empty(rows, dtype=torch.float32, device=dev)
+        # DSV41_POST_SQ_MEAN_FUSED (default 1): one kernel computes mx.square().mean(-1) with
+        # torch's exact [n<=6, 5120] reduction tree (bit-identical to the square + mean pair).
+        self._sq_mean_fused = (os.environ.get("DSV41_POST_SQ_MEAN_FUSED", "1") == "1"
+                               and int(w_proj.shape[0]) == 5120)
+        if self._sq_mean_fused:
+            try:
+                import proj_fp8 as _pf
+                self._sq_mean_fused = hasattr(_pf.load(), "proj_sq_mean_launch")
+            except Exception:
+                self._sq_mean_fused = False
+        self.pos = torch.zeros(rows, dtype=torch.int32, device=dev)
+        # DSV41_PIN_ONE_COPY: pos_dev and k_dev are two halves of one 2-int32 device buffer, so
+        # the post graph's two 4-byte pinned H2D copies become one 8-byte copy (same values at
+        # the same addresses the tables/commit kernels read; one graph node less).
+        self.pin_dev = torch.zeros(2, dtype=torch.int32, device=dev)
+        self.pos_dev = self.pin_dev[0:1]
+        self.k_dev = self.pin_dev[1:2]
+        self.hist = torch.empty(256, w_proj.shape[0], dtype=torch.bfloat16, device=dev)
+        self.hcnt = torch.zeros(1, dtype=torch.int64, device=dev)
+        self.graphs = {}
+        # DSV41_SPEC_EAGER_GRAPHS (pinned=True): position and k reach the graph through one pinned pair that
+        # the graph copies to the device, instead of two host launches before every replay.
+        self.pin = torch.zeros(2, dtype=torch.int32, pin_memory=True) if pinned else None
+        # DSV41_POSTVERIFY_SIDE_STREAM (default off): the draft tables and the target commit do not read
+        # the projection, so they ride a side stream under the 128 us main_x GEMM. The three prefix-KV
+        # writers still wait for xf (the GEMM RMS) and for those tables. Same kernels, same values.
+        self.side_stream = None
+        self.side_on = os.environ.get("DSV41_POSTVERIFY_SIDE_STREAM", "0") == "1"
+        if self.side_on:
+            self.side_stream = torch.cuda.Stream(device=dev)
+        # DSV41_POST_TABLES_SIDE=1: pin copies + draft tables + target commit ride a side stream
+        # under the projection; the epilogue (which reads pos_dev and the tables) waits that side
+        # stream before running. Same nodes/values, hidden under proj_split.
+        self.tbl_stream = None
+        self.tbl_side = os.environ.get("DSV41_POST_TABLES_SIDE", "0") == "1"
+        if self.tbl_side and not self.side_on:
+            self.tbl_stream = torch.cuda.Stream(device=dev)
+        # DSV41_PV_WRITERS_PARALLEL=1: the three prefix-KV writers (each a 26-task module) run on
+        # three side streams forked after the epilogue and joined after the last one. With the
+        # writer kernels built at num_sms=26 (DSV41_DRAFT_KV_WRITER_SMS=26) the 78 CTAs fit on
+        # 78 of the 132 SMs and really overlap; streams are created here, before graph capture.
+        self._wr_par = os.environ.get("DSV41_PV_WRITERS_PARALLEL", "0") == "1"
+        self.writer_streams = None
+        if self._wr_par and self.writers:
+            self.writer_streams = [torch.cuda.Stream(device=dev) for _ in self.writers]
+        # DSV41_FUSED_PV_TABLES (default on since 13.ar.613; 0 restores the torch path): the draft
+        # pos/window tables and integer fills as one kernel, with the same values and the same place
+        # in the graph before _commit_dev.
+        self.tables_plan = None
+        if os.environ.get("DSV41_FUSED_PV_TABLES", "1") == "1":
+            from target_commit_gpu import PostVerifyTables
+            self.tables_plan = PostVerifyTables(self.pos_dev, self.pos, self.drafts, self.width)
+        # DSV41_POST_COMMIT_FUSED (default on): fuse the post-projection RMS epilogue,
+        # copies and history append (plus the kv copies when not on the side stream).
+        self.pc_plan = None
+        if os.environ.get("DSV41_POST_COMMIT_FUSED", "1") == "1":
+            self.pc_plan = PostCommitFused(self.mx, self.xf, self.hist, self.hcnt,
+                                           self.kv.xf, self.kv.pos, self.pos_dev, self.mn_w,
+                                           self.eps, self.mx.shape[0], self.mx.shape[1],
+                                           kv_copy=not self.side_on)
+
+    def _fill_qd6(self):
+        hid = self.mx.shape[1]
+        parts = [s.view(s.shape[0], -1, hid).float().mean(dim=1).bfloat16() for s in self.sources]
+        z = torch.cat(parts, dim=-1).float()
+        m = z.view(z.shape[0], z.shape[-1] // 32, 32)
+        s = torch.exp2(torch.ceil(torch.log2(m.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448.0)))
+        self.qd6.copy_(((m / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * s).reshape(z.shape))
+
+    def _fill_tables_commit(self, n):
+        """Draft stages pos/window tables and the target commit. Reads only pos_dev/k_dev."""
+        if self.tables_plan is not None:
+            self.tables_plan.launch(self.pos_dev, self.pos, n)
+            self.commit.run_device(self.pos_dev, self.k_dev)
+            return
+        dev = self.pos.device
+        base = self.pos_dev + (n - 1)
+        self.pos.copy_(base.expand(self.pos.numel()))
+        self.pos[:n].copy_(self.pos_dev + torch.arange(n, dtype=torch.int32, device=dev))
+        loc = (self.pos % self.width).to(torch.int32)
+        rows = (self.pos[:, None] - torch.arange(self.width, device=dev)) % self.width
+        for d in self.drafts:
+            d.w["positions"].copy_(self.pos)
+            d.w["window_loc"].copy_(loc)
+            d.w["window_rows"].copy_(rows)
+            if "draft_rows" in d.w:
+                d.w["draft_rows"].fill_(-1)
+                d.w["draft_history_len"].zero_()
+        self.commit.run_device(self.pos_dev, self.k_dev)
+
+    def _project_rows(self, n, side_wait=None):
+        """Accepted-row main_x: the cuBLAS large-K GEMM plus RMS in the eager path order."""
+        dev = self.pos.device
+        if self.proj is not None and (n >= 2 or getattr(self, "proj_n1", False)):
+            # The fp8 split-K product in cuBLAS's accumulation order: the same fp32 bits as the GEMM above, which
+            # the fused epilogue below (pc_plan) or the eager RMS then consumes.
+            # DSV41_PROJ_FP8_N1=1 also uses it for n == 1: main_x feeds only the draft KV ring (proposals),
+            # never the target verify; target outputs are unchanged, proposals may differ in the last bits
+            # (acceptance must be A/B checked).
+            self.proj.run(self.qd6, n, self.proj_part, self.proj_out,
+                          torch.cuda.current_stream(dev).cuda_stream)
+            mx = self.proj_out[:n]
+        else:
+            mx = self.qd6[:n] @ self.w_proj.t()
+        if self.pc_plan is not None:
+            if (self._sq_mean_fused and 1 <= n <= 6 and mx.dtype == torch.float32
+                    and mx.is_contiguous() and tuple(mx.shape) == (n, 5120)
+                    and (mx.data_ptr() & 15) == 0):
+                from proj_fp8 import sq_mean_launch
+                mean = self._mean[:n]
+                sq_mean_launch(mx, mean, n, torch.cuda.current_stream(dev).cuda_stream)
+            else:
+                mean = mx.square().mean(-1, keepdim=True)
+            if side_wait is not None:
+                side_wait()
+            self.pc_plan.launch(mx, mean, n)
+            return
+        if side_wait is not None:
+            side_wait()
+        mx = (mx * torch.rsqrt(mx.square().mean(-1, keepdim=True) + self.eps) * self.mn_w).bfloat16()
+        self.mx[:n].copy_(mx)
+        self.xf[:n].copy_(self.mx[:n])
+        self.xf[n:].copy_(self.mx[n - 1:n])
+        self.hist.index_copy_(0, (self.hcnt + torch.arange(n, device=dev)) % self.hist.shape[0], self.mx[:n])
+        self.hcnt += n
+
+    def _run_writers(self):
+        dev = self.pos.device
+        if not (self.pc_plan is not None and self.pc_plan.kv_copy):
+            self.kv.xf.copy_(self.xf)
+            self.kv.pos.copy_(self.pos)
+        if self._wr_par and self.writer_streams is not None:
+            cur = torch.cuda.current_stream(dev)
+            for w, s in zip(self.writers, self.writer_streams):
+                s.wait_stream(cur)
+                with torch.cuda.stream(s):
+                    w.sk.reset_state_mode(torch.cuda.current_stream(dev).cuda_stream, 0)
+                    w.run(self.kv.xf, self.kv.pos)
+            for s in self.writer_streams:
+                cur.wait_stream(s)
+            return
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        for w in self.writers:
+            w.sk.reset_state_mode(stream, 0)
+            w.run(self.kv.xf, self.kv.pos)
+
+    def _launch(self, n):
+        dev = self.pos.device
+        if self.tbl_stream is not None:
+            # pin copies + tables + commit on the side stream under the projection; the epilogue
+            # waits it before reading pos_dev / the tables. Same values, same graph nodes.
+            cur = torch.cuda.current_stream(dev)
+            side = self.tbl_stream
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):
+                if self.pin is not None:
+                    self.pin_dev.copy_(self.pin, non_blocking=True)
+                self._fill_tables_commit(n)
+            if not self.precomputed:
+                self._fill_qd6()
+            self._project_rows(n, side_wait=lambda: cur.wait_stream(side))
+            self._run_writers()
+            return
+        if not self.side_on:
+            if self.pin is not None:
+                self.pin_dev.copy_(self.pin, non_blocking=True)
+            if not self.precomputed:
+                self._fill_qd6()
+            self._project_rows(n)
+            self._fill_tables_commit(n)
+            self._run_writers()
+            return
+        # Side stream: pin pair -> tables -> commit, under the projection on the default stream.
+        cur = torch.cuda.current_stream(dev)
+        side = self.side_stream
+        side.wait_stream(cur)
+        with torch.cuda.stream(side):
+            if self.pin is not None:
+                self.pin_dev.copy_(self.pin, non_blocking=True)
+            self._fill_tables_commit(n)
+        if not self.precomputed:
+            self._fill_qd6()
+        self._project_rows(n)
+        cur.wait_stream(side)
+        self._run_writers()
+
+    def run(self, n, position, k):
+        """n accepted rows (k+1) at `position`. Returns True when the work was
+        done by an eager launch (first use of this n), False when by a replay."""
+        assert 1 <= n <= self.mx.shape[0]
+        if self.pin is not None:
+            self.pin[0] = int(position)      # the previous replay has completed: _block_launch synchronised
+            self.pin[1] = int(k)
+        else:
+            self.pos_dev.fill_(int(position))
+            self.k_dev.fill_(int(k))
+        for d in self.drafts:
+            d.tables_shared = True
+        graph = self.graphs.get(n)
+        if graph is None:
+            self._launch(n)               # this block's real work, and the capture warm-up
+            torch.cuda.synchronize(self.pos.device)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                self._launch(n)
+            self.graphs[n] = graph
+            return True
+        graph.replay()
+        return False

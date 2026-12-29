@@ -2408,6 +2408,16 @@ for L in range(a.layers):
         _draft_graph = [None]
         _draft_graph_mode = os.environ.get("DSV41_DRAFT_GRAPH", "0") == "1"
 
+        def _tail_writer_pre():
+            """DSV41_PV_WRITER_IN_TAIL=1: the fused prefix-KV writer launched at the front of the tail graph.
+            Callable(bind_only=False): bind_only=True binds the writer's x / positions pointers host-side (no
+            launch), used before capturing the steady tail graph."""
+            _c = globals().get("_DEV_CHAIN_OBJ")
+            _p = getattr(_c, "post", None) if _c is not None else None
+            if _p is None or not getattr(_p, "_wr_in_tail", False):
+                return None
+            return lambda bind_only=False: _p.launch_writer_in_tail(bind_only)
+
         def _draft_forward_graphed(_toks, _P):
             """DSV41_SPEC_EAGER_GRAPHS: _draft_forward's draft-graph + prep-kernel + merged pre-verify path,
             with its host launches captured as one graph replayed ahead of the draft graph
@@ -7046,7 +7056,7 @@ if _GEN_N > 0:
                 _hd_add("ed_pre", _t_hd)
                 _t_hd = time.perf_counter()
             _dg.run(None, None, prepared=True, tail=_tail, head=_hk.launch,
-                    after_tail=_eager3_target_reset, reset_queued=_rq, wait=False)
+                    after_tail=_eager3_target_reset, reset_queued=_rq, wait=False, pre=_tail_writer_pre())
             if _HD_ON:
                 _hd_add("ed_run", _t_hd)
                 _pt = getattr(_dg, "_hpt", None)

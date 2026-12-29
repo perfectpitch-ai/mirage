@@ -99,13 +99,17 @@ class DraftKvWriter:
         self.grid_contract = source
         torch.cuda.synchronize(device)
 
-    def run(self,x,positions,R=None):
+    def bind(self,x,positions):
+        """Host-only pointer binding for the writer's x / positions slots (no launch)."""
         assert tuple(x.shape)==(self.T,5120) and x.dtype==torch.bfloat16 and x.is_contiguous()
         for name,t in [('x',x),('positions',positions)]:
             ptr=t.data_ptr()
             if self.binds.get(name)!=ptr:
                 self.sk.rebind(name,ptr);self.binds[name]=ptr
-        self.sk.launch_stream(torch.cuda.current_stream(self.device).cuda_stream,False)
+
+    def run(self,x,positions,R=None,pdl=False):
+        self.bind(x,positions)
+        self.sk.launch_stream(torch.cuda.current_stream(self.device).cuda_stream,pdl)
         return self.w['window_cache']
 
 
@@ -259,12 +263,16 @@ class FusedDraftKvWriter:
     def __len__(self):
         return 1
 
-    def run(self, x, positions, R=None):
+    def bind(self, x, positions):
+        """Host-only pointer binding for the writer's x / positions slots (no launch)."""
         assert tuple(x.shape) == (self.T, 5120) and x.dtype == torch.bfloat16 and x.is_contiguous()
         for name, t in (("x", x), ("positions", positions)):
             ptr = t.data_ptr()
             if self.binds.get(name) != ptr:
                 self.sk.rebind(name, ptr)
                 self.binds[name] = ptr
-        self.sk.launch_stream(torch.cuda.current_stream(self.device).cuda_stream, False)
+
+    def run(self, x, positions, R=None, pdl=False):
+        self.bind(x, positions)
+        self.sk.launch_stream(torch.cuda.current_stream(self.device).cuda_stream, pdl)
         return self.window_caches

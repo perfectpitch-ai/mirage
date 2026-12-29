@@ -517,6 +517,9 @@ def compile_plan(pk, plan: dict, out_dir: str, validate_grids: bool = True) -> T
         if os.environ.get("DSV41_STATIC_PLAN_L0_HOIST", "0") == "1" and cluster_size == 1:
             from .plan_rebalance import engram_hoist
             lists = engram_hoist(tasks, nodes, lists, num_sms, concurrent_groups(tasks, nodes))
+        if os.environ.get("DSV41_STATIC_PLAN_DRAFT_FRONT", "0") == "1" and cluster_size == 1:
+            from .plan_rebalance import draft_attn_front_pack
+            lists = draft_attn_front_pack(tasks, nodes, lists, num_sms, concurrent_groups(tasks, nodes))
         longest = max(len(sm_list) for sm_list in lists)
         if longest > max_tasks:
             raise ValueError(f"GPU {gpu}: an SM has {longest} tasks, at most {max_tasks}")

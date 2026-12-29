@@ -300,6 +300,47 @@ class PostVerify:
         # and order before each writer launch; only the issue time moves -> bit-identical.
         self._wr_early = (os.environ.get("DSV41_PV_WRITER_RESET_EARLY", "0") == "1"
                           and self._wr_par and bool(self.writers))
+        # DSV41_PV_WRITER_IN_TAIL=1 (implied by DSV41_DRAFT_ATTN0_PDL_FRONT=1): launch the fused prefix-KV
+        # writer at the FRONT of the draft tail graph (DraftStageGraph.run's pre hook) instead of the end of
+        # the post-verify graph.  Its reset stays in the post graph (queued on the tables side stream under
+        # the projection); the post graph still fills kv.xf / kv.pos in place.  In the tail graph the writer
+        # precedes draft attention 0 with a programmatic edge (the writer's PDL_TRIGGER=1 fires at its
+        # start), so with DSV41_DRAFT_ATTN0_PDL_FRONT=1 the attention-0 front chain starts on the 54 SMs the
+        # writer leaves free while it streams.
+        self._wr_in_tail = ((os.environ.get("DSV41_PV_WRITER_IN_TAIL", "0") == "1"
+                             or os.environ.get("DSV41_DRAFT_ATTN0_PDL_FRONT", "0") == "1")
+                            and bool(self.writers) and getattr(self.writers, "fused", False)
+                            and os.environ.get("DSV41_DEVICE_CHAIN_MERGE_DRAFT", "1") != "0"
+                            and os.environ.get("DSV41_E2E_DRAFT", "1") != "0"
+                            and os.environ.get("DSV41_DRAFT_GRAPH", "1") == "1"
+                            and os.environ.get("DSV41_SPEC_EAGER_GRAPHS", "3") == "3"
+                            and os.environ.get("DSV41_SPEC_EAGER3_EARLY_DRAFT", "1") != "0"
+                            and os.environ.get("DSV41_DRAFT_DEVICE_RESET", "0") == "1"
+                            and bool(os.environ.get("DSV41_E2E_STEP_BARRIER"))
+                            and os.environ.get("DSV41_SPEC_BATCH_ARGMAX", "0") == "1"
+                            and os.environ.get("DSV41_DEVICE_CHAIN_AUDIT", "0") != "1"
+                            and os.environ.get("DSV41_VERIFY_BRANCH_AUDIT", "-1") == "-1"
+                            and os.environ.get("DSV41_E2E_DISABLE_EAGER3", "0") != "1"
+                            and os.environ.get("DSV41_SPEC_HEAD_IN_POSTVERIFY", "0") == "0"
+                            and os.environ.get("DSV41_SPEC_DEVICE_CHAIN", "1") != "0"
+                            and os.environ.get("DSV41_DRAFT_FULL_CONTEXT", "0") == "1"
+                            and os.environ.get("DSV41_DRAFT_PREP_KERNEL", "1") == "1"
+                            and os.environ.get("DSV41_DRAFT_TABLES_GPU", "1") != "0"
+                            and os.environ.get("DSV41_E2E_TFORCE", "0") == "0"
+                            and os.environ.get("DSV41_E2E_DRAFT_CTL", "0") == "0"
+                            and os.environ.get("DSV41_DRAFT_AUDIT", "0") != "1"
+                            and os.environ.get("DSV41_DRAFT_KV_WRITER", "full") == "writer"
+                            and os.environ.get("DSV41_SPEC_GPU_COMMIT", "0") == "1"
+                            and os.environ.get("DSV41_SPEC_GPU_TABLES", "0") == "1"
+                            and os.environ.get("DSV41_SPEC_INPUT_CACHE", "0") == "1"
+                            and os.environ.get("DSV41_DRAFT_REFILL_MODE", "") == "incremental"
+                            and os.environ.get("DSV41_PREFIX_KV_GRAPH", "1") != "0"
+                            and os.environ.get("DSV41_VERIFY_PREP_GRAPH", "1") != "0"
+                            and os.environ.get("DSV41_SPEC_ENGRAM_IMPL", "scalar") != "batched_mmap")
+        if self._wr_in_tail and not self._wr_early:
+            self._wr_early = True
+        if self._wr_in_tail and self._wr_par and not self.writer_streams and self.writers:
+            self.writer_streams = [torch.cuda.Stream(device=dev) for _ in self.writers]
         # DSV41_FUSED_PV_TABLES (default on since 13.ar.613; 0 restores the torch path): the draft
         # pos/window tables and integer fills as one kernel, with the same values and the same place
         # in the graph before _commit_dev.
@@ -425,11 +466,33 @@ class PostVerify:
             with torch.cuda.stream(s):
                 w.sk.reset_state_mode(torch.cuda.current_stream(self.pos.device).cuda_stream, 0)
 
+    def _writer_resets_on(self, stream):
+        for w in self.writers:
+            w.sk.reset_state_mode(stream, 0)
+
+    def launch_writer_in_tail(self, bind_only=False):
+        """DSV41_PV_WRITER_IN_TAIL: the writers launched at the front of the draft tail graph.
+        pdl=True lets the following draft attention launch programmatically (the writer's
+        -DSTATIC_PDL_TRIGGER=1 raises griddepcontrol.launch_dependents at its start).
+        bind_only=True only binds the writer's x / positions pointers (host-only) so the
+        captures bake the stable kv.xf / kv.pos addresses without executing the kernel."""
+        for w in self.writers:
+            if bind_only:
+                w.bind(self.kv.xf, self.kv.pos)
+            else:
+                w.run(self.kv.xf, self.kv.pos, pdl=True)
+
     def _run_writers(self):
         dev = self.pos.device
         if not (self.pc_plan is not None and self.pc_plan.kv_copy):
             self.kv.xf.copy_(self.xf)
             self.kv.pos.copy_(self.pos)
+        if getattr(self, "_wr_in_tail", False):
+            # the writer kernel is launched in the tail graph; the post graph keeps only the kv copies
+            # above and the writer reset's completion (queued on the tables side stream below).
+            if self.tbl_stream is None and not self.side_on:
+                self._writer_resets_on(torch.cuda.current_stream(dev).cuda_stream)
+            return
         if self._wr_par and self.writer_streams is not None:
             cur = torch.cuda.current_stream(dev)
             _early = bool(getattr(self, "_wr_early", False))
@@ -449,7 +512,9 @@ class PostVerify:
 
     def _launch(self, n):
         dev = self.pos.device
-        self._writer_resets_early()
+        _wat = bool(getattr(self, "_wr_in_tail", False))
+        if not _wat:
+            self._writer_resets_early()
         if self.tbl_stream is not None:
             # pin copies + tables + commit on the side stream under the projection; the epilogue
             # waits it before reading pos_dev / the tables. Same values, same graph nodes.
@@ -460,6 +525,8 @@ class PostVerify:
                 if self.pin is not None and not self._pin_precopy and not self._pos_from_verify:
                     self.pin_dev.copy_(self.pin, non_blocking=True)
                 self._fill_tables_commit(n)
+                if _wat:
+                    self._writer_resets_on(side.cuda_stream)
             if not self.precomputed:
                 self._fill_qd6()
             self._project_rows(n, side_wait=lambda: cur.wait_stream(side))
@@ -482,6 +549,8 @@ class PostVerify:
             if self.pin is not None and not self._pin_precopy and not self._pos_from_verify:
                 self.pin_dev.copy_(self.pin, non_blocking=True)
             self._fill_tables_commit(n)
+            if _wat:
+                self._writer_resets_on(side.cuda_stream)
         if not self.precomputed:
             self._fill_qd6()
         self._project_rows(n)

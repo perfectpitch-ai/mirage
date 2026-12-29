@@ -724,7 +724,9 @@ __device__ __forceinline__ void run_gemm_tile(
 #ifdef STATIC_DEFER_PDL_WAIT
         // (attn-persist) weights are static: prefill them before the deferred
         // PDL wait; wait here before the activation counter / TMA reads.
+#ifndef STATIC_SKIP_TASK_PDL_WAIT  // (DSV41_DRAFT_ATTN0_PDL_FRONT) front tasks need not wait the writer
         pdl_wait_task();
+#endif
 #endif
         cnt_wait(cnt_now(g) + ACT::counter, ACT::x * ACT::y * ACT::z);
 #ifdef GEMM_ACT_PROXY_FENCE // (11-20, default off) the activation's generic
@@ -784,7 +786,9 @@ __device__ __forceinline__ void run_gemm_tile(
         if (npre) {
           prefill_weights<ROWS>(j, L.base, L.gl, npre);
         }
+#ifndef STATIC_SKIP_TASK_PDL_WAIT  // (DSV41_DRAFT_ATTN0_PDL_FRONT) front tasks need not wait the writer
         pdl_wait_task();
+#endif
         if (npre) {
           prefill_acts(j, L.base, L.gl, npre);
         }

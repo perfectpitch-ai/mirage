@@ -1354,3 +1354,113 @@ def engram_hoist(tasks, nodes, lists, num_sms, groups):
         print(f"[plan] engram hoist: L13 {len(ar_moved)} allreduce_send -> before wo_b",
               flush=True)
     return out
+
+
+# ---------------------------------------------------------------------------
+# (DSV41_DRAFT_ATTN0_PDL_FRONT) Draft attention T=5 front-chain packing for the prefix-KV writer overlap.
+# With DSV41_PV_WRITER_IN_TAIL=1 (implied by DSV41_DRAFT_ATTN0_PDL_FRONT=1) the fused prefix-KV writer runs
+# at the front of the draft tail graph on 78 SMs, leaving 54 SMs for draft attention 0's CTAs.  Only
+# sparse_attn reads the writer's window_cache history rows (kv_post writes the disjoint staging rows
+# W..W+T); every other task of attention 0 may run while the writer streams.  This pass packs
+# act_quant -> wq_a/q_norm -> wq_b and act_quant -> wkv -> kv_post onto SM lists 0..53 (the first 54 CTAs
+# the PDL edge launches on the SMs the writer leaves free), places 10 of the 64 wq_b tasks as the first task
+# of lists 54..63 (so after pdl_order they are blockIdx 54..63, the next CTAs dispatched as the writer's 12
+# act_quant CTAs free SMs early; at worst they start when the writer drains) and moves the 10 sparse_attn
+# tasks onto 10 later clean (no hc_mix/hc_coef) lists.  The hc_mix/hc_coef output is only needed by hc_post,
+# far behind the sparse chain, so delaying those lists behind the 10 wq_b tasks keeps ample slack.
+# Placement only: same tasks, same deps, same arithmetic; falls back to the original lists unless the
+# shape, list-length, concurrent-group or deadlock checks pass.
+
+def draft_attn_front_pack(tasks, nodes, lists, num_sms, groups):
+    """(DSV41_STATIC_PLAN_DRAFT_FRONT=1) Pack the draft T=5 attention front chain on SM lists 0..53."""
+    if num_sms != 132:
+        return lists
+    nfront = 54
+
+    def _p(n):
+        return [int(x) for x in (n.params or [])]
+
+    def _one(pred):
+        ids = [n.graph_idx for n in nodes if pred(n)]
+        return ids[0] if len(ids) == 1 else None
+
+    act = _one(lambda n: n.name == "act_quant" and list(n.grid)[1:] == [2, 1] and _p(n)[:1] == [5120])
+    qn = _one(lambda n: n.name == "q_norm")
+    sp = _one(lambda n: n.name == "sparse_attn")
+    wqa = _one(lambda n: n.name == "gemm_fp8_tile" and _p(n)[:3] == [0, 5120, 1280])
+    wqb = _one(lambda n: n.name == "gemm_fp8_tile" and _p(n)[:3] == [0, 1280, 4096])
+    wkv = _one(lambda n: n.name == "gemm_fp8_tile" and _p(n)[:3] == [0, 5120, 512])
+    kvp = _one(lambda n: n.name == "kv_post")
+    need = (act, qn, sp, wqa, wqb, wkv, kvp)
+    if any(x is None for x in need):
+        return lists
+    ids = {nd: sorted(t.id for t in tasks if t.node == nd) for nd in need}
+    # the draft T=5 swa attention graph's task counts (rows64 wq_a/wq_b/wkv); otherwise leave alone
+    if (len(ids[act]), len(ids[qn]), len(ids[sp]), len(ids[wqa]),
+            len(ids[wqb]), len(ids[wkv]), len(ids[kvp])) != (10, 5, 10, 80, 64, 16, 5):
+        return lists
+    fset = set(ids[act] + ids[wqa] + ids[wkv] + ids[qn] + ids[wqb] + ids[kvp])
+    sp_set = set(ids[sp])
+    rem = [[t for t in q if t not in fset and t not in sp_set] for q in lists]
+    pref = [[] for _ in range(nfront)]
+    for i, t in enumerate(ids[act]):                      # act_quant 10 -> lists 0..9 first
+        pref[i].append(t)
+    it = iter(ids[wqa])                                   # wq_a 80: 26 lists x2 (10..35), 28 x1
+    for sm in range(10, 36):
+        pref[sm].append(next(it))
+        pref[sm].append(next(it))
+    for sm in list(range(0, 10)) + list(range(36, 54)):
+        pref[sm].append(next(it))
+    for k, sm in enumerate(range(36, 52)):                # wkv 16 after one wq_a (36..51)
+        pref[sm].append(ids[wkv][k])
+    for k, sm in enumerate((52, 53, 0, 1, 2)):            # q_norm 5 after one wq_a / act+q
+        pref[sm].append(ids[qn][k])
+    for k, sm in enumerate(range(36, 41)):                # kv_post 5 after wkv
+        pref[sm].append(ids[kvp][k])
+    it = iter(ids[wqb])
+    for sm in range(nfront):                              # wq_b 54: one per early list
+        pref[sm].append(next(it))
+
+    def _hc(n):
+        p = _p(n)
+        return (n.name in ("hc_coef", "hc_mix")
+                or (n.name == "gemm_tile" and len(p) >= 3 and p[0] == 0 and p[1] == 20480 and p[2] == 128))
+
+    hc = {n.graph_idx for n in nodes if _hc(n)}
+    extra_sm = list(range(nfront, nfront + 10))           # wq_b 10: first task of lists 54..63
+    cand = [sm for sm in range(nfront + 10, num_sms)
+            if not any(tasks[t].node in hc for t in rem[sm])]
+    if len(cand) < 10:
+        return lists
+    sp_sm = cand[:10]                                     # sparse_attn 10 on the first 10 clean lists
+    extra = {sm: next(it) for sm in extra_sm}
+    if next(it, None) is not None:
+        return lists
+    out = []
+    for sm in range(num_sms):
+        if sm < nfront:
+            q = list(pref[sm]) + rem[sm]
+        elif sm in extra:
+            q = [extra[sm]] + rem[sm]
+        else:
+            q = list(rem[sm])
+        out.append(q)
+    for k, sm in enumerate(sp_sm):
+        out[sm] = [ids[sp][k]] + out[sm]
+    flat = [t for q in out for t in q]
+    if len(flat) != len(tasks) or len(set(flat)) != len(tasks):
+        return lists
+    if max(len(q) for q in out) > 16:
+        return lists
+    if groups:
+        sm_of = {t: sm for sm, q in enumerate(out) for t in q}
+        for g in groups:
+            if len({sm_of[t] for t in g}) != len(g):
+                print("[plan] draft_attn_front_pack skipped (concurrent group on one SM)", flush=True)
+                return lists
+    if not _task_deadlock_free(tasks, out, groups):
+        print("[plan] draft_attn_front_pack skipped (deadlock check)", flush=True)
+        return lists
+    print(f"[plan] draft_attn_front_pack: {len(fset)} front tasks -> SM 0..{nfront - 1}, "
+          f"10 wq_b -> SM {extra_sm}, sparse_attn -> SM {sp_sm}", flush=True)
+    return out

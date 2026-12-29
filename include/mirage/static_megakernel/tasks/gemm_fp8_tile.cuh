@@ -392,7 +392,9 @@ __device__ __forceinline__ void
   // previous grid is still draining, and wait only now, before wait0 / x_q /
   // any counter or activation read. The remaining weight stages are L2-
   // prefetched by the epilogue warps before they wait on acc_full.
+#ifndef STATIC_SKIP_TASK_PDL_WAIT  // (DSV41_DRAFT_ATTN0_PDL_FRONT) front tasks need not wait the writer
   pdl_wait_task();
+#endif
 #endif
   if (act_cnt || XQ_PREV) {
     if constexpr (!STAGE_READY && MX_TILES == 0) {
