@@ -177,7 +177,8 @@ _IND=${INPUTS:-/home/zhiyuan.xu/mirage/golden_refs_20261216/r0v5}
 _IND_ARG=()
 [ -d "$_IND" ] && _IND_ARG=(--inputs-dir "$_IND")
 [ -d "$_IND" ] || echo "run_e2e40: no fixture at $_IND (INPUTS=/tmp/dec_ref2 default); running on random inputs" >&2
-OUT=$(mktemp -d "$ROOT/runs/e2e40_${TAG:-a}.XXXXXX")
+RUNS_ROOT=${DSV41_RUNS_ROOT:-$ROOT/runs}
+OUT=$(mktemp -d "$RUNS_ROOT/e2e40_${TAG:-a}.XXXXXX")
 printf 'e2e40%s: %s\n' "${TAG:-a}" "$OUT"
 timeout -k 30s 3000s ${WRAP_CMD:-} "$VENV/torchrun" --nnodes=1 --nproc_per_node=8 --rdzv-backend=c10d --rdzv-endpoint=localhost:0 \
   e2e_decode.py ${SPANS:+--spans} ${E2E_ARGS:---token 201} --data ${DATA:-/home/zhiyuan.xu/mirage/golden_refs_20261216/golden_bench32k.jsonl} --checkpoint "$ROOT/models/DeepSeek-V4.1-Flash-1017" --row 0 --pos ${POS:-31906} --layers ${LAYERS:-40} \
