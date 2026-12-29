@@ -59,6 +59,12 @@ _EARLY_DRAFT_TRIM = os.environ.get("DSV41_EARLY_DRAFT_TRIM", "1") == "1"
 # One fewer graph node/kernel in every post body; same values, same order. With POST_COMMIT_FUSED=0
 # the flag has no effect (torch path unchanged).
 _POSTTAIL_HCNT_FUSE = os.environ.get("DSV41_POSTTAIL_HCNT_FUSE", "0") == "1"
+# DSV41_POST_COMBINE_SQUARE (default ON since ar740; env 0 disables): the fixed-shape post graph's combine kernel also writes
+# sq = proj_out*proj_out (__fmul_rn(acc, acc), bit-identical to torch.square on the same proj_out) and the
+# graph drops the separate square kernel node.  Only rows < n are written; rows >= n are never read by the
+# dyn epilogue (mean[min(t, n-1)]) and are overwritten by the n=1/2/3 fixups.  The n=1/2/3 fixup graphs keep
+# their torch square+mean path.
+_POST_COMBINE_SQUARE = os.environ.get("DSV41_POST_COMBINE_SQUARE", "1") == "1"
 
 # DSV41_POST_COMMIT_FUSED (default ON since 13.ar.634): the post-projection RMS epilogue, the
 # mx/xf copies, the history append and the KV buffer copies as one Triton kernel
@@ -331,6 +337,8 @@ class PostVerify:
             self.proj_part = torch.empty((max((proj.splits(n) for n in range(2, rows + 1)), default=0) * rows, w_proj.shape[0]),
                                          dtype=torch.float32, device=dev)
             self.proj_out = torch.empty((rows, w_proj.shape[0]), dtype=torch.float32, device=dev)
+        self.proj_sq = (torch.empty((rows, w_proj.shape[0]), dtype=torch.float32, device=dev)
+                        if (proj is not None and _POST_COMBINE_SQUARE) else None)
         self.qd6 = qd6 if qd6 is not None else torch.empty(rows, 3 * w_proj.shape[0], dtype=torch.float32, device=dev)
         self.sources = sources            # layer outputs 36..38, for the in-graph main_hidden
         # True: the verify graph's tail already filled qd6 (it is stale after a
@@ -548,9 +556,18 @@ class PostVerify:
                   torch.cuda.current_stream(dev).cuda_stream)
             self.tables_plan.launch_dev(self.pos_dev, self.pos, self.side_n_dev)
             self.commit.run_device(self.pos_dev, self.side_k_dev)
-        self.proj.run_dyn(self.qd6, out_ids, draft_ids, cap, self.hcnt,
-                          self.k_dev, self.n_dev, self.proj_part, self.proj_out, stream)
-        sq = self.proj_out.square()
+        _use_sq = bool(_POST_COMBINE_SQUARE and self.proj_sq is not None
+                       and hasattr(self.proj, "dyn_sq_supported") and self.proj.dyn_sq_supported())
+        self._fixed_use_sq = _use_sq
+        if _use_sq:
+            self.proj.run_dyn(self.qd6, out_ids, draft_ids, cap, self.hcnt,
+                              self.k_dev, self.n_dev, self.proj_part, self.proj_out, stream,
+                              sq=self.proj_sq)
+            sq = self.proj_sq
+        else:
+            self.proj.run_dyn(self.qd6, out_ids, draft_ids, cap, self.hcnt,
+                              self.k_dev, self.n_dev, self.proj_part, self.proj_out, stream)
+            sq = self.proj_out.square()
         mean = sq.mean(-1, keepdim=True)
         self.pc_plan.launch_dyn(self.proj_out, mean, self.n_dev, fix_hcnt=True)
         self._fixed_sq_ref = sq
@@ -648,7 +665,7 @@ class PostVerify:
             self._dev_inputs = False
         torch.cuda.synchronize(dev)
         k_fixed, n_fixed = _graph_kernel_node_count(g_fixed)
-        n_expect = 8 + len(self.writers)
+        n_expect = (7 if getattr(self, "_fixed_use_sq", False) else 8) + len(self.writers)
         if k_fixed != n_expect:
             raise RuntimeError("capture_fixed_graphs: fixed graph has %d kernel nodes (of %d), expected %d "
                                "(proj 2 + square 1 + mean 1 + epilogue 1 + tables 1 + commit 1 + side kn 1 + "

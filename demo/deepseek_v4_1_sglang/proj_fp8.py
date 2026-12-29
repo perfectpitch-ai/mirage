@@ -109,6 +109,15 @@ def load():
             [ctypes.c_void_p] * 5 + [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
             + [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
             + [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p])
+    if hasattr(lib, "proj_launch_dyn_sq"):
+        lib.proj_launch_dyn_sq.restype = ctypes.c_int
+        lib.proj_launch_dyn_sq.argtypes = (
+            [ctypes.c_void_p] * 6 + [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+            + [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            + [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p])
+    if hasattr(lib, "proj_dyn_prepare"):
+        lib.proj_dyn_prepare.restype = ctypes.c_int
+        lib.proj_dyn_prepare.argtypes = []
     if hasattr(lib, "proj_prepare"):
         lib.proj_prepare.restype = ctypes.c_int
         lib.proj_prepare.argtypes = []
@@ -127,6 +136,16 @@ class ProjFp8:
         if (R, C) != SHAPE:
             raise ValueError("proj_fp8: shape %s is not the measured %s" % ((R, C), SHAPE))
         self.lib = load()
+        # DSV41_PROJ_DYN_OCC3 (default off): configure the dyn projection kernel for a 59392 B dynamic
+        # shared-memory request once, before any CUDA graph capture (caps occupancy at 3 CTAs/SM).
+        self._occ3_rc = 0
+        if hasattr(self.lib, "proj_dyn_prepare"):
+            try:
+                import torch
+                with torch.cuda.device(dev):
+                    self._occ3_rc = int(self.lib.proj_dyn_prepare())
+            except Exception:
+                self._occ3_rc = -1
         # DSV41_PROJ_FP8_WS=1: the warp-specialised producer/consumer split kernel
         # (same arithmetic, same bits; falls back to proj_launch when not eligible).
         self.use_ws = (os.environ.get("DSV41_PROJ_FP8_WS", "0") == "1"
@@ -227,7 +246,11 @@ class ProjFp8:
         return bool(hasattr(self.lib, "proj_launch_dyn") and not self.use_ws
                     and self.ws_cb == 1 and not self.ws_tm)
 
-    def run_dyn(self, q, out_ids, draft_ids, cap, hcnt, k_dev, n_dev, partial, out, stream):
+    def dyn_sq_supported(self):
+        # DSV41_POST_COMBINE_SQUARE: the rebuilt library exports proj_launch_dyn_sq (combine+square fusion).
+        return bool(hasattr(self.lib, "proj_launch_dyn_sq") and self.dyn_supported())
+
+    def run_dyn(self, q, out_ids, draft_ids, cap, hcnt, k_dev, n_dev, partial, out, stream, sq=None):
         """DSV41_POST_FIXED_OPT: fixed launch (grid (R/128, 10), max shmem).  The split kernel derives
         k (leading accepted drafts, clamped to cap[0]-1 when cap is not None) and n = k+1 from the
         device argmax / draft ids itself (same rule as dpost_dispatch_kernel), writes k_dev/n_dev and
@@ -252,14 +275,26 @@ class ProjFp8:
                              (q.stride(), partial.stride(), out.stride()))
         if q.shape[0] < 6 or out.shape[0] < 6:
             raise ValueError("proj_fp8: dyn launch needs 6-row q/out buffers")
+        if sq is not None:
+            if not (isinstance(sq, torch.Tensor) and sq.dtype == torch.float32 and sq.is_contiguous()
+                    and tuple(sq.shape) == tuple(out.shape)):
+                raise ValueError("proj_fp8: bad sq for dyn launch")
         out_i64 = 1 if out_ids.dtype == torch.int64 else 0
         cap_ptr = ctypes.c_void_p(int(cap.data_ptr())) if cap is not None else ctypes.c_void_p(0)
-        rc = self.lib.proj_launch_dyn(q.data_ptr(), self.w16.data_ptr(), self.sp.data_ptr(),
-                                      partial.data_ptr(), out.data_ptr(),
-                                      out_ids.data_ptr(), out_i64, draft_ids.data_ptr(),
-                                      int(draft_ids.numel()), cap_ptr,
-                                      hcnt.data_ptr(), k_dev.data_ptr(), n_dev.data_ptr(),
-                                      self.R, self.C, NT, int(stream))
+        if sq is not None and hasattr(self.lib, "proj_launch_dyn_sq"):
+            rc = self.lib.proj_launch_dyn_sq(q.data_ptr(), self.w16.data_ptr(), self.sp.data_ptr(),
+                                             partial.data_ptr(), out.data_ptr(), sq.data_ptr(),
+                                             out_ids.data_ptr(), out_i64, draft_ids.data_ptr(),
+                                             int(draft_ids.numel()), cap_ptr,
+                                             hcnt.data_ptr(), k_dev.data_ptr(), n_dev.data_ptr(),
+                                             self.R, self.C, NT, int(stream))
+        else:
+            rc = self.lib.proj_launch_dyn(q.data_ptr(), self.w16.data_ptr(), self.sp.data_ptr(),
+                                          partial.data_ptr(), out.data_ptr(),
+                                          out_ids.data_ptr(), out_i64, draft_ids.data_ptr(),
+                                          int(draft_ids.numel()), cap_ptr,
+                                          hcnt.data_ptr(), k_dev.data_ptr(), n_dev.data_ptr(),
+                                          self.R, self.C, NT, int(stream))
         if rc != 0:
             raise RuntimeError("proj_fp8 dyn launch failed: %d" % rc)
 

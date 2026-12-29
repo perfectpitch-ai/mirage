@@ -9,6 +9,7 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 
 __device__ __forceinline__ float4 fp8x4_to_f32(uint32_t w, float s) {
   uint32_t h0, h1;
@@ -807,6 +808,24 @@ __global__ void __launch_bounds__(NT, 1) proj_split_dyn_kernel(
   }
 }
 
+// DSV41_PROJ_DYN_OCC3 (default ON since ar740; env 0 disables): launch the fixed-shape dyn projection with 59392 B dynamic shared
+// memory (opt-in configured once by proj_dyn_prepare) so every SM hosts at most 3 CTAs instead of 4.
+// The 400-CTA grid then caps every SM at the balanced 3-CTA load even when the target reset fill tail
+// leaves SMs partially busy at post launch (ar736 nsys: proj_split_dyn 62 us normally vs 52.9 us on the
+// rare balanced launches; old proj_split_kernel_opt 52.6 us).  The kernel only uses the first 38400 B
+// of qsh, so all arithmetic and outputs are unchanged.
+static int g_proj_dyn_occ3 = 0;
+extern "C" int proj_dyn_prepare() {
+  g_proj_dyn_occ3 = 0;
+  const char *e = getenv("DSV41_PROJ_DYN_OCC3");
+  if (e != NULL && (e[0] == '\0' || (e[0] == '0' && e[1] == '\0'))) return 0;
+  cudaError_t rc = cudaFuncSetAttribute((const void *)proj_split_dyn_kernel<128>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, 59392);
+  if (rc != cudaSuccess) return (int)rc;
+  g_proj_dyn_occ3 = 1;
+  return 0;
+}
+
 __global__ void proj_combine_dyn_kernel(const float *__restrict__ partial,
                                         float *__restrict__ out,
                                         const int *__restrict__ n_dev, int R) {
@@ -822,6 +841,29 @@ __global__ void proj_combine_dyn_kernel(const float *__restrict__ partial,
     acc = __fadd_rn(acc, partial[((size_t)s * M + i) * R + j]);
   }
   out[(size_t)i * R + j] = acc;
+}
+
+// DSV41_POST_COMBINE_SQUARE (default off): same combine arithmetic plus the exact torch-square product
+// (__fmul_rn(acc, acc), identical to torch's elementwise square of proj_out) written to sq, removing the
+// separate square kernel node from the fixed post graph.  Only rows < n are written; rows >= n are not
+// read by the dyn epilogue (it indexes mean[min(t, n-1)]) or overwritten by the n=1/2/3 fixups.
+__global__ void proj_combine_dyn_sq_kernel(const float *__restrict__ partial,
+                                           float *__restrict__ out,
+                                           float *__restrict__ sq,
+                                           const int *__restrict__ n_dev, int R) {
+  int const n = *n_dev;
+  if (n < 2 || n > 6) return;
+  int const M = n;
+  int const S = (n == 6) ? 10 : 8;
+  int const idx = (int)((size_t)blockIdx.x * blockDim.x + threadIdx.x);
+  if (idx >= M * R) return;
+  int const j = idx % R, i = idx / R;
+  float acc = partial[(size_t)i * R + j];
+  for (int s = 1; s < S; s++) {
+    acc = __fadd_rn(acc, partial[((size_t)s * M + i) * R + j]);
+  }
+  out[(size_t)i * R + j] = acc;
+  sq[(size_t)i * R + j] = __fmul_rn(acc, acc);
 }
 
 // Fixed launch shape: grid (R/nt, 10), nt = 128, shmem = max over n of M*chunk(n)*4.
@@ -840,8 +882,9 @@ extern "C" int proj_launch_dyn(const float *q, const uint8_t *w16, const float *
   if (ndraft <= 0 || ndraft > 5) return -100;
   size_t const shmem8 = (size_t)5 * (size_t)(C / 8) * sizeof(float);
   size_t const shmem10 = (size_t)6 * (size_t)(C / 10) * sizeof(float);
-  size_t const shmem = shmem8 > shmem10 ? shmem8 : shmem10;
-  if (shmem > 48 * 1024) return -3;
+  size_t const shmem_req = shmem8 > shmem10 ? shmem8 : shmem10;
+  if (shmem_req > 48 * 1024) return -3;
+  size_t const shmem = g_proj_dyn_occ3 ? (size_t)59392 : shmem_req;
   cudaStream_t st = (cudaStream_t)stream;
   dim3 const grid(R / nt, 10);
   proj_split_dyn_kernel<128><<<grid, 128, shmem, st>>>(q, w16, sp, partial, out_ids, out_i64,
@@ -849,5 +892,33 @@ extern "C" int proj_launch_dyn(const float *q, const uint8_t *w16, const float *
                                                       k_dev, n_dev, R, C);
   int const total = 6 * R;
   proj_combine_dyn_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, n_dev, R);
+  return (int)cudaGetLastError();
+}
+
+// DSV41_POST_COMBINE_SQUARE: proj_launch_dyn with the combine also writing sq = proj_out*proj_out.
+extern "C" int proj_launch_dyn_sq(const float *q, const uint8_t *w16, const float *sp,
+                                  float *partial, float *out, float *sq,
+                                  const void *out_ids, int out_i64,
+                                  const void *draft_ids, int ndraft,
+                                  const int32_t *cap_ptr, int64_t *hcnt,
+                                  int *k_dev, int *n_dev,
+                                  int R, int C, int nt, void *stream) {
+  if (!q || !w16 || !sp || !partial || !out || !sq || !out_ids || !draft_ids ||
+      !hcnt || !k_dev || !n_dev) return -100;
+  if (nt != 128 || R % nt != 0 || C % 16 != 0) return -2;
+  if ((C / 8) % 16 != 0 || (C / 10) % 16 != 0) return -2;
+  if (ndraft <= 0 || ndraft > 5) return -100;
+  size_t const shmem8 = (size_t)5 * (size_t)(C / 8) * sizeof(float);
+  size_t const shmem10 = (size_t)6 * (size_t)(C / 10) * sizeof(float);
+  size_t const shmem_req = shmem8 > shmem10 ? shmem8 : shmem10;
+  if (shmem_req > 48 * 1024) return -3;
+  size_t const shmem = g_proj_dyn_occ3 ? (size_t)59392 : shmem_req;
+  cudaStream_t st = (cudaStream_t)stream;
+  dim3 const grid(R / nt, 10);
+  proj_split_dyn_kernel<128><<<grid, 128, shmem, st>>>(q, w16, sp, partial, out_ids, out_i64,
+                                                      draft_ids, ndraft, cap_ptr, hcnt,
+                                                      k_dev, n_dev, R, C);
+  int const total = 6 * R;
+  proj_combine_dyn_sq_kernel<<<(total + 255) / 256, 256, 0, st>>>(partial, out, sq, n_dev, R);
   return (int)cudaGetLastError();
 }

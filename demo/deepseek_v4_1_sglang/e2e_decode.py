@@ -3986,6 +3986,13 @@ _SPEC_EARLY_DRAFT = os.environ.get("DSV41_SPEC_EAGER3_EARLY_DRAFT", "1") == "1"
 # _eager3_post_verify (numpy view of the pinned position/k pair, cached main stream and event handles, once-only
 # tables_shared loop, inline replay of an existing per-n graph, numpy reads of the two pinned int lists).
 _POST_SIDE_LATE = os.environ.get("DSV41_POST_SIDE_LATE", "1") == "1"
+# DSV41_POST_WAIT_RESET_BEFORE (default off): wait the full side-reset event (draft reset fill + its
+# rendezvous + the 173 MB target reset fill) BEFORE the fixed/device post graph replay instead of only the
+# draft-reset event.  The post graph touches none of the target reset buffers (POST_SIDE_LATE already
+# overlaps it), so this is a stricter ordering only: it removes the fill-tail overlap with the projection
+# kernel (ar736 nsys: proj_split_dyn 62 us while overlapping the fill tail vs 52.9 us on the rare launches
+# that start after it) at the cost of starting the post graph later (~4 us in ar736).
+_POST_WAIT_RESET_BEFORE = os.environ.get("DSV41_POST_WAIT_RESET_BEFORE", "0") == "1"
 # DSV41_HOST_TRIM=1 (default on since 13.ar.660; 0 disables): cache the fixed main/launch stream
 # objects on the eager3 verify hot path and skip the two unused per-block diagnostic CUDA events.
 _HOST_TRIM = os.environ.get("DSV41_HOST_TRIM", "1") == "1"
@@ -7950,8 +7957,12 @@ if _GEN_N > 0:
             _pnp[0] = int(_P)
             with torch.cuda.stream(_ms):
                 _chain.post.pos_dev.copy_(_DEV_DISPATCH["pos_pin"], non_blocking=True)
+            _wait_full_reset_early = bool(_POST_SIDE_LATE and not _BAR_STRUCT and _POST_WAIT_RESET_BEFORE)
             if _POST_SIDE_LATE and not _BAR_STRUCT:
-                _ms.wait_event(globals()["_RESET_SIDE_DRAFT_EVENT"])
+                if _wait_full_reset_early:
+                    _ms.wait_event(globals()["_RESET_SIDE_EVENT"])
+                else:
+                    _ms.wait_event(globals()["_RESET_SIDE_DRAFT_EVENT"])
             try:
                 if _fx is not None:
                     with torch.cuda.stream(_ms):
@@ -7977,7 +7988,8 @@ if _GEN_N > 0:
                     log("[device-dispatched-post] launch failed at P%d, falling back to the host post path: %r"
                         % (_P, _e))
                 return False
-            _ms.wait_event(globals()["_RESET_SIDE_EVENT"])
+            if not _wait_full_reset_early:
+                _ms.wait_event(globals()["_RESET_SIDE_EVENT"])
             _post = _chain.post
             if not getattr(_post, "_ts_done", False):
                 for _d in _post.drafts:
